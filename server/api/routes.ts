@@ -14,10 +14,17 @@ import { memoryCandidates, reviewMemory } from '../chat/memory.ts'
 import { listThreads, mainThread, threadLifecycle, threadImpact, shareThread, exportThread } from '../sessions.ts'
 import { botSettings, listBots, saveBotSettings } from '../tasks/bots.ts'
 import { registerApiBot } from '../tasks/api-bots.ts'
+import { contextSettings, saveContextSettings } from '../context/settings.ts'
+import { contextStatus } from '../context/compaction.ts'
+import { dreamingStatus } from '../context/dreaming.ts'
+import { cancelSchedule, createSchedule, deleteSchedule, getSchedule, listOccurrences, listSchedules, listUnifiedAutomations, pauseSchedule, resumeSchedule, updateSchedule } from '../automation/index.ts'
+import { listConditionCheckers } from '../automation/checkers.ts'
+import { createGoal, deleteGoal, getGoal, listGoals, pauseGoal, resumeGoal, stopGoal, updateGoal } from '../goals/index.ts'
+import { listGoalHandoffs } from '../goals/handoff.ts'
 
 export function route(db:DatabaseSync,ctx:any){
-  const {method,path,body:b,dataDir,principal,localRequest,query,plugins}=ctx
-  const [,area,key,sub]=path.split('/')
+  const {method,path,body:b,dataDir,principal,localRequest,query,plugins,nowMs}=ctx
+  const [,area,key,sub,tail]=path.split('/')
   if(area==='runs'&&key&&sub==='communication'&&method==='POST'){
     if(principal.communicationOnly&&principal.id==='run:'+key+':communication')
       return reportCommunication(db,dataDir,key,undefined,b)
@@ -53,6 +60,60 @@ export function route(db:DatabaseSync,ctx:any){
   if(path==='/chat/persona' && ['GET','POST'].includes(method)){
     if(!localRequest)fail('主聊人格限本机配置',403)
     return method==='GET'?persona(dataDir):savePersona(dataDir,b)
+  }
+  if(path==='/context/settings'&&['GET','POST'].includes(method)){
+    if(!localRequest)fail('上下文设置限本机所有者',403)
+    if(method==='GET')return contextSettings(dataDir)
+    const saved=saveContextSettings(dataDir,b,{
+      summarizers:plugins?.summarizers?.().map((s:any)=>s.id),
+      embeddings:plugins?.embeddingProviders?.().map((e:any)=>e.id)
+    })
+    changed(db,'context',{action:'settings'})
+    return saved
+  }
+  if(path==='/context/dreaming'&&method==='GET'){
+    if(!localRequest)fail('后台记忆整理状态限本机所有者',403)
+    return dreamingStatus(db,dataDir)
+  }
+  if(area==='automations'){
+    if(!localRequest)fail('自动任务中心限本机所有者',403)
+    if(path==='/automations'&&method==='GET'){
+      const hasProject=query.has('projectId')
+      const pid=query.get('projectId')||null
+      return {...listUnifiedAutomations(db,pid,hasProject),checkers:listConditionCheckers(plugins)}
+    }
+    if(path==='/automations/checkers'&&method==='GET')return {items:listConditionCheckers(plugins)}
+    if(path==='/automations/schedules'&&method==='GET'){
+      return {items:listSchedules(db,{projectId:query.get('projectId')||null,hasProjectFilter:query.has('projectId'),state:query.get('state')??undefined})}
+    }
+    if(path==='/automations/schedules'&&method==='POST'){
+      return createSchedule(db,dataDir,b,{nowMs})
+    }
+    if(key==='schedules'&&sub){
+      if(!tail&&method==='GET')return getSchedule(db,sub)
+      if(!tail&&method==='PATCH')return updateSchedule(db,sub,b,{nowMs})
+      if(!tail&&method==='DELETE')return deleteSchedule(db,sub,b.confirm===true||query.get('confirm')==='1')
+      if(tail==='pause'&&method==='POST')return pauseSchedule(db,sub,b.expectedRevision,b.reason)
+      if(tail==='resume'&&method==='POST')return resumeSchedule(db,sub,b.expectedRevision,nowMs)
+      if(tail==='cancel'&&method==='POST')return cancelSchedule(db,sub,{expectedRevision:b.expectedRevision,cancelActiveRun:b.cancelActiveRun!==false})
+      if(tail==='occurrences'&&method==='GET')return listOccurrences(db,sub,Number(query.get('limit')??30),Number(query.get('offset')??0))
+    }
+  }
+  if(area==='goals'){
+    if(!localRequest)fail('持续目标限本机所有者',403)
+    if(path==='/goals'&&method==='GET'){
+      return {items:listGoals(db,{projectId:query.get('projectId')||null,hasProjectFilter:query.has('projectId'),status:query.get('status')??undefined})}
+    }
+    if(path==='/goals'&&method==='POST')return createGoal(db,dataDir,b,{nowMs})
+    if(key){
+      if(!sub&&method==='GET')return getGoal(db,key)
+      if(!sub&&method==='PATCH')return updateGoal(db,key,b,{nowMs})
+      if(!sub&&method==='DELETE')return deleteGoal(db,key,b.confirm===true||query.get('confirm')==='1')
+      if(sub==='pause'&&method==='POST')return pauseGoal(db,key,b.expectedRevision,b.reason)
+      if(sub==='resume'&&method==='POST')return resumeGoal(db,key,b.expectedRevision,nowMs)
+      if(sub==='stop'&&method==='POST')return stopGoal(db,key,b.expectedRevision,b.reason)
+      if(sub==='handoffs'&&method==='GET')return {items:listGoalHandoffs(db,key,Number(query.get('limit')??20))}
+    }
   }
   if(['/chat/models','/chat/policy'].includes(path)&&['GET','POST'].includes(method)){
     if(!localRequest)fail('主聊配置限本机所有者操作',403)
@@ -153,6 +214,10 @@ export function route(db:DatabaseSync,ctx:any){
     if(['deleted','purged'].includes(thread.state))fail('会话已移出工作台；可在最近删除查看可恢复的会话',410)
     if(sub==='share'&&method==='POST')return shareThread(db,dataDir,key,b,localRequest)
     if(sub==='export'&&method==='GET')return exportThread(db,key)
+    if(sub==='context'&&method==='GET'){
+      if(!localRequest)fail('上下文状态限本机所有者读取',403)
+      return contextStatus(db,dataDir,key,plugins)
+    }
     if(!sub && method==='GET'){
       const taskData=thread.taskId?taskView(db,thread.taskId):{run:latestRun(db,key),commands:db.prepare('SELECT * FROM commands WHERE threadId=? ORDER BY rowid').all(key).map(c=>unpack(c,['payload']))}
       const page=query.has('messageLimit')?messagePage(db,key,null,query.get('messageLimit')):{messages:messages(db,key)}

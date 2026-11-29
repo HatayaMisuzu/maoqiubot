@@ -348,18 +348,57 @@ export function createSidebar(actions) {
     );
   }
 
+  function renderAutomationNav(list) {
+    const params = new URLSearchParams((location.hash.split('?')[1] || ''));
+    const tab = params.get('goal') ? 'goals' : (params.get('tab') || 'all');
+    const counts = actions.automationCounts?.() || { goals: 0, schedules: 0, reminders: 0 };
+    const navRow = (id, label, symbol, count) => {
+      const wrap = el('div', 'row-wrap');
+      if (tab === id) wrap.dataset.current = 'true';
+      const b = btn('', () => actions.go(id === 'all' ? '#automation' : '#automation?tab=' + id), 'row-btn', symbol);
+      b.append(el('span', 'title', label));
+      if (count != null) b.append(el('span', 'row-tag', String(count)));
+      if (tab === id) b.setAttribute('aria-current', 'page');
+      wrap.append(b);
+      return wrap;
+    };
+    list.append(
+      el('div', 'side-section',
+        el('div', 'side-section-header', el('span', 'side-section-title', '自动化中心')),
+        navRow('all', '全部总览', 'layers'),
+        navRow('goals', '持续目标', 'sparkles', counts.goals),
+        navRow('schedules', '自动计划', 'clock', counts.schedules),
+        navRow('reminders', '传统提醒', 'file', counts.reminders)
+      ),
+      el('hr', 'side-divider'),
+      el('div', 'side-section',
+        el('div', 'side-section-header', el('span', 'side-section-title', '快速创建')),
+        el('div', 'actions',
+          btn('新建目标', () => actions.createGoal?.(), 'primary btn-xs', 'sparkles'),
+          btn('新建计划', () => actions.createSchedule?.(), 'secondary btn-xs', 'clock')
+        )
+      )
+    );
+  }
+
   function render() {
     const nav = $('nav');
     const chatBtn = btn('对话工作台', () => actions.go('#chat'), state.view === 'chat' ? 'active' : '', 'chat');
     const homeBtn = btn('毛球之家', () => actions.openHome(), state.view === 'home' ? 'active' : '', 'folder');
+    const autoBtn = btn('自动化', () => actions.openAutomation?.(), state.view === 'automation' ? 'active' : '', 'clock');
     if (state.view === 'chat') chatBtn.setAttribute('aria-current', 'page');
-    else homeBtn.setAttribute('aria-current', 'page');
-    nav.replaceChildren(chatBtn, homeBtn);
+    else if (state.view === 'home') homeBtn.setAttribute('aria-current', 'page');
+    else autoBtn.setAttribute('aria-current', 'page');
+    nav.replaceChildren(chatBtn, homeBtn, autoBtn);
 
     const list = $('side-list');
     list.replaceChildren();
     if (state.view === 'home') {
       renderHomeNav(list);
+      return;
+    }
+    if (state.view === 'automation') {
+      renderAutomationNav(list);
       return;
     }
 

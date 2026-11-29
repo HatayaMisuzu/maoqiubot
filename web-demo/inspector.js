@@ -5,6 +5,7 @@ import {
 import { hasDesktopSettings } from './desktop-settings.js';
 import { daily, mainModels, mainPermissions, memories } from './main-settings.js';
 import { extensions } from './extensions.js';
+import { invalidateContextCache, renderContextInspectorSection } from './context-panel.js';
 
 export function createInspector(actions) {
   const usageCache = new Map();
@@ -206,18 +207,21 @@ export function createInspector(actions) {
       }) : [el('p', 'muted', '本会话暂无委派任务。可使用顶栏「委派任务」指派给工作 Bot。')])
     );
 
+    const contextCard = t ? renderContextInspectorSection(t, actions, render) : null;
+
     const toolsCard = el('section', 'inspector-section',
       el('div', 'inspector-section-title', el('span', '', '主控能力与记忆')),
       el('div', 'settings-list',
         t ? btn('记忆候选', () => memories(t.id), 'settings-row', 'file') : null,
         t ? btn('事项与提醒', () => daily(t.id), 'settings-row', 'clock') : null,
+        btn('自动化中心', () => actions.openAutomation?.(), 'settings-row', 'sparkles'),
         btn('主聊工具权限', () => mainPermissions(), 'settings-row', 'shield'),
         btn('主聊人格设定', () => actions.editPersona(), 'settings-row', 'edit'),
         btn('插件与 Skill', () => extensions(), 'settings-row', 'layers')
       )
     );
 
-    return [sessionCard, tasksCard, toolsCard];
+    return [sessionCard, contextCard, tasksCard, toolsCard].filter(Boolean);
   }
 
   function renderWorkBotInspector(ctx, snap) {
@@ -323,5 +327,5 @@ export function createInspector(actions) {
     );
   }
 
-  return { render };
+  return { render, invalidateContext: invalidateContextCache };
 }

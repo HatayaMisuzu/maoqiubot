@@ -46,12 +46,18 @@ async function request(config:Settings,path:string,body:object|null,signal?:Abor
     const response=await fetch(model.baseUrl+path,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined,
       redirect:'manual',signal:combined})
     if(!response.ok){
-      await response.body?.cancel()
+      let detail=''
+      try{detail=(await response.text()).slice(0,2000)}catch{await response.body?.cancel()}
       if(response.status>=300&&response.status<400)fail('模型端点尝试重定向，请填写最终地址',502)
       if([401,403].includes(response.status))fail('模型认证失败，请检查密钥及模型权限',502)
       if(response.status===402)fail('模型服务报告额度不足',502)
       if(response.status===429)fail('模型服务限流，请稍后重试',502)
       if(response.status===404)fail('模型或协议接口不存在，可以手填模型 ID 或核对路径',502)
+      if(response.status===400||response.status===413||response.status===422){
+        if(/context[_ -]?length|maximum context|max(?:imum)?[_ -]?tokens|token limit|prompt is too long|too many tokens|exceeds? (?:the )?(?:maximum |model )?context/i.test(detail)){
+          throw Object.assign(new Error('模型报告输入超出上下文长度限制'),{status:413,code:'context_length_exceeded'})
+        }
+      }
       fail('模型服务拒绝请求（HTTP '+response.status+'），请检查模型 ID 和能力设置',502)
     }
     if(!body)return await receive(response)
@@ -97,10 +103,40 @@ async function generate(config:Settings,prompt:string,attachments:Parameters<Cha
     const args=parseJson(result.call.arguments)
     if(!args||typeof args!=='object'||Array.isArray(args))fail('模型工具参数格式无效',502)
     const nativeCall=result.call.id||model.protocol==='gemini'?result.call:undefined
-    return {action:'tool',tool:result.call.name,arguments:result.call.arguments,nativeCall}
+    return {action:'tool',tool:result.call.name,arguments:result.call.arguments,nativeCall,usage:result.usage}
   }
   if(typeof result.text!=='string'||!result.text.trim())fail('模型没有返回可用回复',502)
-  return structured?parseJson(result.text):{action:'reply',text:result.text,usage:result.usage}
+  if(structured){
+    const parsed=parseJson(result.text)
+    if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)&&result.usage!==undefined)return {...parsed,usage:result.usage}
+    return parsed
+  }
+  return {action:'reply',text:result.text,usage:result.usage}
+}
+export async function requestEmbeddings(config:Settings,inputs:string[],options:{model?:string;path?:string;signal?:AbortSignal}={}){
+  const {model,apiKey}=config
+  const path=options.path||'/embeddings'
+  if(!/^\/[\w/-]+$/.test(path)||path.includes('//')||path.length>120)fail('Embedding 路径无效')
+  const clock=AbortSignal.timeout(Math.min(model.timeoutMs,30000))
+  const signal=options.signal?AbortSignal.any([clock,options.signal]):clock
+  const headers={...protocolHeaders(model,apiKey),'Content-Type':'application/json'}
+  const response=await fetch(model.baseUrl+path,{
+    method:'POST',headers,redirect:'manual',signal,
+    body:JSON.stringify({model:options.model||model.model,input:inputs})
+  })
+  if(!response.ok){
+    await response.body?.cancel()
+    fail('Embedding 服务拒绝请求（HTTP '+response.status+'）',502)
+  }
+  const data=await response.json() as any
+  const list=Array.isArray(data?.data)?data.data:Array.isArray(data?.embeddings)?data.embeddings:null
+  if(!list||list.length!==inputs.length)fail('Embedding 响应格式无效',502)
+  const vectors:number[][]=list.map((item:any)=>{
+    const vec=Array.isArray(item)?item:item?.embedding
+    if(!Array.isArray(vec)||!vec.length||!vec.every((n:unknown)=>typeof n==='number'&&Number.isFinite(n)))fail('Embedding 向量格式无效',502)
+    return vec
+  })
+  return {vectors,model:String(data?.model||options.model||model.model),dimensions:vectors[0].length,usage:data?.usage}
 }
 export function compatibleProvider(config:Settings):ChatProvider{
   return {name:config.model.name,generate:(prompt,attachments,options)=>generate(config,prompt,attachments,options)}

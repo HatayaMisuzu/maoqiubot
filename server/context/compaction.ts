@@ -1,0 +1,503 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { changed, fail, now, one, transaction } from '../db/index.ts'
+import { getThread, message } from '../tasks/index.ts'
+import { modelSettings, selectedModel, type ModelConfig } from '../chat/model-settings.ts'
+import { compatibleProvider } from '../chat/compatible.ts'
+import { codexChat, type ChatProvider } from '../chat/provider.ts'
+import { chatPolicy } from '../chat/tools.ts'
+import type { PluginHost } from '../plugins/host.ts'
+import { contextSettings } from './settings.ts'
+import { computeBudget } from './budget.ts'
+import { listActiveSegments, saveSegment, shareScopeFor, validateSegmentPayload, type ContextSegmentRecord } from './segments.ts'
+import { indexSegment } from './index-store.ts'
+
+const compactionPrompt = '你是小毛球的上下文压缩助手。请将以下连续、完整的历史消息整理为一个严格合法的 JSON 对象（不要包含 Markdown 代码块或额外解释，不调用任何工具，不发出动作）。要求：1. 必须区分用户明确表达(user_explicit)、已确定决策(decision)、约束条件(constraint)、重要事实(important_fact)、工具真实回执(tool_receipt)、工作 Bot 自述(work_bot_report)、模型推断(model_inference)、未决问题(unresolved)。2. 模型推断绝不能升级为用户指令或约束。3. 每个 items 条目必须标注来自输入消息列表的真实 sourceMessageIds。4. 绝不记录密钥、令牌、密码或未提供的凭据。5. 闲聊保留话题连续性与原话语境，不擅自将短期情绪永久化；工作会话突出目标、路径、版本、验收与待办。输出字段：topic, brief, userIntent, decisions[], constraints[], importantFacts[], unresolvedQuestions[], taskRefs[], recentState, items[{kind, text, sourceMessageIds[], observedAt}]。'
+
+function getResetInfo(db: DatabaseSync, threadId: string) {
+  return one(db, `
+    SELECT m.rowid AS sequence, r.version
+    FROM thread_context_resets r
+    JOIN messages m ON m.id=r.throughMessageId
+    WHERE r.threadId=?
+  `, threadId) ?? { sequence: 0, version: 0 }
+}
+
+function resolveCompactionProvider(
+  dir: string,
+  thread: any,
+  providerOverride?: ChatProvider,
+  plugins?: PluginHost
+): { provider: ChatProvider; modelId: string; model: ModelConfig | null; mayShareAttachments: boolean; maySharePersonal: boolean; mayShareProject: boolean } {
+  const settings = contextSettings(dir)
+  if (providerOverride) {
+    return {
+      provider: providerOverride,
+      modelId: 'override',
+      model: null,
+      mayShareAttachments: true,
+      maySharePersonal: true,
+      mayShareProject: true
+    }
+  }
+  const activeId = modelSettings(dir).activeId
+  const chosenId = settings.compactionModelId || activeId
+  if (chosenId.startsWith('plugin:')) {
+    const pm = plugins?.provider(chosenId)
+    if (!pm) fail('所选压缩模型插件未启用', 409)
+    return {
+      provider: {
+        name: pm.name,
+        async generate(prompt, _att, options) {
+          const text = await pm.generate({ instruction: compactionPrompt, context: prompt, signal: options?.signal })
+          return { action: 'reply', text }
+        }
+      },
+      modelId: chosenId,
+      model: null,
+      mayShareAttachments: false,
+      maySharePersonal: false,
+      mayShareProject: false
+    }
+  }
+  const config = selectedModel(dir, chosenId)
+  if (!config) {
+    return {
+      provider: codexChat,
+      modelId: 'codex',
+      model: null,
+      mayShareAttachments: true,
+      maySharePersonal: true,
+      mayShareProject: true
+    }
+  }
+  const policy = chatPolicy(dir)
+  const mayShareProject = !thread.projectId || config.model.shareProject
+  const maySharePersonal = config.model.sharePersonal
+  const mayShareAttachments = config.model.shareAttachments
+  const mayShareHistory = mayShareProject && (thread.projectId ? (!policy.personalInProject || maySharePersonal) : maySharePersonal)
+  if (!mayShareHistory) {
+    fail('所选压缩模型未获准访问当前会话范围的历史，已拒绝压缩', 403)
+  }
+  return {
+    provider: compatibleProvider(config),
+    modelId: config.model.id,
+    model: config.model,
+    mayShareAttachments,
+    maySharePersonal,
+    mayShareProject
+  }
+}
+
+function selectCompactableMessages(
+  db: DatabaseSync,
+  threadId: string,
+  resetSequence: number,
+  resetVersion: number,
+  minKeepMessages: number,
+  includeAttachments: boolean,
+  forceManual: boolean
+) {
+  const existingSegments = listActiveSegments(db, threadId, resetVersion, resetSequence, undefined, 100)
+  const lastSegRowid = existingSegments.at(-1)?.throughRowid ?? 0
+  const cutoff = Math.max(resetSequence, lastSegRowid)
+
+  const rows = db.prepare(`
+    SELECT m.id, m.rowid AS sequence, m.role, m.kind, m.text, m.createdAt, m.refs, m.data,
+           parent.kind AS parentKind, parent.rowid AS parentRowid, parent.refs AS parentRefs, parent.data AS parentData
+    FROM messages m
+    LEFT JOIN messages parent ON parent.id=json_extract(m.data,'$.replyTo') AND parent.threadId=m.threadId
+    WHERE m.threadId=? AND m.kind IN ('message','task_update','tool')
+      AND m.rowid>? AND COALESCE(parent.rowid, m.rowid)>?
+      AND COALESCE(parent.kind,'')<>'deleted_message'
+      AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
+        AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
+    ORDER BY m.rowid ASC LIMIT 240
+  `).all(threadId, cutoff, resetSequence, Number(includeAttachments)) as any[]
+
+  const conversational = rows.filter(r => r.kind === 'message' || r.kind === 'task_update')
+  const keepCount = forceManual ? Math.min(Math.max(2, Math.floor(minKeepMessages / 2)), Math.max(2, conversational.length - 2)) : minKeepMessages
+  if (conversational.length <= keepCount + (forceManual ? 1 : 3)) return []
+
+  const endConversational = conversational[conversational.length - keepCount - 1]
+  if (!endConversational) return []
+  const maxSeq = Number(endConversational.sequence)
+  // Include tool receipts anchored within the selected message range so facts/receipts are preserved
+  return rows.filter(r => Number(r.sequence) <= maxSeq)
+}
+
+function parseCompactionOutput(raw: unknown): unknown {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>
+    if (typeof obj.topic === 'string' && typeof obj.brief === 'string') return obj
+    if (typeof obj.text === 'string') {
+      const cleaned = obj.text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+      return JSON.parse(cleaned)
+    }
+    if (typeof obj.summary === 'string' && obj.summary.trim()) {
+      const cleaned = obj.summary.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+      try { return JSON.parse(cleaned) } catch { return { topic: '会话片段摘要', brief: obj.summary.trim(), items: [] } }
+    }
+  }
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+    return JSON.parse(cleaned)
+  }
+  fail('压缩模型未返回可解析的结构化摘要', 502)
+}
+
+export function queueCompaction(
+  db: DatabaseSync,
+  threadId: string,
+  trigger: 'soft_threshold' | 'hard_threshold' | 'manual' | 'overflow_retry'
+): { jobId: number; status: string } | null {
+  const thread = getThread(db, threadId)
+  if (thread.instanceId !== 'main' || !['active', 'archived'].includes(String(thread.state))) return null
+  const existing = one(db, "SELECT id, status FROM context_compaction_jobs WHERE threadId=? AND status IN ('queued','working') ORDER BY id DESC LIMIT 1", threadId)
+  if (existing) return { jobId: Number(existing.id), status: String(existing.status) }
+  const reset = getResetInfo(db, threadId)
+  const at = now()
+  const inserted = db.prepare(`
+    INSERT INTO context_compaction_jobs(threadId, status, trigger, expectedContextRevision, expectedResetVersion, createdAt, updatedAt)
+    VALUES(?, 'queued', ?, ?, ?, ?, ?)
+  `).run(threadId, trigger, Number(thread.contextRevision ?? 0), Number(reset.version ?? 0), at, at)
+  return { jobId: Number(inserted.lastInsertRowid), status: 'queued' }
+}
+
+function updateContextRunCompaction(db: DatabaseSync, threadId: string, status: string, error: string | null = null) {
+  const existing = one(db, 'SELECT threadId FROM context_runs WHERE threadId=?', threadId)
+  const at = now()
+  if (existing) {
+    db.prepare('UPDATE context_runs SET lastCompactionStatus=?, lastCompactionAt=?, lastCompactionError=?, updatedAt=? WHERE threadId=?')
+      .run(status, at, error, at, threadId)
+  } else {
+    db.prepare(`
+      INSERT INTO context_runs(threadId, modelId, budgetJson, layersJson, lastCompactionStatus, lastCompactionAt, lastCompactionError, updatedAt)
+      VALUES(?, NULL, '{}', '{}', ?, ?, ?, ?)
+    `).run(threadId, status, at, error, at)
+  }
+}
+
+export async function runCompactionOnce(params: {
+  db: DatabaseSync
+  dir: string
+  threadId: string
+  trigger: 'soft_threshold' | 'hard_threshold' | 'manual' | 'overflow_retry'
+  jobId?: number
+  providerOverride?: ChatProvider
+  plugins?: PluginHost
+  signal?: AbortSignal
+}): Promise<{ status: 'done' | 'skipped' | 'stale' | 'failed'; segment?: ContextSegmentRecord; error?: string; reason?: string }> {
+  const { db, dir, threadId, trigger, providerOverride, plugins, signal } = params
+  const settings = contextSettings(dir)
+
+  // Phase 1: Read snapshot outside any long write transaction
+  const thread = getThread(db, threadId)
+  if (thread.instanceId !== 'main' || !['active', 'archived'].includes(String(thread.state))) {
+    return { status: 'skipped', reason: '会话不可压缩' }
+  }
+  const startRevision = Number(thread.contextRevision ?? 0)
+  const reset = getResetInfo(db, threadId)
+  const startResetVersion = Number(reset.version ?? 0)
+  const startResetSeq = Number(reset.sequence ?? 0)
+
+  let resolved: ReturnType<typeof resolveCompactionProvider>
+  try {
+    resolved = resolveCompactionProvider(dir, thread, providerOverride, plugins)
+  } catch (e) {
+    const err = (e as Error).message
+    if (params.jobId) {
+      db.prepare("UPDATE context_compaction_jobs SET status='failed', error=?, updatedAt=? WHERE id=?").run(err, now(), params.jobId)
+    }
+    updateContextRunCompaction(db, threadId, 'failed', err)
+    return { status: 'failed', error: err }
+  }
+
+  const minKeep = Math.max(2, settings.minRecentTurns * 2)
+  const batch = selectCompactableMessages(db, threadId, startResetSeq, startResetVersion, minKeep, resolved.mayShareAttachments, trigger === 'manual' || trigger === 'overflow_retry')
+  if (!batch.length) {
+    if (params.jobId) {
+      db.prepare("UPDATE context_compaction_jobs SET status='done', updatedAt=? WHERE id=?").run(now(), params.jobId)
+    }
+    updateContextRunCompaction(db, threadId, 'skipped', null)
+    return { status: 'skipped', reason: '当前没有足够的可压缩历史片段' }
+  }
+
+  const fromMsg = batch[0]
+  const throughMsg = batch[batch.length - 1]
+  if (params.jobId) {
+    db.prepare('UPDATE context_compaction_jobs SET fromMessageId=?, throughMessageId=?, updatedAt=? WHERE id=?')
+      .run(fromMsg.id, throughMsg.id, now(), params.jobId)
+  }
+
+  const allowedIds = new Set<string>(batch.map(m => String(m.id)))
+  const serializedMessages = batch.map(m => ({
+    id: String(m.id),
+    role: String(m.role),
+    kind: String(m.kind),
+    createdAt: String(m.createdAt),
+    text: String(m.text ?? '').slice(0, 2400)
+  }))
+
+  // Phase 2: Invoke summarizer / model WITHOUT holding SQLite write lock
+  let rawOutput: unknown
+  try {
+    signal?.throwIfAborted()
+    const pluginSummarizer = settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
+    if (pluginSummarizer) {
+      rawOutput = await pluginSummarizer.summarize({
+        threadId,
+        projectId: thread.projectId ?? null,
+        messages: serializedMessages,
+        signal
+      })
+    } else {
+      const payload = JSON.stringify({
+        threadId,
+        projectId: thread.projectId ?? null,
+        title: thread.title,
+        messageCount: serializedMessages.length,
+        messages: serializedMessages
+      })
+      rawOutput = await resolved.provider.generate(compactionPrompt + '\n' + payload, [], {
+        plain: true,
+        systemOverride: compactionPrompt,
+        tools: [],
+        signal
+      })
+    }
+    signal?.throwIfAborted()
+    const parsed = parseCompactionOutput(rawOutput)
+    const validated = validateSegmentPayload(parsed, allowedIds, String(throughMsg.createdAt))
+
+    // Phase 3: Re-verify version, reset boundary, thread state, and source existence atomically before commit
+    const committed = transaction(db, (): { status: 'done' | 'stale'; segment?: ContextSegmentRecord } => {
+      const liveThread = one(db, 'SELECT state, contextRevision FROM threads WHERE id=?', threadId)
+      const liveReset = getResetInfo(db, threadId)
+      if (!liveThread || !['active', 'archived'].includes(String(liveThread.state)) ||
+          Number(liveThread.contextRevision ?? 0) !== startRevision ||
+          Number(liveReset.version ?? 0) !== startResetVersion) {
+        if (params.jobId) {
+          db.prepare("UPDATE context_compaction_jobs SET status='stale', error='会话在压缩期间已变化，候选已丢弃', updatedAt=? WHERE id=?")
+            .run(now(), params.jobId)
+        }
+        updateContextRunCompaction(db, threadId, 'stale', '会话在压缩期间已变化，候选已丢弃')
+        return { status: 'stale' }
+      }
+      // Verify boundary messages still exist and were not deleted
+      const stillValid = one(db, `
+        SELECT count(*) AS n FROM messages
+        WHERE threadId=? AND id IN (?, ?) AND kind<>'deleted_message'
+      `, threadId, fromMsg.id, throughMsg.id)
+      const expectedCount = fromMsg.id === throughMsg.id ? 1 : 2
+      if (Number(stillValid?.n ?? 0) < expectedCount) {
+        if (params.jobId) {
+          db.prepare("UPDATE context_compaction_jobs SET status='stale', error='来源消息已变更，候选已丢弃', updatedAt=? WHERE id=?")
+            .run(now(), params.jobId)
+        }
+        updateContextRunCompaction(db, threadId, 'stale', '来源消息已变更，候选已丢弃')
+        return { status: 'stale' }
+      }
+
+      const shareScope = shareScopeFor({
+        includeAttachments: resolved.mayShareAttachments,
+        includePersonal: resolved.maySharePersonal,
+        includeProject: resolved.mayShareProject
+      })
+      const segment = saveSegment(db, {
+        threadId,
+        projectId: thread.projectId ?? null,
+        fromMessageId: String(fromMsg.id),
+        throughMessageId: String(throughMsg.id),
+        fromRowid: Number(fromMsg.sequence),
+        throughRowid: Number(throughMsg.sequence),
+        contextRevision: startRevision,
+        resetVersion: startResetVersion,
+        modelId: resolved.modelId,
+        shareScope,
+        payload: validated
+      })
+      indexSegment(db, segment)
+      if (params.jobId) {
+        db.prepare("UPDATE context_compaction_jobs SET status='done', segmentId=?, error=NULL, updatedAt=? WHERE id=?")
+          .run(segment.segmentId, now(), params.jobId)
+      }
+      updateContextRunCompaction(db, threadId, 'done', null)
+      changed(db, 'context', { threadId, action: 'compacted', segmentId: segment.segmentId })
+      return { status: 'done', segment }
+    })
+    return committed
+  } catch (e) {
+    const err = signal?.aborted ? '压缩任务已取消' : ((e as Error).message || '上下文压缩失败')
+    if (db.isOpen) {
+      if (params.jobId) {
+        db.prepare('UPDATE context_compaction_jobs SET status=?, error=?, updatedAt=? WHERE id=?')
+          .run(signal?.aborted ? 'cancelled' : 'failed', err, now(), params.jobId)
+      }
+      updateContextRunCompaction(db, threadId, signal?.aborted ? 'cancelled' : 'failed', err)
+    }
+    return { status: 'failed', error: err }
+  }
+}
+
+export function compactionWorker(db: DatabaseSync, dir: string, providerOverride?: ChatProvider, plugins?: PluginHost) {
+  let busy = false
+  let activeAbort: AbortController | null = null
+
+  // Recover any stale 'working' compaction jobs left over from crash/restart
+  db.prepare("UPDATE context_compaction_jobs SET status='queued', updatedAt=? WHERE status='working'").run(now())
+
+  async function tick() {
+    if (busy || !db.isOpen) return
+    const job = one(db, "SELECT * FROM context_compaction_jobs WHERE status='queued' ORDER BY id ASC LIMIT 1")
+    if (!job) return
+    busy = true
+    const abort = new AbortController()
+    activeAbort = abort
+    try {
+      db.prepare("UPDATE context_compaction_jobs SET status='working', updatedAt=? WHERE id=?").run(now(), job.id)
+      await runCompactionOnce({
+        db,
+        dir,
+        threadId: String(job.threadId),
+        trigger: job.trigger,
+        jobId: Number(job.id),
+        providerOverride,
+        plugins,
+        signal: abort.signal
+      })
+    } finally {
+      busy = false
+      activeAbort = null
+    }
+  }
+
+  return {
+    tick,
+    abort() {
+      activeAbort?.abort()
+    }
+  }
+}
+
+export function contextStatus(db: DatabaseSync, dir: string, threadId: string, plugins?: PluginHost) {
+  const thread = getThread(db, threadId)
+  if (thread.instanceId !== 'main') fail('仅主聊及侧聊支持上下文状态视图', 409)
+  const settings = contextSettings(dir)
+  const activeModelId = modelSettings(dir).activeId
+  let model: ModelConfig | null = null
+  if (!activeModelId.startsWith('plugin:')) {
+    try { model = selectedModel(dir)?.model ?? null } catch {}
+  }
+  const fallbackBudget = computeBudget(model, settings)
+  const reset = getResetInfo(db, threadId)
+  const segments = listActiveSegments(db, threadId, Number(reset.version ?? 0), Number(reset.sequence ?? 0), undefined, 50)
+  const runRow = one(db, 'SELECT * FROM context_runs WHERE threadId=?', threadId)
+  const lastJob = one(db, 'SELECT * FROM context_compaction_jobs WHERE threadId=? ORDER BY id DESC LIMIT 1', threadId)
+  const messageCount = Number(one(db, `
+    SELECT count(*) AS n FROM messages
+    WHERE threadId=? AND kind IN ('message','task_update') AND rowid>?
+  `, threadId, Number(reset.sequence ?? 0))?.n ?? 0)
+  const indexedCount = Number(one(db, 'SELECT count(*) AS n FROM history_index_entries WHERE threadId=?', threadId)?.n ?? 0)
+  const embeddingCount = Number(one(db, `
+    SELECT count(*) AS n FROM history_embeddings v
+    JOIN history_index_entries e ON e.key=v.entryKey
+    WHERE e.threadId=?
+  `, threadId)?.n ?? 0)
+
+  const parsedBudget = runRow?.budgetJson && runRow.budgetJson !== '{}' ? JSON.parse(String(runRow.budgetJson)) : {
+    ...fallbackBudget,
+    estimatedInputTokens: 0,
+    estimatedChars: 0,
+    imageTokens: 0,
+    toolSchemaTokens: 0,
+    reportedUsage: null,
+    metricKind: 'estimated',
+    softExceeded: false,
+    hardExceeded: false
+  }
+  const parsedLayers = runRow?.layersJson && runRow.layersJson !== '{}' ? JSON.parse(String(runRow.layersJson)) : {
+    layers: {},
+    recentCount: messageCount,
+    olderCount: 0,
+    segmentIds: segments.map(s => s.segmentId),
+    recalledSources: [],
+    memorySources: []
+  }
+
+  return {
+    threadId,
+    projectId: thread.projectId ?? null,
+    contextRevision: Number(thread.contextRevision ?? 0),
+    resetVersion: Number(reset.version ?? 0),
+    messageCount,
+    indexedCount,
+    embeddingCount,
+    semanticEnabled: Boolean(settings.embeddingModelId),
+    settings,
+    budget: parsedBudget,
+    layers: parsedLayers.layers ?? {},
+    recentCount: parsedLayers.recentCount ?? messageCount,
+    olderCount: parsedLayers.olderCount ?? 0,
+    recalledSources: parsedLayers.recalledSources ?? [],
+    memorySources: parsedLayers.memorySources ?? [],
+    segments: segments.map(s => ({
+      segmentId: s.segmentId,
+      fromMessageId: s.fromMessageId,
+      throughMessageId: s.throughMessageId,
+      topic: s.topic,
+      brief: s.brief,
+      decisions: s.decisions,
+      constraints: s.constraints,
+      importantFacts: s.importantFacts,
+      unresolvedQuestions: s.unresolvedQuestions,
+      recentState: s.recentState,
+      items: s.items,
+      modelId: s.modelId,
+      tokenEstimate: s.tokenEstimate,
+      createdAt: s.createdAt
+    })),
+    lastCompaction: {
+      status: runRow?.lastCompactionStatus ?? lastJob?.status ?? null,
+      at: runRow?.lastCompactionAt ?? lastJob?.updatedAt ?? null,
+      error: runRow?.lastCompactionError ?? lastJob?.error ?? null,
+      jobId: lastJob?.id ?? null
+    },
+    availablePlugins: {
+      summarizers: plugins?.summarizers?.().map(s => ({ id: s.id, name: s.name })) ?? [],
+      embeddings: plugins?.embeddingProviders?.().map(e => ({ id: e.id, name: e.name, model: e.model })) ?? [],
+      retrievers: plugins?.retrievers?.().map(r => ({ id: r.id, name: r.name })) ?? []
+    }
+  }
+}
+
+export async function handleCompactCommand(params: {
+  db: DatabaseSync
+  dir: string
+  threadId: string
+  providerOverride?: ChatProvider
+  plugins?: PluginHost
+  signal?: AbortSignal
+}) {
+  const result = await runCompactionOnce({
+    db: params.db,
+    dir: params.dir,
+    threadId: params.threadId,
+    trigger: 'manual',
+    providerOverride: params.providerOverride,
+    plugins: params.plugins,
+    signal: params.signal
+  })
+  const text = result.status === 'done'
+    ? `已完成上下文压缩：生成分段「${result.segment?.topic}」（来源 ${result.segment?.fromMessageId.slice(0, 8)}…${result.segment?.throughMessageId.slice(0, 8)}），原始消息完整保留。`
+    : result.status === 'skipped'
+      ? `上下文无需压缩：${result.reason ?? '当前历史尚未达到可分段范围'}。`
+      : result.status === 'stale'
+        ? '上下文在压缩期间已变化，本次压缩候选已丢弃，原有消息与摘要未受影响。'
+        : `上下文压缩未完成：${result.error ?? '请检查当前模型授权或稍后重试'}。`
+  const receiptId = message(params.db, params.threadId, 'system', 'activity', text, {
+    command: '/compact',
+    compactionStatus: result.status,
+    segmentId: result.segment?.segmentId ?? null
+  })
+  return { ...result, receiptMessageId: receiptId, text }
+}

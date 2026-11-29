@@ -6,6 +6,33 @@ import { recordBotUsage } from '../db/bot-usage.ts'
 import { addTaskRecord, homeApi, prepareProjectContext } from '../home/index.ts'
 import {assertBotAllowed,assertBotProjectAllowed} from './bots.ts'
 import {markSharesSent,pendingShareRefs,readShareMaterial} from '../sessions.ts'
+import { indexMessage } from '../context/index-store.ts'
+
+export type TaskLifecycleHookEvent = {
+  eventKey: string
+  type: 'task.communication' | 'task.delivery' | 'run.completed' | 'run.failed' | 'run.blocked' | 'run.input_required'
+  kind: string
+  taskId: string
+  runId?: string
+  threadId?: string
+  projectId: string | null
+  status?: string
+  summary?: string
+}
+const taskEventListeners = new WeakMap<DatabaseSync, Set<(event: TaskLifecycleHookEvent) => void>>()
+export function onTaskLifecycleEvent(db: DatabaseSync, listener: (event: TaskLifecycleHookEvent) => void) {
+  let set = taskEventListeners.get(db)
+  if (!set) { set = new Set(); taskEventListeners.set(db, set) }
+  set.add(listener)
+  return () => { set?.delete(listener) }
+}
+function emitTaskLifecycleEvent(db: DatabaseSync, event: TaskLifecycleHookEvent) {
+  const set = taskEventListeners.get(db)
+  if (!set) return
+  for (const fn of set) {
+    try { fn(event) } catch {}
+  }
+}
 
 export const terminal = new Set(['completed','failed','cancelled','blocked'])
 export const getThread = (db: DatabaseSync, key: string) => must(db,'SELECT * FROM threads WHERE id=?',key)
@@ -78,6 +105,7 @@ export function message(db:DatabaseSync,threadId:string,role:string,kind:string,
     replyTo:identity.replyTo??data.replyTo,sourceMessageId:identity.sourceMessageId,messageId:key,taskId,
     threadId,projectId:thread.projectId,runId:identity.runId??data.runId}
   db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?)').run(key,threadId,role,kind,text,taskId,JSON.stringify(refs),JSON.stringify({...data,communication}),now())
+  if(thread.instanceId==='main'&&['message','task_update'].includes(kind))indexMessage(db,key)
   changed(db,'message',{threadId,messageId:key,taskId})
   return key
 }
@@ -120,6 +148,12 @@ export function taskCommunications(db:DatabaseSync,taskId:string){
   })}
 }
 function queueCoordination(db:DatabaseSync,task:any,messageId:string,type:string){
+  // When a task is owned by an active Goal, the Goal Engine is the single progression owner
+  // to avoid duplicate/conflicting autonomous actions from coordinationWorker.
+  if(typeof task.brief?.goalId==='string'){
+    const activeGoal=one(db,"SELECT 1 FROM goals WHERE id=? AND status NOT IN ('completed','cancelled','failed')",task.brief.goalId)
+    if(activeGoal)return false
+  }
   const scope=task.brief.coordination
   if(!scope||scope.mode==='off'||scope.paused||task.originThreadId===task.workThreadId||type==='progress')return false
   if(!['question','blocked','request','handoff','delivery','completed','failed','input_required'].includes(type))return false
@@ -165,6 +199,17 @@ export function reportCommunication(db:DatabaseSync,dir:string,runId:string,home
     message(db,task.originThreadId,'system','task_update',text,{workThreadId:thread.id,runId,type,status:task.status,communicationId:msg,recordId:archive?.id},[],run.taskId,
       {sender:system,type:type+'_notice',replyTo:msg})
   }
+  emitTaskLifecycleEvent(db,{
+    eventKey:'comm:'+msg,
+    type:['handoff','delivery'].includes(type)?'task.delivery':'task.communication',
+    kind:type,
+    taskId:run.taskId,
+    runId,
+    threadId:thread.id,
+    projectId:projectId??null,
+    status:task.status,
+    summary:text.slice(0,500)
+  })
   return {id:msg,taskId:run.taskId,runId,sender,recipient:botAudience('main'),status:'recorded',recordId:archive?.id}
 }
 export function checkQueuedInput(db:DatabaseSync,dir:string,c:any,payload:any){
@@ -852,6 +897,20 @@ export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
       const queued=alreadyDelivered||nativeMessage&&queueCoordination(db,task,nativeMessage,kind)
       if(!queued&&kind!=='cancelled' && task.originThreadId!==thread.id&&!task.brief.coordination?.paused) message(db,task.originThreadId,'assistant','task_update',summary,{workThreadId:thread.id,status:taskStatus,runId:run.id},[],task.id,
         {sender:system,type:kind==='input_required'?'question_notice':'delivery_notice',replyTo:addressed?.sourceMessageId})
+      const mappedType=kind==='completed'?'run.completed':kind==='failed'?'run.failed':kind==='blocked'?'run.blocked':kind==='input_required'?'run.input_required':null
+      if(mappedType){
+        emitTaskLifecycleEvent(db,{
+          eventKey:e.key,
+          type:mappedType,
+          kind,
+          taskId:task.id,
+          runId:run.id,
+          threadId:thread.id,
+          projectId:task.projectId??null,
+          status:taskStatus,
+          summary:summary.slice(0,500)
+        })
+      }
     }
   }
   changed(db,'run',{taskId:run.taskId,runId:run.id,threadId:thread.id,instanceId:thread.instanceId,status,activity:kind})

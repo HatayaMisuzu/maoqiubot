@@ -1,0 +1,237 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { fail, id, now, one } from '../db/index.ts'
+import { estimateValueTokens } from './budget.ts'
+
+export const segmentSchemaVersion = 1
+
+export type SegmentItemKind =
+  | 'user_explicit'
+  | 'decision'
+  | 'constraint'
+  | 'important_fact'
+  | 'tool_receipt'
+  | 'work_bot_report'
+  | 'model_inference'
+  | 'unresolved'
+
+export type SegmentItem = {
+  kind: SegmentItemKind
+  text: string
+  sourceMessageIds: string[]
+  observedAt: string
+}
+
+export type SegmentPayload = {
+  topic: string
+  brief: string
+  userIntent: string
+  decisions: string[]
+  constraints: string[]
+  importantFacts: string[]
+  unresolvedQuestions: string[]
+  taskRefs: string[]
+  recentState: string
+  items: SegmentItem[]
+}
+
+export type ContextSegmentRecord = SegmentPayload & {
+  segmentId: string
+  threadId: string
+  projectId: string | null
+  fromMessageId: string
+  throughMessageId: string
+  fromRowid: number
+  throughRowid: number
+  contextRevision: number
+  resetVersion: number
+  schemaVersion: number
+  createdAt: string
+  modelId: string | null
+  shareScope: string
+  tokenEstimate: number
+  status: 'active' | 'superseded' | 'invalidated'
+}
+
+const allowedItemKinds = new Set<SegmentItemKind>([
+  'user_explicit', 'decision', 'constraint', 'important_fact',
+  'tool_receipt', 'work_bot_report', 'model_inference', 'unresolved'
+])
+
+const secretPattern = /(?:sk|ghp|xoxb|AIza)[-_a-zA-Z0-9]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY-----/
+
+export function shareScopeFor(opts: { includeAttachments: boolean; includePersonal: boolean; includeProject: boolean }) {
+  return `att:${opts.includeAttachments ? 1 : 0}|per:${opts.includePersonal ? 1 : 0}|prj:${opts.includeProject ? 1 : 0}`
+}
+
+export function shareScopeAllowed(
+  segmentScope: string,
+  viewer: { includeAttachments: boolean; includePersonal: boolean; includeProject: boolean }
+) {
+  if (segmentScope === 'full') return viewer.includeAttachments
+  const parts = Object.fromEntries(segmentScope.split('|').map(pair => pair.split(':')))
+  if (parts.att === '1' && !viewer.includeAttachments) return false
+  if (parts.per === '1' && !viewer.includePersonal) return false
+  if (parts.prj === '1' && !viewer.includeProject) return false
+  return true
+}
+
+function cleanStrings(value: unknown, maxItems = 20, maxLen = 600): string[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map(v => v.trim().slice(0, maxLen))
+    .filter(v => !secretPattern.test(v))
+    .slice(0, maxItems)
+}
+
+export function validateSegmentPayload(raw: unknown, allowedMessageIds: Set<string>, fallbackTimestamp: string): SegmentPayload {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('压缩结果须为结构化 JSON 对象', 502)
+  const r = raw as Record<string, unknown>
+  const topic = typeof r.topic === 'string' && r.topic.trim() ? r.topic.trim().slice(0, 160) : ''
+  const brief = typeof r.brief === 'string' && r.brief.trim() ? r.brief.trim().slice(0, 1800) : ''
+  if (!topic || !brief) fail('压缩结果缺少有效的 topic 或 brief', 502)
+  if (secretPattern.test(topic + ' ' + brief)) fail('压缩结果包含疑似敏感凭据，已拒绝写入', 409)
+  const userIntent = typeof r.userIntent === 'string' ? r.userIntent.trim().slice(0, 600) : ''
+  const recentState = typeof r.recentState === 'string' ? r.recentState.trim().slice(0, 600) : ''
+  const decisions = cleanStrings(r.decisions)
+  const constraints = cleanStrings(r.constraints)
+  const importantFacts = cleanStrings(r.importantFacts)
+  const unresolvedQuestions = cleanStrings(r.unresolvedQuestions)
+  const taskRefs = cleanStrings(r.taskRefs, 20, 128)
+  const rawItems = Array.isArray(r.items) ? r.items : []
+  const items: SegmentItem[] = []
+  for (const item of rawItems.slice(0, 40)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const entry = item as Record<string, unknown>
+    const kind = allowedItemKinds.has(entry.kind as SegmentItemKind) ? (entry.kind as SegmentItemKind) : 'important_fact'
+    const text = typeof entry.text === 'string' ? entry.text.trim().slice(0, 600) : ''
+    if (!text || secretPattern.test(text)) continue
+    const sourceMessageIds = Array.isArray(entry.sourceMessageIds)
+      ? entry.sourceMessageIds.filter((mid): mid is string => typeof mid === 'string' && allowedMessageIds.has(mid)).slice(0, 12)
+      : []
+    // Provenance rule: never allow model_inference or unsourced items to masquerade as user_explicit / constraint / decision.
+    const safeKind: SegmentItemKind = !sourceMessageIds.length && ['user_explicit', 'constraint', 'decision', 'tool_receipt'].includes(kind)
+      ? 'model_inference' : kind
+    const observedAt = typeof entry.observedAt === 'string' && Number.isFinite(Date.parse(entry.observedAt))
+      ? new Date(entry.observedAt).toISOString() : fallbackTimestamp
+    items.push({ kind: safeKind, text, sourceMessageIds, observedAt })
+  }
+  return { topic, brief, userIntent, decisions, constraints, importantFacts, unresolvedQuestions, taskRefs, recentState, items }
+}
+
+export function hydrateSegment(row: any): ContextSegmentRecord {
+  const payload = JSON.parse(String(row.payload || '{}')) as Partial<SegmentPayload>
+  return {
+    segmentId: String(row.segmentId),
+    threadId: String(row.threadId),
+    projectId: row.projectId == null ? null : String(row.projectId),
+    fromMessageId: String(row.fromMessageId),
+    throughMessageId: String(row.throughMessageId),
+    fromRowid: Number(row.fromRowid),
+    throughRowid: Number(row.throughRowid),
+    contextRevision: Number(row.contextRevision),
+    resetVersion: Number(row.resetVersion),
+    schemaVersion: Number(row.schemaVersion ?? 1),
+    createdAt: String(row.createdAt),
+    modelId: row.modelId == null ? null : String(row.modelId),
+    shareScope: String(row.shareScope ?? 'full'),
+    tokenEstimate: Number(row.tokenEstimate ?? 0),
+    status: row.status,
+    topic: String(row.topic ?? payload.topic ?? ''),
+    brief: String(row.brief ?? payload.brief ?? ''),
+    userIntent: String(payload.userIntent ?? ''),
+    decisions: Array.isArray(payload.decisions) ? payload.decisions : [],
+    constraints: Array.isArray(payload.constraints) ? payload.constraints : [],
+    importantFacts: Array.isArray(payload.importantFacts) ? payload.importantFacts : [],
+    unresolvedQuestions: Array.isArray(payload.unresolvedQuestions) ? payload.unresolvedQuestions : [],
+    taskRefs: Array.isArray(payload.taskRefs) ? payload.taskRefs : [],
+    recentState: String(payload.recentState ?? ''),
+    items: Array.isArray(payload.items) ? payload.items : []
+  }
+}
+
+export function listActiveSegments(
+  db: DatabaseSync,
+  threadId: string,
+  resetVersion: number,
+  resetRowid: number,
+  viewer?: { includeAttachments: boolean; includePersonal: boolean; includeProject: boolean },
+  limit = 24
+): ContextSegmentRecord[] {
+  const rows = db.prepare(`
+    SELECT * FROM context_segments
+    WHERE threadId=? AND status='active' AND resetVersion=? AND fromRowid>?
+    ORDER BY throughRowid ASC LIMIT ?
+  `).all(threadId, resetVersion, resetRowid, limit)
+  const segments = rows.map(hydrateSegment)
+  if (!viewer) return segments
+  return segments.filter(s => shareScopeAllowed(s.shareScope, viewer))
+}
+
+export function saveSegment(db: DatabaseSync, params: {
+  threadId: string
+  projectId: string | null
+  fromMessageId: string
+  throughMessageId: string
+  fromRowid: number
+  throughRowid: number
+  contextRevision: number
+  resetVersion: number
+  modelId: string | null
+  shareScope: string
+  payload: SegmentPayload
+}): ContextSegmentRecord {
+  const segmentId = id()
+  const createdAt = now()
+  const tokenEstimate = estimateValueTokens(params.payload)
+  // Supersede overlapping older segments in the same range
+  db.prepare(`
+    UPDATE context_segments SET status='superseded'
+    WHERE threadId=? AND status='active' AND fromRowid<=? AND throughRowid>=?
+  `).run(params.threadId, params.throughRowid, params.fromRowid)
+  db.prepare(`
+    INSERT INTO context_segments(
+      segmentId, threadId, projectId, fromMessageId, throughMessageId,
+      fromRowid, throughRowid, contextRevision, resetVersion, schemaVersion,
+      modelId, shareScope, topic, brief, payload, tokenEstimate, status, createdAt
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?)
+  `).run(
+    segmentId, params.threadId, params.projectId, params.fromMessageId, params.throughMessageId,
+    params.fromRowid, params.throughRowid, params.contextRevision, params.resetVersion, segmentSchemaVersion,
+    params.modelId, params.shareScope, params.payload.topic, params.payload.brief,
+    JSON.stringify(params.payload), tokenEstimate, createdAt
+  )
+  return hydrateSegment(one(db, 'SELECT * FROM context_segments WHERE segmentId=?', segmentId))
+}
+
+export function invalidateThreadDerivedContext(db: DatabaseSync, threadId: string) {
+  if (!one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='context_segments'")) return
+  db.prepare("UPDATE context_segments SET status='invalidated' WHERE threadId=? AND status='active'").run(threadId)
+  db.prepare("UPDATE context_compaction_jobs SET status='stale', updatedAt=? WHERE threadId=? AND status IN ('queued','working')").run(now(), threadId)
+  if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_index_entries'")) {
+    const keys = db.prepare('SELECT key FROM history_index_entries WHERE threadId=?').all(threadId) as { key: number }[]
+    const hasFts = Boolean(one(db, "SELECT 1 FROM sqlite_schema WHERE name='history_fts'"))
+    if (hasFts) {
+      const delFts = db.prepare('DELETE FROM history_fts WHERE rowid=?')
+      for (const row of keys) delFts.run(row.key)
+    }
+    db.prepare('DELETE FROM history_index_entries WHERE threadId=?').run(threadId)
+  }
+  if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='goal_handoffs'")) {
+    db.prepare(`
+      UPDATE goal_handoffs SET invalidated=1
+      WHERE invalidated=0 AND (
+        goalId IN (SELECT id FROM goals WHERE originThreadId=? OR workThreadId=?)
+        OR instr(refsJson, ?) > 0
+      )
+    `).run(threadId, threadId, threadId)
+  }
+}
+
+export function invalidateProjectDerivedContext(db: DatabaseSync, projectId: string | null) {
+  if (!one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='context_segments'")) return
+  const threads = db.prepare(`
+    SELECT id FROM threads WHERE instanceId='main' AND (? IS NULL OR projectId=?)
+  `).all(projectId, projectId) as { id: string }[]
+  for (const t of threads) invalidateThreadDerivedContext(db, String(t.id))
+}

@@ -29,20 +29,41 @@ export function offerMemory(db:DatabaseSync,thread:any,current:any,value:unknown
   const existing=key?memoryFact(db,thread.projectId,String(type),key):undefined
   if(existing?.body===body)return
   const keyId=id()
-  const result=db.prepare(`INSERT OR IGNORE INTO memory_candidates VALUES(?,?,?,?,?,?,?,?, 'pending',?)`).run(
+  const result=db.prepare(`INSERT OR IGNORE INTO memory_candidates(id,threadId,messageId,projectId,body,factKey,recordType,important,status,createdAt) VALUES(?,?,?,?,?,?,?,?, 'pending',?)`).run(
     keyId,thread.id,current.id,thread.projectId,body,key,String(type),v.important===true?1:0,now())
-  if(result.changes)changed(db,'memory_candidate',{threadId:thread.id,id:keyId})
+  if(result.changes){
+    db.prepare(`INSERT OR IGNORE INTO memory_candidate_meta(candidateId,sourceKind,evidenceQuote,sourceMessageIds,candidateKind) VALUES(?, 'chat_turn', ?, ?, 'fact')`)
+      .run(keyId,body,JSON.stringify([current.id]))
+    changed(db,'memory_candidate',{threadId:thread.id,id:keyId})
+  }
   return result.changes?{id:keyId,status:'pending'}:undefined
 }
 export function memoryCandidates(db:DatabaseSync,thread:any){
-  return db.prepare(`SELECT c.*,m.text AS original FROM memory_candidates c JOIN messages m ON m.id=c.messageId
-    JOIN threads t ON t.id=c.threadId WHERE t.state IN ('active','archived')
-    AND c.projectId IS ? AND c.status='pending' ORDER BY c.rowid DESC LIMIT 50`).all(thread.projectId)
+  return db.prepare(`SELECT c.*,m.text AS original,
+      COALESCE(meta.sourceKind,'chat_turn') AS sourceKind,
+      meta.evidenceQuote,
+      COALESCE(meta.sourceMessageIds,json_array(c.messageId)) AS sourceMessageIds,
+      COALESCE(meta.candidateKind,'fact') AS candidateKind,
+      meta.conflictRecordId,
+      meta.proposedRevision
+    FROM memory_candidates c JOIN messages m ON m.id=c.messageId
+    JOIN threads t ON t.id=c.threadId
+    LEFT JOIN memory_candidate_meta meta ON meta.candidateId=c.id
+    WHERE t.state IN ('active','archived')
+    AND c.projectId IS ? AND c.status='pending' ORDER BY c.rowid DESC LIMIT 50`).all(thread.projectId).map((row:any)=>({
+      ...row,
+      sourceMessageIds:typeof row.sourceMessageIds==='string'?JSON.parse(row.sourceMessageIds):[row.messageId]
+    }))
 }
 export function reviewMemory(db:DatabaseSync,dir:string,thread:any,b:any){
-  if(!['accept','reject'].includes(b.action))fail('记忆候选操作无效')
+  if(!['accept','reject','delete'].includes(b.action))fail('记忆候选操作无效')
   const candidate=must(db,"SELECT * FROM memory_candidates WHERE id=? AND projectId IS ? AND status='pending' AND threadId IN(SELECT id FROM threads WHERE state IN ('active','archived'))",
     required(b.id,'记忆候选 ID'),thread.projectId)
+  if(b.action==='delete'){
+    db.prepare('DELETE FROM memory_candidates WHERE id=?').run(candidate.id)
+    changed(db,'memory_candidate',{threadId:thread.id,id:candidate.id})
+    return {id:candidate.id,status:'deleted'}
+  }
   const saved=b.action==='accept'?saveUserMemory(db,dir,{id:candidate.threadId,projectId:thread.projectId},{
     body:b.body??candidate.body,factKey:b.factKey??candidate.factKey,type:candidate.recordType,
     important:Boolean(candidate.important),messageId:candidate.messageId}):undefined

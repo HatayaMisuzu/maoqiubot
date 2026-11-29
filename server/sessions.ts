@@ -3,6 +3,10 @@ import { changed, fail, id, must, now, one, required, unpack } from './db/index.
 import { assertBotAllowed } from './tasks/bots.ts'
 import { assertNativeBindingScope, createThread, getThread, homeRead, message, messages, queueNativeBindingRelease } from './tasks/index.ts'
 import { modelSettings, selectedModel, type ModelConfig } from './chat/model-settings.ts'
+import { invalidateThreadDerivedContext, listActiveSegments } from './context/segments.ts'
+import { deleteIndexEntry, rebuildHistoryIndex } from './context/index-store.ts'
+import { hasHistoryFts } from './db/nextgen.ts'
+import { extractQueryTerms } from './context/retrieval.ts'
 
 type Sharing = Pick<ModelConfig,'shareProject'|'sharePersonal'|'shareAttachments'> | undefined
 const readable = (state:string) => state==='active' || state==='archived'
@@ -53,20 +57,49 @@ export function historySearch(db:DatabaseSync,current:any,model:Sharing,args:any
   historyScope(current,model)
   const q=required(args.query,'搜索片段')
   if(q.length>512)fail('搜索片段过长')
-  const items=db.prepare(`SELECT m.id,m.threadId,t.title,m.createdAt,m.role,
+  const limit=integer(args.limit,20,100)
+  const exactItems=db.prepare(`SELECT m.id,m.threadId,t.title,m.createdAt,m.role,
     substr(m.text,max(1,instr(lower(m.text),lower(?))-100),600) AS text
     ${historyRows} AND t.projectId IS ? AND instr(lower(m.text),lower(?))>0 ${modelHistoryFilter}
-    ORDER BY m.rowid DESC LIMIT ?`).all(q,current.projectId,q,Number(model?.shareAttachments!==false),integer(args.limit,20,100))
-  return {items}
+    ORDER BY m.rowid DESC LIMIT ?`).all(q,current.projectId,q,Number(model?.shareAttachments!==false),limit) as any[]
+  if(exactItems.length>=limit)return {items:exactItems}
+  const seen=new Set(exactItems.map(item=>String(item.id)))
+  const terms=extractQueryTerms(q).slice(0,16)
+  if(terms.length&&hasHistoryFts(db)){
+    const ftsTerms=terms.filter(term=>Array.from(term).length>=3)
+    if(ftsTerms.length){
+      try{
+        const matchExpr=ftsTerms.map(t=>'"'+t.replaceAll('"','""')+'"').join(' OR ')
+        const candidates=db.prepare(`SELECT e.objectId FROM history_fts JOIN history_index_entries e ON e.key=history_fts.rowid
+          WHERE history_fts MATCH ? AND e.kind='message' AND e.projectId IS ?
+          ORDER BY bm25(history_fts) ASC, e.sourceRowid DESC LIMIT ?`).all(matchExpr,current.projectId,limit*2) as any[]
+        for(const cand of candidates){
+          if(exactItems.length>=limit)break
+          const mid=String(cand.objectId)
+          if(seen.has(mid))continue
+          const verified=one(db,`SELECT m.id,m.threadId,t.title,m.createdAt,m.role,substr(m.text,1,600) AS text
+            ${historyRows} AND t.projectId IS ? AND m.id=? ${modelHistoryFilter}`,current.projectId,mid,Number(model?.shareAttachments!==false))
+          if(verified){seen.add(mid);exactItems.push(verified)}
+        }
+      }catch{}
+    }
+  }
+  return {items:exactItems}
 }
 export function historyRead(db:DatabaseSync,current:any,model:Sharing,args:any){
   historyScope(current,model)
   const target=getThread(db,required(args.threadId,'会话 ID'))
   if(!readable(target.state)||target.projectId!==current.projectId||target.instanceId!=='main')fail('会话不在可读范围',403)
   if(args.summary){
+    const reset=one(db,`SELECT m.rowid AS seq, r.version FROM thread_context_resets r JOIN messages m ON m.id=r.throughMessageId WHERE r.threadId=?`,target.id)??{seq:0,version:0}
     const summary=model?.shareAttachments===false?null:one(db,`SELECT s.body,s.throughMessageId,s.updatedAt FROM thread_summaries s
       JOIN messages m ON m.id=s.throughMessageId WHERE s.threadId=? AND m.rowid>${afterReset}`,target.id)
-    return {threadId:target.id,summary:summary??null}
+    const segments=listActiveSegments(db,target.id,Number(reset.version??0),Number(reset.seq??0),{
+      includeAttachments:model?.shareAttachments!==false,
+      includePersonal:model?.sharePersonal!==false,
+      includeProject:model?.shareProject!==false
+    },24).map(s=>({segmentId:s.segmentId,fromMessageId:s.fromMessageId,throughMessageId:s.throughMessageId,topic:s.topic,brief:s.brief,createdAt:s.createdAt}))
+    return {threadId:target.id,summary:summary??null,segments}
   }
   const cursor=args.before?must(db,'SELECT rowid AS n FROM messages WHERE id=? AND threadId=?',required(args.before,'游标'),target.id).n:Number.MAX_SAFE_INTEGER
   const limit=integer(args.limit,20,100)
@@ -268,11 +301,18 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
       break
     case 'restore':
       if(thread.nativeArchived)return nativeLifecycle(db,dir,thread,'unarchive')
-      updateState('active');break
-    case 'delete':updateState('deleted');break
+      updateState('active')
+      if(thread.instanceId==='main')rebuildHistoryIndex(db,{threadId:key})
+      break
+    case 'delete':
+      updateState('deleted')
+      if(thread.instanceId==='main')invalidateThreadDerivedContext(db,key)
+      break
     case 'purge': {
       if(thread.state!=='deleted'||b.confirm!==true)fail('请先移到最近删除，核对影响并明确确认清理',409)
       if(!threadImpact(db,key).canPurge)fail('尚有未结束、待核对或挂起的操作',409)
+      invalidateThreadDerivedContext(db,key)
+      db.prepare('DELETE FROM context_runs WHERE threadId=?').run(key)
       db.prepare('DELETE FROM thread_shares WHERE targetThreadId=?').run(key)
       db.prepare("DELETE FROM memory_candidates WHERE threadId=?").run(key)
       db.prepare("DELETE FROM thread_summaries WHERE threadId=?").run(key)
@@ -292,6 +332,7 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
         DO UPDATE SET throughMessageId=excluded.throughMessageId,version=version+1`).run(key,last.id)
       db.prepare('DELETE FROM thread_summaries WHERE threadId=?').run(key)
       db.prepare('DELETE FROM thread_shares WHERE targetThreadId=? AND sentWith IS NULL').run(key)
+      invalidateThreadDerivedContext(db,key)
       break
     }
     case 'deleteMessage': {
@@ -306,6 +347,9 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
       db.prepare(`UPDATE messages SET kind='deleted_message',text='',refs='[]',data='{}'
         WHERE threadId=? AND (id=? OR (kind='tool' AND json_extract(data,'$.replyTo')=?))`).run(key,mid,mid)
       db.prepare('UPDATE threads SET contextRevision=contextRevision+1 WHERE id=?').run(key)
+      deleteIndexEntry(db,'message',mid)
+      invalidateThreadDerivedContext(db,key)
+      rebuildHistoryIndex(db,{threadId:key})
       break
     }
     default:fail('未知会话操作')

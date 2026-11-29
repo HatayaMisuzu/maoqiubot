@@ -11,7 +11,7 @@ import { mainWorker } from './chat/index.ts'
 import type { ChatProvider } from './chat/provider.ts'
 import { selectedModel } from './chat/model-settings.ts'
 import { discoverModels, probeCapability, probeModel } from './chat/compatible.ts'
-import { checkQueuedInput, homeRead, nativeSessionCatalogTarget } from './tasks/index.ts'
+import { checkQueuedInput, getThread, homeRead, nativeSessionCatalogTarget, onTaskLifecycleEvent } from './tasks/index.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
 import { coordinationWorker } from './chat/coordination.ts'
@@ -21,6 +21,14 @@ import type { DshMonitorDatabase } from './tasks/dsh-monitor.ts'
 import { dueReminders } from './chat/daily.ts'
 import { expireApprovals } from './chat/approval.ts'
 import type { DesktopBridge } from './chat/tools.ts'
+import { compactionWorker, handleCompactCommand } from './context/compaction.ts'
+import { indexMissingEmbeddings, rebuildHistoryIndex } from './context/index-store.ts'
+import { runRetrievalPipeline } from './context/retrieval.ts'
+import { runDreamingPass } from './context/dreaming.ts'
+import { contextSettings } from './context/settings.ts'
+import { automationWorker } from './automation/index.ts'
+import { goalWorker } from './goals/index.ts'
+import { systemTurnWorker } from './chat/system-turn.ts'
 
 const webRoot=fileURLToPath(new URL('../web-demo/',import.meta.url))
 const favicon=fileURLToPath(new URL('../desktop/icon.ico',import.meta.url))
@@ -46,19 +54,68 @@ function json(res:ServerResponse,status:number,value:any){
   res.end(JSON.stringify(value))
 }
 const stable=(v:any):any=>Array.isArray(v)?v.map(stable):v && typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,stable(v[k])])):v
-export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat?:boolean,chatProvider?:ChatProvider,desktop?:DesktopBridge}={}){
+export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat?:boolean,chatProvider?:ChatProvider,desktop?:DesktopBridge,clock?:()=>number}={}){
   const dataDir=resolve(opts.dataDir??process.env.MAOQIU_DATA??'data'),db=openDatabase(dataDir),auth=access(dataDir)
+  const clock=opts.clock??(()=>Date.now())
   const plugins=pluginHost(dataDir)
   const apiBots=apiBotWorker(db,dataDir)
   const coordination=coordinationWorker(db,dataDir,plugins,opts.chatProvider)
+  const compaction=compactionWorker(db,dataDir,opts.chatProvider,plugins)
+  let systemTurns:ReturnType<typeof systemTurnWorker>
+  const goals=goalWorker(db,dataDir,{
+    clock,
+    notify:opts.desktop?.notify,
+    onSystemJobQueued:()=>{if(opts.chat!==false)void systemTurns?.tick()}
+  })
+  const automation=automationWorker(db,dataDir,{
+    clock,
+    notify:opts.desktop?.notify,
+    plugins,
+    providerOverride:opts.chatProvider,
+    onGoalWake:(goalId,triggerKey,payload)=>{goals.wakeGoal(goalId,triggerKey,'schedule',payload)},
+    onSystemJobQueued:()=>{if(opts.chat!==false)void systemTurns?.tick()}
+  })
+  const unsubscribeTaskEvents=onTaskLifecycleEvent(db,event=>{
+    automation.onHostEvent({
+      eventId:event.eventKey,
+      type:event.type,
+      source:'host',
+      projectId:event.projectId,
+      taskId:event.taskId,
+      runId:event.runId,
+      threadId:event.threadId,
+      summary:event.summary,
+      data:{kind:event.kind,status:event.status}
+    })
+    goals.onTaskRunEvent({
+      taskId:event.taskId,
+      runId:event.runId,
+      eventKey:event.eventKey,
+      kind:event.kind,
+      status:event.status,
+      summary:event.summary
+    })
+  })
   const ticket=secret(), sessions=new Set<string>();let ticketExpires=Date.now()+5*60000
   const streams=new Map<ServerResponse,number>()
+  const toolServices={desktop:opts.desktop,listSessions:(inst:any,cursor:string|null,projectId:string|null)=>nodes.listSessions(inst,cursor,projectId),
+    readUsage:(instanceId:string)=>nodes.readUsage(instanceId),
+    readNativeHistory:(thread:any,before?:string)=>nodes.readHistory(thread,before)}
   const chat=mainWorker(db,dataDir,opts.chatProvider,(threadId,messageId,text)=>{
     const data=JSON.stringify({kind:'chat_delta',threadId,messageId,text})
     for(const res of streams.keys())if(!res.writableNeedDrain&&!res.writableEnded)res.write('data: '+data+'\n\n')
-  },plugins,{desktop:opts.desktop,listSessions:(inst,cursor,projectId)=>nodes.listSessions(inst,cursor,projectId),
-    readUsage:instanceId=>nodes.readUsage(instanceId),
-    readNativeHistory:(thread,before)=>nodes.readHistory(thread,before)})
+  },plugins,toolServices)
+  systemTurns=systemTurnWorker(db,dataDir,{
+    providerOverride:opts.chatProvider,
+    plugins,
+    services:toolServices,
+    clock,
+    notify:opts.desktop?.notify,
+    onGoalOutcome:(goalId,iterationId,expectedRevision,outcome)=>{
+      goals.applyGoalTurnOutcome(goalId,iterationId,expectedRevision,outcome)
+      broadcast()
+    }
+  })
   const server=createServer(async(req,res)=>{
     res.setHeader('X-Content-Type-Options','nosniff')
     res.setHeader('Referrer-Policy','no-referrer')
@@ -124,7 +181,86 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         const result=method==='GET'?plugins.list():await plugins.manage(b,ctrl.signal)
         chat.revalidate()
         coordination.revalidate()
+        automation.revalidatePluginDependencies()
         return json(res,200,result)
+      }
+      const contextCompactMatch=path.match(/^\/threads\/([\w-]{1,128})\/context\/compact$/)
+      const contextRebuildMatch=path.match(/^\/threads\/([\w-]{1,128})\/context\/rebuild$/)
+      const contextRetrieveMatch=path.match(/^\/threads\/([\w-]{1,128})\/context\/retrieve$/)
+      const threadMsgMatch=path.match(/^\/threads\/([\w-]{1,128})\/messages$/)
+      const scheduleRunMatch=path.match(/^\/automations\/schedules\/([\w-]{1,128})\/run$/)
+      const goalWakeMatch=path.match(/^\/goals\/([\w-]{1,128})\/wake$/)
+      if(method==='POST'&&contextCompactMatch){
+        if(!principal.owner||!isLocal(req))fail('上下文压缩限本机所有者',403)
+        await plugins.ready
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        const out=await handleCompactCommand({db,dir:dataDir,threadId:contextCompactMatch[1],providerOverride:opts.chatProvider,plugins,signal:ctrl.signal})
+        broadcast()
+        return json(res,200,out)
+      }
+      if(method==='POST'&&contextRebuildMatch){
+        if(!principal.owner||!isLocal(req))fail('上下文索引重建限本机所有者',403)
+        await plugins.ready
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        const idx=rebuildHistoryIndex(db,{threadId:b.all===true?undefined:contextRebuildMatch[1],signal:ctrl.signal})
+        const emb=b.embeddings===true?await indexMissingEmbeddings(db,dataDir,{threadId:b.all===true?undefined:contextRebuildMatch[1],plugins,signal:ctrl.signal}):{enabled:Boolean(contextSettings(dataDir).embeddingModelId),indexed:0,skippedSensitive:0}
+        broadcast()
+        return json(res,200,{...idx,embeddings:emb})
+      }
+      if(method==='POST'&&contextRetrieveMatch){
+        if(!principal.owner||!isLocal(req))fail('上下文历史检索限本机所有者',403)
+        await plugins.ready
+        const thread=getThread(db,contextRetrieveMatch[1])
+        if(thread.instanceId!=='main')fail('仅主聊及侧聊支持历史检索',409)
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        const out=await runRetrievalPipeline({
+          db,dir:dataDir,thread,query:String(b.query??''),topicHint:typeof b.topicHint==='string'?b.topicHint:undefined,
+          includePersonalInProject:b.includePersonalInProject===true,limit:typeof b.limit==='number'?b.limit:undefined,
+          force:true,plugins,nowMs:clock(),signal:ctrl.signal
+        })
+        return json(res,200,out)
+      }
+      if(method==='POST'&&path==='/context/dreaming/run'){
+        if(!principal.owner||!isLocal(req))fail('后台记忆整理限本机所有者',403)
+        await plugins.ready
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        const out=await runDreamingPass({
+          db,dir:dataDir,projectId:b.projectId??null,threadId:typeof b.threadId==='string'?b.threadId:undefined,
+          providerOverride:opts.chatProvider,plugins,force:true,signal:ctrl.signal
+        })
+        broadcast()
+        return json(res,200,out)
+      }
+      if(method==='POST'&&scheduleRunMatch){
+        if(!principal.owner||!isLocal(req))fail('手动触发自动任务限本机所有者',403)
+        const out=automation.runNow(scheduleRunMatch[1])
+        broadcast()
+        if(opts.chat!==false)void systemTurns.tick()
+        return json(res,200,out)
+      }
+      if(method==='POST'&&goalWakeMatch){
+        if(!principal.owner||!isLocal(req))fail('手动唤醒目标限本机所有者',403)
+        const woke=goals.wakeGoal(goalWakeMatch[1],`manual:${Date.now()}:${secret().slice(0,8)}`,'manual',{manual:true})
+        if(!woke)fail('目标当前状态无法唤醒（可能已完成、已暂停、正在运行或已达预算上限）',409)
+        broadcast()
+        if(opts.chat!==false)void systemTurns.tick()
+        return json(res,200,woke)
+      }
+      if(method==='POST'&&threadMsgMatch&&typeof b.text==='string'&&/^\/compact(?:\s|$)/i.test(b.text.trim())){
+        const targetThread=one(db,'SELECT * FROM threads WHERE id=?',threadMsgMatch[1])
+        if(targetThread&&targetThread.instanceId==='main'){
+          if(!principal.owner||!isLocal(req))fail('上下文压缩命令限本机所有者',403)
+          await plugins.ready
+          const ctrl=new AbortController()
+          res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+          const out=await handleCompactCommand({db,dir:dataDir,threadId:targetThread.id,providerOverride:opts.chatProvider,plugins,signal:ctrl.signal})
+          broadcast()
+          return json(res,200,{messageId:out.receiptMessageId,status:'compacted',command:'/compact',compaction:out})
+        }
       }
       const sessionCatalog=path.match(/^\/instances\/([\w-]{1,128})\/sessions$/)
       const nativeUsage=path.match(/^\/instances\/([\w-]{1,128})\/usage$/)
@@ -178,7 +314,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
             return cached
           }
         }
-        const value=route(db,{method,path,query:url.searchParams,body:b,principal,dataDir,localRequest:isLocal(req),plugins})
+        const value=route(db,{method,path,query:url.searchParams,body:b,principal,dataDir,localRequest:isLocal(req),plugins,nowMs:clock()})
         if(signature){
           const cached=path==='/grants'&&method==='POST'?{_sensitiveResult:'grant-token'}:value
           db.prepare('INSERT INTO requests VALUES(?,?,?,?)').run(principal.id,b.requestId,signature,JSON.stringify(cached))
@@ -196,11 +332,17 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       json(res,200,result)
       if(method!=='GET'){
         if(path==='/chat/cancel')chat.abort(result.jobId)
+        if(Array.isArray(result?.cancelledJobs)){
+          for(const jid of result.cancelledJobs)systemTurns.abort(Number(jid))
+        }
         chat.revalidate()
         coordination.revalidate()
         if(b.action==='inspect'&&/^\/runs\/[^/]+\/recovery$/.test(path))nodes.inspect(result.runId)
         else nodes.flush()
-        apiBots.tick();broadcast();if(opts.chat!==false)void chat.tick()
+        apiBots.tick();broadcast()
+        if(opts.chat!==false){
+          void chat.tick();goals.tick();void systemTurns.tick()
+        }
       }
     }catch(e:any){
       if(!e.status)console.error(e)
@@ -221,15 +363,40 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     const events=db.prepare('SELECT * FROM events WHERE cursor>? ORDER BY cursor LIMIT 200').all(after)
     for(const e of events){const value={...JSON.parse(String(e.body)),kind:e.kind,cursor:e.cursor};const ok=res.write('id: '+e.cursor+'\ndata: '+JSON.stringify(value)+'\n\n');streams.set(res,Number(e.cursor));if(!ok)break}
   }}
+  let dreamingRunning=false
+  async function runPeriodicDreaming(){
+    if(dreamingRunning||!db.isOpen||opts.chat===false)return
+    const cfg=contextSettings(dataDir)
+    if(!cfg.dreamingEnabled)return
+    const last=one(db,"SELECT lastRunAt FROM dreaming_state WHERE scopeKey='personal'")?.lastRunAt
+    const nowMs=clock()
+    if(last&&nowMs-Date.parse(String(last))<cfg.dreamingIntervalMinutes*60_000)return
+    dreamingRunning=true
+    try{await runDreamingPass({db,dir:dataDir,projectId:null,providerOverride:opts.chatProvider,plugins})}
+    finally{dreamingRunning=false}
+  }
+  async function tickAutomation(){
+    dueReminders(db,opts.desktop?.notify)
+    await automation.tick()
+    goals.tick()
+    if(opts.chat!==false){
+      await compaction.tick()
+      await systemTurns.tick()
+    }
+    broadcast()
+  }
   const interval=setInterval(()=>{
-    nodes.flush();apiBots.tick();chat.revalidate();coordination.revalidate();expireApprovals(db);dueReminders(db,opts.desktop?.notify);broadcast()
-    if(opts.chat!==false){void chat.tick();void coordination.tick()}
+    nodes.flush();apiBots.tick();chat.revalidate();coordination.revalidate();expireApprovals(db);dueReminders(db,opts.desktop?.notify);
+    void automation.tick();goals.tick();broadcast()
+    if(opts.chat!==false){
+      void chat.tick();void coordination.tick();void compaction.tick();void systemTurns.tick();void runPeriodicDreaming()
+    }
   },500)
   const heartbeat=setInterval(()=>{for(const r of streams.keys())if(!r.writableNeedDrain)r.write(': heartbeat\n\n')},15000)
   server.on('close',()=>{clearInterval(interval);clearInterval(heartbeat)})
   const port=opts.port??Number(process.env.PORT??4317),host=opts.host??process.env.HOST??'127.0.0.1'
   server.listen(port,host)
-  return {server,db,auth,ticket,dataDir,
+  return {server,db,auth,ticket,dataDir,tickAutomation,
     pauseLocalDispatch:nodes.pauseLocalDispatch,localQueriesPending:nodes.localQueriesPending,expectLocalGeneration:nodes.expectLocalGeneration,
     localConnectorStatus: nodes.localConnectorStatus,
     agentMonitor: (options?:{days?:number},dshDatabases?:DshMonitorDatabase[])=>agentMonitor(db,dataDir,options,dshDatabases),
@@ -239,7 +406,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       return nodes.readUsage(instanceId)
     },
     async close(){
-    clearInterval(interval);clearInterval(heartbeat);nodes.close();apiBots.close();chat.abort();coordination.abort()
+    clearInterval(interval);clearInterval(heartbeat);unsubscribeTaskEvents();automation.close();compaction.abort();systemTurns.abort();nodes.close();apiBots.close();chat.abort();coordination.abort()
     for(const r of streams.keys())r.end()
     await new Promise<void>((done)=>server.close(()=>done()))
     db.close()

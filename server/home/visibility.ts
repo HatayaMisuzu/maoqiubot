@@ -1,4 +1,5 @@
 import type { DB } from './common.ts'
+import { invalidateProjectDerivedContext } from '../context/segments.ts'
 
 // The same predicate protects project endpoints, retrieval and new run context.
 export function sharedRecordSql(record='r',version='v'){
@@ -44,4 +45,5 @@ export function resetChatContext(db:DB,projectId:string|null){
     ON CONFLICT(threadId) DO UPDATE SET throughMessageId=excluded.throughMessageId,version=version+1`).run(projectId,projectId)
   db.prepare(`DELETE FROM thread_summaries WHERE threadId IN
     (SELECT id FROM threads WHERE instanceId='main' AND (? IS NULL OR projectId=?))`).run(projectId,projectId)
+  invalidateProjectDerivedContext(db,projectId)
 }

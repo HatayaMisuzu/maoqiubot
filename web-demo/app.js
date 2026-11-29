@@ -8,6 +8,7 @@ import { createInspector } from './inspector.js';
 import { createCommandPalette } from './command-palette.js';
 import { chat } from './chat.js';
 import { home } from './home.js';
+import { automationView } from './automation.js';
 import { agentManagement } from './agent-management.js';
 import { desktopSettings, hasDesktopSettings } from './desktop-settings.js';
 import { mainModels } from './main-settings.js';
@@ -55,6 +56,18 @@ const actions = {
   openDraft,
   openWorkDraft,
   openHome,
+  openAutomation: () => go('#automation'),
+  createSchedule: () => automations.openCreateScheduleDialog(),
+  createGoal: () => automations.openCreateGoalDialog(),
+  automationCounts: () => automations.getCounts(),
+  compactCurrentThread: async () => {
+    const targetId = state.thread || state.mainThread?.id;
+    if (!targetId) return notice('请先打开小毛球主聊或侧聊会话。', 'error');
+    const res = await api('/threads/' + url(targetId) + '/context/compact', {});
+    inspectorUi.invalidateContext?.(targetId);
+    await refresh();
+    notice(res.text || '上下文压缩完成');
+  },
   selectBot,
   newThread: id => chats.newThread(id),
   delegateTask: () => chats.delegate(),
@@ -90,6 +103,7 @@ const inspectorUi = createInspector(actions);
 const paletteUi = createCommandPalette(actions);
 const chats = chat(actions);
 const house = home(actions);
+const automations = automationView(actions);
 
 $('mark').append(icon('yarn'));
 $('menu').append(icon('menu'));
@@ -714,7 +728,7 @@ function loadMoreThreads(instanceId) {
 function route() {
   const [view, params] = (location.hash.slice(1) || 'chat').split('?');
   const q = new URLSearchParams(params);
-  state.view = view === 'home' ? 'home' : 'chat';
+  state.view = view === 'home' ? 'home' : view === 'automation' ? 'automation' : 'chat';
   state.thread = q.get('thread');
   state.instance = q.get('instance') || 'main';
   state.draft = q.get('draft') === '1';
@@ -734,6 +748,11 @@ async function refresh() {
   const serial = ++revision;
   if (state.view === 'home') {
     await house.draw(serial);
+    if (serial === revision) renderChrome();
+    return;
+  }
+  if (state.view === 'automation') {
+    await automations.draw(serial);
     if (serial === revision) renderChrome();
     return;
   }
@@ -831,7 +850,7 @@ async function navigate() {
   const routeRevision = state.routeRevision;
   if (changed || prevView !== state.view || !$('content').children.length) {
     $('content').dataset.view = state.view;
-    $('heading').textContent = state.view === 'home' ? '毛球之家' : '小毛球';
+    $('heading').textContent = state.view === 'home' ? '毛球之家' : state.view === 'automation' ? '自动化中心' : '小毛球';
     $('subhead').textContent = '';
     $('tools').replaceChildren();
     $('compose').replaceChildren();
@@ -913,6 +932,7 @@ async function flushRefresh() {
     let main = false;
     for (const event of updates) {
       if (event.kind === 'reconnected') full = true;
+      if (event.kind === 'context') inspectorUi.invalidateContext?.(event.threadId);
       if (event.kind === 'presence' || event.kind === 'instance') instances = true;
       if (event.kind === 'home' && /^\/projects(?:\/[^/]+)?$/.test(event.path)) projects = true;
       if (event.kind === 'thread') {
@@ -928,7 +948,8 @@ async function flushRefresh() {
     }
     const redraw = full || instances || projects || main || updates.some(event =>
       (state.view === 'home' && (event.kind === 'home' || event.taskId)) ||
-      (state.view === 'chat' && event.threadId === state.thread) ||
+      (state.view === 'automation' && ['automation', 'goal', 'daily', 'run', 'task'].includes(event.kind)) ||
+      (state.view === 'chat' && (event.threadId === state.thread || event.kind === 'context')) ||
       (event.taskId && (state.snapshot?.linkedTasks?.[event.taskId] || state.snapshot?.thread?.taskId === event.taskId)));
     if (redraw) await refresh();
   } catch (e) {

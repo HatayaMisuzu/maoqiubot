@@ -205,7 +205,10 @@ export const phase = value => ({
   queued: '待送达', running: '运行中', waiting_input: '等待回应', cancelling: '正在停止',
   blocked: '受阻', awaiting_review: '待验收', partial: '部分交付', completed: '执行结束',
   verified: '验收通过', cancelled: '已停止', failed: '失败', uncertain: '送达待核对',
-  waiting: '下一轮待发', held: '已挂起', sent: '已发送', received: '已接收', done: '已处理'
+  waiting: '下一轮待发', held: '已挂起', sent: '已发送', received: '已接收', done: '已处理',
+  active: '启用中', paused: '已暂停', budget_paused: '预算暂停', ready: '待推进', draft: '草稿',
+  waiting_dependency: '等待工作 Bot', waiting_schedule: '等待下次计划', waiting_approval: '等待确认',
+  skipped: '已跳过', no_progress: '无新进展'
 }[value] ?? value ?? '');
 
 export function displayDialog(title, nodes = [], footerButtons = [], opts = {}) {

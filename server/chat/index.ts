@@ -18,6 +18,9 @@ import { routingBots } from '../tasks/bots.ts'
 import { webResearchInstruction } from './provider.ts'
 import { emptyCheckpoint, initialBudget } from './budget.ts'
 import type { ChatCheckpoint, HistorySource } from './budget.ts'
+import { buildContext, recordReportedUsage } from '../context/builder.ts'
+import { isContextLengthError, normalizeUsage } from '../context/budget.ts'
+import { queueCompaction, runCompactionOnce } from '../context/compaction.ts'
 
 const actions=['reply','delegate','progress','steer','cancel','tool'] as const
 type Decision={action:typeof actions[number],text:string,instanceId:string,taskId:string,goal:string,constraints:string[],doneWhen:string[],summary?:string,tool?:string,arguments?:string,nativeCall?:ToolCall,memoryCandidate?:unknown}
@@ -39,40 +42,6 @@ const permissionPolicy=(policy:ReturnType<typeof chatPolicy>)=>{
 function contextReset(db:DatabaseSync,threadId:string){
   return one(db,`SELECT m.rowid AS sequence,r.version FROM thread_context_resets r
     JOIN messages m ON m.id=r.throughMessageId WHERE r.threadId=?`,threadId)??{sequence:0,version:0}
-}
-function conversation(db:DatabaseSync,threadId:string,currentSequence:number,reset:number,budget:number,includeAttachments:boolean){
-  const summary=includeAttachments?one(db,`SELECT s.body,m.rowid AS through FROM thread_summaries s
-    JOIN messages m ON m.id=s.throughMessageId WHERE s.threadId=?`,threadId)
-    :null
-  const cutoff=Math.max(summary?.through??0,reset)
-  const recentLimit=Math.max(8,Math.min(64,Math.floor(budget/750)))
-  const historyLimit=Math.max(16,Math.min(160,Math.floor(budget/350)))
-  const textLimit=Math.max(1500,Math.min(10000,Math.floor(budget/6)))
-  const latest=db.prepare(`SELECT m.role,m.text,m.rowid AS sequence,COALESCE(parent.rowid,m.rowid) AS anchor,json_extract(m.data,'$.communication.sender') AS sender
-    FROM messages m LEFT JOIN messages parent ON parent.id=json_extract(m.data,'$.replyTo') AND parent.threadId=m.threadId
-    WHERE m.threadId=? AND m.kind IN ('message','task_update') AND m.rowid>? AND COALESCE(parent.rowid,m.rowid)>?
-    AND COALESCE(parent.kind,'')<>'deleted_message'
-    AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
-      AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
-    AND COALESCE(parent.rowid,m.rowid)<? ORDER BY m.rowid DESC LIMIT ?`)
-    .all(threadId,cutoff,reset,Number(includeAttachments),currentSequence,recentLimit).reverse()
-  const boundary=Math.min(currentSequence,...latest.map(m=>Number(m.sequence)))
-  const older=db.prepare(`SELECT m.id,m.role,m.text,json_extract(m.data,'$.communication.sender') AS sender FROM messages m
-    LEFT JOIN messages parent ON parent.id=json_extract(m.data,'$.replyTo') AND parent.threadId=m.threadId
-    WHERE m.threadId=? AND m.kind IN ('message','task_update') AND m.rowid>? AND COALESCE(parent.rowid,m.rowid)>?
-    AND COALESCE(parent.kind,'')<>'deleted_message'
-    AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
-      AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
-    AND m.rowid<? AND COALESCE(parent.rowid,m.rowid)<?
-    ORDER BY m.rowid LIMIT ?`).all(threadId,cutoff,reset,Number(includeAttachments),boundary,currentSequence,historyLimit)
-  const entries=(rows:any[])=>rows.map(m=>{
-    const text=String(m.text??'')
-    return {id:m.id,role:m.role,sender:m.sender?JSON.parse(String(m.sender)):undefined,
-      text:text.length>textLimit?text.slice(0,textLimit)+'…[历史消息节选]':text}
-  })
-  const update=older.length>=(summary?12:4)?older:[]
-  return {previousSummary:summary?.body??'',recent:entries(latest),olderMessages:entries(older),
-    through:update.at(-1)?.id}
 }
 export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProvider,
   preview?:(threadId:string,messageId:string,text:string)=>void,plugins?:PluginHost,services:ToolServices={}) {
@@ -156,6 +125,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       const policy=chatPolicy(dir)
       const mayShareHistory=mayShareProject&&(thread.projectId?(!policy.personalInProject||maySharePersonal):maySharePersonal)
       const {sequence,version:reset}=contextReset(db,thread.id)
+      let resetSequence=sequence
       let authorizedContext=reset,streamText='',lastPreviewAt=0
       const configSnapshot=JSON.stringify(config), policySnapshot=JSON.stringify(permissionPolicy(policy)), pluginRevision=plugins?.revision
       let authorizedPluginRevision=pluginRevision
@@ -211,8 +181,6 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         }
       }
       active.check=check
-      const {through,...history}=mayShareHistory?conversation(db,thread.id,current.sequence,sequence,budget,mayShareAttachments):
-        {through:undefined,previousSummary:'',recent:[],olderMessages:[]}
       const tasks=db.prepare(`SELECT t.id,t.instanceId,t.goal,t.status,t.workThreadId,
         (SELECT r.status FROM runs r WHERE r.threadId=t.workThreadId ORDER BY r.rowid DESC LIMIT 1) AS runStatus
         FROM tasks t WHERE originThreadId=? OR (? IS NOT NULL AND projectId=?) ORDER BY t.rowid DESC LIMIT 40`).all(thread.id,thread.projectId,thread.projectId)
@@ -222,6 +190,10 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       const receiveFiles=mayShareProject&&mayShareAttachments
       const attachments=receiveFiles?attachmentIds.slice(0,8).map(id=>homeRead(db,dir,'/attachments/'+encodeURIComponent(id),thread.projectId)):[]
       const activeTasks=mayShareWork?tasks:[]
+      const activeGoals=mayShareWork?db.prepare(`SELECT id,title,mode,status,currentPhase,iterationCount,nextWakeAt,pauseReason
+        FROM goals WHERE (originThreadId=? OR (? IS NOT NULL AND projectId=?))
+          AND status NOT IN ('completed','cancelled','failed')
+        ORDER BY updatedAt DESC LIMIT 12`).all(thread.id,thread.projectId,thread.projectId):[]
       const webSources=new Map<string,{url:string;title:string;retrievedAt:string;body?:string}>()
       const webDestinations=new Set<string>()
       const recentWeb=new Map<string,string>()
@@ -251,10 +223,12 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           captureWeb(JSON.parse(String(receipt.result)),false)
         }
       }
-      let enabledTools=toolsFor(core)
+      const plainExternal=Boolean(config&&!config.model.tools&&!config.model.structured)
+      let enabledTools=plainExternal?[]:toolsFor(core)
       const memory=[...(thread.projectId?mayShareProject?recallMemory(db,thread.projectId,current.text):[]:
         maySharePersonal?recallMemory(db,null,current.text):[]),
         ...(thread.projectId&&maySharePersonal&&policy.personalInProject?recallMemory(db,null,current.text):[])]
+      let historyCleared=false
       const meta={persona:persona(dir).text,currentUserRequest:current.text,currentEvent:{id:current.id,actor:'user',projectId:thread.projectId},
         explicitMaterials:receiveFiles?materials.slice(0,12).map(m=>{
           const text=String('text' in m?m.text??'':'')
@@ -264,7 +238,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         }):[],
         sharedMaterialIds:receiveFiles?materials.filter(m=>m.type==='share').map(m=>m.id):[],
         attachments:attachments.map(a=>({id:a.id,name:a.name,text:/^text\//.test(a.contentType)?Buffer.from(a.data,'base64').subarray(0,6000).toString('utf8'):undefined})),
-        ...history,project,memory,tasks:activeTasks,instances:core.allowedInstances,availableTools:enabledTools,
+        project,memory,tasks:activeTasks,activeGoals,instances:core.allowedInstances,availableTools:enabledTools,
         recentWeb:[...recentWeb].map(([url,title])=>({url,title})),
         skills:undefined,
         fileRoots:!model||model.shareAttachments?{read:policy.readRoots,write:policy.writeRoots}:undefined,
@@ -278,6 +252,9 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       let d:Decision
       let usedMemories:any[]=[]
       let summaryThrough:string|undefined
+      let lastReportedUsage:ReturnType<typeof normalizeUsage>|null=null
+      let overflowRetryUsed=false
+      let hardCompactionAttempted=false
       function persistCheckpoint(inFlight:Record<string,unknown>|null=null,clearOperation=false){
         checkpoint.steps=steps
         checkpoint.seen=[...seen]
@@ -336,14 +313,16 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             meta.availableTools=enabledTools
           }
           // A synchronous tool may revoke its own prior context as part of a committed change.
-          const version=call.async?authorizedContext:contextReset(db,thread.id).version
-          if(version!==authorizedContext){
-            authorizedContext=version
+          const liveReset=call.async?{version:authorizedContext,sequence:resetSequence}:contextReset(db,thread.id)
+          if(liveReset.version!==authorizedContext){
+            authorizedContext=liveReset.version
+            resetSequence=liveReset.sequence
+            historyCleared=true
             toolResults.length=0
             exchanges.length=0
             webDestinations.clear()
             webSources.clear()
-            Object.assign(meta,{previousSummary:'',recent:[],olderMessages:[],project:null,memory:[],explicitMaterials:[],sharedMaterialIds:[],attachments:[],recentWeb:[]})
+            Object.assign(meta,{project:null,memory:[],explicitMaterials:[],sharedMaterialIds:[],attachments:[],recentWeb:[]})
             attachments.length=0
             core.materials=[]
             core.attachmentIds=[]
@@ -391,8 +370,35 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         check()
         hardStepLimit=Math.min(hardStepLimit,chatPolicy(dir).toolHardLimit??100)
         softStepLimit=Math.min(softStepLimit,hardStepLimit)
-        const input=boundedContext({...meta,toolResults,toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit}},budget)
-        summaryThrough=input.olderMessages?.at(-1)?.id
+        const build=(skipAutoRecall=false)=>buildContext({
+          db,dir,thread,current,currentEvent:meta.currentEvent,persona:meta.persona,
+          model:config?.model??null,modelId:selected,
+          sharing:{
+            mayShareProject,maySharePersonal,mayShareAttachments,
+            mayShareHistory:mayShareHistory&&!historyCleared,
+            personalInProject:Boolean(policy.personalInProject)
+          },
+          availableTools:meta.availableTools,
+          toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit},
+          toolResults,exchanges,project:meta.project,memory:meta.memory,
+          explicitMaterials:meta.explicitMaterials,sharedMaterialIds:meta.sharedMaterialIds,
+          attachments:meta.attachments,rawAttachments:attachments,
+          tasks:meta.tasks,activeGoals:meta.activeGoals,instances:meta.instances,
+          recentWeb:meta.recentWeb,skills:meta.skills,fileRoots:meta.fileRoots,
+          budgetPausedJobs:meta.budgetPausedJobs,
+          resetSequence,resetVersion:authorizedContext,plugins,
+          lastReportedUsage,signal:abort.signal,skipAutoRecall,fallbackInputChars:budget
+        })
+        let built=await build(overflowRetryUsed)
+        if(built.hardExceeded&&built.compactionEligible&&!hardCompactionAttempted&&!providerOverride){
+          hardCompactionAttempted=true
+          const compacted=await runCompactionOnce({db,dir,threadId:thread.id,trigger:'hard_threshold',providerOverride,plugins,signal:abort.signal})
+          if(compacted.status==='done')built=await build(overflowRetryUsed)
+        }else if(built.softExceeded&&built.compactionEligible&&!providerOverride){
+          queueCompaction(db,thread.id,'soft_threshold')
+        }
+        const input=built.payload
+        summaryThrough=built.summaryThrough
         usedMemories=(input.memory??[]).map(({id,revision,projectId}:any)=>({id,revision,projectId}))
         let output:unknown
         streamText=''
@@ -407,8 +413,23 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             lastPreviewAt=at;preview?.(thread.id,current.id,streamText)
           }
         }})}
-        catch(e){check();if(!providerOverride)throw e;fail('主聊模型暂时不可用，请重新发送')}
+        catch(e){
+          check()
+          if(!overflowRetryUsed&&isContextLengthError(e)){
+            overflowRetryUsed=true
+            if(built.compactionEligible){
+              await runCompactionOnce({db,dir,threadId:thread.id,trigger:'overflow_retry',providerOverride,plugins,signal:abort.signal})
+            }
+            continue
+          }
+          if(!providerOverride)throw e
+          fail('主聊模型暂时不可用，请重新发送')
+        }
         check()
+        if(output&&typeof output==='object'&&'usage' in output){
+          const usage=normalizeUsage((output as any).usage)
+          if(usage.reported){lastReportedUsage=usage;recordReportedUsage(db,thread.id,usage)}
+        }
         d=decision(output)
         if(d.action==='delegate')d={...d,action:'tool',tool:'task_delegate',arguments:JSON.stringify({
           instanceId:d.instanceId,goal:d.goal||current.text,constraints:d.constraints,doneWhen:d.doneWhen})}
@@ -532,38 +553,4 @@ function webModelResult(result:any){
 function smallResult(value:unknown){
   const encoded=JSON.stringify(value??null)
   return encoded.length<=7500?value:{excerpt:encoded.slice(0,7500),truncated:true}
-}
-function boundedContext(context:any,limit:number){
-  const {currentUserRequest,currentEvent,persona,availableTools,...background}=context
-  const out:any={currentUserRequest,currentEvent,persona:''}
-  if(JSON.stringify(out).length>limit)fail('当前请求已超过模型可用的上下文预算，请缩短消息或调整设置')
-  const remaining=Math.max(0,limit-JSON.stringify(out).length)
-  out.persona=persona.slice(0,Math.min(persona.length,Math.floor(remaining/2)))
-  while(JSON.stringify(out).length>limit&&out.persona.length)out.persona=out.persona.slice(0,Math.floor(out.persona.length/2))
-  const add=(key:string,value:any,newest=false)=>{
-    if(JSON.stringify({...out,[key]:value}).length<=limit){out[key]=value;return}
-    if(Array.isArray(value)){for(let i=value.length-1;i>=1;i--){
-      const items=newest?value.slice(-i):value.slice(0,i)
-      if(JSON.stringify({...out,[key]:items}).length<=limit){out[key]=items;return}
-    }}
-    if(Array.isArray(value))out[key]=[]
-  }
-  add('availableTools',availableTools)
-  add('toolBudget',background.toolBudget)
-  add('toolResults',background.toolResults.slice(-5).reverse())
-  add('recentWeb',background.recentWeb)
-  add('recent',background.recent,true)
-  add('memory',background.memory)
-  add('project',background.project)
-  add('explicitMaterials',background.explicitMaterials)
-  add('sharedMaterialIds',background.sharedMaterialIds)
-  add('attachments',background.attachments)
-  add('skills',background.skills)
-  add('tasks',background.tasks)
-  add('budgetPausedJobs',background.budgetPausedJobs)
-  add('instances',background.instances)
-  add('fileRoots',background.fileRoots)
-  add('previousSummary',background.previousSummary)
-  add('olderMessages',background.olderMessages)
-  return out
 }

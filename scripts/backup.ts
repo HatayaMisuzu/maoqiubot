@@ -148,7 +148,7 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
       manifest.includedAccess=true
     }
     if(existsSync(join(src,'persona.md')))privateCopy(join(src,'persona.md'),join(stage,'persona.md'))
-    for(const name of ['chat-models.json','chat-policy.json'])if(existsSync(join(src,name)))privateCopy(join(src,name),join(stage,name))
+    for(const name of ['chat-models.json','chat-policy.json','context-settings.json'])if(existsSync(join(src,name)))privateCopy(join(src,name),join(stage,name))
     const plugins=join(src,'plugins.json')
     if(existsSync(plugins)){
       const state=JSON.parse(readFileSync(plugins,'utf8'))

@@ -126,6 +126,34 @@ export function createCommandPalette(actions) {
         symbol: 'sliders',
         keywords: '设置 模型 权限 人格 插件 settings',
         run: () => actions.openChatSettings()
+      },
+      {
+        label: '打开自动化中心',
+        meta: '定时计划 / 持续目标 / 提醒',
+        symbol: 'clock',
+        keywords: '自动化 定时 计划 目标 automation schedule goal cron',
+        run: () => actions.openAutomation?.()
+      },
+      {
+        label: '新建持续目标 (Goal)',
+        meta: 'Goal / Iteration / Watch',
+        symbol: 'sparkles',
+        keywords: '新建 目标 迭代 监控 goal create',
+        run: () => actions.createGoal?.()
+      },
+      {
+        label: '新建自动任务计划',
+        meta: '单次 / Cron / 条件 / 事件',
+        symbol: 'plus',
+        keywords: '新建 自动 定时 计划 cron schedule create',
+        run: () => actions.createSchedule?.()
+      },
+      {
+        label: '压缩当前会话上下文 (/compact)',
+        meta: '保留原消息并归档分段',
+        symbol: 'layers',
+        keywords: '压缩 上下文 compact segment context',
+        run: () => actions.compactCurrentThread?.()
       }
     ];
     actionItems.push({

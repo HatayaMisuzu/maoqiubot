@@ -12,7 +12,7 @@
 
 ## 会话与数据
 
-工作台主库 SQLite 当前为版本 11（`workbench.sqlite`），连接器本地库为版本 2。v11 保存原生话题的来源范围 `threads.nativeRuntimeScopeId`。Codex 旧绑定只在原连接器保存了匹配的实例、工作区、会话和身份记录时补录来源范围。缺少证据的旧绑定标为待核对，保留工作台消息，可建立替代话题。已有项目话题保持项目边界。唯一索引保证重复启动只得到一个主聊。所有者可以对选定个人侧聊调用 `setMain` 并提供原主聊 ID 与明确确认，原来的话题保留为侧聊。
+工作台主库 SQLite 当前为版本 12（`workbench.sqlite`），连接器本地库为版本 2。v11 保存原生话题的来源范围 `threads.nativeRuntimeScopeId`；v12 新增结构化上下文分段与压缩表（`context_segments`、`context_compaction_jobs`、`context_runs`）、增量历史检索索引与可选向量表（`history_index_entries`、`history_fts`、`history_embeddings`）、后台记忆整理游标与来源表（`dreaming_state`、`memory_candidate_meta`）、自动计划与触发记录表（`automation_schedules`、`automation_occurrences`）以及持续目标与跨上下文接力表（`goals`、`goal_iterations`、`goal_handoffs`），并在 `chat_jobs` 增加 `payload` 字段以隔离后台系统轮次（`automation_turn` / `goal_turn`）。Codex 旧绑定只在原连接器保存了匹配的实例、工作区、会话和身份记录时补录来源范围。缺少证据的旧绑定标为待核对，保留工作台消息，可建立替代话题。已有项目话题保持项目边界。唯一索引保证重复启动只得到一个主聊。所有者可以对选定个人侧聊调用 `setMain` 并提供原主聊 ID 与明确确认，原来的话题保留为侧聊。
 
 重置上下文会更新该话题的消息边界。时间线与导出仍能看到旧原文，模型检索和摘要从新边界开始。个人/项目历史、外部模型分享开关及附件权限限制跨聊检索。消息删除后清除相应消息内容、待确认记忆与旧摘要，重新生成上下文。已经确认的长期记忆可在毛球之家单独修订。
 
@@ -69,6 +69,10 @@ Codex 通过官方 stdio 接口探测能力和核对原生身份。在「Agent �
 | POST /tasks | 支持新建任务、指定已有工作话题或精确继续 taskId，可保存 routeReason |
 | POST /chat/continue | 本机所有者在当前策略硬限内恢复 budget_paused 的同一 messageId，保留已经使用的次数与工具结果 |
 | GET 或 POST /threads/:id/budget | 设置小毛球会话的 `toolBudget: {softLimit,hardLimit}`，用 null 恢复继承。发送消息时可在请求中带 `toolBudget` 覆盖单轮 |
+| GET /threads/:id/context、POST /threads/:id/context/compact、POST /threads/:id/context/retrieve、POST /threads/:id/context/rebuild-index | 查询会话上下文预算/分段/最近一次构建可观测记录；触发手动压缩（也可在主聊输入 `/compact`）；按当前授权执行混合历史检索；重建派生检索索引 |
+| GET 或 POST /context/settings、GET 或 POST /context/dreaming | 读取或保存 `context-settings.json`（预算、压缩阈值、混合召回、可选 Embedding 与后台整理开关）；查看或手动触发后台记忆整理 |
+| GET /automations、GET/POST/PATCH/DELETE /schedules、POST /schedules/:id/{pause,resume,cancel,run_now}、GET /schedules/:id/occurrences | 聚合列出持续目标、自动计划与传统提醒；管理五类自动计划（`once`/`cron`/`interval`/`condition`/`event`）及执行记录，支持 `expectedRevision` 并发保护 |
+| GET/POST/PATCH/DELETE /goals、GET /goals/:id、POST /goals/:id/{pause,resume,stop,wake} | 创建、查看详情（含迭代历史、已核对证据、跨上下文 Handoff 与关联工作任务）并控制 `goal`/`iteration`/`watch` 持续目标 |
 
 原生读历史使用 `read_history/history` 查询帧。分支和原生归档类变更复用有持久回执的 prepare 命令，携带来源话题、来源 session ID 和操作。连接器核对本地绑定后才调用原生方法。提交后中断且无法核对时进入 uncertain。
 
@@ -85,8 +89,8 @@ Codex 通过官方 stdio 接口探测能力和核对原生身份。在「Agent �
 退出指向实际数据目录的旧实例，再用仓库备份命令保存数据库、附件及连接器状态。示例命令采用尚不存在的目标目录。
 
 ```powershell
-npm.cmd run backup -- save data backups/before-session-v11 --offline --connector data/node-local --connector-config data/desktop-connector.json
-npm.cmd run backup -- restore backups/before-session-v11 backups/restored-data
+npm.cmd run backup -- save data backups/before-session-v12 --offline --connector data/node-local --connector-config data/desktop-connector.json
+npm.cmd run backup -- restore backups/before-session-v12 backups/restored-data
 ```
 
-恢复时选用与备份兼容的程序版本，将其数据目录指向恢复出的新目录，再核对原生连接器配置。`--connector-config` 会脱敏保存并恢复安全的启动参数 `args`、`CODEX_HOME`/`DSH_HOME`/`HERMES_HOME`/`HERMES_DATA_DIR_SUFFIX` 目录环境、`codexProviderMode` 与 `worktree` 字段，同时自动剥离秘密环境变量。模型密钥继续由原有环境变量或密钥文件管理。切勿用旧版程序直接打开 v11 原库。
+恢复时选用与备份兼容的程序版本，将其数据目录指向恢复出的新目录，再核对原生连接器配置。`--connector-config` 会脱敏保存并恢复安全的启动参数 `args`、`CODEX_HOME`/`DSH_HOME`/`HERMES_HOME`/`HERMES_DATA_DIR_SUFFIX` 目录环境、`codexProviderMode` 与 `worktree` 字段，同时自动剥离秘密环境变量。模型密钥继续由原有环境变量或密钥文件管理。备份同时包含 `context-settings.json`（若存在），派生检索索引可在恢复后按需重建。切勿用旧版程序直接打开 v12 原库。

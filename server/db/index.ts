@@ -8,6 +8,7 @@ import { initSessions } from './sessions.ts'
 import { initChatBudget } from './chat-budget.ts'
 import { initBotSchema } from '../tasks/bots.ts'
 import { initBotUsage } from './bot-usage.ts'
+import { initNextGenSchema } from './nextgen.ts'
 import type { Principal } from '../home/common.ts'
 
 export const id = () => randomUUID()
@@ -23,6 +24,9 @@ export function transaction<T>(db: DatabaseSync, fn: () => T): T {
   db.exec('BEGIN IMMEDIATE')
   try { const result = fn(); db.exec('COMMIT'); return result }
   catch (e) { db.exec('ROLLBACK'); throw e }
+}
+export function inTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  return db.isTransaction ? fn() : transaction(db, fn)
 }
 export function migrate(db:DatabaseSync, migrations:readonly ((db:DatabaseSync)=>void)[]) {
   transaction(db,()=>{
@@ -101,7 +105,7 @@ export function openDatabase(dir: string) {
       ALTER TABLE threads ADD COLUMN nativeRuntimeScopeId TEXT;
       CREATE INDEX threads_native_binding ON threads(sessionId,nativeRuntimeScopeId) WHERE kind='native' AND sessionId IS NOT NULL;
       CREATE TABLE desktop_codex_switch(id TEXT PRIMARY KEY);
-    `)])
+    `),initNextGenSchema])
     db.exec('UPDATE instances SET online=0')
     db.function('maoqiu_fact_key',{deterministic:true},value=>typeof value==='string'?normalizeFactKey(value):null)
     return db

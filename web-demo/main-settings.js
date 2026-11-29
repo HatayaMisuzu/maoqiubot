@@ -127,6 +127,7 @@ function edit(model, refresh, load, back) {
     toggle('clearKey', '清除已保存密钥', false),
     ...Object.entries(features).map(([key, label]) => toggle(key, label, model[key])),
     { key: 'inputChars', label: '上下文字符预算', type: 'number', value: model.inputChars ?? 24000, required: true },
+    { key: 'contextWindow', label: '可选模型上下文窗口（令牌数，1024-2000000，留空按字符折算）', type: 'number', min: 1024, max: 2000000, value: model.contextWindow ?? '' },
     { key: 'outputTokens', label: '输出令牌预算', type: 'number', value: model.outputTokens ?? 1600, required: true },
     { key: 'outputLimitField', label: '输出预算接口字段', options: ['max_completion_tokens', 'max_tokens'].map(id => ({ id, name: id })), value: model.outputLimitField ?? 'max_completion_tokens' },
     { key: 'timeoutMs', label: '模型响应超时（毫秒）', type: 'number', value: model.timeoutMs ?? 60000, required: true },
@@ -151,6 +152,7 @@ function edit(model, refresh, load, back) {
       clearKey: values.clearKey === 'on',
       ...flags(features, values),
       inputChars: Number(values.inputChars),
+      contextWindow: values.contextWindow === '' || values.contextWindow == null ? undefined : Number(values.contextWindow),
       outputTokens: Number(values.outputTokens),
       timeoutMs: Number(values.timeoutMs),
       outputLimitField: values.outputLimitField,
@@ -169,9 +171,14 @@ export async function memories(threadId, back) {
   const result = await api(path + '?threadId=' + encodeURIComponent(threadId));
   displayDialog('记忆候选', result.items.length
     ? result.items.map(item => el('article', 'record',
-      el('strong', '', item.body),
-      el('small', 'muted', item.factKey || item.recordType),
-      el('details', 'fold-card', el('summary', '', '用户原话'), el('p', 'text', item.original)),
+      el('div', 'record-head',
+        el('strong', '', item.body),
+        el('span', 'badge ' + (item.sourceKind === 'dreaming' ? 'brand' : ''), item.sourceKind === 'dreaming' ? '后台整理' : '对话提议')
+      ),
+      el('small', 'muted', [item.factKey || item.recordType, item.candidateKind === 'revision' ? '修订建议' : null].filter(Boolean).join(' · ')),
+      item.proposedRevision ? el('small', 'form-err', item.proposedRevision) : null,
+      item.evidenceQuote ? el('small', 'muted', '证据摘录：「' + item.evidenceQuote + '」') : null,
+      el('details', 'fold-card', el('summary', '', '来源原话（消息 ' + String(item.messageId).slice(0, 8) + '）'), el('p', 'text', item.original)),
       el('div', 'actions',
         btn('核对并保存', () => form('保存长期记忆', [
           { key: 'body', label: '内容', type: 'textarea', value: item.body, required: true },
@@ -183,11 +190,23 @@ export async function memories(threadId, back) {
         btn('忽略', async () => {
           await api(path, { threadId, id: item.id, action: 'reject' });
           await memories(threadId, back);
-        }, 'ghost btn-xs')
+        }, 'ghost btn-xs'),
+        btn('删除候选', async () => {
+          await api(path, { threadId, id: item.id, action: 'delete' });
+          await memories(threadId, back);
+        }, 'destructive-ghost btn-xs')
       )
     ))
     : [el('p', 'muted', '暂无待核对的记忆候选。')],
-  [btn('关闭', () => $('dialog').close(), 'ghost')],
+  [
+    btn('立即整理候选', async () => {
+      const res = await api('/context/dreaming/run', { threadId });
+      if (res.status === 'failed') throw Error(res.error || '整理失败');
+      notice(`后台整理扫描 ${res.scannedMessages} 条消息，新增 ${res.proposedCount} 条候选。`);
+      await memories(threadId, back);
+    }, 'secondary', 'sparkles'),
+    btn('关闭', () => $('dialog').close(), 'ghost')
+  ],
   { back });
 }
 

@@ -3,7 +3,10 @@ import { lstatSync,mkdirSync,readFileSync,rmSync } from 'node:fs'
 import { basename,isAbsolute,join } from 'node:path'
 import { fileURLToPath,pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
-import type { PluginCapability,PluginContext,PluginEvent,PluginManifest,PluginModule,PluginProvider,ToolDefinition } from '../../contracts/plugin.ts'
+import type {
+  PluginCapability,PluginConditionChecker,PluginContext,PluginEmbeddingProvider,PluginEmittedEvent,
+  PluginEvent,PluginEventAdapter,PluginManifest,PluginModule,PluginProvider,PluginRetriever,PluginSummarizer,ToolDefinition
+} from '../../contracts/plugin.ts'
 import type { Core } from '../chat/tools.ts'
 import { readLocal,writeLocal } from '../chat/model-settings.ts'
 import { fail,id,required } from '../db/index.ts'
@@ -20,7 +23,13 @@ type State={revision:number;entries:Record<string,Entry>}
 type Skill=ReturnType<typeof skillMetadata>&{id:string;root:string;projectId?:string;source:string;version:string}
 type Handler=(event:PluginEvent)=>void|Promise<void>
 type Live={manifest:PluginManifest;tools:Map<string,RegisteredTool<Core>>;skills:Map<string,Skill>;
-  providers:Map<string,PluginProvider>;handlers:Map<PluginEvent['type'],Set<Handler>>;stop?:()=>void|Promise<void>;
+  providers:Map<string,PluginProvider>;
+  summarizers:Map<string,PluginSummarizer>;
+  embeddingProviders:Map<string,PluginEmbeddingProvider>;
+  retrievers:Map<string,PluginRetriever>;
+  conditionCheckers:Map<string,PluginConditionChecker>;
+  eventAdapters:Map<string,PluginEventAdapter>;
+  handlers:Map<PluginEvent['type'],Set<Handler>>;stop?:()=>void|Promise<void>;
   test?:PluginModule['test'];calls:number;acceptingCalls:boolean}
 const stateFile='plugins.json'
 const identifier=/^[a-z][a-z0-9-]{0,39}$/
@@ -56,6 +65,7 @@ export function pluginHost(dir:string){
   }
   catch{state={revision:0,entries:{}};configurationError='插件安装配置无法读取，已跳过加载'}
   const active=new Map<string,Live>(),errors=new Map<string,string>(),restart=new Set<string>()
+  const adapterListeners=new Set<(source:string,event:PluginEmittedEvent)=>void>()
   const builtin=new Map<string,Package>()
   for(const [name,path] of Object.entries(bundled)){
     try{
@@ -101,7 +111,9 @@ export function pluginHost(dir:string){
       if(dependsOn(dependency,manifest.id))fail('插件依赖形成循环',409)
     }
     if(manifest.configSchema&&!validateSchema(manifest.configSchema)(item.config))fail('插件配置不符合清单')
-    const live:Live={manifest,tools:new Map(),skills:new Map(),providers:new Map(),handlers:new Map(),calls:0,acceptingCalls:true}
+    const live:Live={manifest,tools:new Map(),skills:new Map(),providers:new Map(),summarizers:new Map(),
+      embeddingProviders:new Map(),retrievers:new Map(),conditionCheckers:new Map(),eventAdapters:new Map(),
+      handlers:new Map(),calls:0,acceptingCalls:true}
     const withLiveCall=async<T>(work:()=>T|Promise<T>):Promise<T>=>{
       if(!live.acceptingCalls)fail('插件正在更新，请稍后重试',409)
       live.calls++
@@ -153,6 +165,60 @@ export function pluginHost(dir:string){
         const guarded:Handler=event=>live.acceptingCalls?withLiveCall(()=>handler(event)):undefined
         handlers.add(guarded);live.handlers.set(type,handlers)
         return ()=>{handlers.delete(guarded)}
+      },
+      registerSummarizer(summarizer:PluginSummarizer){
+        permitted('summarizers')
+        if(!exportedName.test(summarizer.id)||typeof summarizer.summarize!=='function')fail('插件摘要器配置无效')
+        const name='plugin:'+namespace+summarizer.id
+        return add(live.summarizers,name,{...summarizer,id:name,summarize:input=>withLiveCall(()=>summarizer.summarize(input))})
+      },
+      registerEmbeddingProvider(provider:PluginEmbeddingProvider){
+        permitted('embeddings')
+        if(!exportedName.test(provider.id)||typeof provider.embed!=='function'||typeof provider.model!=='string'||!provider.model.trim())
+          fail('插件 Embedding 提供方配置无效')
+        const name='plugin:'+namespace+provider.id
+        return add(live.embeddingProviders,name,{...provider,id:name,embed:input=>withLiveCall(()=>provider.embed(input))})
+      },
+      registerRetriever(retriever:PluginRetriever){
+        permitted('retrievers')
+        if(!exportedName.test(retriever.id)||typeof retriever.retrieve!=='function')fail('插件检索扩展配置无效')
+        const name='plugin:'+namespace+retriever.id
+        return add(live.retrievers,name,{...retriever,id:name,retrieve:input=>withLiveCall(()=>retriever.retrieve(input))})
+      },
+      registerConditionChecker(checker:PluginConditionChecker){
+        permitted('condition_checkers')
+        if(!exportedName.test(checker.id)||typeof checker.check!=='function')fail('插件条件检查器配置无效')
+        const name='plugin:'+namespace+checker.id
+        return add(live.conditionCheckers,name,{...checker,id:name,check:input=>withLiveCall(()=>checker.check(input))})
+      },
+      registerEventAdapter(adapter:PluginEventAdapter){
+        permitted('event_adapters')
+        if(!exportedName.test(adapter.id)||!Array.isArray(adapter.eventTypes)||!adapter.eventTypes.length)fail('插件事件适配器配置无效')
+        const name='plugin:'+namespace+adapter.id
+        const allowedTypes=new Set(adapter.eventTypes.filter(t=>typeof t==='string'&&t.length>0&&t.length<=80))
+        const wrapped:PluginEventAdapter={...adapter,id:name,eventTypes:[...allowedTypes]}
+        const dispose=add(live.eventAdapters,name,wrapped)
+        if(typeof adapter.start==='function'){
+          const emit=(event:PluginEmittedEvent)=>{
+            if(!live.acceptingCalls||!event||typeof event.type!=='string'||typeof event.eventId!=='string')return
+            if(!allowedTypes.has(event.type))return
+            const sanitized:PluginEmittedEvent={
+              type:event.type,eventId:event.eventId.slice(0,160),
+              projectId:typeof event.projectId==='string'?event.projectId:null,
+              taskId:typeof event.taskId==='string'?event.taskId:null,
+              summary:typeof event.summary==='string'?event.summary.slice(0,600):undefined,
+              data:event.data&&typeof event.data==='object'&&!Array.isArray(event.data)?structuredClone(event.data):undefined
+            }
+            for(const listener of adapterListeners){
+              try{listener(name,Object.freeze(sanitized))}catch{}
+            }
+          }
+          void Promise.resolve().then(()=>adapter.start!(emit)).catch(()=>errors.set(manifest.id,'插件事件适配器启动失败'))
+        }
+        return ()=>{
+          dispose()
+          if(typeof adapter.stop==='function')void Promise.resolve().then(()=>adapter.stop!()).catch(()=>{})
+        }
       }
     }
     try{
@@ -206,6 +272,9 @@ export function pluginHost(dir:string){
     if(live)active.set(name,live);else active.delete(name)
     snapshot()
     if(old){
+      for(const adapter of old.eventAdapters.values()){
+        if(typeof adapter.stop==='function')try{await lifecycle(()=>adapter.stop!())}catch{}
+      }
       if(item.current?.source!=='bundled'&&old.manifest.entry)restart.add(name)
       try{await lifecycle(()=>old.stop?.())}catch{restart.add(name)}
     }
@@ -262,6 +331,9 @@ export function pluginHost(dir:string){
       return {id:name,enabled:item.enabled,loaded:Boolean(live),error:errors.get(name),restartRequired:restart.has(name),
         config:item.config,current:summarize(item.current),pending:summarize(item.pending),previous:summarize(item.previous),
         tools:[...(live?.tools.keys()??[])],skills:[...(live?.skills.keys()??[])],providers:[...(live?.providers.keys()??[])],
+        summarizers:[...(live?.summarizers.keys()??[])],embeddings:[...(live?.embeddingProviders.keys()??[])],
+        retrievers:[...(live?.retrievers.keys()??[])],conditionCheckers:[...(live?.conditionCheckers.keys()??[])],
+        eventAdapters:[...(live?.eventAdapters.keys()??[])],
         events:[...(live?.handlers.keys()??[])],testAvailable:typeof live?.test==='function'}
     })}
   }
@@ -479,6 +551,19 @@ export function pluginHost(dir:string){
     get revision(){return state.revision},
     provider(key:string){for(const plugin of active.values()){const match=plugin.providers.get(key);if(match)return match}},
     providers(){return [...active.values()].flatMap(plugin=>[...plugin.providers.values()])},
+    summarizer(key:string){for(const plugin of active.values()){const match=plugin.summarizers.get(key);if(match)return match}},
+    summarizers(){return [...active.values()].flatMap(plugin=>[...plugin.summarizers.values()])},
+    embeddingProvider(key:string){for(const plugin of active.values()){const match=plugin.embeddingProviders.get(key);if(match)return match}},
+    embeddingProviders(){return [...active.values()].flatMap(plugin=>[...plugin.embeddingProviders.values()])},
+    retrievers(){return [...active.values()].flatMap(plugin=>[...plugin.retrievers.values()])},
+    conditionChecker(key:string){for(const plugin of active.values()){const match=plugin.conditionCheckers.get(key);if(match)return match}},
+    conditionCheckers(){return [...active.values()].flatMap(plugin=>[...plugin.conditionCheckers.values()])},
+    eventAdapter(key:string){for(const plugin of active.values()){const match=plugin.eventAdapters.get(key);if(match)return match}},
+    eventAdapters(){return [...active.values()].flatMap(plugin=>[...plugin.eventAdapters.values()])},
+    onAdapterEvent(listener:(source:string,event:PluginEmittedEvent)=>void){
+      adapterListeners.add(listener)
+      return ()=>{adapterListeners.delete(listener)}
+    },
     skills(projectId?:string|null){
       return [...active.values()].flatMap(plugin=>[...plugin.skills.values()]).filter(skill=>!skill.projectId||skill.projectId===projectId)
     },

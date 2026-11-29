@@ -1,5 +1,7 @@
 export const pluginApiVersion=1
-export type PluginCapability='tools'|'providers'|'skills'|'events'|'network.public'|'network.api'
+export type PluginCapability=
+  |'tools'|'providers'|'skills'|'events'|'network.public'|'network.api'
+  |'summarizers'|'embeddings'|'retrievers'|'condition_checkers'|'event_adapters'
 export type PluginManifest={
   id:string; name:string; version:string; hostApi:typeof pluginApiVersion; description:string;
   entry?:string; skills?:string[]; requires?:string[]; capabilities:PluginCapability[];
@@ -27,6 +29,30 @@ export type PluginProvider={
   id:string; name:string;
   generate(input:{instruction:string; context:string; signal?:AbortSignal}):Promise<string>
 }
+export type PluginSummarizer={
+  id:string; name:string;
+  summarize(input:{threadId:string; projectId:string|null; messages:{id:string;role:string;kind:string;createdAt:string;text:string}[]; signal?:AbortSignal}):Promise<Record<string,unknown>>
+}
+export type PluginEmbeddingProvider={
+  id:string; name:string; model:string; version?:string;
+  embed(input:{texts:string[]; signal?:AbortSignal}):Promise<number[][]>
+}
+export type PluginRetriever={
+  id:string; name:string;
+  retrieve(input:{query:string; threadId:string; projectId:string|null; limit:number; signal?:AbortSignal}):Promise<{kind:'message'|'segment'; id:string; score?:number}[]>
+}
+export type PluginConditionChecker={
+  id:string; name:string; description?:string;
+  check(input:{args:Record<string,unknown>; projectId:string|null; threadId:string; signal?:AbortSignal}):Promise<{matched:boolean; summary:string; evidence?:unknown; digest?:string}>
+}
+export type PluginEmittedEvent={
+  type:string; eventId:string; projectId?:string|null; taskId?:string|null; summary?:string; data?:Record<string,unknown>
+}
+export type PluginEventAdapter={
+  id:string; name:string; eventTypes:string[];
+  start?(emit:(event:PluginEmittedEvent)=>void):void|Promise<void>;
+  stop?():void|Promise<void>;
+}
 export type Disposable=()=>void
 export type PluginContext={
   readonly config:Readonly<Record<string,unknown>>
@@ -35,6 +61,11 @@ export type PluginContext={
   registerProvider(provider:PluginProvider):Disposable
   registerSkill(skill:SkillResource):Disposable
   on(type:PluginEvent['type'],handler:(event:PluginEvent)=>void|Promise<void>):Disposable
+  registerSummarizer?(summarizer:PluginSummarizer):Disposable
+  registerEmbeddingProvider?(provider:PluginEmbeddingProvider):Disposable
+  registerRetriever?(retriever:PluginRetriever):Disposable
+  registerConditionChecker?(checker:PluginConditionChecker):Disposable
+  registerEventAdapter?(adapter:PluginEventAdapter):Disposable
 }
 export type PluginModule={activate(ctx:PluginContext):void|Promise<void>;deactivate?():void|Promise<void>;
   test?(config:Readonly<Record<string,unknown>>,input:Record<string,unknown>,signal:AbortSignal):Promise<unknown>}

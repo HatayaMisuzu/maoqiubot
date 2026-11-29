@@ -1,6 +1,6 @@
 # 小毛球 Bot 工作台
 
-这是 Windows 个人桌面工作台。桌面壳（Electron）、本机服务端（HTTP/SSE/WebSocket）、原生连接器与内置外接 Agent 管理组件协同运行；后端、毛球之家与附件共用一份 SQLite 数据目录（主库 v11，连接器本地库 v2）。工作 Bot 在配置的本机环境与工作区目录中执行，前端 `web-demo/` 通过本机 HTTP 和 SSE 接口与工作台交互（亦支持纯浏览器模式运行，桌面进程管理入口将降级为只读监控视图）。
+这是 Windows 个人桌面工作台。桌面壳（Electron）、本机服务端（HTTP/SSE/WebSocket）、原生连接器与内置外接 Agent 管理组件协同运行；后端、毛球之家与附件共用一份 SQLite 数据目录（主库 v12，连接器本地库 v2）。工作 Bot 在配置的本机环境与工作区目录中执行，前端 `web-demo/` 通过本机 HTTP 和 SSE 接口与工作台交互（亦支持纯浏览器模式运行，桌面进程管理入口将降级为只读监控视图）。
 
 详细文档结构与架构拓扑见 [docs/README.md](docs/README.md)。
 
@@ -73,11 +73,13 @@ npm.cmd run package:desktop
 
 点击小毛球联系人打开固定主聊，侧聊可通过右键/「会话操作」执行「设为主聊」（需原主聊确认）。新话题草稿按 Bot 与项目范围独立保留（单附件上限 16 MiB，图片支持缩略预览），首次发送时原子创建。主聊顶部「设置」集中管理主聊模型、主聊人格（支持 `persona.md`）、记忆候选、事项提醒（`datetime-local` 含时区提交）、主聊工具权限与插件和 Skill。详细说明见 [会话与工作区指南](docs/sessions.md) 与 [第三阶段指南](docs/phase3.md)。
 
-## 独立主聊、协作与插件
+## 独立主聊、长期上下文与自动化
 
-1. 在「主聊模型」可保留本机 Codex，或接入 OpenAI Chat Completions / Responses、Anthropic Messages、Gemini Interfaces（支持连接测试、模型发现与能力测试，并可将外部模型直接注册为独立 API 工作 Bot）。
-2. 工具调用经由原生函数调用或结构化决策提交后由本地宿主逐一核验；未在「主聊工具权限」豁免的操作会弹出确认卡。
-3. 「插件与 Skill」支持内置网页搜索/读取插件（[plugins/web/README.md](plugins/web/README.md)）、导入 Agent Skills、声明式业务 API 与经静态检查和摘要授权的可信 JS 扩展（[插件 SDK](plugins/README.md)）。
+1. 在「主聊模型」可保留本机 Codex，或接入 OpenAI Chat Completions / Responses、Anthropic Messages、Gemini Interfaces（支持配置可选 `contextWindow`、连接测试、模型发现与能力测试，并可将外部模型直接注册为独立 API 工作 Bot）。
+2. **上下文预算、压缩与混合召回**：主会话采用分层 Context Builder 与模型感知预算（透明区分厂商报告 token 与本地保守估算）；右侧上下文面板（`Ctrl+I`）展示预算占用、历史分段与召回来源，支持 `/compact` 手动压缩、索引重建、可选语义向量检索以及增量后台记忆整理（仅提议待用户核对的记忆候选，保留严格来源核验）。
+3. **自动化中心与持续目标**：侧栏「自动化」聚合传统一次性提醒、自动计划（支持单次、周期 Cron、固定间隔、只读条件边沿与宿主事件触发，显式 IANA 时区与 DST 处理）以及持续目标（`Goal` / `Iteration` / `Watch` 三模式，含证据核验完成门控、跨上下文交接与预算上限）。后台自动轮次以系统主体在独立话题执行，与日常主聊并行；定时触发与持续推进需要工作台宿主保持运行，重启后按错过策略处理。
+4. 工具调用经由原生函数调用或结构化决策提交后由本地宿主逐一核验；未在「主聊工具权限」豁免的操作会弹出确认卡。
+5. 「插件与 Skill」支持内置网页搜索/读取插件（[plugins/web/README.md](plugins/web/README.md)）、导入 Agent Skills、声明式业务 API 与经静态检查和摘要授权的可信 JS 扩展（支持工具、模型提供方及可选摘要器、Embedding、检索器、条件检查器与事件适配器，详见 [插件 SDK](plugins/README.md)）。
 
 ## 原生接入说明
 
@@ -100,6 +102,6 @@ $env:MAOQIU_DATA = 'restored-data'
 npm.cmd start
 ```
 
-备份默认包含 `workbench.sqlite`、`persona.md`、`chat-models.json`、`chat-policy.json`、附件与插件包，并通过 `--without-access` 控制是否剔除 `access.local.json`。传入 `--connector-config` 时仅保留安全的启动参数、工作树与 `CODEX_HOME`/`DSH_HOME`/`HERMES_HOME`/`HERMES_DATA_DIR_SUFFIX` 环境变量，自动剥离密钥环境变量。切勿使用旧版程序打开 v11 数据库。
+备份默认包含 `workbench.sqlite`、`persona.md`、`chat-models.json`、`chat-policy.json`、`context-settings.json`、附件与插件包，并通过 `--without-access` 控制是否剔除 `access.local.json`。传入 `--connector-config` 时仅保留安全的启动参数、工作树与 `CODEX_HOME`/`DSH_HOME`/`HERMES_HOME`/`HERMES_DATA_DIR_SUFFIX` 环境变量，自动剥离密钥环境变量。切勿使用旧版程序打开 v12 数据库。
 
 第三方开源组件及许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -8,6 +8,7 @@
 | 代码入口 | ESM 导出 `activate(ctx)`，可选 `deactivate()`、`test(config,input,signal)`。Node 22 可直接加载可擦除语法的 TypeScript。扩展随包提供自己的文件，宿主导入时不会执行包管理器脚本。 |
 | 工具 | `registerTool` 接受 JSON Schema、`risk` 和执行函数。调用名为 `plugin_id__tool_name`。用 `ctx.signal` 取消长任务。声明 `confirm` 的工具收到本机所有者显式批准后执行。 |
 | 模型和事件 | `registerProvider` 可添加主聊文本模型。支持 `tool.finished`、`task.communication` 和 `task.delivery`，只发送事件 ID、范围标识和状态。单个扩展的监听错误会记录在扩展列表。 |
+| 上下文与自动化扩展（可选） | 插件清单可按需声明 `summarizers`、`embeddings`、`retrievers`、`condition_checkers`、`event_adapters` 能力，并对应调用 `registerSummarizer`、`registerEmbedder`、`registerRetriever`、`registerConditionChecker`、`registerEventAdapter`。扩展仅接收当前已授权内容，不能绕过宿主记忆核验与安全边界；插件停用或卸载时会自动注销扩展并暂停依赖其条件检查器或事件适配器的自动计划，避免静默失效或越权执行。 |
 | Skill | 符合 Agent Skills 的目录可直接导入，`name` 应与目录名一致。Pi 包可用 `package.json` 的 `pi.skills` 声明路径。支持按项目启用，按 ID 读取正文以及 `references/`、`assets/` 的文本。 [Agent Skills 规范](https://agentskills.io/specification) |
 | 版本 | 本机目录、ZIP 或带完整 SHA 的 GitHub 源码进入待审查状态。审查来源、差异和权限后再启用。更新失败沿用旧版本。回滚须审查目标版本。 |
 

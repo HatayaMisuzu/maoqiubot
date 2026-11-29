@@ -1,0 +1,854 @@
+import { createHash } from 'node:crypto'
+import type { DatabaseSync } from 'node:sqlite'
+import { changed, fail, id, inTransaction, must, now, one, required, transaction, unpack } from '../db/index.ts'
+import { createThread, getThread, message } from '../tasks/index.ts'
+import { listDaily } from '../chat/daily.ts'
+import type { ChatProvider } from '../chat/provider.ts'
+import type { PluginHost } from '../plugins/host.ts'
+import type { PluginEmittedEvent } from '../../contracts/plugin.ts'
+import { runDreamingPass } from '../context/dreaming.ts'
+import type { NormalizedUsage } from '../context/budget.ts'
+import { advanceScheduleTimes, assertValidTimeZone, computeInitialNextRun } from './schedule-time.ts'
+import { runConditionChecker } from './checkers.ts'
+
+export type ScheduleBudgetConfig = {
+  maxStepsPerRun: number
+  maxModelCallsPerRun: number
+  maxDurationMs: number
+  maxRetries: number
+  maxRunsTotal: number | null
+  maxModelCallsTotal: number | null
+  maxTokensTotal: number | null
+}
+
+export type ScheduleBudgetUsed = {
+  runs: number
+  modelCalls: number
+  toolSteps: number
+  inputTokens: number
+  outputTokens: number
+  totalTokens: number
+  unknownUsageCalls: number
+}
+
+export type HostAutomationEvent = {
+  eventId: string
+  type: string
+  source: 'host' | string
+  projectId: string | null
+  taskId?: string | null
+  runId?: string | null
+  threadId?: string | null
+  summary?: string
+  data?: Record<string, unknown>
+}
+
+export const defaultScheduleBudget: ScheduleBudgetConfig = {
+  maxStepsPerRun: 8,
+  maxModelCallsPerRun: 6,
+  maxDurationMs: 120_000,
+  maxRetries: 1,
+  maxRunsTotal: null,
+  maxModelCallsTotal: 200,
+  maxTokensTotal: null
+}
+
+export const emptyBudgetUsed = (): ScheduleBudgetUsed => ({
+  runs: 0,
+  modelCalls: 0,
+  toolSteps: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  totalTokens: 0,
+  unknownUsageCalls: 0
+})
+
+export function hydrateSchedule(row: any) {
+  if (!row) return null
+  return unpack(row, ['actionConfig', 'triggerConfig', 'budgetConfig', 'budgetUsed', 'conditionState', 'authScope'])
+}
+
+function parseBudgetConfig(raw: any): ScheduleBudgetConfig {
+  const b = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const int = (v: unknown, def: number, min: number, max: number) => {
+    if (v === undefined || v === null || v === '') return def
+    const n = Number(v)
+    if (!Number.isSafeInteger(n) || n < min || n > max) fail(`预算参数须为 ${min} 到 ${max} 的整数`)
+    return n
+  }
+  const optInt = (v: unknown, def: number | null, min: number, max: number) => {
+    if (v === undefined) return def
+    if (v === null || v === '') return null
+    const n = Number(v)
+    if (!Number.isSafeInteger(n) || n < min || n > max) fail(`累计预算上限须为 ${min} 到 ${max} 的整数`)
+    return n
+  }
+  return {
+    maxStepsPerRun: int(b.maxStepsPerRun, defaultScheduleBudget.maxStepsPerRun, 1, 50),
+    maxModelCallsPerRun: int(b.maxModelCallsPerRun, defaultScheduleBudget.maxModelCallsPerRun, 1, 30),
+    maxDurationMs: int(b.maxDurationMs, defaultScheduleBudget.maxDurationMs, 5000, 1800_000),
+    maxRetries: int(b.maxRetries, defaultScheduleBudget.maxRetries, 0, 5),
+    maxRunsTotal: optInt(b.maxRunsTotal, defaultScheduleBudget.maxRunsTotal, 1, 100_000),
+    maxModelCallsTotal: optInt(b.maxModelCallsTotal, defaultScheduleBudget.maxModelCallsTotal, 1, 100_000),
+    maxTokensTotal: optInt(b.maxTokensTotal, defaultScheduleBudget.maxTokensTotal, 100, 100_000_000)
+  }
+}
+
+export function isScheduleBudgetExceeded(config: ScheduleBudgetConfig, used: ScheduleBudgetUsed): string | null {
+  if (config.maxRunsTotal != null && used.runs >= config.maxRunsTotal) {
+    return `已达到总执行次数上限（${used.runs}/${config.maxRunsTotal}）`
+  }
+  if (config.maxModelCallsTotal != null && used.modelCalls >= config.maxModelCallsTotal) {
+    return `已达到累计模型调用上限（${used.modelCalls}/${config.maxModelCallsTotal}）`
+  }
+  if (config.maxTokensTotal != null) {
+    if (used.totalTokens >= config.maxTokensTotal) {
+      return `已达到累计令牌上限（${used.totalTokens}/${config.maxTokensTotal}）`
+    }
+    // Conservative guard when provider does not report token usage: pause after conservative call estimate rather than pretending usage is 0
+    if (used.unknownUsageCalls > 0 && used.unknownUsageCalls * 2000 + used.totalTokens >= config.maxTokensTotal) {
+      return `存在 ${used.unknownUsageCalls} 次未报告用量的调用，按保守上限已触及令牌限额`
+    }
+  }
+  return null
+}
+
+export function recordScheduleUsage(
+  db: DatabaseSync,
+  scheduleId: string,
+  delta: { runs?: number; modelCalls?: number; toolSteps?: number; usage?: NormalizedUsage | null }
+) {
+  const row = one(db, 'SELECT budgetConfig, budgetUsed, state FROM automation_schedules WHERE id=?', scheduleId)
+  if (!row) return
+  const config: ScheduleBudgetConfig = { ...defaultScheduleBudget, ...JSON.parse(String(row.budgetConfig || '{}')) }
+  const used: ScheduleBudgetUsed = { ...emptyBudgetUsed(), ...JSON.parse(String(row.budgetUsed || '{}')) }
+  used.runs += delta.runs ?? 0
+  used.modelCalls += delta.modelCalls ?? 0
+  used.toolSteps += delta.toolSteps ?? 0
+  if (delta.usage) {
+    if (delta.usage.reported) {
+      used.inputTokens += delta.usage.inputTokens ?? 0
+      used.outputTokens += delta.usage.outputTokens ?? 0
+      used.totalTokens += delta.usage.totalTokens ?? ((delta.usage.inputTokens ?? 0) + (delta.usage.outputTokens ?? 0))
+    } else if ((delta.modelCalls ?? 0) > 0) {
+      used.unknownUsageCalls += delta.modelCalls ?? 1
+    }
+  }
+  const exceeded = isScheduleBudgetExceeded(config, used)
+  const nextState = exceeded && row.state === 'active' ? 'budget_paused' : row.state
+  db.prepare(`
+    UPDATE automation_schedules
+    SET budgetUsed=?, state=?, lastError=COALESCE(?, lastError), updatedAt=?
+    WHERE id=?
+  `).run(JSON.stringify(used), nextState, exceeded, now(), scheduleId)
+  if (exceeded && nextState === 'budget_paused') {
+    changed(db, 'automation', { scheduleId, action: 'budget_paused', reason: exceeded })
+  }
+}
+
+function validateTriggerConfig(triggerKind: string, cfg: any) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) fail('触发配置须为对象')
+  if (triggerKind === 'condition') {
+    if (typeof cfg.checkerId !== 'string' || !cfg.checkerId.trim()) fail('条件触发须指定已注册的条件检查器 checkerId')
+    if (cfg.args !== undefined && (!cfg.args || typeof cfg.args !== 'object' || Array.isArray(cfg.args))) fail('条件参数须为对象')
+  }
+  if (triggerKind === 'event') {
+    if (!Array.isArray(cfg.eventTypes) || !cfg.eventTypes.length || cfg.eventTypes.length > 10 || !cfg.eventTypes.every((t: unknown) => typeof t === 'string' && t.trim().length > 0)) {
+      fail('事件触发须指定 1 到 10 个事件类型')
+    }
+  }
+  return cfg
+}
+
+export function ensureAutomationWorkThread(db: DatabaseSync, dir: string, schedule: any): string {
+  if (schedule.workThreadId) {
+    const existing = one(db, "SELECT id, state FROM threads WHERE id=? AND state IN ('active','archived')", schedule.workThreadId)
+    if (existing) return String(existing.id)
+  }
+  const thread = createThread(db, dir, {
+    instanceId: 'main',
+    projectId: schedule.projectId ?? null,
+    title: '自动任务 · ' + String(schedule.name).slice(0, 60),
+    source: 'local'
+  })
+  db.prepare('UPDATE automation_schedules SET workThreadId=?, updatedAt=? WHERE id=?').run(thread.id, now(), schedule.id)
+  return thread.id
+}
+
+export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { nowMs?: number; actor?: 'user' | 'system' } = {}) {
+  if (opts.actor === 'system') fail('自动任务执行中不能擅自创建新的周期计划', 403)
+  const nowMs = opts.nowMs ?? Date.now()
+  const name = required(b.name, '计划名称').slice(0, 120)
+  const originThread = getThread(db, required(b.originThreadId, 'originThreadId'))
+  if (originThread.instanceId !== 'main') fail('自动任务来源会话须为小毛球会话')
+  const projectId = b.projectId === undefined ? (originThread.projectId ?? null) : (b.projectId || null)
+  if (projectId && !one(db, 'SELECT 1 FROM projects WHERE id=?', projectId)) fail('项目不存在', 404)
+  if (originThread.projectId && projectId !== originThread.projectId) fail('自动任务所属项目与来源话题不匹配', 403)
+
+  const actionKind = String(b.actionKind ?? 'agent_turn') as 'reminder' | 'deterministic' | 'agent_turn' | 'goal_wake' | 'dreaming'
+  if (!['reminder', 'deterministic', 'agent_turn', 'goal_wake', 'dreaming'].includes(actionKind)) fail('不支持的执行类型')
+  const triggerKind = String(b.triggerKind ?? 'once') as 'once' | 'cron' | 'interval' | 'condition' | 'event'
+  if (!['once', 'cron', 'interval', 'condition', 'event'].includes(triggerKind)) fail('不支持的触发类型')
+  const instruction = required(b.instruction ?? b.body ?? name, '任务内容').slice(0, 4000)
+  const timezone = assertValidTimeZone(String(b.timezone ?? 'Asia/Shanghai'))
+  const triggerConfig = validateTriggerConfig(triggerKind, b.triggerConfig ?? {})
+  const actionConfig = b.actionConfig && typeof b.actionConfig === 'object' && !Array.isArray(b.actionConfig) ? b.actionConfig : {}
+  const misfirePolicy = String(b.misfirePolicy ?? 'coalesce') as 'skip' | 'coalesce' | 'catch_up'
+  if (!['skip', 'coalesce', 'catch_up'].includes(misfirePolicy)) fail('错过策略无效')
+  const maxCatchUp = Math.max(1, Math.min(10, Number(b.maxCatchUp ?? 1) || 1))
+  const overlapPolicy = String(b.overlapPolicy ?? 'skip') as 'skip' | 'coalesce' | 'queue'
+  if (!['skip', 'coalesce', 'queue'].includes(overlapPolicy)) fail('并发重叠策略无效')
+  const maxQueued = Math.max(1, Math.min(5, Number(b.maxQueued ?? 1) || 1))
+  const notifyPolicy = String(b.notifyPolicy ?? 'on_change') as 'always' | 'on_complete' | 'on_change' | 'on_error' | 'silent'
+  if (!['always', 'on_complete', 'on_change', 'on_error', 'silent'].includes(notifyPolicy)) fail('通知策略无效')
+  const budgetConfig = parseBudgetConfig(b.budgetConfig)
+
+  const nextRunAt = computeInitialNextRun(triggerKind, triggerConfig, timezone, nowMs, b.allowPastOnce === true)
+  const scheduleId = id()
+  let workThreadId: string | null = null
+  if (typeof b.workThreadId === 'string' && b.workThreadId.trim()) {
+    const wt = getThread(db, b.workThreadId.trim())
+    if (wt.instanceId !== 'main' || wt.projectId !== projectId) fail('指定工作会话不在当前范围内', 403)
+    workThreadId = wt.id
+  } else if (actionKind === 'agent_turn') {
+    workThreadId = createThread(db, dir, {
+      instanceId: 'main',
+      projectId,
+      title: '自动任务 · ' + name.slice(0, 60),
+      source: 'local'
+    }).id
+  }
+
+  const created = new Date(nowMs).toISOString()
+  const authScope = {
+    actor: 'user',
+    grantedAt: created,
+    projectId,
+    allowDelegate: b.allowDelegate === true,
+    allowedTools: Array.isArray(b.allowedTools) ? b.allowedTools.filter((t: unknown) => typeof t === 'string').slice(0, 40) : undefined,
+    modelId: typeof b.modelId === 'string' && b.modelId.trim() ? b.modelId.trim() : undefined,
+    hardLimits: budgetConfig
+  }
+  const initialState = b.paused === true ? 'paused' : 'active'
+
+  db.prepare(`
+    INSERT INTO automation_schedules(
+      id, revision, name, projectId, originThreadId, workThreadId, sourceMessageId,
+      actionKind, instruction, actionConfig, triggerKind, triggerConfig, timezone,
+      nextRunAt, lastRunAt, lastOutcome, lastError, state, misfirePolicy, maxCatchUp,
+      overlapPolicy, maxQueued, notifyPolicy, budgetConfig, budgetUsed, conditionState,
+      authScope, createdAt, updatedAt
+    ) VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?)
+  `).run(
+    scheduleId, name, projectId, originThread.id, workThreadId, b.sourceMessageId ?? null,
+    actionKind, instruction, JSON.stringify(actionConfig), triggerKind, JSON.stringify(triggerConfig), timezone,
+    nextRunAt, initialState, misfirePolicy, maxCatchUp, overlapPolicy, maxQueued, notifyPolicy,
+    JSON.stringify(budgetConfig), JSON.stringify(emptyBudgetUsed()), JSON.stringify({}),
+    JSON.stringify(authScope), created, created
+  )
+  changed(db, 'automation', { scheduleId, action: 'created', projectId })
+  return getSchedule(db, scheduleId)
+}
+
+export function getSchedule(db: DatabaseSync, scheduleId: string) {
+  const row = must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId)
+  const schedule = hydrateSchedule(row)
+  const activeOccurrences = db.prepare(`
+    SELECT id, status, plannedAt, startedAt, chatJobId, taskId, runId
+    FROM automation_occurrences WHERE scheduleId=? AND status IN ('queued','running','awaiting_approval')
+    ORDER BY createdAt DESC LIMIT 10
+  `).all(scheduleId)
+  return { ...schedule, activeOccurrences }
+}
+
+export function listSchedules(db: DatabaseSync, filter: { projectId?: string | null; hasProjectFilter?: boolean; state?: string; limit?: number } = {}) {
+  const limit = Math.max(1, Math.min(200, filter.limit ?? 100))
+  const rows = db.prepare(`
+    SELECT s.*,
+      (SELECT count(*) FROM automation_occurrences o WHERE o.scheduleId=s.id AND o.status IN ('queued','running','awaiting_approval')) AS activeCount
+    FROM automation_schedules s
+    WHERE (?=0 OR s.projectId IS ?)
+      AND (? IS NULL OR s.state=?)
+    ORDER BY (s.state='active') DESC, s.nextRunAt IS NULL, s.nextRunAt ASC, s.updatedAt DESC
+    LIMIT ?
+  `).all(
+    Number(filter.hasProjectFilter === true), filter.projectId ?? null,
+    filter.state ?? null, filter.state ?? null,
+    limit
+  )
+  return rows.map(hydrateSchedule)
+}
+
+export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opts: { nowMs?: number } = {}) {
+  const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+  if (b.expectedRevision !== undefined && Number(b.expectedRevision) !== Number(current.revision)) {
+    fail('自动任务已被更新，请刷新最新版本后重试', 409)
+  }
+  const nowMs = opts.nowMs ?? Date.now()
+  const name = b.name !== undefined ? required(b.name, '计划名称').slice(0, 120) : current.name
+  const instruction = b.instruction !== undefined ? required(b.instruction, '任务内容').slice(0, 4000) : current.instruction
+  const timezone = b.timezone !== undefined ? assertValidTimeZone(String(b.timezone)) : current.timezone
+  const triggerKind = (b.triggerKind ?? current.triggerKind) as any
+  const triggerConfig = b.triggerConfig !== undefined ? validateTriggerConfig(triggerKind, b.triggerConfig) : current.triggerConfig
+  const actionConfig = b.actionConfig !== undefined && typeof b.actionConfig === 'object' ? b.actionConfig : current.actionConfig
+  const misfirePolicy = b.misfirePolicy ?? current.misfirePolicy
+  const maxCatchUp = b.maxCatchUp !== undefined ? Math.max(1, Math.min(10, Number(b.maxCatchUp) || 1)) : current.maxCatchUp
+  const overlapPolicy = b.overlapPolicy ?? current.overlapPolicy
+  const notifyPolicy = b.notifyPolicy ?? current.notifyPolicy
+  const budgetConfig = b.budgetConfig !== undefined ? parseBudgetConfig({ ...current.budgetConfig, ...b.budgetConfig }) : current.budgetConfig
+
+  let nextRunAt = current.nextRunAt
+  if (b.triggerKind !== undefined || b.triggerConfig !== undefined || b.timezone !== undefined) {
+    nextRunAt = computeInitialNextRun(triggerKind, triggerConfig, timezone, nowMs, b.allowPastOnce === true)
+  }
+
+  let nextState = current.state
+  if (current.state === 'budget_paused' && !isScheduleBudgetExceeded(budgetConfig, current.budgetUsed)) {
+    nextState = 'active'
+  }
+
+  db.prepare(`
+    UPDATE automation_schedules
+    SET revision=revision+1, name=?, instruction=?, actionConfig=?, triggerKind=?, triggerConfig=?,
+        timezone=?, nextRunAt=?, misfirePolicy=?, maxCatchUp=?, overlapPolicy=?, notifyPolicy=?,
+        budgetConfig=?, state=?, updatedAt=?
+    WHERE id=?
+  `).run(
+    name, instruction, JSON.stringify(actionConfig), triggerKind, JSON.stringify(triggerConfig),
+    timezone, nextRunAt, misfirePolicy, maxCatchUp, overlapPolicy, notifyPolicy,
+    JSON.stringify(budgetConfig), nextState, new Date(nowMs).toISOString(), scheduleId
+  )
+  changed(db, 'automation', { scheduleId, action: 'updated', projectId: current.projectId })
+  return getSchedule(db, scheduleId)
+}
+
+export function pauseSchedule(db: DatabaseSync, scheduleId: string, expectedRevision?: number, reason?: string) {
+  const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+  if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) {
+    fail('自动任务版本已变化，请刷新后重试', 409)
+  }
+  if (['cancelled', 'completed'].includes(current.state)) fail('已结束的计划无法暂停', 409)
+  // Pausing prevents future triggers without silently cancelling an already running occurrence.
+  db.prepare("UPDATE automation_schedules SET state='paused', revision=revision+1, lastError=COALESCE(?, lastError), updatedAt=? WHERE id=?")
+    .run(reason ?? null, now(), scheduleId)
+  changed(db, 'automation', { scheduleId, action: 'paused', projectId: current.projectId })
+  return getSchedule(db, scheduleId)
+}
+
+export function resumeSchedule(db: DatabaseSync, scheduleId: string, expectedRevision?: number, nowMs = Date.now()) {
+  const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+  if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) {
+    fail('自动任务版本已变化，请刷新后重试', 409)
+  }
+  if (!['paused', 'budget_paused', 'failed'].includes(current.state)) fail('当前状态无需恢复', 409)
+  const exceeded = isScheduleBudgetExceeded(current.budgetConfig, current.budgetUsed)
+  if (exceeded) fail('无法恢复：' + exceeded + '，请先提高允许预算', 409)
+  let nextRunAt = current.nextRunAt
+  if (current.triggerKind !== 'event' && (!nextRunAt || Date.parse(nextRunAt) <= nowMs)) {
+    if (current.triggerKind === 'once') {
+      if (!nextRunAt || Date.parse(nextRunAt) <= nowMs) fail('单次计划的原定时间已过，请先修改触发时间后再恢复', 409)
+    } else {
+      nextRunAt = computeInitialNextRun(current.triggerKind, current.triggerConfig, current.timezone, nowMs)
+    }
+  }
+  db.prepare("UPDATE automation_schedules SET state='active', nextRunAt=?, lastError=NULL, revision=revision+1, updatedAt=? WHERE id=?")
+    .run(nextRunAt, new Date(nowMs).toISOString(), scheduleId)
+  changed(db, 'automation', { scheduleId, action: 'resumed', projectId: current.projectId })
+  return getSchedule(db, scheduleId)
+}
+
+export function cancelSchedule(db: DatabaseSync, scheduleId: string, opts: { expectedRevision?: number; cancelActiveRun?: boolean } = {}) {
+  const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+  if (opts.expectedRevision !== undefined && Number(opts.expectedRevision) !== Number(current.revision)) {
+    fail('自动任务版本已变化，请刷新后重试', 409)
+  }
+  const cancelledJobs: number[] = []
+  const at = now()
+  if (opts.cancelActiveRun !== false) {
+    const active = db.prepare("SELECT id, chatJobId FROM automation_occurrences WHERE scheduleId=? AND status IN ('queued','running','awaiting_approval')").all(scheduleId) as any[]
+    for (const occ of active) {
+      db.prepare("UPDATE automation_occurrences SET status='cancelled', finishedAt=?, error='已由用户停止' WHERE id=?").run(at, occ.id)
+      if (occ.chatJobId) {
+        db.prepare("UPDATE chat_jobs SET status='cancelled', operation=NULL WHERE id=? AND status IN ('queued','working','awaiting_approval','budget_paused')").run(occ.chatJobId)
+        cancelledJobs.push(Number(occ.chatJobId))
+      }
+    }
+  }
+  db.prepare("UPDATE automation_schedules SET state='cancelled', nextRunAt=NULL, revision=revision+1, updatedAt=? WHERE id=?").run(at, scheduleId)
+  changed(db, 'automation', { scheduleId, action: 'cancelled', projectId: current.projectId })
+  return { schedule: getSchedule(db, scheduleId), cancelledJobs }
+}
+
+export function deleteSchedule(db: DatabaseSync, scheduleId: string, confirm = false) {
+  const current = getSchedule(db, scheduleId)
+  if (current.activeOccurrences.length > 0 && !confirm) {
+    fail('该计划仍有正在运行或排队中的实例，请先停止运行或明确确认', 409)
+  }
+  if (current.activeOccurrences.length > 0) {
+    cancelSchedule(db, scheduleId, { cancelActiveRun: true })
+  }
+  const linkedGoal = one(db, "SELECT id FROM goals WHERE scheduleId=? AND status NOT IN ('completed','cancelled','failed') LIMIT 1", scheduleId)
+  if (linkedGoal) fail('该计划关联了活动中的持续目标，请先停止或删除对应目标', 409)
+  db.prepare('UPDATE goals SET scheduleId=NULL WHERE scheduleId=?').run(scheduleId)
+  db.prepare('DELETE FROM automation_schedules WHERE id=?').run(scheduleId)
+  changed(db, 'automation', { scheduleId, action: 'deleted', projectId: current.projectId })
+  return { id: scheduleId, status: 'deleted' }
+}
+
+export function listOccurrences(db: DatabaseSync, scheduleId: string, limit = 30, offset = 0) {
+  must(db, 'SELECT id FROM automation_schedules WHERE id=?', scheduleId)
+  const boundedLimit = Math.max(1, Math.min(100, limit))
+  const boundedOffset = Math.max(0, offset)
+  const items = db.prepare(`
+    SELECT * FROM automation_occurrences
+    WHERE scheduleId=? ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?
+  `).all(scheduleId, boundedLimit, boundedOffset).map((row: any) => unpack(row, ['eventPayload', 'usageJson']))
+  return { items }
+}
+
+export function listUnifiedAutomations(db: DatabaseSync, projectId?: string | null, hasProjectFilter = false) {
+  const schedules = listSchedules(db, { projectId, hasProjectFilter })
+  const goals = db.prepare(`
+    SELECT * FROM goals
+    WHERE (?=0 OR projectId IS ?)
+    ORDER BY (status IN ('running','ready','waiting_dependency','waiting_schedule')) DESC, updatedAt DESC
+    LIMIT 100
+  `).all(Number(hasProjectFilter), projectId ?? null).map((r: any) =>
+    unpack(r, ['acceptanceCriteria', 'constraints', 'allowedInstances', 'allowedTools', 'waitingDependency', 'evidenceRefs', 'artifactRefs', 'budgetConfig', 'budgetUsed', 'userNotes'])
+  )
+  const legacyReminders = hasProjectFilter
+    ? listDaily(db, projectId ?? null, 'reminder')
+    : db.prepare("SELECT * FROM daily_items WHERE kind='reminder' ORDER BY state='open' DESC, dueAt IS NULL, dueAt, rowid DESC LIMIT 100").all()
+  return {
+    schedules,
+    goals,
+    legacyReminders,
+    hostNotice: '定时计划、条件检查与持续目标由本机工作台宿主驱动；应用关闭期间不会在后台运行，重启后将按错过策略处理。'
+  }
+}
+
+export function notifyAutomationOutcome(
+  db: DatabaseSync,
+  schedule: any,
+  occurrence: { id: string; status: string; resultSummary: string; resultDigest?: string | null; error?: string | null },
+  notify?: (body: string) => void
+) {
+  const policy = String(schedule.notifyPolicy ?? 'on_change')
+  if (policy === 'silent') return false
+  const isError = ['failed', 'budget_paused', 'uncertain', 'awaiting_approval'].includes(occurrence.status)
+  const prev = one(db, `
+    SELECT resultDigest FROM automation_occurrences
+    WHERE scheduleId=? AND id<>? AND status='completed'
+    ORDER BY createdAt DESC LIMIT 1
+  `, schedule.id, occurrence.id)
+  const changedDigest = !prev || prev.resultDigest !== occurrence.resultDigest
+  const shouldNotify =
+    policy === 'always' ||
+    (policy === 'on_error' && isError) ||
+    (policy === 'on_complete' && (occurrence.status === 'completed' || isError)) ||
+    (policy === 'on_change' && (isError || changedDigest))
+
+  if (!shouldNotify) return false
+  const prefix = schedule.actionKind === 'reminder' ? '定时提醒' : '自动任务'
+  const text = `${prefix}「${schedule.name}」· ${occurrence.status === 'completed' ? '已执行' : occurrence.status}${occurrence.resultSummary ? '\n' + occurrence.resultSummary : ''}${occurrence.error ? '\n原因：' + occurrence.error : ''}`
+  message(
+    db,
+    String(schedule.originThreadId),
+    'system',
+    schedule.actionKind === 'reminder' ? 'reminder' : 'task_update',
+    text.slice(0, 2400),
+    {
+      scheduleId: schedule.id,
+      occurrenceId: occurrence.id,
+      workThreadId: schedule.workThreadId,
+      status: occurrence.status,
+      automation: true
+    },
+    [],
+    null,
+    {
+      sender: { kind: 'system', id: 'scheduler' },
+      type: schedule.actionKind === 'reminder' ? 'reminder' : 'automation_notice'
+    }
+  )
+  db.prepare('UPDATE automation_occurrences SET notified=1 WHERE id=?').run(occurrence.id)
+  try { notify?.(`${schedule.name}：${occurrence.resultSummary || occurrence.error || occurrence.status}`) } catch {}
+  return true
+}
+
+export type AutomationWorkerOptions = {
+  clock?: () => number
+  notify?: (body: string) => void
+  plugins?: PluginHost
+  providerOverride?: ChatProvider
+  onGoalWake?: (goalId: string, triggerKey: string, payload: Record<string, unknown>) => void
+  onSystemJobQueued?: () => void
+}
+
+export function automationWorker(db: DatabaseSync, dir: string, opts: AutomationWorkerOptions = {}) {
+  const clock = opts.clock ?? (() => Date.now())
+  let ticking = false
+  const abortController = new AbortController()
+
+  // Recover any stale 'running' occurrences on startup if their job/run is no longer active
+  const stale = db.prepare("SELECT * FROM automation_occurrences WHERE status='running'").all() as any[]
+  for (const occ of stale) {
+    if (occ.chatJobId) {
+      const job = one(db, 'SELECT status FROM chat_jobs WHERE id=?', occ.chatJobId)
+      if (!job || ['failed', 'cancelled', 'done'].includes(String(job.status))) {
+        db.prepare("UPDATE automation_occurrences SET status='uncertain', finishedAt=?, error='工作台重启时原自动运行状态待核对' WHERE id=?")
+          .run(now(), occ.id)
+      }
+    } else {
+      db.prepare("UPDATE automation_occurrences SET status='uncertain', finishedAt=?, error='工作台重启时原触发状态待核对' WHERE id=?")
+        .run(now(), occ.id)
+    }
+  }
+
+  function enqueueOccurrence(
+    schedule: any,
+    triggerKey: string,
+    plannedAt: string,
+    eventPayload: Record<string, unknown> | null = null
+  ): { occurrenceId: string; status: string; schedule: any } | null {
+    const nowIso = new Date(clock()).toISOString()
+    const budgetExceeded = isScheduleBudgetExceeded(schedule.budgetConfig, schedule.budgetUsed)
+    if (budgetExceeded) {
+      db.prepare("UPDATE automation_schedules SET state='budget_paused', lastError=?, updatedAt=? WHERE id=?")
+        .run(budgetExceeded, nowIso, schedule.id)
+      changed(db, 'automation', { scheduleId: schedule.id, action: 'budget_paused', reason: budgetExceeded })
+      return null
+    }
+
+    // Check overlap policy
+    const activeCount = Number(one(db, "SELECT count(*) AS n FROM automation_occurrences WHERE scheduleId=? AND status IN ('running','awaiting_approval')", schedule.id)?.n ?? 0)
+    const queuedCount = Number(one(db, "SELECT count(*) AS n FROM automation_occurrences WHERE scheduleId=? AND status='queued'", schedule.id)?.n ?? 0)
+    if (activeCount > 0 || queuedCount > 0) {
+      if (schedule.overlapPolicy === 'skip') {
+        const occId = id()
+        const ins = db.prepare(`
+          INSERT OR IGNORE INTO automation_occurrences(id, scheduleId, triggerKey, plannedAt, finishedAt, status, eventPayload, resultSummary, createdAt)
+          VALUES(?,?,?,?,?,'skipped',?,'上一轮仍在执行，按不重叠策略跳过',?)
+        `).run(occId, schedule.id, triggerKey, plannedAt, nowIso, eventPayload ? JSON.stringify(eventPayload) : null, nowIso)
+        return ins.changes ? { occurrenceId: occId, status: 'skipped', schedule } : null
+      }
+      if (schedule.overlapPolicy === 'coalesce' && queuedCount > 0) {
+        return null
+      }
+      if (schedule.overlapPolicy === 'queue' && queuedCount >= (schedule.maxQueued || 1)) {
+        return null
+      }
+    }
+
+    const occId = id()
+    const inserted = db.prepare(`
+      INSERT OR IGNORE INTO automation_occurrences(id, scheduleId, triggerKey, plannedAt, status, eventPayload, createdAt)
+      VALUES(?,?,?,?,'queued',?,?)
+    `).run(occId, schedule.id, triggerKey, plannedAt, eventPayload ? JSON.stringify(eventPayload) : null, nowIso)
+    if (!inserted.changes) return null
+
+    // Execute deterministic / reminder immediately without LLM
+    if (schedule.actionKind === 'reminder' || schedule.actionKind === 'deterministic') {
+      const summary = schedule.actionKind === 'reminder'
+        ? schedule.instruction
+        : String(schedule.actionConfig?.message ?? schedule.instruction)
+      const digest = createHash('sha256').update(summary).digest('hex').slice(0, 16)
+      db.prepare(`
+        UPDATE automation_occurrences
+        SET status='completed', startedAt=?, finishedAt=?, resultSummary=?, resultDigest=?
+        WHERE id=?
+      `).run(nowIso, nowIso, summary, digest, occId)
+      recordScheduleUsage(db, schedule.id, { runs: 1 })
+      db.prepare('UPDATE automation_schedules SET lastRunAt=?, lastOutcome=?, lastError=NULL, updatedAt=? WHERE id=?')
+        .run(nowIso, summary.slice(0, 500), nowIso, schedule.id)
+      notifyAutomationOutcome(db, schedule, { id: occId, status: 'completed', resultSummary: summary, resultDigest: digest }, opts.notify)
+      changed(db, 'automation', { scheduleId: schedule.id, occurrenceId: occId, status: 'completed' })
+      return { occurrenceId: occId, status: 'completed', schedule }
+    }
+
+    if (schedule.actionKind === 'goal_wake') {
+      const goalId = String(schedule.actionConfig?.goalId ?? '')
+      if (!goalId) {
+        db.prepare("UPDATE automation_occurrences SET status='failed', finishedAt=?, error='缺少关联目标 ID' WHERE id=?").run(nowIso, occId)
+        return { occurrenceId: occId, status: 'failed', schedule }
+      }
+      db.prepare("UPDATE automation_occurrences SET status='completed', startedAt=?, finishedAt=?, resultSummary='已唤醒持续目标' WHERE id=?")
+        .run(nowIso, nowIso, occId)
+      recordScheduleUsage(db, schedule.id, { runs: 1 })
+      db.prepare('UPDATE automation_schedules SET lastRunAt=?, lastOutcome=?, updatedAt=? WHERE id=?')
+        .run(nowIso, '已唤醒持续目标', nowIso, schedule.id)
+      opts.onGoalWake?.(goalId, `sched:${schedule.id}:${triggerKey}`, {
+        scheduleId: schedule.id,
+        occurrenceId: occId,
+        plannedAt,
+        event: eventPayload
+      })
+      changed(db, 'automation', { scheduleId: schedule.id, occurrenceId: occId, status: 'completed', goalId })
+      return { occurrenceId: occId, status: 'completed', schedule }
+    }
+
+    if (schedule.actionKind === 'agent_turn') {
+      const workThreadId = ensureAutomationWorkThread(db, dir, schedule)
+      const triggerMsgId = message(
+        db,
+        workThreadId,
+        'system',
+        'automation_trigger',
+        `[自动任务触发] ${schedule.name}\n计划时间：${plannedAt}\n指令：${schedule.instruction}`,
+        {
+          scheduleId: schedule.id,
+          occurrenceId: occId,
+          triggerKind: schedule.triggerKind,
+          plannedAt,
+          eventPayload,
+          automation: true
+        },
+        [],
+        null,
+        { sender: { kind: 'system', id: 'scheduler' }, type: 'automation_trigger' }
+      )
+      const jobPayload = {
+        scheduleId: schedule.id,
+        scheduleRevision: schedule.revision,
+        occurrenceId: occId,
+        originThreadId: schedule.originThreadId,
+        instruction: schedule.instruction,
+        plannedAt,
+        eventPayload,
+        authScope: schedule.authScope,
+        budgetConfig: schedule.budgetConfig
+      }
+      const jobRes = db.prepare(`
+        INSERT INTO chat_jobs(threadId, messageId, status, kind, payload)
+        VALUES(?, ?, 'queued', 'automation_turn', ?)
+      `).run(workThreadId, triggerMsgId, JSON.stringify(jobPayload))
+      const chatJobId = Number(jobRes.lastInsertRowid)
+      db.prepare('UPDATE automation_occurrences SET chatJobId=? WHERE id=?').run(chatJobId, occId)
+      db.prepare('UPDATE automation_schedules SET lastRunAt=?, updatedAt=? WHERE id=?').run(nowIso, nowIso, schedule.id)
+      changed(db, 'automation', { scheduleId: schedule.id, occurrenceId: occId, status: 'queued', chatJobId })
+      opts.onSystemJobQueued?.()
+      return { occurrenceId: occId, status: 'queued', schedule }
+    }
+
+    // dreaming handled asynchronously right after tx
+    return { occurrenceId: occId, status: 'queued', schedule }
+  }
+
+  async function processDreamingOccurrence(schedule: any, occId: string) {
+    const startIso = new Date(clock()).toISOString()
+    db.prepare("UPDATE automation_occurrences SET status='running', startedAt=? WHERE id=?").run(startIso, occId)
+    const res = await runDreamingPass({
+      db,
+      dir,
+      projectId: schedule.projectId ?? null,
+      providerOverride: opts.providerOverride,
+      plugins: opts.plugins,
+      force: true,
+      signal: abortController.signal
+    })
+    const endIso = new Date(clock()).toISOString()
+    const summary = res.status === 'done'
+      ? `后台记忆整理扫描 ${res.scannedMessages} 条消息，提议 ${res.proposedCount} 条候选`
+      : res.status === 'skipped'
+        ? '无新增待整理消息'
+        : (res.error ?? '整理失败')
+    const occStatus = res.status === 'failed' ? 'failed' : 'completed'
+    const digest = createHash('sha256').update(`${res.proposedCount}:${res.candidateIds.join(',')}`).digest('hex').slice(0, 16)
+    transaction(db, () => {
+      db.prepare("UPDATE automation_occurrences SET status=?, finishedAt=?, resultSummary=?, resultDigest=?, error=? WHERE id=?")
+        .run(occStatus, endIso, summary, digest, res.error ?? null, occId)
+      recordScheduleUsage(db, schedule.id, { runs: 1, modelCalls: res.scannedMessages > 0 ? 1 : 0 })
+      db.prepare('UPDATE automation_schedules SET lastRunAt=?, lastOutcome=?, lastError=?, updatedAt=? WHERE id=?')
+        .run(endIso, summary, res.error ?? null, endIso, schedule.id)
+      if (res.proposedCount > 0 || occStatus === 'failed') {
+        notifyAutomationOutcome(db, schedule, { id: occId, status: occStatus, resultSummary: summary, resultDigest: digest, error: res.error }, opts.notify)
+      }
+      changed(db, 'automation', { scheduleId: schedule.id, occurrenceId: occId, status: occStatus })
+    })
+  }
+
+  async function tick() {
+    if (ticking || !db.isOpen || abortController.signal.aborted) return
+    ticking = true
+    try {
+      const nowMs = clock()
+      const nowIso = new Date(nowMs).toISOString()
+      const dueRows = db.prepare(`
+        SELECT * FROM automation_schedules
+        WHERE state='active' AND nextRunAt IS NOT NULL AND nextRunAt<=?
+        ORDER BY nextRunAt ASC LIMIT 20
+      `).all(nowIso).map(hydrateSchedule)
+
+      const dreamingQueue: { schedule: any; occId: string }[] = []
+
+      for (const schedule of dueRows) {
+        if (!db.isOpen || abortController.signal.aborted) break
+
+        // Condition trigger: run read-only checker outside write lock first
+        if (schedule.triggerKind === 'condition') {
+          const checkRes = await runConditionChecker({
+            db,
+            dir,
+            checkerId: String(schedule.triggerConfig.checkerId),
+            args: (schedule.triggerConfig.args ?? {}) as Record<string, unknown>,
+            projectId: schedule.projectId ?? null,
+            threadId: schedule.originThreadId,
+            plugins: opts.plugins,
+            signal: abortController.signal
+          })
+          transaction(db, () => {
+            const live = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', schedule.id))
+            if (!live || live.state !== 'active') return
+            if (checkRes.unavailable) {
+              db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=?")
+                .run(checkRes.error ?? '条件检查器不可用，计划已暂停', nowIso, live.id)
+              changed(db, 'automation', { scheduleId: live.id, action: 'paused', reason: checkRes.error })
+              return
+            }
+            const prevState = live.conditionState ?? {}
+            const edgeTriggered = live.triggerConfig.edgeTriggered !== false
+            const wasMatched = prevState.lastMatched === true
+            const shouldFire = checkRes.matched && (!edgeTriggered || !wasMatched || prevState.lastDigest !== checkRes.digest)
+            const intervalMs = Math.max(10_000, Number(live.triggerConfig.intervalMs) || 60_000)
+            const nextRunAt = new Date(nowMs + intervalMs).toISOString()
+            const nextCondState = {
+              lastMatched: checkRes.matched,
+              lastDigest: checkRes.digest,
+              lastCheckedAt: nowIso,
+              lastEvidence: checkRes.evidence ?? null,
+              lastSummary: checkRes.summary
+            }
+            db.prepare('UPDATE automation_schedules SET nextRunAt=?, conditionState=?, updatedAt=? WHERE id=?')
+              .run(nextRunAt, JSON.stringify(nextCondState), nowIso, live.id)
+            if (shouldFire) {
+              const triggerKey = `cond:${nowIso}:${checkRes.digest}`
+              const queued = enqueueOccurrence(live, triggerKey, nowIso, {
+                condition: { checkerId: live.triggerConfig.checkerId, summary: checkRes.summary, evidence: checkRes.evidence }
+              })
+              if (queued && live.actionKind === 'dreaming' && queued.status === 'queued') {
+                dreamingQueue.push({ schedule: live, occId: queued.occurrenceId })
+              }
+            }
+          })
+          continue
+        }
+
+        // Time triggers: once / cron / interval
+        transaction(db, () => {
+          const live = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', schedule.id))
+          if (!live || live.state !== 'active' || !live.nextRunAt || Date.parse(live.nextRunAt) > nowMs) return
+          const { plannedTimes, nextRunAt } = advanceScheduleTimes({
+            triggerKind: live.triggerKind,
+            triggerConfig: live.triggerConfig,
+            timezone: live.timezone,
+            currentNextRunAt: live.nextRunAt,
+            nowMs,
+            misfirePolicy: live.misfirePolicy,
+            maxCatchUp: live.maxCatchUp
+          })
+          const nextState = live.triggerKind === 'once' && nextRunAt === null && !plannedTimes.length
+            ? 'completed'
+            : live.triggerKind === 'once' && nextRunAt === null
+              ? 'completed'
+              : live.state
+          db.prepare('UPDATE automation_schedules SET nextRunAt=?, state=?, updatedAt=? WHERE id=?')
+            .run(nextRunAt, nextState, nowIso, live.id)
+          for (const plannedAt of plannedTimes) {
+            const queued = enqueueOccurrence(live, `time:${plannedAt}`, plannedAt, null)
+            if (queued && live.actionKind === 'dreaming' && queued.status === 'queued') {
+              dreamingQueue.push({ schedule: live, occId: queued.occurrenceId })
+            }
+          }
+        })
+      }
+
+      for (const item of dreamingQueue) {
+        if (!db.isOpen || abortController.signal.aborted) break
+        await processDreamingOccurrence(item.schedule, item.occId)
+      }
+    } finally {
+      ticking = false
+    }
+  }
+
+  function onHostEvent(event: HostAutomationEvent) {
+    if (!db.isOpen) return
+    const candidates = db.prepare("SELECT * FROM automation_schedules WHERE state='active' AND triggerKind='event'").all().map(hydrateSchedule)
+    const nowIso = new Date(clock()).toISOString()
+    for (const schedule of candidates) {
+      const types: string[] = Array.isArray(schedule.triggerConfig?.eventTypes) ? schedule.triggerConfig.eventTypes : []
+      if (!types.includes(event.type)) continue
+      if (schedule.triggerConfig?.adapterId && schedule.triggerConfig.adapterId !== event.source) continue
+      if (schedule.projectId !== null && schedule.projectId !== event.projectId) continue
+      const filter = schedule.triggerConfig?.eventFilter ?? {}
+      if (filter.projectId && filter.projectId !== event.projectId) continue
+      if (filter.taskId && filter.taskId !== event.taskId) continue
+      if (filter.runId && filter.runId !== event.runId) continue
+      inTransaction(db, () => {
+        const live = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', schedule.id))
+        if (!live || live.state !== 'active') return
+        enqueueOccurrence(live, `event:${event.source}:${event.eventId}`, nowIso, { event })
+      })
+    }
+  }
+
+  function runNow(scheduleId: string) {
+    const nowIso = new Date(clock()).toISOString()
+    let dreamingJob: { schedule: any; occId: string } | null = null
+    const result = transaction(db, () => {
+      const schedule = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+      if (['cancelled'].includes(schedule.state)) fail('已取消的计划不能手动触发', 409)
+      const manualKey = `manual:${id()}`
+      const queued = enqueueOccurrence(schedule, manualKey, nowIso, { manual: true })
+      if (!queued) fail('计划已达预算上限或正在运行，未能立即触发', 409)
+      if (schedule.actionKind === 'dreaming' && queued.status === 'queued') {
+        dreamingJob = { schedule, occId: queued.occurrenceId }
+      }
+      return queued
+    })
+    if (dreamingJob) void processDreamingOccurrence((dreamingJob as any).schedule, (dreamingJob as any).occId)
+    return { occurrenceId: result.occurrenceId, status: result.status, scheduleId }
+  }
+
+  // Subscribe to plugin event adapters (trusted adapter source, never user actor)
+  const unsubscribeAdapter = opts.plugins?.onAdapterEvent?.((source: string, event: PluginEmittedEvent) => {
+    onHostEvent({
+      eventId: event.eventId,
+      type: event.type,
+      source,
+      projectId: event.projectId ?? null,
+      taskId: event.taskId ?? null,
+      summary: event.summary,
+      data: event.data
+    })
+  })
+
+  // Pause event-adapter schedules if their adapter plugin is disabled/unloaded
+  function revalidatePluginDependencies() {
+    if (!db.isOpen || !opts.plugins) return
+    const active = db.prepare("SELECT * FROM automation_schedules WHERE state='active' AND triggerKind IN ('condition','event')").all().map(hydrateSchedule)
+    for (const s of active) {
+      if (s.triggerKind === 'condition' && typeof s.triggerConfig?.checkerId === 'string' && s.triggerConfig.checkerId.startsWith('plugin:')) {
+        if (!opts.plugins.conditionChecker?.(s.triggerConfig.checkerId)) {
+          pauseSchedule(db, s.id, undefined, `插件条件检查器 ${s.triggerConfig.checkerId} 已卸载或停用`)
+        }
+      }
+      if (s.triggerKind === 'event' && typeof s.triggerConfig?.adapterId === 'string' && s.triggerConfig.adapterId.startsWith('plugin:')) {
+        if (!opts.plugins.eventAdapter?.(s.triggerConfig.adapterId)) {
+          pauseSchedule(db, s.id, undefined, `插件事件适配器 ${s.triggerConfig.adapterId} 已卸载或停用`)
+        }
+      }
+    }
+  }
+
+  return {
+    tick,
+    onHostEvent,
+    runNow,
+    revalidatePluginDependencies,
+    close() {
+      abortController.abort()
+      unsubscribeAdapter?.()
+    }
+  }
+}

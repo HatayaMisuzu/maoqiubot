@@ -6,6 +6,7 @@ import {
 import { renderMarkdown } from './markdown.js';
 import { desktopSettings, hasDesktopSettings } from './desktop-settings.js';
 import { daily, mainModels, mainPermissions, memories } from './main-settings.js';
+import { openContextSettings } from './context-panel.js';
 import { extensions } from './extensions.js';
 
 const drafts = new Map();
@@ -1099,6 +1100,7 @@ export const chat = actions => {
       ['主聊人格设定', 'edit', () => editPersona(backHere), '自定义小毛球回复风格'],
       ['插件与 Skill', 'layers', () => extensions(backHere), '网页搜索、扩展与业务 API'],
       ...(thread ? [
+        ['上下文与记忆整理', 'layers', () => openContextSettings(tOrThreadId(thread), actions.refresh, backHere), '压缩阈值、分段、语义检索与后台整理'],
         ['记忆候选', 'file', () => memories(tOrThreadId(thread), backHere), '审阅并保存长期记忆'],
         ['事项与提醒', 'clock', () => daily(tOrThreadId(thread), backHere), '管理待办与定时提醒']
       ] : [])
