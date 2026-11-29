@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -347,10 +347,19 @@ test('桌面端 normalizeStablePath 支持未创建尾级子目录，validateWor
   })
 
   const existingParent = join(root, 'existing-home')
-  mkdirSync(existingParent, { recursive: true })
+  const otherParent = join(root, 'existing-home-other')
+  const alias = join(root, 'home-alias')
+  mkdirSync(existingParent)
+  mkdirSync(otherParent)
+  const canonicalParent = realpathSync.native(existingParent)
+  symlinkSync(canonicalParent, alias, process.platform === 'win32' ? 'junction' : 'dir')
   const missingLeaf = join(existingParent, 'profiles', 'custom')
-  assert.equal(normalizeStablePath(missingLeaf), join(existingParent, 'profiles', 'custom'))
-  assert.equal(resolve(normalizeStablePath(join(existingParent, 'profiles', '..', 'nested'))), join(existingParent, 'nested'))
+  const canonicalLeaf = join(canonicalParent, 'profiles', 'custom')
+  assert.equal(normalizeStablePath(missingLeaf), canonicalLeaf)
+  assert.equal(normalizeStablePath(`${existingParent}/profiles/../nested`), join(canonicalParent, 'nested'))
+  assert.equal(normalizeStablePath(alias), canonicalParent)
+  assert.equal(normalizeStablePath(join(alias, 'profiles', 'custom')), canonicalLeaf)
+  assert.equal(normalizeStablePath(join(otherParent, 'profiles', 'custom')), join(realpathSync.native(otherParent), 'profiles', 'custom'))
 
   const dataDir = join(root, 'data')
   app = startServer({ port: 0, dataDir, chat: false })

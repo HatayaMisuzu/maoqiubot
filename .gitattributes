@@ -1,0 +1,2 @@
+# This CRLF patch contains space-prefixed blank context lines.
+vendor/cc-switch/maoqiu.patch whitespace=cr-at-eol,-blank-at-eol

@@ -85,17 +85,23 @@ index 37de5791b4dbb8ce1d1e87aa8323c8e42950b97a..82d873bfcdbfb60b3141a9f3122f2e01
      Ok(true)
  }
 diff --git a/src-tauri/src/config.rs b/src-tauri/src/config.rs
-index 85eaef0d8082c931df6b365e1cb6e62026df5335..fd96d3543ceae65453a9439e28406900321fb199 100644
+index 85eaef0d8082c931df6b365e1cb6e62026df5335..9e436361304d1c7f305757c41bef1940230152e1 100644
 --- a/src-tauri/src/config.rs
 +++ b/src-tauri/src/config.rs
-@@ -312,6 +312,11 @@ pub fn get_claude_settings_path() -> PathBuf {
+@@ -310,8 +310,17 @@ pub fn get_claude_settings_path() -> PathBuf {
+     settings
+ }
  
++pub(crate) fn hosted_data_dir() -> Option<PathBuf> {
++    std::env::var_os("MAOQIU_AGENT_MANAGER_DATA")
++        .map(PathBuf::from)
++        .filter(|path| path.is_absolute())
++}
++
  /// 获取应用配置目录路径 (~/.cc-switch)
  pub fn get_app_config_dir() -> PathBuf {
-+    if let Some(path) = std::env::var_os("MAOQIU_AGENT_MANAGER_DATA").map(PathBuf::from) {
-+        if path.is_absolute() {
-+            return path;
-+        }
++    if let Some(path) = hosted_data_dir() {
++        return path;
 +    }
      if let Some(custom) = crate::app_store::get_app_config_dir_override() {
          return custom;
@@ -873,10 +879,20 @@ index 69b980461901d69e6efeef6f33338916c6542820..e76f7d10cba77708cfd0b1ca0b042498
              AppType::GrokBuild => home.join(".grok").join("skills"),
              AppType::OpenCode => home.join(".config").join("opencode").join("skills"),
 diff --git a/src-tauri/src/settings.rs b/src-tauri/src/settings.rs
-index be57bebb6ac1d170f62329c6edbe02ab91f4ca32..30da531223958eaa9ed8b9a05011ae9ffe63a584 100644
+index be57bebb6ac1d170f62329c6edbe02ab91f4ca32..7e6423da16f1fe0f3ba07923bb014bc031772d79 100644
 --- a/src-tauri/src/settings.rs
 +++ b/src-tauri/src/settings.rs
-@@ -1321,6 +1321,21 @@ pub fn reload_settings() -> Result<(), AppError> {
+@@ -845,6 +845,9 @@ impl AppSettings {
+     }
+ 
+     fn settings_path() -> Option<PathBuf> {
++        if let Some(path) = crate::config::hosted_data_dir() {
++            return Some(path.join("settings.json"));
++        }
+         // settings.json 保留用于旧版本迁移和无数据库场景
+         Some(
+             crate::config::get_home_dir()
+@@ -1321,6 +1324,21 @@ pub fn reload_settings() -> Result<(), AppError> {
  
  /// 用户在设置里为该应用指定的配置目录。没有目录覆盖项的应用返回 `None`。
  pub fn get_override_dir(app: &AppType) -> Option<PathBuf> {
@@ -898,6 +914,35 @@ index be57bebb6ac1d170f62329c6edbe02ab91f4ca32..30da531223958eaa9ed8b9a05011ae9f
      let settings = read_settings();
      let dir = match app {
          AppType::Claude => &settings.claude_config_dir,
+@@ -1897,6 +1915,28 @@ mod tests {
+     }
+ 
+     #[test]
++    #[serial_test::serial]
++    fn hosted_settings_use_only_an_absolute_host_directory() {
++        use crate::test_support::EnvVars;
++
++        let temp = tempfile::tempdir().expect("tempdir");
++        let standalone = temp.path().join("standalone");
++        let hosted = temp.path().join("hosted");
++        let host_env = "MAOQIU_AGENT_MANAGER_DATA";
++        let _guard = EnvVars::new()
++            .set("CC_SWITCH_TEST_HOME", &standalone)
++            .remove(host_env);
++        let standalone_settings = standalone.join(".cc-switch").join("settings.json");
++        assert_eq!(AppSettings::settings_path(), Some(standalone_settings.clone()));
++        {
++            let _hosted = EnvVars::new().set(host_env, &hosted);
++            assert_eq!(AppSettings::settings_path(), Some(hosted.join("settings.json")));
++        }
++        let _relative = EnvVars::new().set(host_env, "relative");
++        assert_eq!(AppSettings::settings_path(), Some(standalone_settings));
++    }
++
++    #[test]
+     fn session_content_search_defaults_off_and_keeps_a_saved_choice() {
+         assert!(!AppSettings::default().session_content_search_enabled);
+         let missing: AppSettings = serde_json::from_str("{}").unwrap();
 diff --git a/src-tauri/tauri.conf.json b/src-tauri/tauri.conf.json
 index 3357482f3a32d990b576b6365521add908cc657c..d1dd4e50994e24fe3b5cbe47265946988764432e 100644
 --- a/src-tauri/tauri.conf.json

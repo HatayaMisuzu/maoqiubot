@@ -3,12 +3,13 @@ import { changed, fail, must, now, one, required, transaction } from '../db/inde
 import { compatibleProvider } from '../chat/compatible.ts'
 import { selectedModel } from '../chat/model-settings.ts'
 import { apiResponseUsage } from '../db/bot-usage.ts'
-import { applyEvent, checkQueuedInput, homeRead, markUncertain } from './index.ts'
-import { saveBotSettings } from './bots.ts'
+import { applyEvent, checkQueuedInput, homeRead, markUncertain, projectWorkspace } from './index.ts'
+import { assertBotAllowed, saveBotSettings, type BotAction } from './bots.ts'
 import type { NodeEvent } from '../../contracts/node.ts'
 
 // These instances dispatch in-process, using only the owner's saved model configuration.
 export const apiBotNode='@model-api'
+const maxActiveRequests=4
 export function registerApiBot(db:DatabaseSync,dir:string,body:any){
   const modelId=required(body.modelId,'模型 ID')
   const config=selectedModel(dir,modelId)
@@ -24,37 +25,43 @@ export function registerApiBot(db:DatabaseSync,dir:string,body:any){
 }
 
 export function apiBotWorker(db:DatabaseSync,dir:string){
-  const active=new Map<string,{runId:string;controller:AbortController;revalidate:()=>void;cancel:()=>void}>()
-  const activeByRun=new Map<string,string>()
+  const active=new Map<string,{controller:AbortController;revalidate:()=>void;cancel:()=>void}>()
+  let closed=false
   db.prepare(`UPDATE instances SET online=1,availableActions='["run","cancel"]' WHERE nodeId=?`).run(apiBotNode)
   for(const cmd of db.prepare("SELECT c.* FROM commands c JOIN instances i ON i.id=c.instanceId WHERE i.nodeId=? AND c.status='sent'").all(apiBotNode)){
-    markUncertain(db,cmd,'API 调用在工作台关闭前已提交，须核对送达状态')
-    db.prepare("UPDATE commands SET status='uncertain' WHERE id=?").run(cmd.id)
+    transaction(db,()=>{
+      markUncertain(db,cmd,'API 调用在工作台关闭前已提交，须核对送达状态')
+      db.prepare("UPDATE commands SET status='uncertain' WHERE id=?").run(cmd.id)
+    })
   }
 
   async function execute(cmd:any){
+    const runId=String(cmd.runId)
     const signal=new AbortController()
-    let closing=false
     let cancelledByUser=false
     let snapshot:string|undefined
+    let action:BotAction='direct'
     function revalidate(){
-      if(!snapshot)return
-      try{if(JSON.stringify(selectedModel(dir,cmd.profileId))===snapshot)return}catch{}
-      signal.abort(new Error('模型配置或分享权限已变化'))
+      if(!snapshot||signal.signal.aborted)return
+      try{
+        assertBotAllowed(db,cmd.instanceId,action,cmd.projectId)
+        projectWorkspace(db,cmd.projectId,cmd.instanceId)
+        if(JSON.stringify(selectedModel(dir,cmd.profileId))===snapshot)return
+      }catch{}
+      signal.abort(new Error('Bot 权限、模型配置或分享权限已变化'))
     }
     const cancel=()=>{
       cancelledByUser=true
       signal.abort(new Error('运行已取消'))
     }
-    active.set(cmd.id,{runId:String(cmd.runId),controller:signal,revalidate,cancel})
-    activeByRun.set(String(cmd.runId),cmd.id)
-    signal.signal.addEventListener('abort',()=>{closing=signal.signal.reason==='shutdown'},{once:true})
+    active.set(runId,{controller:signal,revalidate,cancel})
     let submitted=false
     function event(seq:number,kind:NodeEvent['kind'],data:NodeEvent['data']){
       applyEvent(db,apiBotNode,{key:cmd.id+'-'+seq,seq,instanceId:cmd.instanceId,runId:cmd.runId,commandId:cmd.id,kind,data})
     }
     try{
       const payload=JSON.parse(cmd.payload)
+      action=payload.communication?.sender?.kind==='main_bot'?'delegate':'direct'
       checkQueuedInput(db,dir,cmd,payload)
       const cfg=selectedModel(dir,cmd.profileId)
       if(!cfg)fail('API 工作 Bot 的模型配置已失效',409)
@@ -107,10 +114,10 @@ export function apiBotWorker(db:DatabaseSync,dir:string){
         db.prepare("UPDATE commands SET status='done' WHERE id=?").run(cmd.id)
       })
     }catch(error){
-      if(!db.isOpen||closing)return
+      if(!db.isOpen||closed)return
       if(cancelledByUser){
         transaction(db,()=>{
-          event(submitted?2:1,'cancelled',{text:'API 工作 Bot 运行已取消'})
+          event(submitted?2:1,'cancelled',{text:'API 工作 Bot 本地运行已取消，远程执行状态未核对'})
           db.prepare("UPDATE commands SET status='done',detail=? WHERE id=?").run('已取消',cmd.id)
         })
         return
@@ -122,43 +129,48 @@ export function apiBotWorker(db:DatabaseSync,dir:string){
         db.prepare('UPDATE commands SET status=?,detail=? WHERE id=?').run(submitted?'uncertain':'failed',detail,cmd.id)
       })
     }finally{
-      active.delete(cmd.id)
-      if(activeByRun.get(String(cmd.runId))===cmd.id)activeByRun.delete(String(cmd.runId))
+      active.delete(runId)
     }
   }
   function tick(){
+    if(closed)return
     for(const entry of active.values())entry.revalidate()
     for(const c of db.prepare(`SELECT c.* FROM commands c JOIN instances i ON i.id=c.instanceId
       WHERE i.nodeId=? AND c.status='queued' AND c.kind='cancel' ORDER BY c.rowid LIMIT 8`).all(apiBotNode)){
-      const runId=String(c.runId), running=active.get(activeByRun.get(runId)??'')
+      const runId=String(c.runId), running=active.get(runId)
       if(running){
         db.prepare("UPDATE commands SET status='done' WHERE id=?").run(c.id)
         running.cancel()
         continue
       }
-      const run=one(db,'SELECT status,pendingRequest FROM runs WHERE id=?',runId)
+      const run=one(db,'SELECT status FROM runs WHERE id=?',runId)
       if(!run||['completed','failed','cancelled','blocked'].includes(String(run.status))){
         db.prepare("UPDATE commands SET status='withdrawn' WHERE id=?").run(c.id)
         continue
       }
-      if(run.status==='cancelling'){
+      if(run.status==='cancelling'||run.status==='uncertain'){
         transaction(db,()=>{
-          const prior=JSON.parse(String(c.payload)).priorStatus
-          const restored=['queued','uncertain'].includes(prior)?prior:'running'
-          const updated=db.prepare("UPDATE runs SET status=CASE WHEN pendingRequest IS NOT NULL THEN 'waiting_input' ELSE ? END WHERE id=? AND status='cancelling' RETURNING status,taskId").get(restored,runId) as any
-          if(updated?.taskId)db.prepare('UPDATE tasks SET status=? WHERE id=?').run(updated.status,updated.taskId)
-          db.prepare("UPDATE commands SET status='failed',detail=? WHERE id=?").run('工作台重启后无法确认远程 API 请求是否仍在执行',c.id)
+          if(run.status==='cancelling'){
+            const prior=JSON.parse(String(c.payload)).priorStatus
+            const restored=['queued','uncertain'].includes(prior)?prior:'running'
+            const updated=db.prepare("UPDATE runs SET status=CASE WHEN pendingRequest IS NOT NULL THEN 'waiting_input' ELSE ? END WHERE id=? AND status='cancelling' RETURNING status,taskId").get(restored,runId) as any
+            if(updated?.taskId)db.prepare('UPDATE tasks SET status=? WHERE id=?').run(updated.status,updated.taskId)
+          }
+          db.prepare("UPDATE commands SET status='failed',detail=? WHERE id=?").run('无可取消的本地 API 请求，远程执行状态未核对',c.id)
           changed(db,'receipt',{threadId:c.threadId,runId,commandId:c.id,status:'failed'})
         })
       }
     }
+    const available=maxActiveRequests-active.size
+    if(available<=0)return
     for(const cmd of db.prepare(`SELECT c.*,i.profileId,t.projectId FROM commands c JOIN instances i ON i.id=c.instanceId
       JOIN threads t ON t.id=c.threadId JOIN runs r ON r.id=c.runId
-      WHERE i.nodeId=? AND c.status='queued' AND c.kind='run' AND r.status='queued' ORDER BY c.rowid LIMIT 4`).all(apiBotNode)){
-      if(!active.has(String(cmd.id)))void execute(cmd)
+      WHERE i.nodeId=? AND c.status='queued' AND c.kind='run' AND r.status='queued' ORDER BY c.rowid LIMIT ?`).all(apiBotNode,available)){
+      if(!active.has(String(cmd.runId)))void execute(cmd)
     }
   }
   return {tick,close(){
+    closed=true
     for(const {controller} of active.values())controller.abort('shutdown')
   }}
 }

@@ -10,7 +10,7 @@ import {markSharesSent,pendingShareRefs,readShareMaterial} from '../sessions.ts'
 export const terminal = new Set(['completed','failed','cancelled','blocked'])
 export const getThread = (db: DatabaseSync, key: string) => must(db,'SELECT * FROM threads WHERE id=?',key)
 const instance = (db: DatabaseSync,key:string) => must(db,'SELECT * FROM instances WHERE id=?',key)
-function projectWorkspace(db:DatabaseSync,projectId:string|null,instanceId:string){
+export function projectWorkspace(db:DatabaseSync,projectId:string|null,instanceId:string){
   if(projectId && instanceId!=='main' && !one(db,'SELECT 1 FROM project_workspaces WHERE projectId=? AND instanceId=?',projectId,instanceId)){
     fail('请先在毛球之家将此执行实例的工作区绑定到项目',409)
   }
