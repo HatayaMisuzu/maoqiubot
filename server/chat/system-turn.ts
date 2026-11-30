@@ -28,7 +28,8 @@ const safeSystemReadTools = new Set([
   'bot_list', 'bot_get', 'bot_sessions', 'task_list', 'task_progress', 'task_communications',
   'task_check_delivery', 'task_coordination_status', 'home_search', 'home_get',
   'memory_search', 'memory_get', 'history_search', 'history_read',
-  'local_files_list', 'local_files_read', 'utility_clock', 'utility_calculate', 'skill_list'
+  'local_files_list', 'local_files_read', 'utility_clock', 'utility_calculate', 'skill_list',
+  'workbench_config_get', 'workbench_self_diagnose', 'workbench_optimization_manage'
 ])
 
 const allowedGoalWriteTools = new Set([

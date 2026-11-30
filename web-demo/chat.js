@@ -98,6 +98,83 @@ const modelOptions = (snapshot, agent) => snapshot?.model?.options ?? agent?.cap
 const modelPath = id => '/threads/' + url(id) + '/model';
 const previewError = snapshot => snapshot?.model?.previewError || snapshot?.run?.modelSetupError;
 const referenceTypes = { message: '消息', record: '记录', source: '原件', attachment: '附件' };
+const toolLabels = {
+  workbench_config_get: '读取工作台配置',
+  workbench_context_manage: '管理上下文与记忆整理',
+  workbench_model_manage: '管理主聊模型配置',
+  workbench_persona_manage: '调整小毛球人格设定',
+  workbench_bot_configure: '配置工作 Bot 策略',
+  workbench_policy_manage: '调整主聊权限与预算',
+  workbench_self_diagnose: '执行工作台自检诊断',
+  workbench_optimization_manage: '管理工作台优化提案',
+  task_delegate: '委派任务给工作 Bot',
+  task_control: '控制运行中的任务',
+  task_list: '查看任务列表',
+  task_progress: '查看任务进度',
+  task_check_delivery: '核对任务交付成果',
+  memory_save: '保存长期记忆',
+  memory_update: '更新长期记忆',
+  memory_forget: '遗忘长期记忆',
+  memory_search: '检索长期记忆',
+  home_project_create: '创建新项目',
+  home_record_save: '保存项目记录',
+  home_record_update: '更新项目记录',
+  home_space_change: '调整空间布局',
+  automation_manage: '管理自动任务计划',
+  goal_manage: '管理持续推进目标',
+  bot_native_import: '导入原生会话',
+  bot_thread_model: '切换工作话题模型',
+  bot_workspaces: '配置项目工作区',
+  bot_desktop_save: '保存桌面实例配置',
+  bot_desktop_reconnect: '重启本机连接器',
+  local_files_read: '读取授权文件',
+  local_files_write: '写入授权文件',
+  local_files_open: '打开本机文件',
+  plugin_activate: '启用插件扩展',
+  plugin_switch: '切换插件状态',
+  plugin_scaffold: '生成插件草稿',
+  utility_daily: '管理待办与提醒'
+};
+const humanToolName = name => toolLabels[name] || name;
+
+function summarizeApprovalArgs(args) {
+  if (!args || typeof args !== 'object') return [];
+  const rows = [];
+  const push = (k, v) => {
+    if (v === undefined || v === null || v === '') return;
+    rows.push([k, typeof v === 'string' ? v : JSON.stringify(v)]);
+  };
+  if (args.action) {
+    const actionMap = {
+      select: '切换选择', update_params: '调整参数', toggle: '切换启用状态',
+      update_settings: '更新配置', update: '更新', append_rule: '追加交互规范',
+      reset: '恢复默认', propose_update: '更新权限策略', apply: '应用优化提案',
+      revert: '回滚优化', create: '创建', delete: '删除', pause: '暂停', resume: '恢复',
+      set_thread_budget: '调整会话工具预算', reset_context: '重置上下文',
+      open_agent_manager: '打开外接 Agent 管理窗口', register_api_bot: '注册为工作 Bot'
+    };
+    push('操作', actionMap[args.action] || String(args.action));
+  }
+  if (args.title) push('标题', String(args.title));
+  if (args.goal) push('目标', String(args.goal).slice(0, 140));
+  if (args.instanceId) push('工作 Bot', instance(args.instanceId)?.name || String(args.instanceId));
+  if (args.modelId) push('模型', String(args.modelId));
+  if (args.text) push('内容', String(args.text).slice(0, 160));
+  if (args.body) push('内容', String(args.body).slice(0, 160));
+  if (args.settings && typeof args.settings === 'object') {
+    push('变更项', Object.entries(args.settings).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('，').slice(0, 220));
+  }
+  if (args.params && typeof args.params === 'object') {
+    push('变更参数', Object.entries(args.params).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('，').slice(0, 220));
+  }
+  if (args.policy && typeof args.policy === 'object') {
+    push('权限调整', Object.entries(args.policy).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('，').slice(0, 220));
+  }
+  if (!rows.length) {
+    for (const [k, v] of Object.entries(args).slice(0, 4)) push(k, v);
+  }
+  return rows;
+}
 
 function modelName(models, id, withProvider = false) {
   const label = models.find(item => item.id === id)?.label || id;
@@ -614,10 +691,10 @@ export const chat = actions => {
 
     const ui = form('Bot 设置 · ' + (current.name || agent.name), [
       { key: 'name', label: '显示名称', value: current.name ?? agent.name, required: true },
-      { key: 'description', label: '擅长与用途', type: 'textarea', value: current.description ?? '' },
+      { key: 'description', label: '擅长与用途（帮助小毛球更准确地自动分派任务）', type: 'textarea', value: current.description ?? '' },
       { key: 'enabled', label: 'Bot 状态', options: [{ id: 'true', name: '启用' }, { id: 'false', name: '停用' }], value: String(current.enabled !== false) },
-      { key: 'allowDirect', label: '用户可直接聊天', options: [{ id: 'true', name: '允许' }, { id: 'false', name: '禁止' }], value: String(current.allowDirect !== false) },
-      { key: 'allowDelegate', label: '小毛球可委派', options: [{ id: 'true', name: '允许' }, { id: 'false', name: '禁止' }], value: String(current.allowDelegate !== false) }
+      { key: 'allowDirect', label: '用户可直接聊天', options: [{ id: 'true', name: '允许' }, { id: 'false', name: '禁止' }], value: String(current.allowDirect !== false), advanced: true },
+      { key: 'allowDelegate', label: '小毛球可委派', options: [{ id: 'true', name: '允许' }, { id: 'false', name: '禁止' }], value: String(current.allowDelegate !== false), advanced: true }
     ], '保存设置', async values => {
       await api('/instances/' + url(agent.id) + '/settings', {
         name: values.name,
@@ -631,7 +708,11 @@ export const chat = actions => {
       actions.renderChrome();
       await actions.refresh();
       notice('Bot 设置已保存。');
-    }, { back });
+    }, {
+      back,
+      askBot: actions.promptMainBot ? () => actions.promptMainBot(`请帮我检查工作 Bot「${current.name || agent.name}」的用途描述、状态与协作策略，并提出优化建议。`) : null,
+      askBotLabel: '让小毛球帮我配'
+    });
 
     if (['codex', 'dsh', 'hermes'].includes(agent.adapterKey)) {
       const usage = el('div', 'muted', agent.adapterKey === 'codex' ? '额度未知' : '额度见原生客户端（工作台任务用量见 Agent 设置）');
@@ -650,14 +731,14 @@ export const chat = actions => {
           usage.textContent = error?.message ? '额度读取失败：' + error.message : '额度未知';
         }
       }, 'secondary btn-sm') : null;
-      ui.body.prepend(el('div', 'record',
-        el('div', 'record-head',
-          el('strong', '', agent.online ? '节点在线' : '节点离线'),
-          el('span', 'mono muted', agent.workspaceRef || '')
-        ),
-        agent.lastSeen ? el('small', 'muted', '最近节点心跳 ' + at(agent.lastSeen)) : null,
-        usage,
-        read
+      ui.body.prepend(el('details', 'tech-fold',
+        el('summary', '', (agent.online ? '节点在线' : '节点离线') + ' · 连接与额度详情'),
+        el('div', 'record',
+          agent.workspaceRef ? el('small', 'mono muted', agent.workspaceRef) : null,
+          agent.lastSeen ? el('small', 'muted', '最近节点心跳 ' + at(agent.lastSeen)) : null,
+          usage,
+          read
+        )
       ));
     }
 
@@ -1114,24 +1195,49 @@ export const chat = actions => {
 
   function chatSettings(thread) {
     const backHere = () => chatSettings(thread);
-    const entries = [
-      ['主聊模型与接口', 'chat', () => mainModels(actions.refresh, actions.load, backHere), '切换大模型或注册 API Bot'],
-      ['主聊工具权限', 'shield', () => mainPermissions(backHere), '目录读写与自动授权策略'],
-      ['主聊人格设定', 'edit', () => editPersona(backHere), '自定义小毛球回复风格'],
-      ['插件与 Skill', 'layers', () => extensions(backHere), '网页搜索、扩展与业务 API'],
+    const askBotFor = text => actions.promptMainBot ? () => actions.promptMainBot(text) : null;
+    const commonEntries = [
+      ['主聊模型', 'chat', () => mainModels(actions.refresh, actions.load, backHere, { askBot: askBotFor('请帮我查看并优化当前主聊模型配置。') }), '切换或添加对话模型'],
+      ['主聊人格设定', 'edit', () => editPersona(backHere), '自定义小毛球语气与协作习惯'],
+      ['自检与自优化中心', 'sparkles', () => actions.openSelfOptimize?.(backHere), '诊断工作台健康度与一键可回滚调优'],
+      ['插件与 Skill', 'layers', () => extensions(backHere), '网页搜索、技能与业务扩展'],
       ...(thread ? [
-        ['上下文与记忆整理', 'layers', () => openContextSettings(tOrThreadId(thread), actions.refresh, backHere), '压缩阈值、分段、语义检索与后台整理'],
         ['记忆候选', 'file', () => memories(tOrThreadId(thread), backHere), '审阅并保存长期记忆'],
         ['事项与提醒', 'clock', () => daily(tOrThreadId(thread), backHere), '管理待办与定时提醒']
       ] : [])
     ];
+    const advancedEntries = [
+      ['主聊工具权限', 'shield', () => mainPermissions(backHere, { askBot: askBotFor('请检查我当前的主聊工具权限与预算设置，告诉我哪些可以优化。') }), '目录授权、自动确认与工具预算'],
+      ...(thread ? [
+        ['上下文与后台记忆整理', 'layers', () => openContextSettings(tOrThreadId(thread), actions.refresh, backHere, { askBot: askBotFor('请检查当前会话的上下文压缩与后台记忆整理参数，并给出优化建议。') }), '压缩阈值、保留轮次与向量召回']
+      ] : [])
+    ];
+
+    const renderRow = ([label, symbol, run, desc]) => {
+      const b = btn('', run, 'settings-row', symbol);
+      b.append(el('span', '', label), desc ? el('span', 'settings-desc', desc) : null);
+      return b;
+    };
+
+    const assistTip = el('div', 'agent-assist-tip',
+      el('div', 'agent-assist-tip-text',
+        icon('sparkles'),
+        el('span', '', '技术参数无需逐项摸索，可以直接告诉小毛球想怎么调整。')
+      ),
+      actions.promptMainBot ? btn('直接交给小毛球', () => {
+        $('dialog').close();
+        actions.promptMainBot('我想调整一下工作台设置，请你先查看当前配置，然后问我具体想改善哪里。');
+      }, 'secondary btn-xs') : null
+    );
 
     displayDialog('对话设置', [
-      el('div', 'settings-list', ...entries.map(([label, symbol, run, desc]) => {
-        const b = btn('', run, 'settings-row', symbol);
-        b.append(el('span', '', label), desc ? el('span', 'settings-desc', desc) : null);
-        return b;
-      }))
+      assistTip,
+      el('div', 'settings-group-label', '常用设置'),
+      el('div', 'settings-list', ...commonEntries.map(renderRow)),
+      el('details', 'tech-fold',
+        el('summary', '', '高级系统配置（默认托管给小毛球按需调整）'),
+        el('div', 'settings-list', ...advancedEntries.map(renderRow))
+      )
     ], [btn('关闭', () => $('dialog').close(), 'ghost')]);
   }
 
@@ -1207,19 +1313,35 @@ export const chat = actions => {
       );
       quick.children[0].append(
         el('div', 'quick-card-head', icon('plus'), el('span', '', '新建侧边会话')),
-        el('small', '', '围绕特定议题开启独立讨论，不混杂主会话上下文。')
+        el('small', '', '围绕单一话题展开讨论，保持主会话清爽。')
       );
       quick.children[1].append(
         el('div', 'quick-card-head', icon('task'), el('span', '', '委派给工作 Bot')),
-        el('small', '', '指派工作 Bot 并跟踪通信与交付。')
+        el('small', '', '把代码或专项任务交给工作 Bot 并追踪交付。')
       );
       quick.children[2].append(
         el('div', 'quick-card-head', icon('folder'), el('span', '', '打开毛球之家')),
-        el('small', '', '查看项目简报、空间资料、工作区绑定与交接记录。')
+        el('small', '', '查看项目简报、资料库与交接记录。')
+      );
+      const starters = [
+        ['帮我自检并优化工作台配置', '请对当前工作台做一次全面自检，检查上下文、记忆整理、模型与工具预算，给我最值得调整的建议。'],
+        ['调整你的回复更简洁直接', '以后回复请尽量简洁直接、先给结论再补细节；请帮我把这条习惯保存到你的人格设定里。'],
+        ['规划一个持续推进的目标', '我想创建一个持续推进的长期目标，请你先了解我的目标，帮我拆解验收条件和预算。'],
+        ['查看今天的工作 Bot 状态', '请帮我检查目前有哪些工作 Bot 在线、它们分别擅长什么，有没有需要处理的异常任务。']
+      ];
+      const starterBar = el('div', 'starter-section',
+        el('span', 'starter-label', '或者直接对小毛球说（设置和优化都可以交给它）'),
+        el('div', 'starter-chips', ...starters.map(([label, prompt]) =>
+          btn(label, () => {
+            seedDraftText(prompt);
+            $('input')?.focus();
+          }, 'starter-chip', 'sparkles')
+        ))
       );
       return el('div', 'chat-start',
         banner('今天想一起', '做什么？'),
         quick,
+        starterBar,
         agent?.capabilities?.error ? el('p', 'form-err', agent.capabilities.error) : null
       );
     }
@@ -1233,24 +1355,27 @@ export const chat = actions => {
             el('div', 'bot-welcome-icon', icon('bot')),
             el('div', '',
               el('h2', '', agent?.name || '工作 Bot'),
-              el('small', 'muted', agent?.settings?.description || '发送首条消息以建立工作台话题与原生会话。')
+              el('small', 'muted', agent?.settings?.description || '发送首条消息即可开始协作。')
             )
           ),
           el('span', 'badge ' + (agent?.online && agent?.settings?.enabled !== false ? 'online' : ''), statusLabel)
         ),
-        el('div', 'bot-meta-grid',
-          el('div', 'bot-meta-cell', el('small', '', '适配器'), el('span', 'mono', agent?.adapterKey || '未知')),
-          agent?.workspaceRef ? el('div', 'bot-meta-cell', el('small', '', '工作区'), el('span', 'mono', agent.workspaceRef)) : null,
-          el('div', 'bot-meta-cell', el('small', '', '原生能力'), el('span', '', [
-            caps.sessionList ? '目录' : null,
-            caps.nativeHistory ? '历史' : null,
-            caps.usage ? '额度' : null
-          ].filter(Boolean).join(' · ') || '工作台会话'))
-        ),
         el('div', 'actions',
-          caps.sessionList ? btn('从原生目录导入会话', () => actions.nativeCatalog(agent), 'secondary btn-sm', 'folderOpen') : null,
+          caps.sessionList ? btn('导入原生会话', () => actions.nativeCatalog(agent), 'secondary btn-sm', 'folderOpen') : null,
           btn('Bot 设置', () => botSettings(agent), 'ghost btn-sm', 'sliders'),
           !agent?.online && hasDesktopSettings() ? btn('检查节点连接', () => desktopSettings(actions.onSettingsChanged), 'secondary btn-sm', 'terminal') : null
+        ),
+        el('details', 'tech-fold',
+          el('summary', '', '查看实例技术详情'),
+          el('div', 'bot-meta-grid',
+            el('div', 'bot-meta-cell', el('small', '', '适配器'), el('span', 'mono', agent?.adapterKey || '未知')),
+            agent?.workspaceRef ? el('div', 'bot-meta-cell', el('small', '', '工作区'), el('span', 'mono', agent.workspaceRef)) : null,
+            el('div', 'bot-meta-cell', el('small', '', '原生能力'), el('span', '', [
+              caps.sessionList ? '目录' : null,
+              caps.nativeHistory ? '历史' : null,
+              caps.usage ? '额度' : null
+            ].filter(Boolean).join(' · ') || '工作台会话'))
+          )
         )
       ),
       agent?.capabilities?.error ? el('p', 'form-err', agent.capabilities.error) : null
@@ -1277,15 +1402,6 @@ export const chat = actions => {
       selectionThreadId = t?.id ?? null;
     }
 
-    const sourceLabels = {
-      identity: '固定主会话', migrated: '迁移主会话', owner_selected: '主会话',
-      direct: '用户直聊', delegated: '任务委派', imported: '原生导入', local: '工作台会话'
-    };
-    const syncStatus = t?.nativeInvalid ? '原生绑定失效'
-      : nativeBindingUnverified(t, agent) ? '原生账号待核对'
-        : t?.nativeArchived ? '原生端已归档'
-        : t?.sessionId ? (agent?.online ? (agent.capabilities?.nativeHistory ? '原生历史可读取' : '工作台缓存') : '离线缓存') : null;
-
     const crumb = $('crumb');
     if (crumb) {
       crumb.hidden = false;
@@ -1295,12 +1411,14 @@ export const chat = actions => {
 
     $('heading').textContent = t?.title || (ctx.isMain ? '新侧边会话' : '新工作话题');
     const projectObj = (t?.projectId || (!t && state.project)) ? state.projects.find(p => p.id === (t?.projectId || state.project)) : null;
+    const statusHint = t?.nativeInvalid ? '原生绑定失效'
+      : nativeBindingUnverified(t, agent) ? '原生账号待核对'
+        : t?.nativeArchived ? '原生已归档'
+          : agent && agent.id !== 'main' && !agent.online ? '节点离线' : null;
     $('subhead').textContent = [
-      projectObj?.name || (t ? '个人范围' : null),
-      t?.source && sourceLabels[t.source],
-      syncStatus,
-      snap?.mainChat?.model,
-      agent && agent.id !== 'main' ? (agent.online ? '节点在线' : '节点离线') : null
+      projectObj?.name || null,
+      ctx.isMain ? snap?.mainChat?.model : null,
+      statusHint
     ].filter(Boolean).join(' · ');
 
     const modelBtn = modelPicker(snap, agent);
@@ -1493,7 +1611,10 @@ export const chat = actions => {
       }
 
       if (comm?.visibility === 'bot_internal' || m.kind === 'tool') {
-        const detail = el('details', 'fold-card', el('summary', '', comm ? commLabel(comm) : role), article);
+        const toolSummary = m.kind === 'tool' && m.data?.tool
+          ? humanToolName(m.data.tool) + (m.data.ok === false ? ' · 未完成' : m.data.started && m.data.ok === undefined ? ' · 进行中' : ' · 已完成')
+          : comm ? commLabel(comm) : role;
+        const detail = el('details', 'fold-card', el('summary', '', toolSummary), article);
         detail.open = expandedMessages.has(m.id);
         detail.ontoggle = () => {
           if (detail.open) expandedMessages.add(m.id);
@@ -1575,9 +1696,16 @@ export const chat = actions => {
           });
           await actions.refresh();
         };
+        const summaryRows = summarizeApprovalArgs(args);
         stream.append(el('article', 'pending-card tone-question',
-          el('div', 'status-card-title', '请确认操作 · ' + tool),
-          el('pre', 'text', JSON.stringify(args, null, 2)),
+          el('div', 'status-card-title', '请确认 · ' + humanToolName(tool)),
+          summaryRows.length ? el('div', 'approval-summary', ...summaryRows.map(([k, v]) =>
+            el('div', 'approval-row', el('span', 'approval-row-key', k), el('span', 'approval-row-val', v))
+          )) : null,
+          el('details', 'fold-card',
+            el('summary', '', '查看技术参数 (' + tool + ')'),
+            el('pre', 'text', JSON.stringify(args, null, 2))
+          ),
           el('small', 'muted', '有效至 ' + at(expires)),
           el('div', 'actions', btn('确认执行', () => pluginAuthorizationRequired ? approvePlugin() : resolve(true), 'primary btn-sm'), btn('拒绝', () => resolve(false), 'ghost btn-sm'))
         ));
@@ -1680,8 +1808,11 @@ export const chat = actions => {
     const contact = instance(target.instanceId);
     const scopes = target.id ? [] : buildScopeOptions(contact);
     const unverified = nativeBindingUnverified(t, contact);
+    const activeMainJob = ctx.isMain
+      ? (state.snapshot?.mainChat?.pending || []).find(j => !j.proposal && ['queued', 'working'].includes(j.status))
+      : null;
     const key = JSON.stringify([target.key, target.revision, t?.state, t?.nativeInvalid, unverified, contact?.settings?.enabled,
-      contact?.settings?.allowDirect, scopes]);
+      contact?.settings?.allowDirect, scopes, ctx.isMain ? state.snapshot?.mainChat?.model : null, activeMainJob?.messageId || null]);
     if ($('compose').dataset.key === key && $('input')) return;
 
     $('compose').dataset.key = key;
@@ -1949,6 +2080,21 @@ export const chat = actions => {
     };
     renderFiles();
 
+    const modelPill = ctx.isMain && state.snapshot?.mainChat?.model
+      ? (() => {
+        const b = btn('', () => actions.openMainModels?.(), 'composer-pill', 'sparkles');
+        b.append(el('span', '', state.snapshot.mainChat.model));
+        b.title = '切换主聊模型';
+        return b;
+      })()
+      : null;
+    const stopBtn = activeMainJob
+      ? btn('停止', async () => {
+        await api('/chat/cancel', { messageId: activeMainJob.messageId });
+        await actions.refresh();
+      }, 'stop-btn', 'stop')
+      : null;
+
     const composerBox = el('div', 'composer',
       draftBar,
       el('div', 'composer-inner',
@@ -1958,7 +2104,9 @@ export const chat = actions => {
         el('div', 'composer-bar',
           addAttachment,
           picker,
+          modelPill,
           el('small', 'key-hint', 'Enter 发送 · Shift + Enter 换行'),
+          stopBtn,
           send
         )
       )
@@ -1976,6 +2124,20 @@ export const chat = actions => {
     $('compose').replaceChildren(composerBox);
     updateStatus();
     if (draft.text) resizeInput();
+  }
+
+  function seedDraftText(text) {
+    const d = currentDraft();
+    d.text = text;
+    const inp = $('input');
+    if (inp && !inp.readOnly) {
+      inp.value = text;
+      inp.style.height = 'auto';
+      inp.style.height = Math.min(180, inp.scrollHeight) + 'px';
+    } else {
+      $('compose').dataset.key = '';
+      drawComposer();
+    }
   }
 
   function draw() {
@@ -2002,6 +2164,7 @@ export const chat = actions => {
     markNativeInvalid,
     preview,
     clearPreview,
-    seedReferences: (id, refs) => { getDraftByKey(id).refs.push(...refs); }
+    seedReferences: (id, refs) => { getDraftByKey(id).refs.push(...refs); },
+    seedDraftText
   };
 };

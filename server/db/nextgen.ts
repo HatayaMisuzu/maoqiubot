@@ -12,6 +12,40 @@ export function initGoalAcceptanceSchema(db: DatabaseSync) {
   `)
 }
 
+export function initSelfImproveSchema(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS optimization_proposals(
+      id TEXT PRIMARY KEY,
+      fingerprint TEXT,
+      source TEXT NOT NULL CHECK(source IN ('diagnostic','main_bot','agent','user')),
+      category TEXT NOT NULL CHECK(category IN ('context','model','policy','bot','persona','automation','maintenance')),
+      title TEXT NOT NULL,
+      rationale TEXT NOT NULL,
+      impact TEXT NOT NULL DEFAULT 'low' CHECK(impact IN ('low','medium','high')),
+      actionKind TEXT NOT NULL CHECK(actionKind IN ('context_settings','chat_policy','model_params','bot_settings','persona_append','persona_replace','compact_thread','dream_run','advisory')),
+      payload TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','applied','dismissed','reverted')),
+      rollbackSnapshot TEXT,
+      appliedAt TEXT,
+      revertedAt TEXT,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS optimization_proposals_status ON optimization_proposals(status, updatedAt DESC);
+    CREATE INDEX IF NOT EXISTS optimization_proposals_fp ON optimization_proposals(fingerprint, status);
+
+    CREATE TABLE IF NOT EXISTS self_diagnostics_log(
+      id TEXT PRIMARY KEY,
+      health TEXT NOT NULL CHECK(health IN ('healthy','attention','needs_action')),
+      score INTEGER NOT NULL,
+      summary TEXT NOT NULL,
+      findingsJson TEXT NOT NULL DEFAULT '[]',
+      createdAt TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS self_diagnostics_created ON self_diagnostics_log(createdAt DESC);
+  `)
+}
+
 export function initNextGenSchema(db: DatabaseSync) {
   const jobCols = new Set(db.prepare('PRAGMA table_info(chat_jobs)').all().map((c: any) => String(c.name)))
   if (!jobCols.has('payload')) db.exec('ALTER TABLE chat_jobs ADD COLUMN payload TEXT')

@@ -121,6 +121,13 @@ export function createCommandPalette(actions) {
         run: () => actions.toggleInspector()
       },
       {
+        label: '工作台自检与自优化中心',
+        meta: '健康诊断 / 一键优化 / 回滚',
+        symbol: 'sparkles',
+        keywords: '自检 优化 诊断 调优 健康 optimize diagnose self-improve',
+        run: () => actions.openSelfOptimize?.()
+      },
+      {
         label: '对话与主聊设置',
         meta: '模型 / 权限 / 人格 / 插件',
         symbol: 'sliders',

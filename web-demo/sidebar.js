@@ -1,5 +1,5 @@
 import {
-  $, basenamePath, btn, el, getMainBot, getWorkBots,
+  $, btn, el, getMainBot, getWorkBots,
   icon, iconBtn, localFlag, notice, resolveActiveContext, setLocalFlag, state
 } from './lib.js';
 import { hasDesktopSettings } from './desktop-settings.js';
@@ -166,7 +166,7 @@ export function createSidebar(actions) {
     const mainDeleted = state.deletedThreads.filter(t => t.instanceId === 'main');
     let archiveBlock = null;
     {
-      const archToggle = el('button', 'fold-toggle',
+      const archToggle = el('button', 'fold-toggle quiet-fold',
         icon(archiveOpen ? 'chevronDown' : 'chevronRight'),
         el('span', '', '归档与回收站'),
         mainArchived.length || mainDeleted.length ? el('span', 'side-section-count', String(mainArchived.length + mainDeleted.length)) : null
@@ -201,18 +201,17 @@ export function createSidebar(actions) {
 
     const card = el('div', 'main-bot-card',
       mainRow,
-      el('div', 'fold-header', sideFoldBtn, iconBtn('新建侧聊', () => actions.newThread('main'), 'plus')),
+      el('div', 'fold-header', sideFoldBtn),
       sidesOpen ? sideTree : null,
       archiveBlock
     );
 
     return el('section', 'side-section main-bot-section',
       el('div', 'side-section-header',
-        el('span', 'side-section-title', (mainBot.name || '小毛球') + ' · 主控'),
+        el('span', 'side-section-title', mainBot.name || '小毛球'),
         el('div', 'side-section-tools',
           iconBtn('新建侧边会话', () => actions.newThread('main'), 'plus'),
-          iconBtn('搜索小毛球会话', () => actions.findThreads(mainBot), 'search'),
-          iconBtn('对话设置', () => actions.openChatSettings(), 'sliders')
+          iconBtn('搜索小毛球会话', () => actions.findThreads(mainBot), 'search')
         )
       ),
       card
@@ -262,9 +261,11 @@ export function createSidebar(actions) {
       };
 
       const dotCls = disabled ? 'dot' : bot.online ? 'dot live' : 'dot';
-      const subText = bot.adapterKey === 'model-api'
-        ? (disabled ? '已停用 · 独立 API' : '独立 API Bot')
-        : [basenamePath(bot.workspaceRef) || bot.id, disabled ? '已停用' : bot.online ? '在线' : '离线'].filter(Boolean).join(' · ');
+      const subText = disabled
+        ? '已停用'
+        : bot.adapterKey === 'model-api'
+          ? '独立 API'
+          : bot.online ? '在线' : '离线';
 
       const mainBtn = btn('', () => {
         expandBot(bot.id);
@@ -274,8 +275,7 @@ export function createSidebar(actions) {
         el('i', dotCls),
         el('div', 'bot-info',
           el('div', 'bot-title-line',
-            el('span', 'bot-name', bot.name || bot.id),
-            el('span', 'bot-adapter-pill', adapterLabel(bot))
+            el('span', 'bot-name', bot.name || bot.id)
           ),
           el('span', 'bot-sub-line', subText)
         )
@@ -288,10 +288,6 @@ export function createSidebar(actions) {
           expandBot(bot.id);
           actions.newThread(bot.id);
         }, 'plus'),
-        bot.capabilities?.sessionList ? iconBtn('原生目录', e => {
-          e?.stopPropagation?.();
-          actions.nativeCatalog(bot);
-        }, 'folderOpen') : null,
         iconBtn('Bot 设置', e => {
           e?.stopPropagation?.();
           actions.botSettings(bot);

@@ -146,6 +146,7 @@ async function start() {
         instances:result.instances.map(({id,name,adapterKey,workspaceRef,profileId,detectedCommand})=>({id,name,adapterKey,workspaceRef,profileId,detectedCommand})) }
     },
     save: saveConnectorInstance,
+    openAgentManager: instanceId => agentManager.open(instanceId),
     worktreeSource: instance => worktreeSource(settings(), instance),
     restart: async () => { await restartConnector(); return {connectorRunning:!!connector} },
     openPath: path => shell.openPath(path),
@@ -357,6 +358,13 @@ async function start() {
   handle('connector:hermes-probe', value => exclusively(() => probeHermes(settings(), value)))
   handle('agent-manager:status', agentManager.status)
   handle('agent-manager:open', agentManager.open)
+  handle('workbench:theme', theme => {
+    if (theme !== 'light' && theme !== 'dark') return
+    agentManager.setTheme(theme)
+    if (window && !window.isDestroyed()) {
+      window.setBackgroundColor(theme === 'dark' ? '#111111' : '#ffffff')
+    }
+  })
   handle('agent-manager:monitor', value => {
     const groups = Map.groupBy(view().instances.filter(instance => instance.adapterKey === 'dsh' &&
       instance.configurationHome && instance.dshRuntimeScopeId), instance => instance.configurationHome)

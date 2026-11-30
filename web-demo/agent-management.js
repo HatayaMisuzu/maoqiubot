@@ -3,7 +3,7 @@ import { desktopSettings } from './desktop-settings.js';
 import { mountAgentMonitor } from './agent-monitor.js';
 import { waitForConnector } from './connector-connection.js';
 
-export async function agentManagement(onUpdated, onBotSettings) {
+export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
   const desktop = window.maoqiuDesktop;
   if (!desktop?.agentManagerStatus) {
     const monitor = el('div', 'settings-list');
@@ -17,8 +17,9 @@ export async function agentManagement(onUpdated, onBotSettings) {
     return;
   }
   let [currentSettings, initial] = await Promise.all([desktop.settings(), desktop.agentManagerStatus()]);
-  const status = el('p', 'muted');
+  const status = el('small', 'muted');
   status.setAttribute('role', 'status');
+  const statusBadge = el('span', 'badge');
   const selection = el('select', '',
     el('option', '', '本机默认配置及共享目录'));
   selection.options[0].value = '';
@@ -177,7 +178,7 @@ export async function agentManagement(onUpdated, onBotSettings) {
       return el('div', 'record',
         el('div', 'record-head',
           el('strong', '', instance.name || instance.id),
-          el('span', 'badge', isNative ? '跟随本机供应商' : '官方 ChatGPT 登录')),
+          el('span', 'badge ' + (isNative ? 'brand' : 'online'), isNative ? '跟随本机供应商' : '官方 ChatGPT 登录')),
         ...details,
         progress,
         ...(controls || []));
@@ -198,10 +199,12 @@ export async function agentManagement(onUpdated, onBotSettings) {
     open.hidden = !value.available;
     open.disabled = codexBusy;
     open.lastChild.textContent = value.active ? '切到管理窗口' : '打开管理窗口';
+    statusBadge.className = 'badge ' + (value.error ? 'error' : value.active ? 'working' : value.available ? 'online' : '');
+    statusBadge.textContent = value.error ? '状态异常' : value.active ? '管理窗口运行中' : value.available ? '已就绪' : '未构建';
     status.textContent = value.error || (value.active
-      ? '管理窗口已打开。本机连接器会在管理窗口关闭后恢复。'
+      ? '管理窗口已打开。本机连接器会在管理窗口关闭后自动恢复。'
       : value.available
-        ? '设置会写入本机 Agent 使用的目录。打开管理窗口时会暂停空闲的本机连接器。'
+        ? '统一管理外接 Agent 的供应商、密钥、MCP、Skills 与提示词，与小毛球主题保持一致。'
         : '当前桌面包缺少内置管理组件（源码运行请先执行 npm run build:agent-manager）。');
     for (const ctrl of codexControls) {
       const disabled = Boolean(value.active || codexBusy);
@@ -211,6 +214,9 @@ export async function agentManagement(onUpdated, onBotSettings) {
   }
   let wasActive = initial.active;
   const monitor = el('div', 'settings-list');
+  const usagePanel = el('div', 'settings-list');
+  usagePanel.hidden = true;
+
   async function refreshStatus() {
     const value = await desktop.agentManagerStatus();
     const changed = wasActive !== value.active;
@@ -234,19 +240,52 @@ export async function agentManagement(onUpdated, onBotSettings) {
     }
     return value;
   }
-  panel = el('div', 'settings-list', el('h3', '', '外接 Agent 管理'), status,
-    selection.options.length > 1 ? el('label', 'field', el('span', 'field-label', '目标配置'), selection) : null,
-    shared.length ? el('ul', 'muted agent-configuration-paths', ...shared) : null,
+
+  const pathDetails = (shared.length || overlays.length) ? el('details', 'tech-fold',
+    el('summary', '', '查看本机配置目录与补丁映射'),
+    shared.length ? el('ul', 'muted mono agent-configuration-paths', ...shared) : null,
     overlays.length ? el('p', 'muted', overlays.map(instance => instance.name).join('、') +
-      ' 使用 DSH 启动补丁。请从工作话题读取最终生效的模型。') : null,
-    el('div', 'actions', open));
+      ' 使用 DSH 启动补丁。请从工作话题读取最终生效的模型。') : null
+  ) : null;
+
+  panel = el('section', 'agent-hub-hero',
+    el('div', 'agent-hub-hero-top',
+      el('div', 'agent-hub-hero-title',
+        el('span', 'agent-hub-mark', icon('yarn')),
+        el('div', '',
+          el('div', 'actions', el('h3', '', '外接 Agent 管理'), statusBadge),
+          status
+        )
+      ),
+      open
+    ),
+    selection.options.length > 1 ? el('label', 'field', el('span', 'field-label', '目标配置'), selection) : null,
+    pathDetails
+  );
+
   renderCodexSection();
-  ({ dialog } = displayDialog('Agent 设置', [panel, codexSection, monitor], [
-    btn('执行实例与工作区', () => desktopSettings(onUpdated, () => agentManagement(onUpdated, onBotSettings)), 'secondary', 'terminal'),
+  const overviewTab = el('div', 'settings-list', panel, codexSection, monitor);
+
+  const tabOverviewBtn = btn('概览与管理', () => setTab('overview'), 'active');
+  const tabUsageBtn = btn('用量与统计', () => setTab('usage'), '');
+  const tabs = el('div', 'dialog-tabs', tabOverviewBtn, tabUsageBtn);
+  function setTab(next) {
+    tabOverviewBtn.className = next === 'overview' ? 'active' : '';
+    tabUsageBtn.className = next === 'usage' ? 'active' : '';
+    overviewTab.hidden = next !== 'overview';
+    usagePanel.hidden = next !== 'usage';
+  }
+
+  ({ dialog } = displayDialog('Agent 设置', [tabs, overviewTab, usagePanel], [
+    opts.promptMainBot ? btn('让小毛球排查', () => {
+      document.getElementById('dialog')?.close();
+      opts.promptMainBot('请帮我检查当前所有工作 Bot 和外接 Agent 的连接状态、配置和近期异常，给出优化建议。');
+    }, 'ghost btn-sm foot-spacer', 'sparkles') : null,
+    btn('执行实例与工作区', () => desktopSettings(onUpdated, () => agentManagement(onUpdated, onBotSettings, opts)), 'secondary', 'terminal'),
     btn('关闭', () => document.getElementById('dialog')?.close(), 'ghost')
   ], { wide: true }));
   render(initial);
-  const refreshMonitor = mountAgentMonitor(monitor, { onBotSettings });
+  const refreshMonitor = mountAgentMonitor(monitor, { onBotSettings, usageContainer: usagePanel });
   async function poll() {
     if (!dialog.open || !panel.isConnected) return;
     try { await refreshStatus(); }

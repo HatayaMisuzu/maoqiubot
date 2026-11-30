@@ -475,6 +475,8 @@ test('v11 旧数据库平滑升级至 v13：保留旧消息、摘要、提醒、
     DROP TABLE IF EXISTS goal_iterations;
     DROP TABLE IF EXISTS goals;
     DROP TABLE IF EXISTS automation_occurrences;
+    DROP TABLE IF EXISTS optimization_proposals;
+    DROP TABLE IF EXISTS self_diagnostics_log;
     DROP TABLE IF EXISTS automation_schedules;
     PRAGMA user_version = 11;
   `)
@@ -483,7 +485,7 @@ test('v11 旧数据库平滑升级至 v13：保留旧消息、摘要、提醒、
   // Reopen twice to verify the migration and its persisted state.
   for (let i = 0; i < 2; i++) {
     const db = openDatabase(dir)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 13)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 14)
     assert.ok(db.prepare('PRAGMA table_info(goals)').all().some(column => column.name === 'acceptanceChecks'))
     assert.equal(db.prepare("SELECT text FROM messages WHERE id='v11-m1'").get().text, '这是 v11 保留的旧消息')
     assert.equal(db.prepare('SELECT body FROM thread_summaries WHERE threadId=?').get(mainThread.id).body, 'v11 旧摘要正文')

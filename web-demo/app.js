@@ -1,6 +1,6 @@
 import {
   $, api, at, banner, btn, confirmDialog, currentTheme, displayDialog, el,
-  findThreadAny, form, headers, icon, initTheme, isMac, items, localFlag,
+  findThreadAny, form, headers, icon, iconBtn, initTheme, isMac, items, localFlag,
   notice, setLocalFlag, state, toggleTheme, url
 } from './lib.js';
 import { createSidebar } from './sidebar.js';
@@ -12,8 +12,10 @@ import { automationView } from './automation.js';
 import { agentManagement } from './agent-management.js';
 import { desktopSettings, hasDesktopSettings } from './desktop-settings.js';
 import { mainModels } from './main-settings.js';
+import { openSelfOptimizeDialog } from './self-optimize.js';
 
 initTheme();
+window.maoqiuDesktop?.setTheme?.(currentTheme());
 
 let revision = 0;
 let catalogQueue = Promise.resolve();
@@ -23,7 +25,7 @@ let subscription;
 let refreshTimer;
 let retryTimer;
 let connection = '正在连接';
-let inspectorOpen = window.innerWidth > 1180 && localFlag('mao-inspector-open', true) === true;
+let inspectorOpen = window.innerWidth > 1180 && localFlag('mao-inspector-open', false) === true;
 
 const threadOffsets = new Map();
 const threadHasMore = new Map();
@@ -73,7 +75,10 @@ const actions = {
   delegateTask: () => chats.delegate(),
   openChatSettings: () => chats.chatSettings(findThreadAny(state.thread)),
   openDesktopSettings,
-  openMainModels: () => mainModels(refresh, load),
+  openMainModels: () => mainModels(refresh, load, null, { askBot: () => promptMainBot('请帮我检查当前主聊模型配置，并告诉我是否需要调整参数或切换更合适的模型。') }),
+  openSelfOptimize: back => openSelfOptimizeDialog(actions, back),
+  promptMainBot,
+  currentThreadId: () => state.thread || state.mainThread?.id || null,
   openThreadMenu: thread => chats.threadMenu(thread),
   openTask: id => chats.openTask(id),
   editPersona: () => chats.editPersona(),
@@ -117,7 +122,11 @@ $('shade').onclick = () => {
   if (mid.matches && inspectorOpen) toggleInspector(false);
 };
 $('cmd-btn').onclick = () => paletteUi.open();
-$('theme-btn').onclick = () => { toggleTheme(); updateThemeButton(); };
+$('theme-btn').onclick = () => {
+  const next = toggleTheme();
+  updateThemeButton();
+  window.maoqiuDesktop?.setTheme?.(next);
+};
 $('inspector-btn').onclick = () => toggleInspector();
 
 const narrow = matchMedia('(max-width: 820px)');
@@ -223,17 +232,41 @@ window.addEventListener('keydown', e => {
 
 function renderSessionFooter() {
   const dotCls = connection === '实时连接' ? 'dot live' : connection === '连接失败' || connection === '需要登录' ? 'dot error' : 'dot working';
+  const authControl = connection === '需要登录' || connection === '连接失败'
+    ? btn('访问凭据', login, 'ghost', 'key')
+    : iconBtn('访问凭据', login, 'key');
   $('session').replaceChildren(
-    el('div', 'session-status', el('i', dotCls), el('span', '', connection)),
+    el('div', 'session-status',
+      el('i', dotCls),
+      el('span', '', connection),
+      el('span', 'foot-spacer'),
+      iconBtn('自检与自优化', () => actions.openSelfOptimize(), 'sparkles'),
+      authControl
+    ),
     el('div', 'session-actions',
-      btn(hasDesktopSettings() ? 'Agent 设置' : 'Bot 监控', openDesktopSettings, 'ghost', 'sliders'),
-      btn('访问凭据', login, 'ghost', 'key')
+      btn(hasDesktopSettings() ? 'Agent 设置' : 'Bot 监控', openDesktopSettings, 'ghost', 'sliders')
     )
   );
 }
 
 function openDesktopSettings() {
-  return agentManagement(onSettingsChanged, instance => chats.botSettings(instance, openDesktopSettings));
+  return agentManagement(onSettingsChanged, instance => chats.botSettings(instance, openDesktopSettings), {
+    promptMainBot
+  });
+}
+
+async function promptMainBot(text) {
+  const mainId = state.mainThread?.id;
+  if (mainId) await openThread(mainId);
+  else await go('#chat?instance=main');
+  chats.seedDraftText(text);
+  requestAnimationFrame(() => {
+    const inp = $('input');
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+  });
 }
 
 function renderChrome() {

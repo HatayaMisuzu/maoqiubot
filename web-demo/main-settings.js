@@ -33,11 +33,46 @@ const protocolOptions = [
 ].map(([id, name]) => ({ id, name }));
 const flags = (fields, values) => Object.fromEntries(Object.keys(fields).map(k => [k, values[k] === 'on']));
 
-export async function mainModels(refresh, load, back) {
+export async function mainModels(refresh, load, back, opts = {}) {
   const settings = await api('/chat/models');
   const rows = settings.models.map(model => {
     const active = model.id === settings.activeId;
     const external = protocolOptions.some(p => p.id === model.protocol);
+    const secondary = [
+      external && !model.disabled ? btn('读取模型列表', async () => {
+        const result = await api('/chat/models/discover', { id: model.id });
+        if (!result.models.length) throw Error('服务返回的模型列表为空，可手填模型 ID。');
+        form('可用模型', [
+          { key: 'model', label: '选择模型 ID', options: result.models.map(id => ({ id, name: id })), required: true }
+        ], '继续编辑', ({ model: selected }) => edit({ ...model, model: selected }, refresh, load, back, opts),
+        { back: () => mainModels(refresh, load, back, opts) });
+      }, 'ghost btn-xs') : null,
+      external && !model.disabled ? btn('测试能力', () => form('选择模型能力', [{
+        key: 'capability',
+        label: '实际测试',
+        options: [
+          { id: 'tools', name: '工具回环' },
+          { id: 'structured', name: '结构化输出' },
+          { id: 'stream', name: '流式响应' },
+          { id: 'vision', name: '图片请求' }
+        ]
+      }], '发送测试', async ({ capability }) => {
+        const finding = await api('/chat/models/capability', { id: model.id, capability });
+        notice((finding.ok ? '通过' : '未通过') + ' · ' + new Date(finding.testedAt).toLocaleString());
+      }, { back: () => mainModels(refresh, load, back, opts) }), 'ghost btn-xs') : null,
+      external && !model.disabled ? btn('注册为工作 Bot', async () => {
+        const bot = await api('/instances/api', { modelId: model.id });
+        await load?.();
+        await refresh?.();
+        await mainModels(refresh, load, back, opts);
+        notice('已注册工作 Bot · ' + bot.name);
+      }, 'ghost btn-xs', 'bot') : null,
+      external && !active ? btn(model.disabled ? '启用配置' : '停用配置', async () => {
+        await api('/chat/models', { action: 'toggle', id: model.id, disabled: !model.disabled });
+        await mainModels(refresh, load, back, opts);
+      }, 'ghost btn-xs') : null
+    ].filter(Boolean);
+
     return el('article', 'record',
       el('div', 'record-head',
         el('strong', '', model.name),
@@ -46,51 +81,19 @@ export async function mainModels(refresh, load, back) {
       el('small', 'muted', model.protocol === 'codex'
         ? '本机个人登录'
         : external
-          ? [model.model, model.baseUrl, protocolOptions.find(p => p.id === model.protocol)?.name, model.hasKey ? '已配置密钥' : ''].filter(Boolean).join(' · ')
+          ? [model.model, protocolOptions.find(p => p.id === model.protocol)?.name, model.hasKey ? '已配置密钥' : '未配置密钥'].filter(Boolean).join(' · ')
           : '插件提供的文本模型'),
       el('div', 'actions',
         !active && !model.disabled ? btn('设为主聊', async () => {
           await api('/chat/models', { action: 'select', id: model.id });
           await refresh?.();
-          await mainModels(refresh, load, back);
+          await mainModels(refresh, load, back, opts);
         }, 'primary btn-xs') : null,
-        external ? btn('编辑', () => edit(model, refresh, load, back), 'secondary btn-xs') : null,
-        external && !model.disabled ? btn('注册为工作 Bot', async () => {
-          const bot = await api('/instances/api', { modelId: model.id });
-          await load?.();
-          await refresh?.();
-          await mainModels(refresh, load, back);
-          notice('已注册工作 Bot · ' + bot.name);
-        }, 'secondary btn-xs', 'bot') : null,
+        external ? btn('编辑', () => edit(model, refresh, load, back, opts), 'secondary btn-xs') : null,
         external && !model.disabled ? btn('测试连接', async () => {
           const result = await api('/chat/models/test', { id: model.id });
           notice('模型已响应 · ' + result.model);
         }, 'secondary btn-xs') : null,
-        external && !model.disabled ? btn('测试能力', () => form('选择模型能力', [{
-          key: 'capability',
-          label: '实际测试',
-          options: [
-            { id: 'tools', name: '工具回环' },
-            { id: 'structured', name: '结构化输出' },
-            { id: 'stream', name: '流式响应' },
-            { id: 'vision', name: '图片请求' }
-          ]
-        }], '发送测试', async ({ capability }) => {
-          const finding = await api('/chat/models/capability', { id: model.id, capability });
-          notice((finding.ok ? '通过' : '未通过') + ' · ' + new Date(finding.testedAt).toLocaleString());
-        }, { back: () => mainModels(refresh, load, back) }), 'secondary btn-xs') : null,
-        external && !model.disabled ? btn('读取模型列表', async () => {
-          const result = await api('/chat/models/discover', { id: model.id });
-          if (!result.models.length) throw Error('服务返回的模型列表为空，可手填模型 ID。');
-          form('可用模型', [
-            { key: 'model', label: '选择模型 ID', options: result.models.map(id => ({ id, name: id })), required: true }
-          ], '继续编辑', ({ model: selected }) => edit({ ...model, model: selected }, refresh, load, back),
-          { back: () => mainModels(refresh, load, back) });
-        }, 'secondary btn-xs') : null,
-        external && !active ? btn(model.disabled ? '启用配置' : '停用配置', async () => {
-          await api('/chat/models', { action: 'toggle', id: model.id, disabled: !model.disabled });
-          await mainModels(refresh, load, back);
-        }, 'ghost btn-xs') : null,
         external ? btn('删除配置', async () => {
           const ok = await confirmDialog({
             title: '删除模型配置',
@@ -101,40 +104,48 @@ export async function mainModels(refresh, load, back) {
           if (!ok) return;
           await api('/chat/models', { action: 'delete', id: model.id });
           await refresh?.();
-          await mainModels(refresh, load, back);
-        }, 'destructive-ghost btn-xs') : null
+          await mainModels(refresh, load, back, opts);
+        }, 'destructive-ghost btn-xs') : null,
+        secondary.length ? el('details', 'inline-more', el('summary', '', '更多 ▾'), ...secondary) : null
       )
     );
   });
 
   displayDialog('主聊模型', [
-    el('p', 'muted', '主聊使用这里选定的模型。工作 Bot 各自使用自己的原生会话与模型。'),
+    el('p', 'muted', '主聊使用这里选定的模型；流式、输出上限、温度等技术参数已收起，也可直接让小毛球帮你调整。'),
     ...rows
   ], [
-    btn('添加模型', () => edit({}, refresh, load, back), 'primary', 'plus'),
+    opts.askBot ? btn('让小毛球帮我调优', () => { $('dialog').close(); opts.askBot(); }, 'ghost btn-sm foot-spacer', 'sparkles') : null,
+    btn('添加模型', () => edit({}, refresh, load, back, opts), 'primary', 'plus'),
     btn('关闭', () => $('dialog').close(), 'ghost')
   ], { back, wide: true });
 }
 
-function edit(model, refresh, load, back) {
+function edit(model, refresh, load, back, opts = {}) {
+  const basicFeatureKeys = new Set(['shareProject', 'sharePersonal', 'shareAttachments']);
   const fields = [
     { key: 'name', label: '显示名', value: model.name, required: true },
     { key: 'protocol', label: '接口协议', options: protocolOptions, value: model.protocol ?? 'openai-compatible', required: true },
     { key: 'baseUrl', label: 'API Base URL', type: 'url', value: model.baseUrl, placeholder: 'https://example.com/v1', required: true },
     { key: 'model', label: '模型 ID', value: model.model, required: true },
     { key: 'apiKey', label: 'API 密钥（留空保留现有密钥）', type: 'password' },
-    { key: 'keyEnv', label: '密钥环境变量（可选）', value: model.keyEnv, placeholder: 'MAOQIU_MODEL_KEY_…' },
-    toggle('clearKey', '清除已保存密钥', false),
-    ...Object.entries(features).map(([key, label]) => toggle(key, label, model[key])),
-    { key: 'inputChars', label: '上下文字符预算', type: 'number', value: model.inputChars ?? 24000, required: true },
-    { key: 'contextWindow', label: '可选模型上下文窗口（令牌数，1024-2000000，留空按字符折算）', type: 'number', min: 1024, max: 2000000, value: model.contextWindow ?? '' },
-    { key: 'outputTokens', label: '输出令牌预算', type: 'number', value: model.outputTokens ?? 1600, required: true },
-    { key: 'outputLimitField', label: '输出预算接口字段', options: ['max_completion_tokens', 'max_tokens'].map(id => ({ id, name: id })), value: model.outputLimitField ?? 'max_completion_tokens' },
-    { key: 'timeoutMs', label: '模型响应超时（毫秒）', type: 'number', value: model.timeoutMs ?? 60000, required: true },
-    { key: 'chatPath', label: '对话接口路径（留空使用所选协议默认值）', value: model.chatPath },
-    { key: 'modelsPath', label: '模型列表路径', value: model.modelsPath, placeholder: '/models' },
-    { key: 'temperature', label: '可选温度（0 到 1，模型须支持）', value: model.temperature, placeholder: '使用模型默认值' },
-    { key: 'headers', label: '兼容请求头（可选 JSON）', type: 'textarea', value: JSON.stringify(model.headers ?? {}, null, 2) }
+    ...Object.entries(features)
+      .filter(([key]) => basicFeatureKeys.has(key))
+      .map(([key, label]) => toggle(key, label, model[key])),
+    { key: 'keyEnv', label: '密钥环境变量（可选）', value: model.keyEnv, placeholder: 'MAOQIU_MODEL_KEY_…', advanced: true },
+    { ...toggle('clearKey', '清除已保存密钥', false), advanced: true },
+    ...Object.entries(features)
+      .filter(([key]) => !basicFeatureKeys.has(key))
+      .map(([key, label]) => ({ ...toggle(key, label, model[key]), advanced: true })),
+    { key: 'inputChars', label: '上下文字符预算', type: 'number', value: model.inputChars ?? 24000, required: true, advanced: true },
+    { key: 'contextWindow', label: '可选模型上下文窗口（令牌数，1024-2000000，留空按字符折算）', type: 'number', min: 1024, max: 2000000, value: model.contextWindow ?? '', advanced: true },
+    { key: 'outputTokens', label: '输出令牌预算', type: 'number', value: model.outputTokens ?? 1600, required: true, advanced: true },
+    { key: 'outputLimitField', label: '输出预算接口字段', options: ['max_completion_tokens', 'max_tokens'].map(id => ({ id, name: id })), value: model.outputLimitField ?? 'max_completion_tokens', advanced: true },
+    { key: 'timeoutMs', label: '模型响应超时（毫秒）', type: 'number', value: model.timeoutMs ?? 60000, required: true, advanced: true },
+    { key: 'chatPath', label: '对话接口路径（留空使用所选协议默认值）', value: model.chatPath, advanced: true },
+    { key: 'modelsPath', label: '模型列表路径', value: model.modelsPath, placeholder: '/models', advanced: true },
+    { key: 'temperature', label: '可选温度（0 到 1，模型须支持）', value: model.temperature, placeholder: '使用模型默认值', advanced: true },
+    { key: 'headers', label: '兼容请求头（可选 JSON）', type: 'textarea', value: JSON.stringify(model.headers ?? {}, null, 2), advanced: true }
   ];
   form(model.id ? '编辑主聊模型' : '添加主聊模型', fields, '保存', async values => {
     let headers;
@@ -162,8 +173,8 @@ function edit(model, refresh, load, back) {
       headers
     });
     await refresh?.();
-    await mainModels(refresh, load, back);
-  }, { back: () => mainModels(refresh, load, back) });
+    await mainModels(refresh, load, back, opts);
+  }, { back: () => mainModels(refresh, load, back, opts), askBot: opts.askBot, askBotLabel: '让小毛球帮我调参' });
 }
 
 export async function memories(threadId, back) {
@@ -281,14 +292,20 @@ export async function daily(threadId, back) {
   ], { back });
 }
 
-export async function mainPermissions(back) {
+export async function mainPermissions(back, opts = {}) {
   const policy = await api('/chat/policy');
+  const coreKeys = new Set(['task', 'memory', 'homeContent', 'routineRouting', 'routineWrites', 'memoryCandidates']);
   form('主聊工具权限', [
-    ...Object.entries(permissions).map(([key, label]) => toggle(key, label, policy[key])),
-    { key: 'toolBudget', label: '本轮起始工具预算', type: 'number', value: policy.toolBudget ?? 10, required: true },
-    { key: 'toolHardLimit', label: '本轮工具硬上限', type: 'number', value: policy.toolHardLimit ?? 100, required: true },
+    ...Object.entries(permissions)
+      .filter(([key]) => coreKeys.has(key))
+      .map(([key, label]) => toggle(key, label, policy[key])),
     { key: 'readRoots', label: '可读取的资料目录（每行一个绝对路径）', type: 'textarea', value: policy.readRoots.join('\n') },
-    { key: 'writeRoots', label: '可新建文本的目录（每行一个绝对路径）', type: 'textarea', value: policy.writeRoots.join('\n') }
+    { key: 'writeRoots', label: '可新建文本的目录（每行一个绝对路径）', type: 'textarea', value: policy.writeRoots.join('\n') },
+    ...Object.entries(permissions)
+      .filter(([key]) => !coreKeys.has(key))
+      .map(([key, label]) => ({ ...toggle(key, label, policy[key]), advanced: true })),
+    { key: 'toolBudget', label: '本轮起始工具预算', type: 'number', value: policy.toolBudget ?? 10, required: true, advanced: true },
+    { key: 'toolHardLimit', label: '本轮工具硬上限', type: 'number', value: policy.toolHardLimit ?? 100, required: true, advanced: true }
   ], '保存', async values => {
     const roots = key => values[key].split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     await api('/chat/policy', {
@@ -299,5 +316,10 @@ export async function mainPermissions(back) {
       writeRoots: roots('writeRoots')
     });
     notice('主聊工具权限已保存。');
-  }, { back });
+  }, {
+    back,
+    askBot: opts.askBot,
+    askBotLabel: '让小毛球帮我配权限',
+    description: '只需关注常用授权与资料目录；其余细分权限与工具预算已收起，也可以直接在对话中让小毛球生成确认卡帮你调整。'
+  });
 }

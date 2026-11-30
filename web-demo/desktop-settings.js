@@ -69,10 +69,13 @@ export async function desktopSettings(onUpdated, back) {
 
   displayDialog('执行实例与工作区', [
     labels,
-    el('small', 'muted mono', settings.file),
     !settings.editable ? el('p', 'muted', '当前从独立 JSON 文件加载配置。') : null,
     list,
-    hermes
+    hermes,
+    settings.file ? el('details', 'tech-fold',
+      el('summary', '', '配置文件路径'),
+      el('small', 'muted mono', settings.file)
+    ) : null
   ], [
     settings.editable ? btn('新增实例', () => instanceForm(settings, null, false, onUpdated, back), 'secondary', 'plus') : null,
     operation,
@@ -143,8 +146,8 @@ function instanceForm(settings, instance, copy = false, onUpdated, back, draft) 
     { key: 'name', label: '显示名称', value: initial?.name, required: true },
     { key: 'command', label: '官方可执行程序名或完整路径', value: initial?.command, required: true },
     { key: 'workspaceRef', label: '工作区目录', value: initial?.workspaceRef || settings.workspace, required: true },
-    { key: 'profileId', label: 'Profile 绑定标识', value: initial?.profileId || 'default', required: true },
-    { key: 'configurationHome', label: 'Agent 配置目录', value: initial?.configuredHome, placeholder: initial?.configurationHome || '留空使用本机默认目录' },
+    { key: 'profileId', label: 'Profile 绑定标识', value: initial?.profileId || 'default', required: true, advanced: true },
+    { key: 'configurationHome', label: 'Agent 配置目录', value: initial?.configuredHome, placeholder: initial?.configurationHome || '留空使用本机默认目录', advanced: true },
     { key: 'codexProviderMode', label: 'Codex 供应商模式', options: [
       { id: 'official', name: '官方 ChatGPT 登录' },
       { id: 'native', name: '跟随本机供应商' }
@@ -155,7 +158,7 @@ function instanceForm(settings, instance, copy = false, onUpdated, back, draft) 
     await onUpdated?.();
     await desktopSettings(onUpdated, back);
     notice('配置已保存。点「测试连接」应用并检查。');
-  }, { back: () => desktopSettings(onUpdated, back) });
+  }, { back: () => desktopSettings(onUpdated, back), openAdvanced: Boolean(initial?.configuredHome) });
   const editingExistingCodex = Boolean(instance && !copy && instance.adapterKey === 'codex');
   const codexField = ui.controls.codexProviderMode.closest('label');
   const codexHint = editingExistingCodex

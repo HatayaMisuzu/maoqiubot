@@ -21,6 +21,11 @@ import { cancelSchedule, createSchedule, deleteSchedule, getSchedule, listOccurr
 import { listConditionCheckers } from '../automation/checkers.ts'
 import { createGoal, deleteGoal, getGoal, listGoals, pauseGoal, resumeGoal, stopGoal, updateGoal } from '../goals/index.ts'
 import { listGoalHandoffs } from '../goals/handoff.ts'
+import {
+  applyOptimizationProposal, createOptimizationProposal, diagnoseWorkbench,
+  dismissOptimizationProposal, latestDiagnostic, listOptimizations,
+  revertOptimizationProposal, unifiedWorkbenchConfig, updateModelSafeParams
+} from '../self-improve/index.ts'
 
 export function route(db:DatabaseSync,ctx:any){
   const {method,path,body:b,dataDir,principal,localRequest,query,plugins,nowMs}=ctx
@@ -74,6 +79,80 @@ export function route(db:DatabaseSync,ctx:any){
   if(path==='/context/dreaming'&&method==='GET'){
     if(!localRequest)fail('后台记忆整理状态限本机所有者',403)
     return dreamingStatus(db,dataDir)
+  }
+  if(area==='workbench'){
+    if(!localRequest)fail('工作台自优化与统一配置限本机所有者',403)
+    if(path==='/workbench/config'&&method==='GET'){
+      return unifiedWorkbenchConfig(db,dataDir,{
+        scope:query.get('scope')??'all',
+        threadId:query.get('threadId')||null,
+        plugins,
+        desktopStatus:ctx.desktopStatus
+      })
+    }
+    if(path==='/workbench/config'&&method==='PATCH'){
+      const applied:string[]=[]
+      if(b.context&&typeof b.context==='object'){
+        saveContextSettings(dataDir,b.context,{
+          summarizers:plugins?.summarizers?.().map((s:any)=>s.id),
+          embeddings:plugins?.embeddingProviders?.().map((e:any)=>e.id)
+        })
+        changed(db,'context',{action:'settings'})
+        applied.push('context')
+      }
+      if(b.policy&&typeof b.policy==='object'){
+        saveChatPolicy(dataDir,b.policy)
+        applied.push('policy')
+      }
+      if(b.persona&&typeof b.persona==='object'){
+        savePersona(dataDir,b.persona)
+        applied.push('persona')
+      }
+      if(typeof b.modelSelect==='string'&&b.modelSelect.trim()){
+        updateModelSettings(dataDir,{action:'select',id:b.modelSelect.trim()},plugins?.providers())
+        changed(db,'instance',{})
+        applied.push('modelSelect')
+      }
+      if(b.modelParams&&typeof b.modelParams==='object'){
+        const mid=required(b.modelParams.modelId??b.modelParams.id,'modelId')
+        updateModelSafeParams(dataDir,mid,b.modelParams.params??b.modelParams,plugins)
+        changed(db,'instance',{})
+        applied.push('modelParams')
+      }
+      if(b.botSettings&&typeof b.botSettings==='object'){
+        const iid=required(b.botSettings.instanceId,'instanceId')
+        if(iid==='main')fail('请通过主聊配置调整小毛球自身设置')
+        saveBotSettings(db,iid,b.botSettings.settings??b.botSettings)
+        changed(db,'instance',{instanceId:iid})
+        applied.push('botSettings')
+      }
+      if(!applied.length)fail('请至少指定一项要更新的配置（context/policy/persona/modelSelect/modelParams/botSettings）')
+      return {applied,config:unifiedWorkbenchConfig(db,dataDir,{scope:'all',plugins,desktopStatus:ctx.desktopStatus})}
+    }
+    if(path==='/workbench/diagnostics'&&method==='GET'){
+      return {
+        latest:latestDiagnostic(db),
+        optimizations:listOptimizations(db,{status:'all',limit:40})
+      }
+    }
+    if(path==='/workbench/diagnostics'&&method==='POST'){
+      return diagnoseWorkbench(db,dataDir,{
+        threadId:typeof b.threadId==='string'?b.threadId:null,
+        plugins,
+        recordProposals:b.recordProposals!==false
+      })
+    }
+    if(path==='/workbench/optimizations'&&method==='GET'){
+      return {items:listOptimizations(db,{status:(query.get('status') as any)||'all',limit:Number(query.get('limit')??40)})}
+    }
+    if(path==='/workbench/optimizations'&&method==='POST'){
+      return createOptimizationProposal(db,{...b,source:b.source??'user'})
+    }
+    if(key==='optimizations'&&sub){
+      if(tail==='dismiss'&&method==='POST')return dismissOptimizationProposal(db,sub)
+      if(tail==='revert'&&method==='POST')return revertOptimizationProposal(db,dataDir,sub,{plugins})
+      if(tail==='apply'&&method==='POST')return applyOptimizationProposal(db,dataDir,sub,{plugins})
+    }
   }
   if(area==='automations'){
     if(!localRequest)fail('自动任务中心限本机所有者',403)

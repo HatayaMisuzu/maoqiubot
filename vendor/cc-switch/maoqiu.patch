@@ -1,5 +1,5 @@
 diff --git a/src-tauri/src/codex_config.rs b/src-tauri/src/codex_config.rs
-index d535ca449b93cd8b4e8c2b6031d06fb45e824114..dcfadf895be5f95c6882ed93fef64bb45224270f 100644
+index d535ca4..dcfadf8 100644
 --- a/src-tauri/src/codex_config.rs
 +++ b/src-tauri/src/codex_config.rs
 @@ -285,7 +285,10 @@ pub fn get_codex_config_dir() -> PathBuf {
@@ -15,7 +15,7 @@ index d535ca449b93cd8b4e8c2b6031d06fb45e824114..dcfadf895be5f95c6882ed93fef64bb4
  
  /// 获取 Codex auth.json 路径
 diff --git a/src-tauri/src/commands/import_export.rs b/src-tauri/src/commands/import_export.rs
-index e2a0ecd78570b0db783ef9fd61d6929bc446f408..c0edd69bc59d3c1e44c81ff749473e81e59272bd 100644
+index e2a0ecd..c0edd69 100644
 --- a/src-tauri/src/commands/import_export.rs
 +++ b/src-tauri/src/commands/import_export.rs
 @@ -46,34 +46,22 @@ pub async fn export_config_to_file(
@@ -72,7 +72,7 @@ index e2a0ecd78570b0db783ef9fd61d6929bc446f408..c0edd69bc59d3c1e44c81ff749473e81
  
      Ok(result.map(|p| p.to_string()))
 diff --git a/src-tauri/src/commands/settings.rs b/src-tauri/src/commands/settings.rs
-index 37de5791b4dbb8ce1d1e87aa8323c8e42950b97a..82d873bfcdbfb60b3141a9f3122f2e0166627c2a 100644
+index 37de579..82d873b 100644
 --- a/src-tauri/src/commands/settings.rs
 +++ b/src-tauri/src/commands/settings.rs
 @@ -345,7 +345,7 @@ pub async fn restart_app(app: AppHandle) -> Result<bool, String> {
@@ -85,7 +85,7 @@ index 37de5791b4dbb8ce1d1e87aa8323c8e42950b97a..82d873bfcdbfb60b3141a9f3122f2e01
      Ok(true)
  }
 diff --git a/src-tauri/src/config.rs b/src-tauri/src/config.rs
-index 85eaef0d8082c931df6b365e1cb6e62026df5335..9e436361304d1c7f305757c41bef1940230152e1 100644
+index 85eaef0..9e43636 100644
 --- a/src-tauri/src/config.rs
 +++ b/src-tauri/src/config.rs
 @@ -310,8 +310,17 @@ pub fn get_claude_settings_path() -> PathBuf {
@@ -107,7 +107,7 @@ index 85eaef0d8082c931df6b365e1cb6e62026df5335..9e436361304d1c7f305757c41bef1940
          return custom;
      }
 diff --git a/src-tauri/src/dsh_config.rs b/src-tauri/src/dsh_config.rs
-index ad5aa33f03b2cbbcacbd6ea7d731c52e71f11f4e..11955a97755558161fd26389913c566089e97534 100644
+index ad5aa33..11955a9 100644
 --- a/src-tauri/src/dsh_config.rs
 +++ b/src-tauri/src/dsh_config.rs
 @@ -51,7 +51,9 @@ pub(crate) fn target_paths() -> Vec<PathBuf> {
@@ -122,7 +122,7 @@ index ad5aa33f03b2cbbcacbd6ea7d731c52e71f11f4e..11955a97755558161fd26389913c5660
          .filter(|path| {
              let identity = path_identity(path);
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d61430bef 100644
+index 56dea01..192045e 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
 @@ -4,6 +4,7 @@ mod agy_smoke_tests;
@@ -561,7 +561,7 @@ index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d
              Ok(())
          })
          .invoke_handler(tauri::generate_handler![
-@@ -1614,12 +1292,7 @@ pub fn run() {
+@@ -1614,12 +1292,8 @@ pub fn run() {
              commands::get_log_config,
              commands::set_log_config,
              commands::restart_app,
@@ -572,10 +572,11 @@ index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d
 -            commands::check_for_updates,
 -            commands::open_portable_update_download,
 +            maoqiu_host::preview_legacy_config,
++            maoqiu_host::get_host_theme,
              commands::is_portable_mode,
              commands::copy_text_to_clipboard,
              commands::list_installed_plugins,
-@@ -1697,24 +1370,13 @@ pub fn run() {
+@@ -1697,24 +1371,13 @@ pub fn run() {
              commands::remove_custom_endpoint,
              // app_config_dir override via Store
              commands::get_app_config_dir_override,
@@ -600,7 +601,7 @@ index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d
              commands::save_file_dialog,
              commands::open_file_dialog,
              commands::open_zip_file_dialog,
-@@ -1723,10 +1385,8 @@ pub fn run() {
+@@ -1723,10 +1386,8 @@ pub fn run() {
              commands::list_backup_locations,
              commands::delete_backup_location,
              commands::reveal_backup_location,
@@ -611,7 +612,7 @@ index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d
              // Deep link import
              commands::merge_deeplink_config,
              commands::fetch_deeplink_icon,
-@@ -1767,15 +1427,11 @@ pub fn run() {
+@@ -1767,15 +1428,11 @@ pub fn run() {
              commands::delete_skill_repo_token,
              commands::install_skills_from_zip,
              // Auto launch
@@ -627,7 +628,7 @@ index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d
              commands::take_startup_attach_failures,
              tray::take_tray_navigation,
              tray_panel::tray_panel_state,
-@@ -1796,8 +1452,6 @@ pub fn run() {
+@@ -1796,8 +1453,6 @@ pub fn run() {
              commands::get_pricing_model_source,
              commands::set_pricing_model_source,
              commands::get_proxy_stack,
@@ -636,7 +637,7 @@ index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d
              commands::restart_codex_app_server_daemon,
              commands::acknowledge_codex_stale_clients,
              // Proxy failover commands
-@@ -1807,7 +1461,6 @@ pub fn run() {
+@@ -1807,7 +1462,6 @@ pub fn run() {
              commands::add_to_failover_queue,
              commands::remove_from_failover_queue,
              commands::get_auto_failover_enabled,
@@ -644,7 +645,7 @@ index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d
              // Usage statistics
              commands::get_usage_summary,
              commands::get_session_usage_summary,
-@@ -1845,9 +1498,6 @@ pub fn run() {
+@@ -1845,9 +1499,6 @@ pub fn run() {
              commands::get_session_image,
              commands::reveal_session_path,
              commands::export_session_markdown,
@@ -655,7 +656,7 @@ index 56dea01ff548e12ba5e79db7cad1db92c2021523..d6081f94e7a325f48036f615958f9f1d
              commands::run_tool_lifecycle_action,
              commands::prepare_tool_uninstall,
 diff --git a/src-tauri/src/main.rs b/src-tauri/src/main.rs
-index f5329eedaa22306ea17588bf35a9e51f49b25b43..f11b528f52930eb547cf306229e58ff7ae7436a9 100644
+index f5329ee..f11b528 100644
 --- a/src-tauri/src/main.rs
 +++ b/src-tauri/src/main.rs
 @@ -2,6 +2,13 @@
@@ -674,17 +675,17 @@ index f5329eedaa22306ea17588bf35a9e51f49b25b43..f11b528f52930eb547cf306229e58ff7
      // 参考: https://github.com/tauri-apps/tauri/issues/9394
 diff --git a/src-tauri/src/maoqiu_host.rs b/src-tauri/src/maoqiu_host.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9b96a781f53e6bc2334e17318e05a43b1ea8077b
+index 0000000..566a96f
 --- /dev/null
 +++ b/src-tauri/src/maoqiu_host.rs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,208 @@
 +use std::{
 +    io::{self, BufRead},
 +    path::Path,
 +};
 +use rusqlite::{Connection, OpenFlags};
 +use serde::Serialize;
-+use tauri::{AppHandle, Manager, State};
++use tauri::{AppHandle, Emitter, Manager, State};
 +
 +use crate::{database::Database, error::AppError, store::AppState};
 +
@@ -700,12 +701,33 @@ index 0000000000000000000000000000000000000000..9b96a781f53e6bc2334e17318e05a43b
 +                        let _ = window.set_focus();
 +                    }
 +                }
++                Ok("theme:light") => {
++                    let _ = app.emit("maoqiu:theme", "light");
++                    if let Some(window) = app.get_webview_window("main") {
++                        let _ = window.set_theme(Some(tauri::Theme::Light));
++                    }
++                }
++                Ok("theme:dark") => {
++                    let _ = app.emit("maoqiu:theme", "dark");
++                    if let Some(window) = app.get_webview_window("main") {
++                        let _ = window.set_theme(Some(tauri::Theme::Dark));
++                    }
++                }
 +                Ok("quit") | Err(_) => break,
 +                _ => {}
 +            }
 +        }
 +        app.exit(0);
 +    });
++}
++
++#[tauri::command]
++pub(crate) fn get_host_theme() -> Option<String> {
++    match std::env::var("MAOQIU_THEME").ok().as_deref() {
++        Some("light") => Some("light".to_string()),
++        Some("dark") => Some("dark".to_string()),
++        _ => None,
++    }
 +}
 +
 +#[derive(Serialize)]
@@ -866,7 +888,7 @@ index 0000000000000000000000000000000000000000..9b96a781f53e6bc2334e17318e05a43b
 +    }
 +}
 diff --git a/src-tauri/src/services/skill.rs b/src-tauri/src/services/skill.rs
-index 69b980461901d69e6efeef6f33338916c6542820..e76f7d10cba77708cfd0b1ca0b0424983232232e 100644
+index 69b9804..e76f7d1 100644
 --- a/src-tauri/src/services/skill.rs
 +++ b/src-tauri/src/services/skill.rs
 @@ -795,7 +795,7 @@ impl SkillService {
@@ -879,7 +901,7 @@ index 69b980461901d69e6efeef6f33338916c6542820..e76f7d10cba77708cfd0b1ca0b042498
              AppType::GrokBuild => home.join(".grok").join("skills"),
              AppType::OpenCode => home.join(".config").join("opencode").join("skills"),
 diff --git a/src-tauri/src/settings.rs b/src-tauri/src/settings.rs
-index be57bebb6ac1d170f62329c6edbe02ab91f4ca32..7e6423da16f1fe0f3ba07923bb014bc031772d79 100644
+index be57beb..7e6423d 100644
 --- a/src-tauri/src/settings.rs
 +++ b/src-tauri/src/settings.rs
 @@ -845,6 +845,9 @@ impl AppSettings {
@@ -914,10 +936,11 @@ index be57bebb6ac1d170f62329c6edbe02ab91f4ca32..7e6423da16f1fe0f3ba07923bb014bc0
      let settings = read_settings();
      let dir = match app {
          AppType::Claude => &settings.claude_config_dir,
-@@ -1897,6 +1915,28 @@ mod tests {
+@@ -1896,6 +1914,28 @@ mod tests {
+         );
      }
  
-     #[test]
++    #[test]
 +    #[serial_test::serial]
 +    fn hosted_settings_use_only_an_absolute_host_directory() {
 +        use crate::test_support::EnvVars;
@@ -939,19 +962,18 @@ index be57bebb6ac1d170f62329c6edbe02ab91f4ca32..7e6423da16f1fe0f3ba07923bb014bc0
 +        assert_eq!(AppSettings::settings_path(), Some(standalone_settings));
 +    }
 +
-+    #[test]
+     #[test]
      fn session_content_search_defaults_off_and_keeps_a_saved_choice() {
          assert!(!AppSettings::default().session_content_search_enabled);
-         let missing: AppSettings = serde_json::from_str("{}").unwrap();
 diff --git a/src-tauri/tauri.conf.json b/src-tauri/tauri.conf.json
-index 3357482f3a32d990b576b6365521add908cc657c..d1dd4e50994e24fe3b5cbe47265946988764432e 100644
+index 3357482..a691eae 100644
 --- a/src-tauri/tauri.conf.json
 +++ b/src-tauri/tauri.conf.json
 @@ -1,8 +1,8 @@
  {
    "$schema": "https://schema.tauri.app/config/2",
 -  "productName": "CC Switch",
-+  "productName": "小毛球外接 Agent 管理",
++  "productName": "小毛球 Agent 设置",
    "version": "4.0.43",
 -  "identifier": "com.ccswitch.desktop",
 +  "identifier": "com.xiaomaoqiu.agent-manager",
@@ -963,7 +985,7 @@ index 3357482f3a32d990b576b6365521add908cc657c..d1dd4e50994e24fe3b5cbe4726594698
        {
          "label": "main",
 -        "title": "",
-+        "title": "小毛球 · 外接 Agent 管理",
++        "title": "小毛球 · Agent 设置",
          "titleBarStyle": "Overlay",
 -        "trafficLightPosition": { "x": 14, "y": 16 },
 +        "trafficLightPosition": {
@@ -1003,27 +1025,38 @@ index 3357482f3a32d990b576b6365521add908cc657c..d1dd4e50994e24fe3b5cbe4726594698
    }
  }
 diff --git a/src/App.tsx b/src/App.tsx
-index f8476540dcd5feb3aa185e2c5793f7df3f237377..f646576d6aaf79036240f26108bc9598cedc2ee5 100644
+index f847654..bc2834c 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
-@@ -107,7 +107,6 @@ import { proxyApi } from "@/lib/api/proxy";
+@@ -80,7 +80,6 @@ import {
+ import { Sidebar } from "@/components/shell/Sidebar";
+ import { useUpdate } from "@/contexts/UpdateContext";
+ import { AutoUpdatePrompt } from "@/components/AutoUpdatePrompt";
+-import { NewLayoutDialog } from "@/components/shell/NewLayoutDialog";
+ import {
+   AppPageHeader,
+   WindowControlsContext,
+@@ -106,8 +105,6 @@ import { SwitchModePanel } from "@/components/providers/mode/SwitchModePanel";
+ import { proxyApi } from "@/lib/api/proxy";
  import type { AppMode, StartupAttachFailure } from "@/types/proxy";
  import { DeepLinkImportDialog } from "@/components/DeepLinkImportDialog";
- import { FirstRunNoticeDialog } from "@/components/FirstRunNoticeDialog";
+-import { FirstRunNoticeDialog } from "@/components/FirstRunNoticeDialog";
 -import { WhatsNewNotice } from "@/components/WhatsNewDialog";
  import { Badge } from "@/components/ui/badge";
  import { Button } from "@/components/ui/button";
  import { HoverTip } from "@/components/ui/hover-tip";
-@@ -2089,7 +2088,6 @@ function App() {
+@@ -2087,9 +2084,6 @@ function App() {
+       />
+ 
        <DeepLinkImportDialog />
-       <FirstRunNoticeDialog />
-       <NewLayoutDialog />
+-      <FirstRunNoticeDialog />
+-      <NewLayoutDialog />
 -      <WhatsNewNotice />
      </WindowControlsContext.Provider>
    );
  }
 diff --git a/src/components/sessions/utils.ts b/src/components/sessions/utils.ts
-index 2da3387f5e36f7abbb36eaccda1dd3dc12cafb90..74f62caf3dbedc62104f12cbce87251d52236b7e 100644
+index 2da3387..74f62ca 100644
 --- a/src/components/sessions/utils.ts
 +++ b/src/components/sessions/utils.ts
 @@ -82,8 +82,7 @@ export const nativeDeleteHintKey = (
@@ -1037,7 +1070,7 @@ index 2da3387f5e36f7abbb36eaccda1dd3dc12cafb90..74f62caf3dbedc62104f12cbce87251d
  export interface SessionProjectGroup {
    key: string;
 diff --git a/src/components/settings/ImportExportSection.tsx b/src/components/settings/ImportExportSection.tsx
-index dbfd843cf8475e766937dcf4278e303a977b649f..9781102aa4b5e40803a40215ef4341ca58f63948 100644
+index dbfd843..9781102 100644
 --- a/src/components/settings/ImportExportSection.tsx
 +++ b/src/components/settings/ImportExportSection.tsx
 @@ -9,11 +9,12 @@ import {
@@ -1089,7 +1122,7 @@ index dbfd843cf8475e766937dcf4278e303a977b649f..9781102aa4b5e40803a40215ef4341ca
            status={status}
            errorMessage={errorMessage}
 diff --git a/src/components/settings/SettingsPage.tsx b/src/components/settings/SettingsPage.tsx
-index 6d079b3ba94307b7779f2e39d5cc5161475a329a..492df73d58a62c470c693b469b9d7566133b1f17 100644
+index 6d079b3..492df73 100644
 --- a/src/components/settings/SettingsPage.tsx
 +++ b/src/components/settings/SettingsPage.tsx
 @@ -31,10 +31,7 @@ import { settingsApi, type AppId } from "@/lib/api";
@@ -1241,7 +1274,7 @@ index 6d079b3ba94307b7779f2e39d5cc5161475a329a..492df73d58a62c470c693b469b9d7566
                title={t("settings.advanced.privacyFilter.title")}
                help={{
 diff --git a/src/components/shell/Sidebar.tsx b/src/components/shell/Sidebar.tsx
-index 78a80ae76f77684b6d3443115c26f51c9c1a5779..7fb3272c81a492100415a98341e45bbbd48f9fd4 100644
+index 78a80ae..c0110a7 100644
 --- a/src/components/shell/Sidebar.tsx
 +++ b/src/components/shell/Sidebar.tsx
 @@ -12,7 +12,6 @@ import {
@@ -1252,25 +1285,101 @@ index 78a80ae76f77684b6d3443115c26f51c9c1a5779..7fb3272c81a492100415a98341e45bbb
    KeyRound,
    Layers,
    LayoutGrid,
-@@ -152,7 +151,7 @@ function SidebarTopBar({
-             className="pointer-events-none h-5 w-5 shrink-0"
-           />
+@@ -45,9 +44,29 @@ import { useSidebarStatus, type AppNavStatus } from "@/hooks/useSidebarStatus";
+ import { HoverTip } from "@/components/ui/hover-tip";
+ import { DRAG_REGION_ATTR, DRAG_REGION_STYLE, isMac } from "@/lib/platform";
+ import { cn } from "@/lib/utils";
+-import ccswitchLogo from "@/assets/icons/logo.svg";
+ import { APP_DISPLAY_NAME, AppGlyph } from "./AppGlyph";
+ 
++function MaoqiuBrandMark() {
++  return (
++    <span
++      aria-hidden="true"
++      className="pointer-events-none flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] bg-action text-action-fg"
++    >
++      <svg
++        viewBox="0 0 24 24"
++        fill="none"
++        stroke="currentColor"
++        strokeWidth="1.75"
++        strokeLinecap="round"
++        strokeLinejoin="round"
++        className="h-4 w-4"
++      >
++        <path d="M17 16a8.8 8.8 0 1 1 1.5-4.7c0 3.8-2.8 5.9-1.5 7.4 1.1 1.3 3.5.8 5 .8 M5 7a17 17 0 0 1 10 12 M3.5 10a14 14 0 0 1 8 9 M7 4.7a18 18 0 0 1 7 5 M11 3.2l5 3.1 M9 8c2.3-2 4.3-3 6.5-3.1 M11.4 10c2.1-1.9 4.1-3.2 6.3-3.6 M13.2 12.8c2.2-2.1 4.1-3.3 5.5-3.6 M15 15.3l3-2.4" />
++      </svg>
++    </span>
++  );
++}
++
+ const NO_DRAG = { WebkitAppRegion: "no-drag" } as React.CSSProperties;
+ 
+ type IconComponent = ComponentType<{ className?: string }>;
+@@ -145,14 +164,9 @@ function SidebarTopBar({
+           {...DRAG_REGION_ATTR}
+           style={DRAG_REGION_STYLE as React.CSSProperties}
+         >
+-          <img
+-            src={ccswitchLogo}
+-            alt=""
+-            draggable={false}
+-            className="pointer-events-none h-5 w-5 shrink-0"
+-          />
++          <MaoqiuBrandMark />
            <span className="pointer-events-none me-auto min-w-0 truncate text-strong font-semibold text-fg-1">
 -            CC Switch
-+            外接 Agent 管理
++            毛球 · Agent 设置
            </span>
            {toggleButton}
          </div>
-@@ -197,7 +196,7 @@ function SidebarTopBar({
-             className="h-[22px] w-[22px] shrink-0"
-           />
+@@ -187,17 +201,10 @@ function SidebarTopBar({
+       style={DRAG_REGION_STYLE as React.CSSProperties}
+     >
+       {!collapsed && !isMac() && (
+-        // 左上角品牌（Windows / Linux）：图标 + 名字。macOS 左上角留给红绿灯，不放。
+-        // 图片不接收指针事件，拖它也是在拖窗口
+         <span className="pointer-events-none me-auto flex min-w-0 items-center gap-2 ps-1.5">
+-          <img
+-            src={ccswitchLogo}
+-            alt=""
+-            draggable={false}
+-            className="h-[22px] w-[22px] shrink-0"
+-          />
++          <MaoqiuBrandMark />
            <span className="truncate text-strong font-semibold text-fg-1">
 -            CC Switch
-+            外接 Agent 管理
++            毛球 · Agent 设置
            </span>
          </span>
        )}
-@@ -699,10 +698,8 @@ function NavItem({
+@@ -484,8 +491,9 @@ function AppNavItem({
+       onClick={onSelect}
+       aria-current={selected ? "page" : undefined}
+       className={cn(
+-        "mx-2 flex h-nav-row w-[184px] shrink-0 items-center gap-2 rounded-control px-2 text-start transition-colors hover:bg-subtle",
+-        selected && "bg-selected font-medium hover:bg-selected",
++        "relative mx-2 flex h-nav-row w-[184px] shrink-0 items-center gap-2 rounded-control px-2 text-start transition-colors hover:bg-subtle",
++        selected &&
++          "bg-selected font-medium hover:bg-selected before:absolute before:inset-y-1.5 before:start-0 before:w-[2.5px] before:rounded-full before:bg-action",
+       )}
+     >
+       <AppGlyph app={app} size={16} badgeClassName={badgeBg} />
+@@ -645,10 +653,11 @@ function NavItem({
+         aria-label={trailingLabel ? accessibleName : undefined}
+         aria-current={selected ? "page" : undefined}
+         className={cn(
+-          "flex h-nav-row shrink-0 items-center gap-2 rounded-control px-2 text-start transition-colors hover:bg-subtle",
++          "relative flex h-nav-row shrink-0 items-center gap-2 rounded-control px-2 text-start transition-colors hover:bg-subtle",
+           // 底栏两项按各自文字分宽度：「Apps」这类短词不必占满一半，长词（Optionen、Настройки）才放得下
+           compact ? "min-w-0 flex-auto shrink" : "mx-2 w-[184px]",
+-          selected && "bg-selected font-medium hover:bg-selected",
++          selected &&
++            "bg-selected font-medium hover:bg-selected before:absolute before:inset-y-1.5 before:start-0 before:w-[2.5px] before:rounded-full before:bg-action",
+         )}
+       >
+         {glyph(18)}
+@@ -699,10 +708,8 @@ function NavItem({
  const SETTINGS_ITEMS: { section: SettingsSection; icon: IconComponent }[] = [
    { section: "general", icon: SlidersHorizontal },
    { section: "appConfig", icon: Folder },
@@ -1281,7 +1390,7 @@ index 78a80ae76f77684b6d3443115c26f51c9c1a5779..7fb3272c81a492100415a98341e45bbb
  ];
  
  function SettingsDirectory({
-@@ -770,7 +767,7 @@ function SettingsDirectory({
+@@ -770,7 +777,7 @@ function SettingsDirectory({
        </div>
        {!collapsed && version && (
          <div className="shrink-0 px-4 pb-4 text-caption text-fg-3">
@@ -1290,8 +1399,54 @@ index 78a80ae76f77684b6d3443115c26f51c9c1a5779..7fb3272c81a492100415a98341e45bbb
          </div>
        )}
      </>
+diff --git a/src/components/theme-provider.tsx b/src/components/theme-provider.tsx
+index 9002cc7..5154fb3 100644
+--- a/src/components/theme-provider.tsx
++++ b/src/components/theme-provider.tsx
+@@ -6,6 +6,7 @@ import React, {
+   useState,
+ } from "react";
+ import { invoke } from "@tauri-apps/api/core";
++import { listen } from "@tauri-apps/api/event";
+ 
+ type Theme = "light" | "dark" | "system";
+ 
+@@ -68,6 +69,33 @@ export function ThemeProvider({
+ 
+   const [theme, setThemeState] = useState<Theme>(getInitialTheme);
+ 
++  // Sync theme from host workbench (Xiaomaoqiu) on launch and live updates
++  useEffect(() => {
++    let active = true;
++    let unlisten: (() => void) | undefined;
++    void invoke<string | null>("get_host_theme")
++      .then((hostTheme) => {
++        if (active && (hostTheme === "light" || hostTheme === "dark")) {
++          setThemeState(hostTheme);
++        }
++      })
++      .catch(() => {});
++    void listen<string>("maoqiu:theme", (event) => {
++      if (active && (event.payload === "light" || event.payload === "dark")) {
++        setThemeState(event.payload);
++      }
++    })
++      .then((fn) => {
++        if (active) unlisten = fn;
++        else fn();
++      })
++      .catch(() => {});
++    return () => {
++      active = false;
++      unlisten?.();
++    };
++  }, []);
++
+   useEffect(() => {
+     if (typeof window === "undefined") {
+       return;
 diff --git a/src/config/appSpecs.ts b/src/config/appSpecs.ts
-index 0eacb7edcda21e742f97014ba4a5b88210d2f91e..3d3a963d413440b38ac9bf879be25ce7bf39a7bb 100644
+index 0eacb7e..3d3a963 100644
 --- a/src/config/appSpecs.ts
 +++ b/src/config/appSpecs.ts
 @@ -316,6 +316,7 @@ export function appHas<Cap extends keyof AppCaps>(
@@ -1303,7 +1458,7 @@ index 0eacb7edcda21e742f97014ba4a5b88210d2f91e..3d3a963d413440b38ac9bf879be25ce7
      APP_SPECS[app as AppId][cap]
    );
 diff --git a/src/hooks/useImportExport.ts b/src/hooks/useImportExport.ts
-index 03c41bbd90d049cd9ea335e58c65f03601eabffa..53c16a25d9847a93f5ed6cd7b212ee125e652582 100644
+index 03c41bb..53c16a2 100644
 --- a/src/hooks/useImportExport.ts
 +++ b/src/hooks/useImportExport.ts
 @@ -1,3 +1,4 @@
@@ -1360,8 +1515,413 @@ index 03c41bbd90d049cd9ea335e58c65f03601eabffa..53c16a25d9847a93f5ed6cd7b212ee12
      status,
      errorMessage,
      backupId,
+diff --git a/src/index.css b/src/index.css
+index 787d0c6..ba0fee3 100644
+--- a/src/index.css
++++ b/src/index.css
+@@ -6,95 +6,91 @@
+   /* shadcn 组件用的 HSL token（可以带 /50 这类透明度），取值对齐 v7 设计稿的 tokens.css */
+   :root {
+     --background: 0 0% 100%;
+-    --foreground: 240 5.9% 10%;
++    --foreground: 60 2% 11%;
+     --card: 0 0% 100%;
+-    --card-foreground: 240 5.9% 10%;
++    --card-foreground: 60 2% 11%;
+     --popover: 0 0% 100%;
+-    --popover-foreground: 240 5.9% 10%;
++    --popover-foreground: 60 2% 11%;
+ 
+-    /* v7：主操作色和 --action-bg 一致（黑白），不再是蓝色 */
+-    --primary: 240 5.9% 10%;
+-    --primary-foreground: 0 0% 100%;
++    /* 对齐小毛球工作台主色调（克制暖墨黑 + 毛球花园森绿点缀） */
++    --primary: 0 0% 9%;
++    --primary-foreground: 0 0% 98%;
+ 
+-    --secondary: 240 10.3% 94.3%;
+-    --secondary-foreground: 240 5.9% 10%;
++    --secondary: 60 6% 95.5%;
++    --secondary-foreground: 0 0% 9%;
+ 
+-    --muted: 240 10.3% 94.3%;
+-    --muted-foreground: 240 4.3% 41.4%;
+-    --accent: 240 10.3% 94.3%;
+-    --accent-foreground: 240 5.9% 10%;
++    --muted: 60 6% 96%;
++    --muted-foreground: 60 2.5% 39%;
++    --accent: 60 6% 94.5%;
++    --accent-foreground: 60 3% 8%;
+ 
+-    --destructive: 0 84.2% 60.2%;
+-    --destructive-foreground: 0 0% 98%;
++    --destructive: 0 72% 51%;
++    --destructive-foreground: 0 0% 100%;
+ 
+-    --border: 240 10.2% 90.4%;
+-    --input: 240 10.2% 90.4%;
+-    /* 焦点环 = 主题色 #F97316（docs/design-system.html） */
+-    --ring: 24.6 95% 53.1%;
++    --border: 60 5% 89%;
++    --input: 60 5% 89%;
++    /* 焦点环对齐小毛球森绿 --brand-accent (#2f5233) */
++    --ring: 127 27% 26%;
+ 
+-    --radius: 0.5rem;
++    --radius: 0.625rem;
+   }
+ 
+   .dark {
+-    --background: 240 3.4% 11.4%;
+-    /* 文字色与下方 --text-1 一致（#e4e4e7）：纯白主文字铺满整屏时刺眼 */
+-    --foreground: 240 5.9% 90%;
+-    --card: 240 5.2% 19%;
+-    --card-foreground: 240 5.9% 90%;
+-    --popover: 240 5.2% 19%;
+-    --popover-foreground: 240 5.9% 90%;
+-
+-    --primary: 240 4.8% 95.9%;
+-    --primary-foreground: 240 5.9% 10%;
+-
+-    --secondary: 240 5% 15.7%;
+-    --secondary-foreground: 240 5.9% 90%;
+-
+-    --muted: 240 5% 15.7%;
+-    --muted-foreground: 240 5.4% 68.6%;
+-    --accent: 240 5% 15.7%;
+-    --accent-foreground: 240 5.9% 90%;
+-
+-    --destructive: 0 62.8% 30.6%;
+-    --destructive-foreground: 0 0% 98%;
+-
+-    --border: 240 5.3% 25.7%;
+-    --input: 240 5.3% 25.7%;
+-    /* 深色下焦点色压低饱和度和亮度（约 #d8783a），亮橙描边在深底上太刺眼 */
+-    --ring: 24 66% 54%;
+-  }
+-
+-  /* v7 设计 token（docs/research/2026-09-30-ui-design-v7/project/tokens.css）。
+-     --border / --ring 沿用上面的 HSL 版本，其余照设计稿的名字。
+-     --action-* 是实心按钮、开关的开、勾选框的操作色；主题色 #F97316 只覆盖这一组和 --ring。
+-     --action-text：橙色当文字用（链接）时用深一档，保证对比度。 */
++    --background: 0 0% 6.7%;
++    --foreground: 60 6% 89%;
++    --card: 0 0% 8.6%;
++    --card-foreground: 60 6% 89%;
++    --popover: 0 0% 10.5%;
++    --popover-foreground: 60 6% 89%;
++
++    --primary: 60 8% 94.5%;
++    --primary-foreground: 0 0% 6.7%;
++
++    --secondary: 60 2% 13.3%;
++    --secondary-foreground: 60 5% 92%;
++
++    --muted: 60 2% 13.3%;
++    --muted-foreground: 60 3% 60%;
++    --accent: 60 2% 14.5%;
++    --accent-foreground: 60 6% 95%;
++
++    --destructive: 0 72% 51%;
++    --destructive-foreground: 0 0% 100%;
++
++    --border: 60 2% 15.3%;
++    --input: 60 2% 15.3%;
++    /* 深色焦点环对齐小毛球深色森绿 (#68a36c) */
++    --ring: 124 25% 52%;
++  }
++
++  /* 对齐小毛球工作台暖纸白 / 深墨黑 + 花园森绿设计语言 */
+   :root {
+     --bg-app: #ffffff;
+-    --bg-sidebar: #f5f5f7;
+-    --bg-subtle: #efeff2;
+-    --bg-selected: #e4e4ea;
++    --bg-sidebar: #f6f6f5;
++    --bg-subtle: #f7f7f6;
++    --bg-selected: #ebebea;
+     --bg-card: #ffffff;
+-    --border-strong: #cfcfd6;
+-    --text-1: #18181b;
+-    --text-2: #52525b;
+-    --text-3: #65656e;
+-    --action-bg: #f97316;
+-    --action-fg: #ffffff;
+-    --action-hover: #ea620a;
+-    --action-text: #c2410c;
+-    --action-soft: #fff1e6;
+-    --inverse-bg: #18181b;
+-    --inverse-fg: #ffffff;
+-    --inverse-hover: #2e2e33;
+-    --overlay: rgba(9, 9, 11, 0.36);
+-    --control-off: #888890;
+-
+-    /* 模式色：直连蓝、路由青绿、聚合紫。--*-border 是当前卡片的边框，等于各自的 fill */
+-    --direct-fill: #0a84ff;
+-    --direct-text: #0063c7;
+-    --direct-soft: #eaf3ff;
+-    --direct-solid: #0066cc;
+-    --direct-on: #ffffff;
++    --border-strong: #d4d4d1;
++    --text-1: #1b1b1a;
++    --text-2: #666661;
++    --text-3: #787872;
++    --action-bg: #2f5233;
++    --action-fg: #f5f7f2;
++    --action-hover: #244028;
++    --action-text: #2f5233;
++    --action-soft: #ebf1eb;
++    --inverse-bg: #171717;
++    --inverse-fg: #fafafa;
++    --inverse-hover: #2d2d2c;
++    --overlay: rgba(15, 15, 15, 0.36);
++    --control-off: #92928c;
++
++    /* 模式色统一收敛到花园森绿与沉稳色系 */
++    --direct-fill: #2f5233;
++    --direct-text: #244028;
++    --direct-soft: #ebf1eb;
++    --direct-solid: #2f5233;
++    --direct-on: #f5f7f2;
+     --direct-border: var(--direct-fill);
+ 
+     --route-fill: #0d9488;
+@@ -104,132 +100,116 @@
+     --route-on: #ffffff;
+     --route-border: var(--route-fill);
+ 
+-    --stack-fill: #7c3aed;
+-    --stack-text: #6d28d9;
+-    --stack-soft: #f2ecfe;
+-    --stack-solid: #6d28d9;
++    --stack-fill: #5b4db8;
++    --stack-text: #4c3fa3;
++    --stack-soft: #f0effb;
++    --stack-solid: #5b4db8;
+     --stack-on: #ffffff;
+     --stack-border: var(--stack-fill);
+ 
+     --success: #16a34a;
+-    --success-text: #007634;
+-    --success-soft: #e8f7ee;
+-    --warning: #d97706;
+-    --warning-text: #a64a00;
+-    --warning-soft: #fef3c7;
++    --success-text: #15803d;
++    --success-soft: #eaf6ee;
++    --warning: #ca8a04;
++    --warning-text: #a16207;
++    --warning-soft: #fbf5e4;
+     --danger: #dc2626;
+     --danger-text: #b91c1c;
+-    --danger-soft: #fee2e2;
+-    --chart-1: #0891b2;
+-    /* 用量页的趋势图和热力图。暂时沿用 chart-1（深色下跟着 chart-1 变）；
+-       单独留一个变量，以后换用量图配色不牵动额度条等其他用 chart-1 的地方 */
++    --danger-soft: #fdecec;
++    --chart-1: #2f5233;
+     --chart-usage: var(--chart-1);
+-    /* 热力图 1–4 档：前三档用 chart-usage 保住饱和度，最深档换同色相深一级的 #0e7490。
+-       chart-usage 是中等亮度，只按浓度混的话最深档不够深，整张图偏淡 */
+-    --heat-1: color-mix(in srgb, var(--chart-usage) 32%, transparent);
+-    --heat-2: color-mix(in srgb, var(--chart-usage) 62%, transparent);
+-    --heat-3: var(--chart-usage);
+-    --heat-4: #0e7490;
+-    --chart-2: #db2777;
+-    --chart-grid: #ececf0;
+-
+-    /* 会话阅读页的 Agent 主题色：只用于提问竖条和助手 glyph，
+-       正文保持中性（决策 D4）。作文字用时对 --bg-app / --bg-subtle 对比度 ≥ 4.5:1 */
+-    --agent-claude: #c2613f;
+-    --agent-codex: #3f3f46;
+-    --agent-gemini: #3367d6;
++    --heat-1: color-mix(in srgb, var(--chart-usage) 24%, transparent);
++    --heat-2: color-mix(in srgb, var(--chart-usage) 50%, transparent);
++    --heat-3: color-mix(in srgb, var(--chart-usage) 78%, transparent);
++    --heat-4: #1e3821;
++    --chart-2: #ca8a04;
++    --chart-grid: #ecece9;
++
++    --agent-claude: #b45d3c;
++    --agent-codex: #2f5233;
++    --agent-gemini: #2563eb;
+     --agent-opencode: #0f766e;
+-    --agent-pi: #7c3aed;
++    --agent-pi: #5b4db8;
+     --agent-generic: var(--text-2);
+     --diff-add-bg: var(--success-soft);
+     --diff-del-bg: var(--danger-soft);
+ 
+-    --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
+-    --shadow-md:
+-      0 4px 12px rgba(16, 24, 40, 0.08), 0 1px 3px rgba(16, 24, 40, 0.06);
+-    --shadow-lg:
+-      0 20px 40px rgba(16, 24, 40, 0.16), 0 4px 12px rgba(16, 24, 40, 0.08);
++    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
++    --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.08);
++    --shadow-lg: 0 18px 50px rgba(0, 0, 0, 0.16);
+   }
+ 
+   .dark {
+-    --bg-app: #1c1c1e;
+-    --bg-sidebar: #161618;
+-    --bg-subtle: #26262a;
+-    --bg-selected: #313136;
+-    --bg-card: #2e2e33;
+-    --border-strong: #4a4a52;
+-    /* 三档文字都比纯白压低一截并拉开明度差：太亮时三档都贴近白色，整屏显得刺眼、层次压平。
+-       次级、三级对卡片底、选中底（--bg-card / --bg-selected）都 ≥ 4.5:1 */
+-    --text-1: #e4e4e7;
+-    --text-2: #ababb3;
+-    --text-3: #9a9aa2;
+-    /* 深色模式：实心块压暗一档（大面积不刺眼）+ 白字；文字、焦点描边用亮一档的 #fb923c */
+-    --action-bg: #ea580c;
+-    --action-fg: #ffffff;
+-    --action-hover: #f06d1f;
+-    --action-text: #fb923c;
+-    /* 深色下浅橙底用半透明叠在卡片 / 侧栏底色上：不透明的深橙会发闷、像一块棕色 */
+-    --action-soft: rgba(249, 115, 21, 0.12);
+-    --inverse-bg: #f4f4f5;
+-    --inverse-fg: #18181b;
+-    --inverse-hover: #e4e4e7;
+-    --overlay: rgba(0, 0, 0, 0.55);
+-    --control-off: #6f6f77;
+-
+-    /* 深色模式的模式色压低亮度和饱和度：原来的亮蓝 / 青绿 / 亮紫在深底上太刺眼。
+-       浅底用半透明叠加，当前卡片边框用半透明的 fill */
+-    --direct-fill: #4a8fd9;
+-    --direct-text: #8fb8e6;
+-    --direct-soft: rgba(74, 143, 217, 0.12);
+-    --direct-solid: #2f6db3;
+-    --direct-on: #ffffff;
+-    --direct-border: color-mix(in srgb, var(--direct-fill) 50%, transparent);
++    --bg-app: #111111;
++    --bg-sidebar: #141414;
++    --bg-subtle: #1b1b1b;
++    --bg-selected: #262625;
++    --bg-card: #161616;
++    --border-strong: #373735;
++    --text-1: #e5e5e2;
++    --text-2: #9b9b95;
++    --text-3: #8c8c86;
++    --action-bg: #68a36c;
++    --action-fg: #0d160e;
++    --action-hover: #7bb47f;
++    --action-text: #7cc080;
++    --action-soft: rgba(104, 163, 108, 0.16);
++    --inverse-bg: #f2f2ef;
++    --inverse-fg: #111111;
++    --inverse-hover: #dcdcd8;
++    --overlay: rgba(0, 0, 0, 0.62);
++    --control-off: #6c6c66;
++
++    --direct-fill: #68a36c;
++    --direct-text: #8cc790;
++    --direct-soft: rgba(104, 163, 108, 0.14);
++    --direct-solid: #558e59;
++    --direct-on: #0d160e;
++    --direct-border: color-mix(in srgb, var(--direct-fill) 52%, transparent);
+ 
+     --route-fill: #2a9d8f;
+     --route-text: #7cc4ba;
+-    --route-soft: rgba(42, 157, 143, 0.12);
++    --route-soft: rgba(42, 157, 143, 0.14);
+     --route-solid: #1f7d72;
+     --route-on: #ffffff;
+     --route-border: color-mix(in srgb, var(--route-fill) 50%, transparent);
+ 
+     --stack-fill: #8b74d6;
+     --stack-text: #b5a6e3;
+-    --stack-soft: rgba(139, 116, 214, 0.12);
++    --stack-soft: rgba(139, 116, 214, 0.14);
+     --stack-solid: #6a52bf;
+     --stack-on: #ffffff;
+     --stack-border: color-mix(in srgb, var(--stack-fill) 50%, transparent);
+ 
+-    --success: #4ade80;
++    --success: #22c55e;
+     --success-text: #4ade80;
+-    --success-soft: #0f2b1a;
+-    --warning: #fbbf24;
+-    --warning-text: #fcd34d;
+-    --warning-soft: #33260a;
+-    --danger: #f87171;
+-    --danger-text: #fca5a5;
+-    --danger-soft: #3a1414;
+-    --chart-1: #38bdf8;
+-    /* 深色底上越亮越多，chart-usage 本身就是最亮档 */
+-    --heat-1: color-mix(in srgb, var(--chart-usage) 30%, transparent);
+-    --heat-2: color-mix(in srgb, var(--chart-usage) 50%, transparent);
+-    --heat-3: color-mix(in srgb, var(--chart-usage) 75%, transparent);
++    --success-soft: rgba(34, 197, 94, 0.14);
++    --warning: #eab308;
++    --warning-text: #facc15;
++    --warning-soft: rgba(234, 179, 8, 0.14);
++    --danger: #ef4444;
++    --danger-text: #f87171;
++    --danger-soft: rgba(239, 68, 68, 0.16);
++    --chart-1: #68a36c;
++    --heat-1: color-mix(in srgb, var(--chart-usage) 28%, transparent);
++    --heat-2: color-mix(in srgb, var(--chart-usage) 52%, transparent);
++    --heat-3: color-mix(in srgb, var(--chart-usage) 76%, transparent);
+     --heat-4: var(--chart-usage);
+-    --chart-2: #f472b6;
+-    --chart-grid: #2c2c31;
++    --chart-2: #eab308;
++    --chart-grid: #272726;
+ 
+     --agent-claude: #e08a6a;
+-    --agent-codex: #d4d4d8;
+-    --agent-gemini: #8ab4f8;
++    --agent-codex: #7cc080;
++    --agent-gemini: #60a5fa;
+     --agent-opencode: #5eead4;
+     --agent-pi: #c4b5fd;
+     --agent-generic: var(--text-2);
+     --diff-add-bg: var(--success-soft);
+     --diff-del-bg: var(--danger-soft);
+ 
+-    --shadow-sm:
+-      0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.4);
+-    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.4);
+-    --shadow-lg: 0 20px 40px rgba(0, 0, 0, 0.5), 0 4px 12px rgba(0, 0, 0, 0.4);
++    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
++    --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.4);
++    --shadow-lg: 0 22px 60px rgba(0, 0, 0, 0.65);
+   }
+ }
+ 
+@@ -528,8 +508,8 @@ html[data-window-active="false"] .status-heartbeat {
+ /* 细滚动条常显：不设 scrollbar-width / scrollbar-color，
+    否则 Chromium（WebView2）会忽略下面的 ::-webkit-scrollbar 样式 */
+ ::-webkit-scrollbar {
+-  width: 8px;
+-  height: 8px;
++  width: 7px;
++  height: 7px;
+ }
+ 
+ ::-webkit-scrollbar-track,
+@@ -538,14 +518,14 @@ html[data-window-active="false"] .status-heartbeat {
+ }
+ 
+ ::-webkit-scrollbar-thumb {
+-  border: 2px solid transparent;
++  border: 1px solid transparent;
+   border-radius: 9999px;
+   background-clip: padding-box;
+-  background-color: var(--border-strong);
++  background-color: color-mix(in srgb, var(--text-1) 18%, transparent);
+ }
+ 
+ ::-webkit-scrollbar-thumb:hover {
+-  background-color: var(--text-3);
++  background-color: color-mix(in srgb, var(--text-1) 32%, transparent);
+ }
+ 
+ *:focus-visible {
 diff --git a/src/index.html b/src/index.html
-index 2ee4c89608b883c9177a29a111b0d5b622e83356..f9b836b7b8bd6b9996f0c322079ff24078e6925b 100644
+index 2ee4c89..dfe9271 100644
 --- a/src/index.html
 +++ b/src/index.html
 @@ -3,7 +3,7 @@
@@ -1369,7 +1929,59 @@ index 2ee4c89608b883c9177a29a111b0d5b622e83356..f9b836b7b8bd6b9996f0c322079ff240
      <meta charset="UTF-8" />
      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 -    <title>Claude Code 供应商切换器</title>
-+    <title>小毛球 · 外接 Agent 管理</title>
++    <title>小毛球 · Agent 设置</title>
      <script>(function(){try{var t=localStorage.getItem("cc-switch-theme")||"system";var d=t==="dark"||(t==="system"&&matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.classList.toggle("dark",d);}catch(e){}})()</script>
    </head>
    <body>
+diff --git a/tailwind.config.cjs b/tailwind.config.cjs
+index 794045b..b170a04 100644
+--- a/tailwind.config.cjs
++++ b/tailwind.config.cjs
+@@ -174,7 +174,7 @@ module.exports = {
+         lg: "0.75rem",
+         xl: "0.875rem",
+         // v7：按钮、小控件、侧栏行 / 卡片、分段控件、输入框、弹层、通知条 / 对话框、抽屉
+-        control: "6px",
++        control: "8px",
+         panel: "10px",
+         dialog: "14px",
+       },
+@@ -219,30 +219,22 @@ module.exports = {
+         card: "var(--h-card)",
+       },
+       fontFamily: {
+-        // 使用与之前版本保持一致的系统字体栈
++        // 对齐小毛球工作台字体栈
+         sans: [
+-          "-apple-system",
+-          "BlinkMacSystemFont",
+-          '"SF Pro Text"',
+-          '"PingFang SC"',
+-          '"Hiragino Sans GB"',
+-          '"Segoe UI Variable Text"',
++          '"Segoe UI Variable"',
+           '"Segoe UI"',
++          '"PingFang SC"',
+           '"Microsoft YaHei UI"',
+-          '"Microsoft YaHei"',
+-          "Roboto",
+-          '"Helvetica Neue"',
+-          "Arial",
+           "system-ui",
++          "-apple-system",
+           "sans-serif",
+         ],
+         mono: [
+-          "ui-monospace",
+-          "SFMono-Regular",
+-          '"SF Mono"',
++          '"Cascadia Code"',
++          '"JetBrains Mono"',
+           "Consolas",
+-          '"Liberation Mono"',
+-          "Menlo",
++          '"SF Mono"',
++          "ui-monospace",
+           "monospace",
+         ],
+       },

@@ -150,17 +150,22 @@ export function automationView(actions) {
         ],
         value: existing?.triggerKind || 'once'
       },
-      { key: 'runAt', label: '单次触发时间（trigger=once 时填写）', type: 'datetime-local', value: defaultRunAt },
-      { key: 'cron', label: 'Cron 表达式（trigger=cron，如 0 9 * * 1-5 或 @daily）', value: existing?.triggerConfig?.cron || '0 9 * * *' },
-      { key: 'intervalSeconds', label: '间隔秒数（trigger=interval/condition，最少 10 秒）', type: 'number', min: 10, max: 2592000, step: 0.001, value: (existing?.triggerConfig?.intervalMs || 300000) / 1000 },
+      { key: 'runAt', label: '单次触发时间', type: 'datetime-local', value: defaultRunAt },
+      { key: 'cron', label: 'Cron 表达式（如 0 9 * * 1-5 或 @daily）', value: existing?.triggerConfig?.cron || '0 9 * * *' },
+      { key: 'intervalSeconds', label: '间隔秒数（最少 10 秒）', type: 'number', min: 10, max: 2592000, step: 0.001, value: (existing?.triggerConfig?.intervalMs || 300000) / 1000 },
       {
-        key: 'checkerId', label: '条件检查器（trigger=condition）',
+        key: 'checkerId', label: '条件检查器',
         options: checkers.length ? checkers.map(c => ({ id: c.id, name: `${c.name} (${c.id})` })) : [{ id: 'home_query', name: '毛球之家记录检查 (home_query)' }],
         value: existing?.triggerConfig?.checkerId || checkers[0]?.id || 'home_query'
       },
-      { key: 'checkerArgs', label: '条件参数 JSON（trigger=condition）', type: 'textarea', value: JSON.stringify(existing?.triggerConfig?.args || {}, null, 2) },
-      { key: 'eventTypes', label: '事件类型（trigger=event，逗号分隔如 run.completed,task.delivery）', value: (existing?.triggerConfig?.eventTypes || ['run.completed', 'task.delivery']).join(',') },
-      { key: 'timezone', label: 'IANA 时区', value: existing?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai', required: true },
+      { key: 'checkerArgs', label: '条件参数 JSON', type: 'textarea', value: JSON.stringify(existing?.triggerConfig?.args || {}, null, 2) },
+      { key: 'eventTypes', label: '事件类型（逗号分隔如 run.completed,task.delivery）', value: (existing?.triggerConfig?.eventTypes || ['run.completed', 'task.delivery']).join(',') },
+      {
+        key: 'notifyPolicy', label: '通知策略',
+        options: Object.entries(notifyLabels).map(([id, name]) => ({ id, name })),
+        value: existing?.notifyPolicy || 'on_change'
+      },
+      { key: 'timezone', label: 'IANA 时区', value: existing?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai', required: true, advanced: true },
       {
         key: 'misfirePolicy', label: '错过策略（宿主关闭后恢复）',
         options: [
@@ -168,25 +173,22 @@ export function automationView(actions) {
           { id: 'skip', name: '跳过已错过 (skip)' },
           { id: 'catch_up', name: '有限补跑 (catch_up)' }
         ],
-        value: existing?.misfirePolicy || 'coalesce'
+        value: existing?.misfirePolicy || 'coalesce',
+        advanced: true
       },
-      { key: 'maxCatchUp', label: '最多补跑次数（仅限补跑策略）', type: 'number', min: 1, max: 10, value: existing?.maxCatchUp ?? 1, required: true },
+      { key: 'maxCatchUp', label: '最多补跑次数（仅限补跑策略）', type: 'number', min: 1, max: 10, value: existing?.maxCatchUp ?? 1, required: true, advanced: true },
       {
         key: 'overlapPolicy', label: '上一轮未结束时的策略',
         options: [{ id: 'skip', name: '跳过' }, { id: 'coalesce', name: '合并为一次' }, { id: 'queue', name: '进入队列' }],
-        value: existing?.overlapPolicy || 'skip'
+        value: existing?.overlapPolicy || 'skip',
+        advanced: true
       },
-      { key: 'maxQueued', label: '最多排队轮数（仅限排队策略）', type: 'number', min: 1, max: 5, value: existing?.maxQueued ?? 1, required: true },
-      {
-        key: 'notifyPolicy', label: '通知策略',
-        options: Object.entries(notifyLabels).map(([id, name]) => ({ id, name })),
-        value: existing?.notifyPolicy || 'on_change'
-      },
-      { key: 'maxRunsTotal', label: '总运行次数硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing?.budgetConfig?.maxRunsTotal ?? '' },
-      { key: 'maxModelCallsTotal', label: '累计模型调用硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing ? (existing.budgetConfig?.maxModelCallsTotal ?? '') : 200 }
+      { key: 'maxQueued', label: '最多排队轮数（仅限排队策略）', type: 'number', min: 1, max: 5, value: existing?.maxQueued ?? 1, required: true, advanced: true },
+      { key: 'maxRunsTotal', label: '总运行次数硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing?.budgetConfig?.maxRunsTotal ?? '', advanced: true },
+      { key: 'maxModelCallsTotal', label: '累计模型调用硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing ? (existing.budgetConfig?.maxModelCallsTotal ?? '') : 200, advanced: true }
     ];
 
-    form(existing ? '编辑自动任务计划' : '新建自动任务计划', fields, existing ? '保存修改' : '创建计划', async values => {
+    const ui = form(existing ? '编辑自动任务计划' : '新建自动任务计划', fields, existing ? '保存修改' : '创建计划', async values => {
       const triggerKind = values.triggerKind;
       const originalConfig = triggerKind === existing?.triggerKind ? existing.triggerConfig : null;
       let triggerConfig = {};
@@ -238,7 +240,28 @@ export function automationView(actions) {
         notice('自动任务计划已创建。');
       }
       await actions.refresh();
-    }, { wide: true, description: '周期与条件计划保存在本机 SQLite 中，需保持工作台宿主在线才能按时触发。' });
+    }, {
+      wide: true,
+      askBot: actions.promptMainBot ? () => actions.promptMainBot('我想创建一个自动任务计划，请帮我确认触发时间、执行方式和通知策略。') : null,
+      askBotLabel: '让小毛球帮我建计划',
+      description: '按触发方式只展示相关参数；时区、补跑和预算等细节已收起，也可以直接对话让小毛球帮你创建。'
+    });
+
+    const syncTriggerVisibility = () => {
+      const kind = ui.controls.triggerKind.value;
+      const show = (key, visible) => {
+        const label = ui.controls[key]?.closest('label');
+        if (label) label.hidden = !visible;
+      };
+      show('runAt', kind === 'once');
+      show('cron', kind === 'cron');
+      show('intervalSeconds', kind === 'interval' || kind === 'condition');
+      show('checkerId', kind === 'condition');
+      show('checkerArgs', kind === 'condition');
+      show('eventTypes', kind === 'event');
+    };
+    ui.controls.triggerKind.addEventListener('change', syncTriggerVisibility);
+    syncTriggerVisibility();
   }
 
   async function openCreateGoalDialog() {
@@ -262,15 +285,16 @@ export function automationView(actions) {
       },
       { key: 'projectId', label: '所属项目范围', options: projectOptions, value: '' },
       { key: 'acceptanceCriteria', label: '验收条件（每行一条）', type: 'textarea', placeholder: '例如：\n相关测试退出码为 0\n交付报告已归档' },
-      acceptanceRules(),
-      { key: 'constraints', label: '硬性约束（每行一条）', type: 'textarea', placeholder: '例如：\n仅修改指定项目目录\n不得擅自推送' },
-      { key: 'maxIterations', label: '最大迭代轮数上限（1 - 500）', type: 'number', min: 1, max: 500, value: 12 },
-      { key: 'maxTotalModelCalls', label: '累计模型调用硬上限', type: 'number', min: 1, max: 5000, value: 80 },
-      { key: 'maxNoProgress', label: '连续无进展自动暂停阈值（1 - 20 轮）', type: 'number', min: 1, max: 20, value: 3 },
+      { ...acceptanceRules(), advanced: true },
+      { key: 'constraints', label: '硬性约束（每行一条）', type: 'textarea', placeholder: '例如：\n仅修改指定项目目录\n不得擅自推送', advanced: true },
+      { key: 'maxIterations', label: '最大迭代轮数上限（1 - 500）', type: 'number', min: 1, max: 500, value: 12, advanced: true },
+      { key: 'maxTotalModelCalls', label: '累计模型调用硬上限', type: 'number', min: 1, max: 5000, value: 80, advanced: true },
+      { key: 'maxNoProgress', label: '连续无进展自动暂停阈值（1 - 20 轮）', type: 'number', min: 1, max: 20, value: 3, advanced: true },
       {
         key: 'notifyPolicy', label: '通知策略',
         options: Object.entries(notifyLabels).map(([id, name]) => ({ id, name })),
-        value: 'on_change'
+        value: 'on_change',
+        advanced: true
       }
     ], '创建并启动目标', async values => {
       const splitLines = s => String(s || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
@@ -292,7 +316,12 @@ export function automationView(actions) {
       });
       notice('持续目标已创建：' + created.title);
       actions.go('#automation?goal=' + url(created.id));
-    }, { wide: true, description: '后台推进将在独立执行话题中记录细节，主会话仅按通知策略接收摘要。' });
+    }, {
+      wide: true,
+      askBot: actions.promptMainBot ? () => actions.promptMainBot('我想规划一个持续推进的长期目标，请帮我拆解验收条件、约束和迭代预算并创建。') : null,
+      askBotLabel: '让小毛球帮我规划',
+      description: '后台推进在独立执行话题中记录细节，主会话仅接收关键进展摘要；预算和自动验收 JSON 已收起。'
+    });
   }
 
   async function openOccurrencesDialog(schedule) {

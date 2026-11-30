@@ -29,7 +29,7 @@ export async function loadThreadContext(threadId, onReady) {
   }
 }
 
-export async function openContextSettings(threadId, onChanged, back) {
+export async function openContextSettings(threadId, onChanged, back, opts = {}) {
   const [settings, modelsData, dreaming] = await Promise.all([
     api('/context/settings'),
     api('/chat/models'),
@@ -53,19 +53,19 @@ export async function openContextSettings(threadId, onChanged, back) {
   const toggleChoices = [{ id: 'off', name: '关闭' }, { id: 'on', name: '开启' }];
 
   const ui = form('上下文与后台记忆整理配置', [
-    { key: 'softThresholdRatio', label: '软压缩触发阈值（0.50 - 0.85）', type: 'number', step: '0.01', min: 0.5, max: 0.85, value: settings.softThresholdRatio },
-    { key: 'hardThresholdRatio', label: '硬压缩触发阈值（0.65 - 0.95）', type: 'number', step: '0.01', min: 0.65, max: 0.95, value: settings.hardThresholdRatio },
-    { key: 'minRecentTurns', label: '最少保留近期完整轮次（2 - 24）', type: 'number', min: 2, max: 24, value: settings.minRecentTurns },
-    { key: 'maxRecentTurns', label: '最多保留近期完整轮次（4 - 48）', type: 'number', min: 4, max: 48, value: settings.maxRecentTurns },
-    { key: 'compactionModelId', label: '独立压缩模型（需已有资料共享权限）', options: compOptions, value: settings.compactionModelId || '' },
-    { key: 'summarizerId', label: '摘要策略', options: sumOptions, value: settings.summarizerId || '' },
     { key: 'autoRecall', label: '按需自动召回历史片段', options: toggleChoices, value: settings.autoRecall ? 'on' : 'off' },
-    { key: 'recallBudgetRatio', label: '历史召回预算上限占比（0.05 - 0.35）', type: 'number', step: '0.01', min: 0.05, max: 0.35, value: settings.recallBudgetRatio },
-    { key: 'embeddingModelId', label: '可选语义 Embedding 提供方', options: embOptions, value: settings.embeddingModelId || '' },
-    { key: 'embeddingModelName', label: 'Embedding 模型名称（留空沿用所选模型 ID）', value: settings.embeddingModelName || '', placeholder: '例如 text-embedding-3-small' },
-    { key: 'embeddingPath', label: 'Embedding 接口路径', value: settings.embeddingPath || '/embeddings', placeholder: '/embeddings' },
     { key: 'dreamingEnabled', label: '后台记忆整理（提议候选，不自动覆盖确认事实）', options: toggleChoices, value: settings.dreamingEnabled ? 'on' : 'off' },
-    { key: 'dreamingIntervalMinutes', label: '后台记忆整理周期（分钟，5 - 1440）', type: 'number', min: 5, max: 1440, value: settings.dreamingIntervalMinutes }
+    { key: 'softThresholdRatio', label: '软压缩触发阈值（0.50 - 0.85）', type: 'number', step: '0.01', min: 0.5, max: 0.85, value: settings.softThresholdRatio, advanced: true },
+    { key: 'hardThresholdRatio', label: '硬压缩触发阈值（0.65 - 0.95）', type: 'number', step: '0.01', min: 0.65, max: 0.95, value: settings.hardThresholdRatio, advanced: true },
+    { key: 'minRecentTurns', label: '最少保留近期完整轮次（2 - 24）', type: 'number', min: 2, max: 24, value: settings.minRecentTurns, advanced: true },
+    { key: 'maxRecentTurns', label: '最多保留近期完整轮次（4 - 48）', type: 'number', min: 4, max: 48, value: settings.maxRecentTurns, advanced: true },
+    { key: 'compactionModelId', label: '独立压缩模型（需已有资料共享权限）', options: compOptions, value: settings.compactionModelId || '', advanced: true },
+    { key: 'summarizerId', label: '摘要策略', options: sumOptions, value: settings.summarizerId || '', advanced: true },
+    { key: 'recallBudgetRatio', label: '历史召回预算上限占比（0.05 - 0.35）', type: 'number', step: '0.01', min: 0.05, max: 0.35, value: settings.recallBudgetRatio, advanced: true },
+    { key: 'embeddingModelId', label: '可选语义 Embedding 提供方', options: embOptions, value: settings.embeddingModelId || '', advanced: true },
+    { key: 'embeddingModelName', label: 'Embedding 模型名称（留空沿用所选模型 ID）', value: settings.embeddingModelName || '', placeholder: '例如 text-embedding-3-small', advanced: true },
+    { key: 'embeddingPath', label: 'Embedding 接口路径', value: settings.embeddingPath || '/embeddings', placeholder: '/embeddings', advanced: true },
+    { key: 'dreamingIntervalMinutes', label: '后台记忆整理周期（分钟，5 - 1440）', type: 'number', min: 5, max: 1440, value: settings.dreamingIntervalMinutes, advanced: true }
   ], '保存配置', async values => {
     await api('/context/settings', {
       softThresholdRatio: Number(values.softThresholdRatio),
@@ -88,7 +88,9 @@ export async function openContextSettings(threadId, onChanged, back) {
   }, {
     wide: true,
     back,
-    description: `当前后台记忆整理${dreaming.enabled ? '已开启' : '未开启'}（间隔 ${dreaming.intervalMinutes} 分钟）。未配置 Embedding 时自动回退为全文 + 结构化召回，不会向新外部服务上传对话。`
+    askBot: opts.askBot,
+    askBotLabel: '让小毛球帮我调优',
+    description: `当前后台记忆整理${dreaming.enabled ? '已开启' : '未开启'}（间隔 ${dreaming.intervalMinutes} 分钟）。压缩阈值、保留轮次和向量检索等细节可交给小毛球按需自动调整。`
   });
 
   ui.save.before(btn('立即整理记忆', async () => {
@@ -217,18 +219,10 @@ export function renderContextInspectorSection(thread, actions, onRender) {
   section.append(
     el('div', 'usage-row',
       el('div', 'usage-meta',
-        el('span', '', `${metricLabel}：${usedTok} / ${avail} tok`),
+        el('span', '', `上下文占用 · ${cached.messageCount} 条消息${cached.segments?.length ? ' · ' + cached.segments.length + ' 分段' : ''}`),
         el('span', '', `${pct}%`)
       ),
       el('div', 'usage-track', Object.assign(el('div', fillCls), { style: `width:${pct}%` }))
-    ),
-    el('div', 'kv-list',
-      el('div', 'kv-row', el('span', 'kv-key', '原文 / 分段'), el('span', 'kv-val', `${cached.messageCount} 条消息 · ${cached.segments?.length || 0} 分段`)),
-      el('div', 'kv-row', el('span', 'kv-key', '索引 / 语义'), el('span', 'kv-val', `${cached.indexedCount} 索引 · ${cached.semanticEnabled ? `向量 ${cached.embeddingCount}` : '全文回退'}`)),
-      el('div', 'kv-row', el('span', 'kv-key', '最近压缩'), el('span', 'kv-val',
-        cached.lastCompaction?.status
-          ? `${({ done: '已压缩', skipped: '无需压缩', failed: '失败', stale: '已过期', cancelled: '已取消' }[cached.lastCompaction.status] || cached.lastCompaction.status)}${cached.lastCompaction.at ? ' · ' + at(cached.lastCompaction.at) : ''}`
-          : '尚未触发'))
     ),
     cached.lastCompaction?.error ? el('small', 'form-err', cached.lastCompaction.error) : null,
     el('div', 'actions',
@@ -239,17 +233,33 @@ export function renderContextInspectorSection(thread, actions, onRender) {
         await actions.refresh();
         notice(res.text || '压缩已执行');
       }, 'secondary btn-xs', 'layers'),
-      btn('分段与召回', () => openSegmentsAndRecallDialog(thread.id, actions), 'secondary btn-xs', 'search'),
-      btn('重建索引', async () => {
-        const res = await api('/threads/' + url(thread.id) + '/context/rebuild', { embeddings: cached.semanticEnabled });
-        invalidateContextCache(thread.id);
-        await loadThreadContext(thread.id, onRender);
-        notice(`索引重建完成：${res.indexedMessages} 条消息，${res.indexedSegments} 个分段。`);
-      }, 'ghost btn-xs', 'refresh'),
-      btn('上下文配置', () => openContextSettings(thread.id, async () => {
-        await loadThreadContext(thread.id, onRender);
-        await actions.refresh();
-      }), 'ghost btn-xs', 'sliders')
+      btn('分段与召回', () => openSegmentsAndRecallDialog(thread.id, actions), 'secondary btn-xs', 'search')
+    ),
+    el('details', 'tech-fold',
+      el('summary', '', '技术详情与手动配置'),
+      el('div', 'kv-list',
+        el('div', 'kv-row', el('span', 'kv-key', '估算用量'), el('span', 'kv-val', `${metricLabel}：${usedTok} / ${avail} tok`)),
+        el('div', 'kv-row', el('span', 'kv-key', '原文 / 分段'), el('span', 'kv-val', `${cached.messageCount} 条消息 · ${cached.segments?.length || 0} 分段`)),
+        el('div', 'kv-row', el('span', 'kv-key', '索引 / 语义'), el('span', 'kv-val', `${cached.indexedCount} 索引 · ${cached.semanticEnabled ? `向量 ${cached.embeddingCount}` : '全文回退'}`)),
+        el('div', 'kv-row', el('span', 'kv-key', '最近压缩'), el('span', 'kv-val',
+          cached.lastCompaction?.status
+            ? `${({ done: '已压缩', skipped: '无需压缩', failed: '失败', stale: '已过期', cancelled: '已取消' }[cached.lastCompaction.status] || cached.lastCompaction.status)}${cached.lastCompaction.at ? ' · ' + at(cached.lastCompaction.at) : ''}`
+            : '尚未触发'))
+      ),
+      el('div', 'actions',
+        btn('重建索引', async () => {
+          const res = await api('/threads/' + url(thread.id) + '/context/rebuild', { embeddings: cached.semanticEnabled });
+          invalidateContextCache(thread.id);
+          await loadThreadContext(thread.id, onRender);
+          notice(`索引重建完成：${res.indexedMessages} 条消息，${res.indexedSegments} 个分段。`);
+        }, 'ghost btn-xs', 'refresh'),
+        btn('上下文配置', () => openContextSettings(thread.id, async () => {
+          await loadThreadContext(thread.id, onRender);
+          await actions.refresh();
+        }, null, {
+          askBot: actions.promptMainBot ? () => actions.promptMainBot('请检查当前会话的上下文压缩与后台记忆整理配置，并按需帮我优化。') : null
+        }), 'ghost btn-xs', 'sliders')
+      )
     )
   );
   return section;

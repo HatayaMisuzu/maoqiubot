@@ -3,7 +3,7 @@ import {
   nativeBindingUnverified, phase, resolveActiveContext, state, url
 } from './lib.js';
 import { hasDesktopSettings } from './desktop-settings.js';
-import { daily, mainModels, mainPermissions, memories } from './main-settings.js';
+import { daily, memories } from './main-settings.js';
 import { extensions } from './extensions.js';
 import { invalidateContextCache, renderContextInspectorSection } from './context-panel.js';
 
@@ -169,22 +169,27 @@ export function createInspector(actions) {
     const pid = t ? t.projectId : state.project;
     const project = pid ? state.projects.find(p => p.id === pid) : null;
     const typeLabel = ctx.isMainThread ? '固定主会话' : t ? '侧边会话' : '新侧聊草稿';
-    const refreshView = () => actions.refresh();
 
     const sessionCard = el('section', 'inspector-section',
       el('div', 'inspector-section-title',
-        el('span', '', '主控会话'),
+        el('span', '', '对话概览'),
         el('span', 'badge brand', typeLabel)
       ),
       el('div', 'kv-list',
         kvRow('所属范围', project
           ? btn(project.name, () => actions.openHome(project.id), 'ghost btn-xs', 'folder')
           : el('span', '', '个人范围')),
-        kvRow('当前模型', btn(snap?.mainChat?.model || '配置主聊模型', () => mainModels(refreshView, actions.load), 'ghost btn-xs', 'sliders'))
+        kvRow('当前模型', btn(snap?.mainChat?.model || '配置主聊模型', () => actions.openMainModels(), 'ghost btn-xs', 'sliders'))
       ),
-      t ? el('div', 'actions',
-        btn('重置上下文', () => actions.resetContext(t), 'ghost btn-xs', 'refresh'),
-        btn('工具预算', () => actions.editThreadBudget(t), 'ghost btn-xs', 'sliders')
+      el('div', 'actions',
+        btn('自检与自优化', () => actions.openSelfOptimize?.(), 'secondary btn-xs', 'sparkles')
+      ),
+      t ? el('details', 'tech-fold',
+        el('summary', '', '高级会话控制'),
+        el('div', 'actions',
+          btn('重置上下文', () => actions.resetContext(t), 'ghost btn-xs', 'refresh'),
+          btn('工具预算', () => actions.editThreadBudget(t), 'ghost btn-xs', 'sliders')
+        )
       ) : null
     );
 
@@ -204,18 +209,17 @@ export function createInspector(actions) {
           el('p', 'muted', (task.goal || '').slice(0, 90)),
           btn('打开工作话题', () => actions.openTask(task.id), 'secondary btn-xs', 'task')
         );
-      }) : [el('p', 'muted', '本会话暂无委派任务。可使用顶栏「委派任务」指派给工作 Bot。')])
+      }) : [el('p', 'muted', '本会话暂无委派任务，可直接告诉小毛球需要协助的工作。')])
     );
 
     const contextCard = t ? renderContextInspectorSection(t, actions, render) : null;
 
     const toolsCard = el('section', 'inspector-section',
-      el('div', 'inspector-section-title', el('span', '', '主控能力与记忆')),
+      el('div', 'inspector-section-title', el('span', '', '记忆与常用能力')),
       el('div', 'settings-list',
         t ? btn('记忆候选', () => memories(t.id), 'settings-row', 'file') : null,
         t ? btn('事项与提醒', () => daily(t.id), 'settings-row', 'clock') : null,
         btn('自动化中心', () => actions.openAutomation?.(), 'settings-row', 'sparkles'),
-        btn('主聊工具权限', () => mainPermissions(), 'settings-row', 'shield'),
         btn('主聊人格设定', () => actions.editPersona(), 'settings-row', 'edit'),
         btn('插件与 Skill', () => extensions(), 'settings-row', 'layers')
       )
@@ -240,32 +244,39 @@ export function createInspector(actions) {
 
     const infoCard = el('section', 'inspector-section',
       el('div', 'inspector-section-title',
-        el('span', '', '执行实例'),
+        el('span', '', agent?.name || '工作 Bot'),
         el('span', 'badge ' + (agent?.settings?.enabled === false ? 'error' : agent?.online ? 'online' : ''),
           agent?.settings?.enabled === false ? '已停用' : agent?.online ? '在线' : '离线')
       ),
+      agent?.settings?.description ? el('p', 'muted', agent.settings.description) : null,
       el('div', 'kv-list',
-        kvRow('适配器', el('span', 'mono', agent?.adapterKey || '未知')),
-        agent?.profileId ? kvRow('Profile', el('span', 'mono', agent.profileId)) : null,
-        agent?.workspaceRef ? kvRow('工作区', el('span', 'kv-val',
-          el('code', '', agent.workspaceRef),
-          iconBtn('复制工作区路径', () => copyText(agent.workspaceRef, '已复制工作区路径'), 'copy')
-        )) : null,
         kvRow('当前范围', project
           ? btn(project.name, () => actions.openHome(project.id), 'ghost btn-xs', 'folder')
-          : el('span', '', '个人范围')),
-        agent?.lastSeen ? kvRow('最近心跳', el('span', 'muted', at(agent.lastSeen))) : null,
-        agent?.settings ? kvRow('策略', el('span', 'muted',
-          (agent.settings.allowDirect === false ? '禁直聊' : '可直聊') + ' · ' +
-          (agent.settings.allowDelegate === false ? '禁委派' : '可委派')
-        )) : null
+          : el('span', '', '个人范围'))
       ),
-      capBadges.length ? el('div', 'chips', ...capBadges.map(label => el('span', 'badge', label))) : null,
-      agent?.settings?.description ? el('p', 'muted', agent.settings.description) : null,
       el('div', 'actions',
         agent ? btn('Bot 设置', () => actions.botSettings(agent), 'secondary btn-xs', 'sliders') : null,
-        caps.sessionList ? btn('原生目录', () => actions.nativeCatalog(agent), 'secondary btn-xs', 'folderOpen') : null,
-        btn(hasDesktopSettings() ? 'Agent 设置' : 'Bot 监控', () => actions.openDesktopSettings(), 'ghost btn-xs', 'terminal')
+        caps.sessionList ? btn('原生目录', () => actions.nativeCatalog(agent), 'secondary btn-xs', 'folderOpen') : null
+      ),
+      el('details', 'tech-fold',
+        el('summary', '', '实例技术信息'),
+        el('div', 'kv-list',
+          kvRow('适配器', el('span', 'mono', agent?.adapterKey || '未知')),
+          agent?.profileId ? kvRow('Profile', el('span', 'mono', agent.profileId)) : null,
+          agent?.workspaceRef ? kvRow('工作区', el('span', 'kv-val',
+            el('code', '', agent.workspaceRef),
+            iconBtn('复制工作区路径', () => copyText(agent.workspaceRef, '已复制工作区路径'), 'copy')
+          )) : null,
+          agent?.lastSeen ? kvRow('最近心跳', el('span', 'muted', at(agent.lastSeen))) : null,
+          agent?.settings ? kvRow('策略', el('span', 'muted',
+            (agent.settings.allowDirect === false ? '禁直聊' : '可直聊') + ' · ' +
+            (agent.settings.allowDelegate === false ? '禁委派' : '可委派')
+          )) : null
+        ),
+        capBadges.length ? el('div', 'chips', ...capBadges.map(label => el('span', 'badge', label))) : null,
+        el('div', 'actions',
+          btn(hasDesktopSettings() ? 'Agent 设置' : 'Bot 监控', () => actions.openDesktopSettings(), 'ghost btn-xs', 'terminal')
+        )
       )
     );
 

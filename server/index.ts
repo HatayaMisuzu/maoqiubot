@@ -29,6 +29,7 @@ import { contextSettings } from './context/settings.ts'
 import { automationWorker } from './automation/index.ts'
 import { goalWorker } from './goals/index.ts'
 import { systemTurnWorker } from './chat/system-turn.ts'
+import { applyOptimizationProposal } from './self-improve/index.ts'
 
 const webRoot=fileURLToPath(new URL('../web-demo/',import.meta.url))
 const favicon=fileURLToPath(new URL('../desktop/icon.ico',import.meta.url))
@@ -100,7 +101,38 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
   const streams=new Map<ServerResponse,number>()
   const toolServices={desktop:opts.desktop,listSessions:(inst:any,cursor:string|null,projectId:string|null)=>nodes.listSessions(inst,cursor,projectId),
     readUsage:(instanceId:string)=>nodes.readUsage(instanceId),
-    readNativeHistory:(thread:any,before?:string)=>nodes.readHistory(thread,before)}
+    readNativeHistory:(thread:any,before?:string)=>nodes.readHistory(thread,before),
+    compactThread:async(threadId:string,signal?:AbortSignal)=>{
+      const out=await handleCompactCommand({db,dir:dataDir,threadId,providerOverride:opts.chatProvider,plugins,signal})
+      broadcast()
+      return out
+    },
+    rebuildContextIndex:async(threadId:string,embeddings:boolean,signal?:AbortSignal)=>{
+      const idx=rebuildHistoryIndex(db,{threadId,signal})
+      const emb=embeddings?await indexMissingEmbeddings(db,dataDir,{threadId,plugins,signal}):{enabled:Boolean(contextSettings(dataDir).embeddingModelId),indexed:0,skippedSensitive:0}
+      broadcast()
+      return {...idx,embeddings:emb}
+    },
+    runDreaming:async(o:{threadId?:string;projectId?:string|null;signal?:AbortSignal})=>{
+      const out=await runDreamingPass({db,dir:dataDir,projectId:o.projectId??null,threadId:o.threadId,providerOverride:opts.chatProvider,plugins,force:true,signal:o.signal})
+      broadcast()
+      return out
+    },
+    testModel:async(modelId:string,signal?:AbortSignal)=>{
+      const config=selectedModel(dataDir,modelId)
+      if(!config)fail('本机 Codex 通过主聊发送消息测试，不支持独立连接探测',409)
+      return await probeModel(config,signal)
+    },
+    discoverModelIds:async(modelId:string,signal?:AbortSignal)=>{
+      const config=selectedModel(dataDir,modelId)
+      if(!config)fail('本机 Codex 模型目录由官方客户端管理',409)
+      return await discoverModels(config,signal)
+    },
+    probeModelCapability:async(modelId:string,capability:string,signal?:AbortSignal)=>{
+      const config=selectedModel(dataDir,modelId)
+      if(!config)fail('本机 Codex 不支持独立能力探测',409)
+      return await probeCapability(config,capability,signal)
+    }}
   const chat=mainWorker(db,dataDir,opts.chatProvider,(threadId,messageId,text)=>{
     const data=JSON.stringify({kind:'chat_delta',threadId,messageId,text})
     for(const res of streams.keys())if(!res.writableNeedDrain&&!res.writableEnded)res.write('data: '+data+'\n\n')
@@ -223,6 +255,23 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         })
         return json(res,200,out)
       }
+      const optimizationApplyMatch=path.match(/^\/workbench\/optimizations\/([\w-]{1,128})\/apply$/)
+      if(method==='POST'&&optimizationApplyMatch){
+        if(!principal.owner||!isLocal(req))fail('工作台自优化操作限本机所有者',403)
+        await plugins.ready
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        const applied=transaction(db,()=>applyOptimizationProposal(db,dataDir,optimizationApplyMatch[1],{plugins}))
+        let asyncResult:unknown=undefined
+        if(applied.asyncAction?.kind==='compact_thread'){
+          const targetId=applied.asyncAction.threadId||one(db,"SELECT id FROM threads WHERE instanceId='main' AND kind='main' LIMIT 1")?.id
+          if(targetId)asyncResult=await handleCompactCommand({db,dir:dataDir,threadId:String(targetId),providerOverride:opts.chatProvider,plugins,signal:ctrl.signal})
+        }else if(applied.asyncAction?.kind==='dream_run'){
+          asyncResult=await runDreamingPass({db,dir:dataDir,threadId:applied.asyncAction.threadId,providerOverride:opts.chatProvider,plugins,force:true,signal:ctrl.signal})
+        }
+        systemTurns.revalidate();chat.revalidate();coordination.revalidate();broadcast()
+        return json(res,200,{...applied,...(asyncResult!==undefined?{result:asyncResult}:{})})
+      }
       if(method==='POST'&&path==='/context/dreaming/run'){
         if(!principal.owner||!isLocal(req))fail('后台记忆整理限本机所有者',403)
         await plugins.ready
@@ -314,7 +363,9 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
             return cached
           }
         }
-        const value=route(db,{method,path,query:url.searchParams,body:b,principal,dataDir,localRequest:isLocal(req),plugins,nowMs:clock()})
+        let desktopStatus:unknown=null
+        if(path==='/workbench/config'&&opts.desktop){try{desktopStatus=opts.desktop.status()}catch{}}
+        const value=route(db,{method,path,query:url.searchParams,body:b,principal,dataDir,localRequest:isLocal(req),plugins,nowMs:clock(),desktopStatus})
         if(signature){
           const cached=path==='/grants'&&method==='POST'?{_sensitiveResult:'grant-token'}:value
           db.prepare('INSERT INTO requests VALUES(?,?,?,?)').run(principal.id,b.requestId,signature,JSON.stringify(cached))

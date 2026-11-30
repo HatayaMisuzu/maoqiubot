@@ -28,17 +28,30 @@ function showInstance(instance, readQuota, onBotSettings) {
     }
   }, 'secondary btn-xs') : null;
   const status = !instance.settings.enabled ? '已停用' : instance.canRun ? '可接任务' : instance.online ? '在线' : '离线';
-  const metadata = [adapters[instance.adapterKey] || instance.adapterKey, instance.model, instance.version, instance.workspaceRef].filter(Boolean);
+  const badgeCls = !instance.settings.enabled ? 'badge error' : instance.canRun ? 'badge online' : 'badge';
+  const techDetails = [adapters[instance.adapterKey] || instance.adapterKey, instance.model, instance.version, instance.workspaceRef].filter(Boolean);
+  const runSummary = [
+    instance.activeRuns ? `${instance.activeRuns} 项进行中` : null,
+    instance.uncertainRuns ? `${instance.uncertainRuns} 项待核对` : null,
+    !instance.activeRuns && !instance.uncertainRuns ? '当前空闲' : null
+  ].filter(Boolean).join(' · ');
+
   return el('div', 'record',
-    el('div', 'record-head', el('strong', '', instance.name || instance.id), el('span', 'badge' + (instance.canRun ? ' online' : ''), status)),
-    el('small', 'muted mono', metadata.join(' · ')),
-    el('small', 'muted', [`${instance.activeRuns} 项进行中`, `${instance.uncertainRuns} 项待核对`,
-      instance.lastSeen ? '心跳 ' + at(instance.lastSeen) : null].filter(Boolean).join(' · ')),
-    instance.issue === 'api_configuration' ? el('small', 'muted', '绑定的模型配置不可用，请检查模型是否启用及凭据是否就绪。') : null,
-    instance.issue === 'native_connection' ? el('small', 'muted', '连接握手失败，可在 Agent 设置查看连接诊断。') : null,
+    el('div', 'record-head',
+      el('strong', '', instance.name || instance.id),
+      el('span', badgeCls, status)
+    ),
+    el('small', 'muted', [adapters[instance.adapterKey] || instance.adapterKey, instance.model, runSummary].filter(Boolean).join(' · ')),
+    instance.issue === 'api_configuration' ? el('small', 'form-err', '绑定的模型配置不可用，请检查模型是否启用及凭据是否就绪。') : null,
+    instance.issue === 'native_connection' ? el('small', 'form-err', '连接握手失败，可在「执行实例与工作区」测试连接。') : null,
     instance.lastFailure ? el('small', 'muted', `最近异常运行 ${failures[instance.lastFailure.status]} · 开始于 ${at(instance.lastFailure.startedAt)}`) : null,
-    quota,
-    el('div', 'actions', quotaButton, onBotSettings ? btn('Bot 设置', () => onBotSettings(instance), 'ghost btn-xs') : null)
+    quota.textContent ? quota : null,
+    el('div', 'actions', quotaButton, onBotSettings ? btn('Bot 设置', () => onBotSettings(instance), 'ghost btn-xs') : null),
+    techDetails.length > 1 || instance.lastSeen ? el('details', 'tech-fold',
+      el('summary', '', '连接与路径详情'),
+      el('small', 'muted mono', techDetails.join(' · ')),
+      instance.lastSeen ? el('small', 'muted', '最近心跳 · ' + at(instance.lastSeen)) : null
+    ) : null
   );
 }
 
@@ -55,7 +68,7 @@ function showUsage(row, names) {
   );
 }
 
-export function mountAgentMonitor(container, { onBotSettings } = {}) {
+export function mountAgentMonitor(container, { onBotSettings, usageContainer } = {}) {
   const desktop = window.maoqiuDesktop;
   const fetchMonitor = desktop?.agentMonitor
     ? days => desktop.agentMonitor({ days })
@@ -66,6 +79,7 @@ export function mountAgentMonitor(container, { onBotSettings } = {}) {
   const status = el('small', 'muted');
   status.setAttribute('role', 'status');
   const instanceList = el('div', 'settings-list');
+  const kpiStrip = el('div', 'kpi-strip');
   const usageList = el('div', 'settings-list');
   const range = el('select', '', ...[7, 30, 90].map(days => {
     const option = el('option', '', `最近 ${days} 天`);
@@ -86,6 +100,14 @@ export function mountAgentMonitor(container, { onBotSettings } = {}) {
         showInstance(instance, fetchQuota, onBotSettings)) : [el('p', 'muted', '暂无已登记的本机工作 Bot。')]));
       status.textContent = '更新于 ' + at(data.fetchedAt);
       const names = new Map(data.instances.map(instance => [instance.id, instance.name]));
+      const totalRuns = data.usage.reduce((s, r) => s + (Number(r.reportedRuns) || 0), 0);
+      const totalTokens = data.usage.reduce((s, r) => s + (Number(r.totalTokens) || 0), 0);
+      const onlineCount = data.instances.filter(i => i.online && i.settings.enabled).length;
+      kpiStrip.replaceChildren(
+        el('div', 'kpi-card', el('small', '', '在线工作 Bot'), el('strong', '', `${onlineCount} / ${data.instances.length}`)),
+        el('div', 'kpi-card', el('small', '', '统计周期调用'), el('strong', '', number.format(totalRuns))),
+        el('div', 'kpi-card', el('small', '', '可核对总 Token'), el('strong', '', totalTokens ? number.format(totalTokens) : '—'))
+      );
       if (!data.usage.length) {
         usageList.replaceChildren(el('p', 'muted', '这段时间暂无可核对的工作 Bot 用量。'));
         return;
@@ -108,9 +130,18 @@ export function mountAgentMonitor(container, { onBotSettings } = {}) {
   }
 
   range.addEventListener('change', () => void load());
-  container.append(el('div', 'record-head', el('h3', '', '本机工作 Bot'), btn('刷新', load, 'ghost btn-xs', 'refresh')),
-    status, instanceList, el('div', 'record-head', el('h3', '', '工作 Bot 用量'), range),
-    el('small', 'muted', 'DSH 用量按已绑定的本机原生会话索引统计（跨进程未绑定会话除外）。全应用与原生明细见外接 Agent 管理。'), usageList);
+  container.append(
+    el('div', 'record-head', el('h3', '', '本机工作 Bot'), btn('刷新', load, 'ghost btn-xs', 'refresh')),
+    status,
+    instanceList
+  );
+  const usageHost = usageContainer || container;
+  usageHost.append(
+    el('div', 'record-head', el('h3', '', '工作 Bot 用量'), range),
+    kpiStrip,
+    el('small', 'muted', '按已绑定的工作台与原生会话统计；全应用明细可在「外接 Agent 管理」中查看。'),
+    usageList
+  );
   void load();
   return load;
 }

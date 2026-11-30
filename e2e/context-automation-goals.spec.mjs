@@ -100,9 +100,11 @@ test('主会话上下文面板展示真实预算、执行手动压缩与混合�
 
   await page.setViewportSize({ width: 1366, height: 900 });
   await workbench.login();
+  // Inspector defaults closed for a clean chat canvas, and opens smoothly on click
+  await expect(page.locator('#inspector')).toBeHidden();
+  await page.locator('#inspector-btn').click();
   await expect(page.locator('#inspector')).toBeVisible();
   await expect(page.locator('#inspector')).toContainText('上下文预算与压缩');
-  await expect(page.locator('#inspector')).toContainText('本地保守估算');
 
   // Trigger manual compaction from Inspector
   await page.locator('#inspector').getByRole('button', { name: '立即压缩' }).click();
@@ -118,7 +120,9 @@ test('主会话上下文面板展示真实预算、执行手动压缩与混合�
   await expect(dialog).toContainText('关键代号星河-88');
   await dialog.locator('.dialog-foot').getByRole('button', { name: '关闭', exact: true }).click();
 
-  // Open Context settings dialog and save real settings
+  // Expand folded technical details to verify manual telemetry & context settings remain accessible
+  await page.locator('#inspector').getByText('技术详情与手动配置').click();
+  await expect(page.locator('#inspector')).toContainText('本地保守估算');
   await page.locator('#inspector').getByRole('button', { name: '上下文配置' }).click();
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: '保存配置' }).click();
@@ -240,6 +244,7 @@ test('目标自动核对用户指定的真实文件并显示完成，无须人�
   await dialog.getByLabel('目标标题').fill('自动核对真实交付文件');
   await dialog.getByLabel('原始目标与背景').fill('读取用户指定的交付文件');
   await dialog.getByRole('textbox', { name: '验收条件（每行一条）' }).fill('交付文本可读');
+  await dialog.locator('details.form-advanced > summary').click();
   await dialog.getByLabel('自动验收规则（可选 JSON）').fill(JSON.stringify([
     { criterion: '交付文本可读', kind: 'file', path: 'deliverable.txt' }
   ]));

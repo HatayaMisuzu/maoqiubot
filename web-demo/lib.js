@@ -38,7 +38,10 @@ const paths = {
   shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',
   clock: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z M12 6v6l4 2',
   warning: 'M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z M12 9v4 M12 17h.01',
-  external: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14 21 3'
+  external: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6 M15 3h6v6 M10 14 21 3',
+  zap: 'M13 2 3 14h9l-1 8 10-12h-9z',
+  undo: 'M3 7v6h6 M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13',
+  stop: 'M6 6h12v12H6z'
 };
 
 export const $ = id => document.getElementById(id);
@@ -242,6 +245,8 @@ export function form(title, fields, submit, onSave, opts = {}) {
   if (opts.description) body.append(el('p', 'muted', opts.description));
 
   const controls = {};
+  const basicNodes = [];
+  const advancedNodes = [];
   for (const field of fields) {
     const input = el(field.options ? 'select' : field.type === 'textarea' ? 'textarea' : 'input');
     if (input.tagName === 'INPUT') input.type = field.type || 'text';
@@ -260,7 +265,22 @@ export function form(title, fields, submit, onSave, opts = {}) {
     input.placeholder = field.placeholder || '';
     input.autocomplete = field.type === 'password' ? 'current-password' : 'off';
     controls[field.key] = input;
-    body.append(el('label', 'field', el('span', 'field-label', field.label), input));
+    const row = el('label', 'field', el('span', 'field-label', field.label), input);
+    if (field.advanced) advancedNodes.push(row);
+    else basicNodes.push(row);
+  }
+  body.append(...basicNodes);
+  let advancedFold = null;
+  if (advancedNodes.length) {
+    advancedFold = el('details', 'form-advanced',
+      el('summary', '',
+        el('span', '', opts.advancedLabel || `高级技术参数（${advancedNodes.length} 项）`),
+        el('small', 'advanced-hint', opts.advancedHint || '通常保持默认即可，也可直接让小毛球代为调整')
+      ),
+      el('div', 'form-advanced-body', ...advancedNodes)
+    );
+    if (opts.openAdvanced) advancedFold.open = true;
+    body.append(advancedFold);
   }
 
   const error = el('div', 'form-err');
@@ -271,6 +291,14 @@ export function form(title, fields, submit, onSave, opts = {}) {
   save.type = 'submit';
   const cancel = btn(opts.cancelLabel || '取消', () => dialog.close(), 'ghost');
   const foot = el('div', 'dialog-foot', cancel, save);
+  if (typeof opts.askBot === 'function') {
+    const ask = btn(opts.askBotLabel || '让小毛球帮我配', () => {
+      dialog._removeCancelGuard?.();
+      dialog.close();
+      opts.askBot();
+    }, 'ghost btn-sm foot-spacer', 'sparkles');
+    foot.prepend(ask);
+  }
 
   const f = el('form', '', head, body, foot);
   dialog.replaceChildren(f);
@@ -331,9 +359,9 @@ export function form(title, fields, submit, onSave, opts = {}) {
   };
 
   dialog.showModal();
-  const firstControl = Object.values(controls).find(c => !c.disabled && c.type !== 'hidden');
+  const firstControl = Object.values(controls).find(c => !c.disabled && c.type !== 'hidden' && !c.closest('details:not([open])'));
   requestAnimationFrame(() => (firstControl || save).focus());
-  return { dialog, form: f, head, body, foot, controls, save, error };
+  return { dialog, form: f, head, body, foot, controls, save, error, advancedFold };
 }
 
 export function confirmDialog({

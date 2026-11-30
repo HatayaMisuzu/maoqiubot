@@ -11,10 +11,15 @@ const inheritedEnvironment = new Set([
   'lang', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'ssl_cert_file', 'ssl_cert_dir'
 ])
 
-function agentManagerEnvironment(source, homes, data) {
+function agentManagerEnvironment(source, homes, data, theme) {
   const env = Object.fromEntries(Object.entries(source).filter(([key, value]) =>
     inheritedEnvironment.has(key.toLowerCase()) && typeof value === 'string'))
-  return { ...env, ...homes, MAOQIU_AGENT_MANAGER_DATA: data }
+  return {
+    ...env,
+    ...homes,
+    MAOQIU_AGENT_MANAGER_DATA: data,
+    ...(theme === 'light' || theme === 'dark' ? { MAOQIU_THEME: theme } : {})
+  }
 }
 
 function createAgentManager({ root, resourcesPath, packaged, userData, stopConnector, resumeConnector, assertIdle, instanceHomes }) {
@@ -34,6 +39,7 @@ function createAgentManager({ root, resourcesPath, packaged, userData, stopConne
   }
   const stateDir = join(userData, 'agent-manager')
   let child, opening, resuming, stopping, failure, activeInstanceId = null
+  let currentTheme = 'light'
 
   function scope(value) {
     return createHash('sha256').update(JSON.stringify(value.map(path => process.platform === 'win32' ? path.toLowerCase() : path))).digest('hex')
@@ -96,7 +102,7 @@ function createAgentManager({ root, resourcesPath, packaged, userData, stopConne
     const homes = instanceHomes(instanceId)
     // Native history and enabled-provider metadata must stay with the homes that produced them.
     const data = join(dshScope(homes.DSH_HOME), scope([homes.CODEX_HOME, homes.HERMES_HOME]))
-    const env = agentManagerEnvironment(process.env, homes, data)
+    const env = agentManagerEnvironment(process.env, homes, data, currentTheme)
     mkdirSync(data, { recursive: true })
     await stopConnector()
     if (stopping) return
@@ -169,7 +175,15 @@ function createAgentManager({ root, resourcesPath, packaged, userData, stopConne
     } finally { clearTimeout(timer) }
   }
 
-  return { status, open, stop, dshDatabases, codexProviders }
+  function setTheme(theme) {
+    if (theme !== 'light' && theme !== 'dark') return
+    currentTheme = theme
+    if (child?.stdin?.writable) {
+      try { child.stdin.write(`theme:${theme}\n`) } catch {}
+    }
+  }
+
+  return { status, open, stop, setTheme, dshDatabases, codexProviders }
 }
 
 module.exports = { agentManagerEnvironment, createAgentManager }

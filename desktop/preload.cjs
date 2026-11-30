@@ -11,5 +11,6 @@ contextBridge.exposeInMainWorld('maoqiuDesktop', {
   agentManagerStatus: () => ipcRenderer.invoke('agent-manager:status'),
   openAgentManager: instanceId => ipcRenderer.invoke('agent-manager:open', instanceId),
   agentMonitor: options => ipcRenderer.invoke('agent-manager:monitor', options),
-  agentQuota: instanceId => ipcRenderer.invoke('agent-manager:quota', instanceId)
+  agentQuota: instanceId => ipcRenderer.invoke('agent-manager:quota', instanceId),
+  setTheme: theme => ipcRenderer.invoke('workbench:theme', theme)
 })
