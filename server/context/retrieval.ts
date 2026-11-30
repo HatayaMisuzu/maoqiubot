@@ -470,7 +470,11 @@ export async function runRetrievalPipeline(params: {
 
   // 4. Optional Plugin Retriever Extensions (read-only candidate IDs, still live-authorized below!)
   if (plugins?.retrievers) {
-    for (const retriever of plugins.retrievers()) {
+    // Project-scoped retrievers are selected by the host before any query is
+    // delivered. A retriever registered for another project must never see
+    // this thread's query, even though returned candidates are authorized
+    // again below.
+    for (const retriever of plugins.retrievers(thread.projectId ?? null)) {
       try {
         const extHits = await retriever.retrieve({
           query,

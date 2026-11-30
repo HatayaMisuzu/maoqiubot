@@ -5,7 +5,7 @@ import { getThread, homeRead, message, taskView, validateChatMaterials } from '.
 import { prepareProjectContext, recallMemory } from '../home/index.ts'
 import { persona } from './persona.ts'
 import { codexChat } from './provider.ts'
-import type { ChatProvider, ToolCall, ToolExchange } from './provider.ts'
+import type { ChatProvider, ToolCall } from './provider.ts'
 import { modelSettings, selectedModel } from './model-settings.ts'
 import { compatibleProvider } from './compatible.ts'
 import { chatPolicy, toolCall, toolsFor } from './tools.ts'
@@ -21,6 +21,7 @@ import type { ChatCheckpoint, HistorySource } from './budget.ts'
 import { buildContext, recordReportedUsage } from '../context/builder.ts'
 import { isContextLengthError, normalizeUsage } from '../context/budget.ts'
 import { queueCompaction, runCompactionOnce } from '../context/compaction.ts'
+import { contextReset } from './context-boundary.ts'
 
 const actions=['reply','delegate','progress','steer','cancel','tool'] as const
 type Decision={action:typeof actions[number],text:string,instanceId:string,taskId:string,goal:string,constraints:string[],doneWhen:string[],summary?:string,tool?:string,arguments?:string,nativeCall?:ToolCall,memoryCandidate?:unknown}
@@ -39,17 +40,16 @@ const permissionPolicy=(policy:ReturnType<typeof chatPolicy>)=>{
   return permissions
 }
 
-function contextReset(db:DatabaseSync,threadId:string){
-  return one(db,`SELECT m.rowid AS sequence,r.version FROM thread_context_resets r
-    JOIN messages m ON m.id=r.throughMessageId WHERE r.threadId=?`,threadId)??{sequence:0,version:0}
-}
 export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProvider,
   preview?:(threadId:string,messageId:string,text:string)=>void,plugins?:PluginHost,services:ToolServices={}) {
   let busy=false
   let active:{id:number;abort:AbortController;check?:()=>void}|null=null
   const initialPolicy=chatPolicy(dir)
   const initialSoft=initialPolicy.toolBudget??10,initialHard=initialPolicy.toolHardLimit??100
-  for(const job of db.prepare("SELECT * FROM chat_jobs WHERE status='working'").all()){
+  // Only the interactive worker owns recovery of user turns. Background
+  // workers must see their own interrupted jobs and mark them failed rather
+  // than accidentally re-queueing external side effects.
+  for(const job of db.prepare("SELECT * FROM chat_jobs WHERE status='working' AND kind='user_turn'").all()){
     let checkpoint:ChatCheckpoint
     try{
       checkpoint=typeof job.checkpoint==='string'?JSON.parse(job.checkpoint):emptyCheckpoint(initialSoft,initialHard)

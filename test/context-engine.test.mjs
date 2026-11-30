@@ -105,7 +105,6 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
       }
       const parsed = JSON.parse(user)
       const firstId = parsed.messages[0]?.id
-      const lastId = parsed.messages.at(-1)?.id
       const seg = {
         topic: '数据库与接口规范讨论',
         brief: '用户明确约定主库使用 SQLite 并保留所有原始消息。',

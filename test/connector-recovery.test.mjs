@@ -63,6 +63,50 @@ test('connector filters Node launcher overrides while preserving ordinary enviro
   }
 })
 
+test('RPC stdin 断开时终止仍存活的原生 Agent 子进程', async t => {
+  const script = String.raw`const fs=require('node:fs'); try { fs.closeSync(0) } catch {} setInterval(()=>{},1000)`
+  const rpc = new Rpc({ id:'stdin-break', name:'DSH fixture', adapterKey:'dsh', workspaceRef:process.cwd(), command:process.execPath,
+    args:['-e',script] })
+  t.after(() => rpc.close())
+  const closed = once(rpc, 'closed')
+  const request = rpc.request('trigger', {}, 2000)
+  // A real broken pipe emits this event asynchronously. Trigger the same
+  // transport error deterministically after the child has started.
+  await delay(50)
+  rpc.process.stdin.destroy(Object.assign(new Error('EPIPE'), { code: 'EPIPE' }))
+  let requestError
+  try { await request } catch (error) { requestError = error }
+  assert.ok(requestError, 'stdin error should reject the request')
+  await Promise.race([closed, delay(1500)])
+  await Promise.race([once(rpc.process, 'close'), delay(1500)])
+  assert.ok(rpc.process.exitCode !== null || rpc.process.signalCode !== null,
+    'transport failure must not leave the child alive')
+})
+
+test('RPC 真实 EPIPE 会终止忽略 SIGTERM 的 Agent 及仍在执行的后代进程', { skip: process.platform === 'win32' }, async t => {
+  const root = mkdtempSync(join(tmpdir(), 'maoqiu-rpc-process-group-'))
+  const heartbeat = join(root, 'heartbeat')
+  const descendantScript = `const fs=require('node:fs');process.on('SIGTERM',()=>{});setInterval(()=>fs.appendFileSync(${JSON.stringify(heartbeat)},'.'),20);process.stdout.write('READY')`
+  const script = `const fs=require('node:fs');const {spawn}=require('node:child_process');process.on('SIGTERM',()=>{});const child=spawn(process.execPath,['-e',${JSON.stringify(descendantScript)}],{stdio:['ignore','pipe','ignore']});child.stdout.once('data',()=>{fs.closeSync(0);process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'READY',params:{pid:child.pid}})+'\\n')});setInterval(()=>{},1000)`
+  const rpc = new Rpc({ id:'broken-pipe-tree', name:'Agent process group fixture', adapterKey:'dsh',
+    workspaceRef:root, command:process.execPath, args:['-e',script] })
+  let descendantPid
+  t.after(() => {
+    rpc.close()
+    if (descendantPid) { try { process.kill(descendantPid, 'SIGKILL') } catch {} }
+    rmSync(root, { recursive:true, force:true, maxRetries:5, retryDelay:100 })
+  })
+  const [ready] = await Promise.race([once(rpc, 'incoming'), delay(5000).then(() => { throw Error('Agent READY timeout') })])
+  descendantPid = ready.params.pid
+  const exited = once(rpc.process, 'close')
+  await assert.rejects(rpc.request('triggerRealBrokenPipe', {}, 3000), error => error.code === 'EPIPE')
+  await Promise.race([exited, delay(1800).then(() => { throw Error('Agent did not exit before replacement delay') })])
+  assert.equal(rpc.process.signalCode, 'SIGKILL')
+  const size = readFileSync(heartbeat).length
+  await delay(1200)
+  assert.equal(readFileSync(heartbeat).length, size, 'old Agent tools must stop before a replacement starts')
+})
+
 test('connector keeps other instances online when a pinned runtime changes',async()=>{
   const temp=realpathSync(mkdtempSync(join(tmpdir(),'maoqiu-changed-scope-')))
   const app=startServer({port:0,dataDir:join(temp,'server'),chat:false})

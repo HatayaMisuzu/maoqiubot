@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, normalizeFactKey, now, one, transaction } from '../db/index.ts'
+import { changed, id, normalizeFactKey, now, one, transaction } from '../db/index.ts'
 import { memoryFact } from '../home/index.ts'
 import { modelSettings, selectedModel } from '../chat/model-settings.ts'
 import { compatibleProvider } from '../chat/compatible.ts'

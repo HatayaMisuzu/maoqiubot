@@ -133,8 +133,6 @@ test('重启后从已写入的工具回执恢复同一轮，不重复执行已�
   const dir=mkdtempSync(join(tmpdir(),'maoqiu-budget-recovery-'))
   let app
   t.after(async()=>{if(app)await app.close();rmSync(dir,{recursive:true,force:true})})
-  let firstStarted
-  const started=new Promise(resolve=>{firstStarted=resolve})
   let secondStarted
   const secondWaiting=new Promise(resolve=>{secondStarted=resolve})
   const firstProvider={name:'recovery fixture',async generate(prompt,_attachments,options){

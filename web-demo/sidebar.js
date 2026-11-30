@@ -1,5 +1,5 @@
 import {
-  $, basenamePath, btn, el, findThreadAny, getMainBot, getWorkBots,
+  $, basenamePath, btn, el, getMainBot, getWorkBots,
   icon, iconBtn, localFlag, notice, resolveActiveContext, setLocalFlag, state
 } from './lib.js';
 import { hasDesktopSettings } from './desktop-settings.js';

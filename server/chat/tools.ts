@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { fail, must, one, owner, required, unpack, changed } from '../db/index.ts'
+import { fail, must, one, owner, required, changed } from '../db/index.ts'
 import { getTask, taskView, taskCommunications, delegate, control, reconcileRun, sendInput, getThread,
   nativeSessionCatalogTarget,importNativeSession,selectModel } from '../tasks/index.ts'
 import { homeApi } from '../home/index.ts'
@@ -64,6 +64,8 @@ export function saveChatPolicy(dir:string,b:any){
 }
 export type Core={db:DatabaseSync;dir:string;thread:any;current:any;model?:Pick<ModelConfig,'shareProject'|'sharePersonal'|'shareAttachments'>;
   allowedInstances:any[];materials:any[];attachmentIds:string[];signal:AbortSignal;actor:'user'|'work_bot'|'system';
+  /** Immutable scope retained by system turns while tool routing changes the working view. */
+  backgroundProjectId?:string|null; backgroundAllowedInstanceIds?:ReadonlySet<string>;
   historyVersions?:Map<string,HistorySource>;
   coordination?:{taskId:string;runId:string};
   plugins?:PluginHost;webDestinations?:Set<string>;webSources?:Map<string,{url:string;title:string;retrievedAt:string;body?:string}>}
@@ -682,9 +684,19 @@ export function toolCall(c:Core,name:string,raw:string,pluginAuthorization?:{dig
   const args=parseTool(entry,raw)
   if(projectRouteTools.has(name)&&args.projectId!=null){
     const projectId=required(args.projectId,'项目 ID')
+    // A background turn may never upgrade its durable scope by routing through
+    // a project.  User-initiated chat has no background scope and keeps its
+    // existing routing behaviour.
+    if(c.backgroundProjectId!==undefined&&projectId!==c.backgroundProjectId)
+      fail('后台任务不能切换项目范围',403)
     if(c.actor!=='user'||c.model&&!c.model.shareProject||c.thread.projectId&&c.thread.projectId!==projectId)fail('当前模型或会话未获准路由到该项目',403)
     if(!one(c.db,'SELECT 1 FROM projects WHERE id=?',projectId))fail('路由项目不存在',404)
-    if(!c.thread.projectId)c={...c,thread:{...c.thread,projectId},allowedInstances:routingBots(c.db,projectId,c.dir),materials:[],attachmentIds:[]}
+    if(!c.thread.projectId){
+      let routed=routingBots(c.db,projectId,c.dir)
+      if(c.backgroundAllowedInstanceIds)
+        routed=routed.filter(instance=>c.backgroundAllowedInstanceIds!.has(String(instance.id)))
+      c={...c,thread:{...c.thread,projectId},allowedInstances:routed,materials:[],attachmentIds:[]}
+    }
   }
   const needsConfirmation=typeof entry.confirm==='function'?entry.confirm(args):entry.confirm===true
   const confirm=needsConfirmation&&!routineWrite(c,name,args)

@@ -149,6 +149,24 @@ test('备份脱敏保留安全连接器配置并随 save/restore 完整往返', 
   assert.equal(restoredCfg.instances[0].env.HERMES_DATA_DIR_SUFFIX, '-test')
 })
 
+test('恢复备份时 --without-access 不复制访问配置', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'maoqiu-restore-access-'))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+  const dataDir = join(root, 'data')
+  const app = startServer({ port: 0, dataDir, chat: false })
+  await once(app.server, 'listening')
+  await app.close()
+  writeFileSync(join(dataDir, 'access.local.json'), JSON.stringify({
+    ownerToken: 'o'.repeat(32), nodes: { local: 'n'.repeat(32) }
+  }))
+  const backup = join(root, 'backup')
+  const restored = join(root, 'restored')
+  transfer(dataDir, backup, false, { includeAccess: true })
+  assert.equal(readFileSync(join(backup, 'access.local.json'), 'utf8').includes('ownerToken'), true)
+  transfer(backup, restored, true, { includeAccess: false })
+  assert.equal(readdirSync(restored).includes('access.local.json'), false)
+})
+
 test('API Bot 动态反映模型离线状态、强制非流式收集完整用量、支持取消并受 /agent-monitor 权限与统计约束', async t => {
   const observedBodies = []
   let slowMode = false

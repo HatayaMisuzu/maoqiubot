@@ -91,7 +91,7 @@ export function route(db:DatabaseSync,ctx:any){
     }
     if(key==='schedules'&&sub){
       if(!tail&&method==='GET')return getSchedule(db,sub)
-      if(!tail&&method==='PATCH')return updateSchedule(db,sub,b,{nowMs})
+      if(!tail&&method==='PATCH')return updateSchedule(db,sub,b,{nowMs,dir:dataDir})
       if(!tail&&method==='DELETE')return deleteSchedule(db,sub,b.confirm===true||query.get('confirm')==='1')
       if(tail==='pause'&&method==='POST')return pauseSchedule(db,sub,b.expectedRevision,b.reason)
       if(tail==='resume'&&method==='POST')return resumeSchedule(db,sub,b.expectedRevision,nowMs)

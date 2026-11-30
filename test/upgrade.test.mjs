@@ -95,7 +95,7 @@ const inputContext=request=>JSON.parse(request.messages.at(-1).content)
 test('桌面工作 Bot 监控按供应商回执记录用量，缺失数据保持未知',async t=>{
   const {app,api}=await server(t)
   let calls=0
-  const endpoint=await modelEndpoint(t,(req,res,input,json)=>{
+  const endpoint=await modelEndpoint(t,(req,_res,input,json)=>{
     assert.equal(req.headers.authorization,'Bearer fixture-monitor-secret')
     assert.equal(input.model,'fixture/monitor-model')
     calls++
@@ -410,7 +410,10 @@ test('网页读取限制公开地址与重定向，声明式业务 API 和 SearX
   assert.deepEqual(article.links.map(link=>link.url),['https://example.org/more'])
 
   const local=Object.values(networkInterfaces()).flat().find(n=>n?.family==='IPv4'&&!n.internal&&addressAllowed(n.address,'lan'))
-  assert.ok(local,'测试需使用真实非 loopback 接口')
+  if(!local){
+    t.skip('缺少可控的非 loopback 私网 IPv4 接口；在具备 LAN fixture 的 CI 环境强制运行')
+    return
+  }
   const requests=[]
   const networkServer=createServer(async(req,res)=>{
     const parts=[]
@@ -487,6 +490,44 @@ test('网页读取限制公开地址与重定向，声明式业务 API 和 SearX
   assert.equal((await api('/chat/plugins')).plugins.find(p=>p.id==='web').skills.length,0)
 })
 
+test('环境代理认证只发送给本地 CONNECT fixture，不泄露给原始站点',async t=>{
+  const sockets=new Set(),seen=[]
+  const target=createServer((req,res)=>{
+    assert.equal(req.headers['proxy-authorization'],undefined)
+    res.end('proxy authentication fixture')
+  }).listen(0,'127.0.0.1')
+  await once(target,'listening')
+  t.after(()=>new Promise(resolve=>{target.closeAllConnections();target.close(resolve)}))
+  const proxy=createServer().listen(0,'127.0.0.1')
+  proxy.on('connect',(req,socket,head)=>{
+    seen.push(req.headers['proxy-authorization'])
+    const upstream=connect(target.address().port,'127.0.0.1')
+    sockets.add(socket)
+    socket.once('close',()=>{sockets.delete(socket);upstream.destroy()})
+    upstream.once('error',()=>socket.destroy())
+    upstream.once('connect',()=>{
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if(head.length)upstream.write(head)
+      socket.pipe(upstream).pipe(socket)
+    })
+  })
+  await once(proxy,'listening')
+  t.after(()=>new Promise(resolve=>{for(const socket of sockets)socket.destroy();proxy.close(resolve)}))
+  const keys=['HTTP_PROXY','http_proxy','HTTPS_PROXY','https_proxy','ALL_PROXY','all_proxy','NO_PROXY','no_proxy','NODE_USE_ENV_PROXY']
+  const saved=Object.fromEntries(keys.map(key=>[key,process.env[key]]))
+  for(const key of keys)delete process.env[key]
+  t.after(()=>{for(const [key,value] of Object.entries(saved)){
+    if(value===undefined)delete process.env[key];else process.env[key]=value
+  }})
+  process.env.http_proxy='http://fixture-user:fixture-pass@127.0.0.1:'+proxy.address().port
+  const response=await readHttp('http://93.184.215.14/article',{
+    network:'public',proxy:'environment',signal:AbortSignal.timeout(5000)
+  })
+  assert.equal(response.status,200)
+  assert.equal(response.bytes.toString(),'proxy authentication fixture')
+  assert.deepEqual(seen,['Basic '+Buffer.from('fixture-user:fixture-pass').toString('base64')])
+})
+
 test('网页研究经环境代理核对 robots、正文和后续链接，后续话题轮次可继续读取',async t=>{
   const publicOrigin='http://93.184.215.14'
   const flows=[],seen=[],proxySockets=new Set()
@@ -519,10 +560,20 @@ test('网页研究经环境代理核对 robots、正文和后续链接，后续�
   })
   await once(proxy,'listening')
   t.after(()=>new Promise(resolve=>{for(const socket of proxySockets)socket.destroy();proxy.close(resolve)}))
-  const prior=Object.fromEntries(['HTTP_PROXY','NO_PROXY'].map(key=>[key,process.env[key]]))
-  process.env.HTTP_PROXY='http://proxy-user:proxy-pass@127.0.0.1:'+proxy.address().port
-  delete process.env.NO_PROXY
-  t.after(()=>{for(const [key,value] of Object.entries(prior)){if(value===undefined)delete process.env[key];else process.env[key]=value}})
+  // Isolate every proxy setting inherited from the host and install the
+  // fixture in both casing variants read by the HTTP implementation.
+  const proxyVariables=['HTTP_PROXY','http_proxy','HTTPS_PROXY','https_proxy','ALL_PROXY','all_proxy',
+    'NO_PROXY','no_proxy','NODE_USE_ENV_PROXY']
+  const previousProxyVariables=Object.fromEntries(proxyVariables.map(key=>[key,process.env[key]]))
+  for(const key of proxyVariables)delete process.env[key]
+  // Keep workbench API requests direct even if Node started with environment
+  // proxy support; the web plugin itself receives an explicit local fixture.
+  process.env.NO_PROXY='127.0.0.1,localhost'
+  process.env.no_proxy='127.0.0.1,localhost'
+  const fixtureProxy='http://127.0.0.1:'+proxy.address().port
+  t.after(()=>{for(const [key,value] of Object.entries(previousProxyVariables)){
+    if(value===undefined)delete process.env[key];else process.env[key]=value
+  }})
   const tool=(name,args)=>({action:'tool',tool:name,arguments:JSON.stringify(args)})
   const {api}=await server(t,{chat:true,chatProvider:{async generate(prompt){
     const ctx=JSON.parse(prompt.slice(prompt.indexOf('\n{')+1))
@@ -532,6 +583,7 @@ test('网页研究经环境代理核对 robots、正文和后续链接，后续�
     return tool('web__read',{url:ctx.currentUserRequest.startsWith('继续')?ctx.recentWeb.find(link=>link.title==='补充来源').url:publicOrigin+'/article'})
   }}})
   const web=(await api('/chat/plugins')).plugins.find(p=>p.id==='web')
+  await api('/chat/plugins',{action:'configure',id:'web',config:{proxy:'environment',proxyUrl:fixtureProxy}})
   await api('/chat/plugins',{action:'activate',id:'web',digest:web.current.digest,allowNetwork:true})
   const thread=await api('/threads',{title:'公开网页研究'})
   const ask=text=>api('/threads/'+thread.id+'/messages',{text})
@@ -546,7 +598,7 @@ test('网页研究经环境代理核对 robots、正文和后续链接，后续�
   assert.ok(flows.every(([path])=>!path.includes('fixture-secret')))
   assert.ok(flows.every(([path])=>path!=='/admin'))
   assert.ok(seen.length>=6)
-  assert.ok(seen.every(([host,auth])=>host==='93.184.215.14:80'&&auth==='Basic '+Buffer.from('proxy-user:proxy-pass').toString('base64')))
+  assert.ok(seen.every(([host,auth])=>host==='93.184.215.14:80'&&auth===undefined))
   assert.deepEqual([...new Set(flows.map(([,host])=>host))],['93.184.215.14'])
   assert.ok(flows.every(([, ,auth])=>auth===undefined))
 })

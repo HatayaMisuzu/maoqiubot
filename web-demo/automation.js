@@ -183,6 +183,7 @@ export function automationView(actions) {
         await api('/automations/schedules/' + url(existing.id), {
           expectedRevision: existing.revision,
           name: values.name,
+          actionKind: values.actionKind,
           instruction: values.instruction,
           triggerKind,
           triggerConfig,

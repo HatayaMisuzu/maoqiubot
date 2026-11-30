@@ -1,4 +1,4 @@
-import { $, at, el, getMainBot, getWorkBots, icon, iconBtn, isMac, notice, state, toggleTheme } from './lib.js';
+import { $, el, getMainBot, getWorkBots, icon, iconBtn, isMac, notice, state, toggleTheme } from './lib.js';
 import { hasDesktopSettings } from './desktop-settings.js';
 
 export function createCommandPalette(actions) {

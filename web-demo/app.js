@@ -299,6 +299,7 @@ function unauthorized() {
   $('heading').textContent = '小毛球工作台';
   $('subhead').textContent = '';
   $('tools').replaceChildren();
+  chats.dispose();
   $('compose').replaceChildren();
   $('content').replaceChildren(el('div', 'connection-view',
     banner('连接你的', '小毛球工作台'),
@@ -853,6 +854,7 @@ async function navigate() {
     $('heading').textContent = state.view === 'home' ? '毛球之家' : state.view === 'automation' ? '自动化中心' : '小毛球';
     $('subhead').textContent = '';
     $('tools').replaceChildren();
+    chats.dispose();
     $('compose').replaceChildren();
     $('content').replaceChildren(el('p', 'page muted', '正在打开…'));
   }
@@ -863,6 +865,7 @@ async function navigate() {
   } catch (e) {
     if (routeRevision !== state.routeRevision || location.hash !== observedRoute) return;
     if (e.status === 401) return unauthorized();
+    chats.dispose();
     $('compose').replaceChildren();
     $('tools').replaceChildren();
     $('content').replaceChildren(el('div', 'page',

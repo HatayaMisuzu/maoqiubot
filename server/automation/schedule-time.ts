@@ -191,7 +191,7 @@ export function resolveLocalWallTime(
   return { utcMs: hi, dstAdjusted: 'spring_forward_gap' }
 }
 
-function matchesDay(spec: CronSpec, year: number, month: number, day: number, dow: number): boolean {
+function matchesDay(spec: CronSpec, month: number, day: number, dow: number): boolean {
   if (!spec.months.has(month)) return false
   const domMatch = spec.daysOfMonth.has(day)
   const dowMatch = spec.daysOfWeek.has(dow)
@@ -220,7 +220,7 @@ export function nextCronTime(expr: string, tz: string, afterMs: number): { utcMs
   for (let i = 0; i < maxDays; i++) {
     const noonGuess = Date.UTC(year, month - 1, day, 12, 0, 0, 0)
     const dow = new Date(noonGuess).getUTCDay()
-    if (matchesDay(spec, year, month, day, dow)) {
+    if (matchesDay(spec, month, day, dow)) {
       for (const hour of sortedHours) {
         for (const minute of sortedMinutes) {
           const resolved = resolveLocalWallTime({ year, month, day, hour, minute }, validTz)

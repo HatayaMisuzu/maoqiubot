@@ -1,11 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required, unpack } from '../db/index.ts'
-import { createThread, getTask, getThread, message, taskView } from '../tasks/index.ts'
+import { createThread, getTask, getThread, message } from '../tasks/index.ts'
 import { checkDelivery } from '../chat/delivery.ts'
 import { chatPolicy } from '../chat/tools.ts'
 import { createSchedule, cancelSchedule, pauseSchedule, resumeSchedule } from '../automation/index.ts'
 import type { NormalizedUsage } from '../context/budget.ts'
 import { createGoalHandoff, latestValidGoalHandoff, listGoalHandoffs, type UnverifiedClaim, type VerifiedAchievement } from './handoff.ts'
+import { evidenceCoversCriteria, verifyGoalEvidence } from './evidence.ts'
 
 export type GoalMode = 'goal' | 'iteration' | 'watch'
 export type GoalStatus =
@@ -365,6 +366,8 @@ export type GoalTurnOutcome = {
   metricsAfter?: string
   progressed?: boolean
   evidence?: VerifiedAchievement[]
+  /** Model supplied claims remain unverified until the host checks their references. */
+  evidenceClaims?: VerifiedAchievement[]
   unverifiedClaims?: UnverifiedClaim[]
   nextStep?: string
   delayMs?: number
@@ -374,6 +377,8 @@ export type GoalTurnOutcome = {
   modelCallsUsed: number
   toolStepsUsed: number
   usage?: NormalizedUsage | null
+  /** Number of provider calls with missing or incomplete usage metadata. */
+  unknownUsageCalls?: number
   taskId?: string | null
   runId?: string | null
   error?: string
@@ -514,15 +519,17 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       used.iterations += 1
       used.modelCalls += outcome.modelCallsUsed
       used.toolSteps += outcome.toolStepsUsed
-      if (outcome.usage) {
-        if (outcome.usage.reported) {
-          used.inputTokens += outcome.usage.inputTokens ?? 0
-          used.outputTokens += outcome.usage.outputTokens ?? 0
-          used.totalTokens += outcome.usage.totalTokens ?? ((outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0))
-        } else if (outcome.modelCallsUsed > 0) {
-          used.unknownUsageCalls += outcome.modelCallsUsed
-        }
+      if (outcome.usage?.reported) {
+        used.inputTokens += outcome.usage.inputTokens ?? 0
+        used.outputTokens += outcome.usage.outputTokens ?? 0
+        used.totalTokens += outcome.usage.totalTokens ?? ((outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0))
       }
+      // Missing usage is still a real provider call. Keep this call-level
+      // count separate from the aggregate so known calls cannot erase it.
+      const partialUsage = outcome.usage?.reported &&
+        (outcome.usage.inputTokens == null || outcome.usage.outputTokens == null || outcome.usage.totalTokens == null)
+      used.unknownUsageCalls += outcome.unknownUsageCalls ?? ((partialUsage || !outcome.usage?.reported) && outcome.modelCallsUsed > 0
+        ? outcome.modelCallsUsed : 0)
 
       // If user paused/cancelled/updated goal mid-flight, do not overwrite user state or auto-dispatch next step!
       if (['paused', 'cancelled'].includes(goal.status) || Number(goal.revision) !== expectedRevision) {
@@ -537,9 +544,13 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         return
       }
 
-      const verifiedEvidence = (outcome.evidence ?? []).filter(e => e && typeof e.refId === 'string' && e.refId.trim().length > 0)
+      const candidateEvidence: VerifiedAchievement[] = (outcome.evidence ?? []).filter(e => e && typeof e.refId === 'string' && e.refId.trim().length > 0)
       const unverifiedClaims = [...(outcome.unverifiedClaims ?? [])]
+      for (const claim of outcome.evidenceClaims ?? []) {
+        if (claim?.summary) unverifiedClaims.push({ summary: String(claim.summary).slice(0, 600), source: 'model', observedAt: nowIso })
+      }
 
+      const hostEvidence: VerifiedAchievement[] = []
       // Also check delivery evidence for any linked completed task in this iteration
       if (outcome.taskId) {
         try {
@@ -548,9 +559,9 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
           const readableFiles = check.files.filter(f => f.status === 'readable')
           const availableMats = check.materials.filter(m => m.status === 'available')
           if (readableFiles.length || availableMats.length) {
-            verifiedEvidence.push({
+            hostEvidence.push({
               summary: `任务 ${task.id.slice(0, 8)} 核对到 ${readableFiles.length} 个可读成果与 ${availableMats.length} 条可访问引用`,
-              evidenceKind: 'delivery_check',
+            evidenceKind: 'delivery_check',
               refId: task.id,
               verifiedAt: nowIso
             })
@@ -558,7 +569,10 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         } catch {}
       }
 
-      const allEvidence = [...(Array.isArray(goal.evidenceRefs) ? goal.evidenceRefs : []), ...verifiedEvidence].slice(-50)
+      const verification = verifyGoalEvidence(db, dir, goal, [...(Array.isArray(goal.evidenceRefs) ? goal.evidenceRefs : []), ...candidateEvidence, ...hostEvidence])
+      const verifiedEvidence = verification.verified
+      unverifiedClaims.push(...verification.unverified)
+      const allEvidence = verifiedEvidence.slice(-50)
       const nextPhase = outcome.phase?.trim() ? outcome.phase.trim().slice(0, 120) : goal.currentPhase
       const phaseChanged = nextPhase !== goal.currentPhase
       const progressed = outcome.progressed === true || verifiedEvidence.length > 0 || Boolean(outcome.taskId) || outcome.action === 'delegate'
@@ -572,14 +586,19 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       let waitingDep: any = null
       let notifyKind: 'progress' | 'completed' | 'paused' | 'blocked' | 'error' = 'progress'
 
-      if (outcome.error) {
+      if (budgetExceeded) {
+        iterStatus = 'budget_paused'
+        nextStatus = 'budget_paused'
+        pauseReason = budgetExceeded
+        notifyKind = 'paused'
+      } else if (outcome.error) {
         iterStatus = 'failed'
         nextStatus = nextNoProgress >= goal.maxNoProgress ? 'paused' : 'blocked'
         pauseReason = outcome.error.slice(0, 400)
         notifyKind = 'error'
       } else if (outcome.action === 'propose_complete') {
         // Goal mode requires verifiable evidence to transition to completed!
-        const hasEvidence = allEvidence.length > 0 || goal.acceptanceCriteria.length === 0
+        const hasEvidence = evidenceCoversCriteria(goal.acceptanceCriteria, verifiedEvidence, verification.details)
         if (hasEvidence) {
           nextStatus = 'completed'
           notifyKind = 'completed'
@@ -606,11 +625,6 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         nextStatus = 'blocked'
         pauseReason = outcome.summary.slice(0, 400)
         notifyKind = 'blocked'
-      } else if (budgetExceeded) {
-        iterStatus = 'budget_paused'
-        nextStatus = 'budget_paused'
-        pauseReason = budgetExceeded
-        notifyKind = 'paused'
       } else if (nextNoProgress >= goal.maxNoProgress) {
         iterStatus = 'no_progress'
         nextStatus = 'paused'

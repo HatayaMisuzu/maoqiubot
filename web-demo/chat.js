@@ -1,5 +1,5 @@
 import {
-  $, api, at, banner, basenamePath, btn, confirmDialog, copyText, displayDialog,
+  $, api, at, banner, btn, confirmDialog, copyText, displayDialog,
   download, el, form, getWorkBots, icon, iconBtn, items, nativeBindingUnverified, notice, phase,
   resolveActiveContext, state, upload, url
 } from './lib.js';
@@ -11,6 +11,26 @@ import { extensions } from './extensions.js';
 
 const drafts = new Map();
 const uploads = new WeakMap();
+// Thumbnail object URLs belong to a draft, rather than to an individual
+// composer render. This lets redraws reuse URLs and gives every draft a
+// deterministic disposal point when its files leave the draft or the
+// composer is torn down.
+const thumbnailUrls = new Map();
+let mountedThumbnailDraft = null;
+function revokeThumbnail(draft, file) {
+  const urls = thumbnailUrls.get(draft);
+  const url = urls?.get(file);
+  if (!url) return;
+  URL.revokeObjectURL(url);
+  urls.delete(file);
+  if (!urls.size) thumbnailUrls.delete(draft);
+}
+function disposeThumbnails(draft) {
+  const urls = thumbnailUrls.get(draft);
+  if (!urls) return;
+  for (const value of urls.values()) URL.revokeObjectURL(value);
+  thumbnailUrls.delete(draft);
+}
 const expandedMessages = new Set();
 const selectedMessages = new Set();
 let selectionThreadId = null;
@@ -1642,10 +1662,19 @@ export const chat = actions => {
 
   function drawComposer() {
     const target = chatTarget();
+    if (mountedThumbnailDraft && mountedThumbnailDraft !== target?.draft) {
+      disposeThumbnails(mountedThumbnailDraft);
+      mountedThumbnailDraft = null;
+    }
     if (!target) {
       $('compose').replaceChildren();
       return;
     }
+    mountedThumbnailDraft = target.draft;
+    const replaceWithoutComposer = (...children) => {
+      disposeThumbnails(target.draft);
+      $('compose').replaceChildren(...children);
+    };
     const t = state.snapshot?.thread;
     const ctx = resolveActiveContext();
     const contact = instance(target.instanceId);
@@ -1658,7 +1687,7 @@ export const chat = actions => {
     $('compose').dataset.key = key;
 
     if (t?.nativeInvalid || unverified) {
-      $('compose').replaceChildren(el('div', 'compose-disabled',
+      replaceWithoutComposer(el('div', 'compose-disabled',
         el('span', '', t.nativeInvalid ? '原生会话绑定已失效，请创建替代话题以继续工作。'
           : '原生账号来源待核对，可以在替代话题中继续工作。'),
         btn('创建替代话题', () => replaceNative(t), 'primary btn-sm', 'branch')
@@ -1667,7 +1696,7 @@ export const chat = actions => {
     }
 
     if (t?.state === 'archived') {
-      $('compose').replaceChildren(el('div', 'compose-disabled',
+      replaceWithoutComposer(el('div', 'compose-disabled',
         el('span', '', '会话已归档，恢复后可继续输入。'),
         btn('恢复会话', async () => {
           await api('/threads/' + url(t.id) + '/lifecycle', { action: 'restore' });
@@ -1680,7 +1709,7 @@ export const chat = actions => {
     }
 
     if (contact && contact.id !== 'main' && contact.settings && (contact.settings.enabled === false || contact.settings.allowDirect === false)) {
-      $('compose').replaceChildren(el('div', 'compose-disabled',
+      replaceWithoutComposer(el('div', 'compose-disabled',
         el('span', '', contact.settings.enabled === false ? '此 Bot 已停用，无法发送新消息。' : '此 Bot 当前不允许直接聊天。'),
         btn('打开 Bot 设置', () => botSettings(contact), 'secondary btn-sm', 'sliders')
       ));
@@ -1693,7 +1722,7 @@ export const chat = actions => {
     if (!t && state.draft) {
       const options = scopes;
       if (!options.length) {
-        $('compose').replaceChildren(el('div', 'compose-disabled',
+        replaceWithoutComposer(el('div', 'compose-disabled',
           el('span', '', '此 Bot 暂无获准项目范围，请先在 Bot 设置中授权。'),
           btn('打开 Bot 设置', () => botSettings(contact), 'secondary btn-sm', 'sliders')
         ));
@@ -1739,19 +1768,19 @@ export const chat = actions => {
     picker.hidden = true;
 
     const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
-    const thumbUrls = new WeakMap();
     const renderFiles = () => files.replaceChildren(
       ...draft.refs.map((r, i) => btn('引用 · ' + r.excerpt + ' ×', () => { draft.refs.splice(i, 1); renderFiles(); }, 'chip')),
       ...draft.files.map((f, i) => {
         const chip = btn(f.name + ' ×', () => {
           draft.files.splice(i, 1);
-          const url = thumbUrls.get(f);
-          if (url) { URL.revokeObjectURL(url); thumbUrls.delete(f); }
+          revokeThumbnail(draft, f);
           renderFiles();
         }, 'chip');
         if (f.type?.startsWith('image/')) {
-          let url = thumbUrls.get(f);
-          if (!url) { url = URL.createObjectURL(f); thumbUrls.set(f, url); }
+          let urls = thumbnailUrls.get(draft);
+          if (!urls) { urls = new Map(); thumbnailUrls.set(draft, urls); }
+          let url = urls.get(f);
+          if (!url) { url = URL.createObjectURL(f); urls.set(f, url); }
           const thumb = el('img', 'chip-thumb');
           thumb.src = url;
           thumb.alt = '';
@@ -1868,11 +1897,13 @@ export const chat = actions => {
         created = !target.id;
         draft.unknownCreate = false;
         if (draft.text.trim() === text) draft.text = '';
+        for (const file of inputFiles) revokeThumbnail(draft, file);
         draft.files = draft.files.filter(file => !inputFiles.includes(file));
         draft.refs = draft.refs.filter(ref => !inputRefs.includes(ref));
         if (draft.modelId === modelId) draft.modelId = null;
         delete draft.attempt;
         if (drafts.get(target.key) === draft && !draft.text && !draft.files.length && !draft.refs.length && !draft.modelId) {
+          disposeThumbnails(draft);
           drafts.delete(target.key);
         } else if (created) draft.pendingId = id;
       } catch (error) {
@@ -1954,6 +1985,10 @@ export const chat = actions => {
 
   return {
     draw,
+    dispose: () => {
+      if (mountedThumbnailDraft) disposeThumbnails(mountedThumbnailDraft);
+      mountedThumbnailDraft = null;
+    },
     newThread,
     delegate,
     chatSettings,

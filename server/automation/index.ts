@@ -116,7 +116,7 @@ export function isScheduleBudgetExceeded(config: ScheduleBudgetConfig, used: Sch
 export function recordScheduleUsage(
   db: DatabaseSync,
   scheduleId: string,
-  delta: { runs?: number; modelCalls?: number; toolSteps?: number; usage?: NormalizedUsage | null }
+  delta: { runs?: number; modelCalls?: number; toolSteps?: number; usage?: NormalizedUsage | null; unknownUsageCalls?: number }
 ) {
   const row = one(db, 'SELECT budgetConfig, budgetUsed, state FROM automation_schedules WHERE id=?', scheduleId)
   if (!row) return
@@ -125,15 +125,16 @@ export function recordScheduleUsage(
   used.runs += delta.runs ?? 0
   used.modelCalls += delta.modelCalls ?? 0
   used.toolSteps += delta.toolSteps ?? 0
-  if (delta.usage) {
-    if (delta.usage.reported) {
-      used.inputTokens += delta.usage.inputTokens ?? 0
-      used.outputTokens += delta.usage.outputTokens ?? 0
-      used.totalTokens += delta.usage.totalTokens ?? ((delta.usage.inputTokens ?? 0) + (delta.usage.outputTokens ?? 0))
-    } else if ((delta.modelCalls ?? 0) > 0) {
-      used.unknownUsageCalls += delta.modelCalls ?? 1
-    }
+  if (delta.usage?.reported) {
+    used.inputTokens += delta.usage.inputTokens ?? 0
+    used.outputTokens += delta.usage.outputTokens ?? 0
+    used.totalTokens += delta.usage.totalTokens ?? ((delta.usage.inputTokens ?? 0) + (delta.usage.outputTokens ?? 0))
   }
+  // Call-level accounting preserves unknown calls even when another call in
+  // the same run did report usage.
+  const partialUsage = delta.usage?.reported && (delta.usage.inputTokens == null || delta.usage.outputTokens == null || delta.usage.totalTokens == null)
+  used.unknownUsageCalls += delta.unknownUsageCalls ?? ((partialUsage || !delta.usage?.reported) && (delta.modelCalls ?? 0) > 0
+    ? delta.modelCalls ?? 1 : 0)
   const exceeded = isScheduleBudgetExceeded(config, used)
   const nextState = exceeded && row.state === 'active' ? 'budget_paused' : row.state
   db.prepare(`
@@ -279,7 +280,7 @@ export function listSchedules(db: DatabaseSync, filter: { projectId?: string | n
   return rows.map(hydrateSchedule)
 }
 
-export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opts: { nowMs?: number } = {}) {
+export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opts: { nowMs?: number; dir?: string } = {}) {
   const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
   if (b.expectedRevision !== undefined && Number(b.expectedRevision) !== Number(current.revision)) {
     fail('自动任务已被更新，请刷新最新版本后重试', 409)
@@ -287,6 +288,10 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
   const nowMs = opts.nowMs ?? Date.now()
   const name = b.name !== undefined ? required(b.name, '计划名称').slice(0, 120) : current.name
   const instruction = b.instruction !== undefined ? required(b.instruction, '任务内容').slice(0, 4000) : current.instruction
+  const actionKind = b.actionKind !== undefined
+    ? String(b.actionKind) as 'reminder' | 'deterministic' | 'agent_turn' | 'goal_wake' | 'dreaming'
+    : current.actionKind
+  if (!['reminder', 'deterministic', 'agent_turn', 'goal_wake', 'dreaming'].includes(actionKind)) fail('不支持的执行类型')
   const timezone = b.timezone !== undefined ? assertValidTimeZone(String(b.timezone)) : current.timezone
   const triggerKind = (b.triggerKind ?? current.triggerKind) as any
   const triggerConfig = b.triggerConfig !== undefined ? validateTriggerConfig(triggerKind, b.triggerConfig) : current.triggerConfig
@@ -296,6 +301,16 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
   const overlapPolicy = b.overlapPolicy ?? current.overlapPolicy
   const notifyPolicy = b.notifyPolicy ?? current.notifyPolicy
   const budgetConfig = b.budgetConfig !== undefined ? parseBudgetConfig({ ...current.budgetConfig, ...b.budgetConfig }) : current.budgetConfig
+
+  let workThreadId = current.workThreadId
+  if (actionKind === 'agent_turn' && !workThreadId) {
+    workThreadId = createThread(db, opts.dir ?? '', {
+      instanceId: 'main', projectId: current.projectId,
+      title: '自动任务 · ' + name.slice(0, 60), source: 'local'
+    }).id
+  } else if (!['agent_turn', 'goal_wake'].includes(actionKind)) {
+    workThreadId = null
+  }
 
   let nextRunAt = current.nextRunAt
   if (b.triggerKind !== undefined || b.triggerConfig !== undefined || b.timezone !== undefined) {
@@ -309,16 +324,21 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
 
   db.prepare(`
     UPDATE automation_schedules
-    SET revision=revision+1, name=?, instruction=?, actionConfig=?, triggerKind=?, triggerConfig=?,
+    SET revision=revision+1, name=?, instruction=?, actionKind=?, workThreadId=?, actionConfig=?, triggerKind=?, triggerConfig=?,
         timezone=?, nextRunAt=?, misfirePolicy=?, maxCatchUp=?, overlapPolicy=?, notifyPolicy=?,
         budgetConfig=?, state=?, updatedAt=?
     WHERE id=?
   `).run(
-    name, instruction, JSON.stringify(actionConfig), triggerKind, JSON.stringify(triggerConfig),
+    name, instruction, actionKind, workThreadId, JSON.stringify(actionConfig), triggerKind, JSON.stringify(triggerConfig),
     timezone, nextRunAt, misfirePolicy, maxCatchUp, overlapPolicy, notifyPolicy,
     JSON.stringify(budgetConfig), nextState, new Date(nowMs).toISOString(), scheduleId
   )
   changed(db, 'automation', { scheduleId, action: 'updated', projectId: current.projectId })
+  if (actionKind !== current.actionKind) {
+    const at = new Date(nowMs).toISOString()
+    db.prepare("UPDATE automation_occurrences SET status='cancelled', finishedAt=?, error='计划执行方式已修改' WHERE scheduleId=? AND status IN ('queued','awaiting_approval')").run(at, scheduleId)
+    db.prepare("UPDATE chat_jobs SET status='cancelled' WHERE kind='automation_turn' AND status='queued' AND json_extract(payload,'$.scheduleId')=?").run(scheduleId)
+  }
   return getSchedule(db, scheduleId)
 }
 

@@ -1,5 +1,5 @@
 import {
-  $, api, at, btn, copyText, el, icon, iconBtn,
+  $, api, at, btn, copyText, el, iconBtn,
   nativeBindingUnverified, phase, resolveActiveContext, state, url
 } from './lib.js';
 import { hasDesktopSettings } from './desktop-settings.js';

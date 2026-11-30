@@ -101,16 +101,18 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
     const snap=new DatabaseSync(file)
     try{
       checkDatabase(snap)
+      // The snapshot is the sanitized copy.  Turn on secure deletion before
+      // removing grants or rewriting cached grant responses so deleted cells
+      // are cleared as they are modified.  A final VACUUM below compacts the
+      // copy and removes any pages that were occupied by the original values.
+      snap.exec('PRAGMA secure_delete=ON')
       manifest.schema=Number(snap.prepare('PRAGMA user_version').get()?.user_version)
       if(table(snap,'runs'))manifest.activeRunIds=snap.prepare(activeRuns).all().map(r=>String(r.id))
       if(opts.offline&&(manifest.activeRunIds.length||table(snap,'chat_jobs')&&snap.prepare("SELECT 1 FROM chat_jobs WHERE status IN ('queued','working')").get()))
         throw Error('仍有待处理运行或主聊，请在结束或人工放弃后执行停机备份')
       if(table(snap,'run_grants'))snap.exec('DELETE FROM run_grants')
       if(table(snap,'communication_grants'))snap.exec('DELETE FROM communication_grants')
-      if(table(snap,'requests')){
-        snap.exec('PRAGMA secure_delete=ON')
-        scrubCachedGrantTokens(snap)
-      }
+      if(table(snap,'requests')) scrubCachedGrantTokens(snap)
       if(restore){
         // An online or older snapshot may predate a durable receipt on the connector.
         snap.exec(`UPDATE commands SET status='uncertain',detail='从备份恢复，原生送达需核对'
@@ -124,6 +126,10 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
         if(snap.prepare("SELECT 1 FROM pragma_table_info('chat_jobs') WHERE name='checkpoint'").get())
           snap.exec("UPDATE chat_jobs SET status=CASE WHEN status='budget_paused' THEN 'cancelled' ELSE status END,checkpoint=NULL,inFlight=NULL")
       }
+      // Rebuild the already-sanitized database.  This is needed in addition
+      // to secure_delete: UPDATE/VACUUM INTO can otherwise leave old values
+      // in free pages or overflow pages of the copied database.
+      snap.exec('VACUUM')
       const files=snap.prepare('SELECT id,bytes FROM attachments').all()
       mkdirSync(join(stage,'attachments'),{mode:0o700})
       for(const file of files){
@@ -138,7 +144,7 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
       }
     }finally{snap.close()}
     const access=join(src,'access.local.json')
-    if((restore||opts.includeAccess!==false)&&existsSync(access)){
+    if(opts.includeAccess!==false&&existsSync(access)){
       const config=JSON.parse(readFileSync(access,'utf8'))
       const nodes=config?.nodes
       if(typeof config?.ownerToken!=='string'||config.ownerToken.length<16||!nodes||typeof nodes!=='object'||Array.isArray(nodes)||

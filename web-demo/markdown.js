@@ -10,7 +10,7 @@ parser.validateLink = raw => {
     return false;
   }
 };
-parser.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
+parser.renderer.rules.link_open = (tokens, index, options, _env, renderer) => {
   tokens[index].attrSet('target', '_blank');
   tokens[index].attrSet('rel', 'noopener noreferrer');
   return renderer.renderToken(tokens, index, options);

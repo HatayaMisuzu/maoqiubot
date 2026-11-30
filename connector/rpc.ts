@@ -18,10 +18,10 @@ export function agentEnvironment(instance:Instance){
 // Both protocols use newline-delimited JSON-RPC over private stdio.
 export class Rpc extends EventEmitter {
   process: ChildProcessWithoutNullStreams
-  private batch: boolean
   next = 0
   closed = false
   pending = new Map<number,{ok:(value:any)=>void, fail:(err:Error)=>void}>()
+  private terminationTimer?: ReturnType<typeof setTimeout>
   constructor(instance: Instance) {
     super()
     const codex=instance.adapterKey==='codex'
@@ -33,13 +33,15 @@ export class Rpc extends EventEmitter {
     const env=agentEnvironment(instance)
     const args=codex?['app-server','--listen','stdio://',...(officialCodex(instance)?codexServiceArgs:[])]:instance.args
     const batch=process.platform==='win32'&&(instance.adapterKey==='dsh'||hermes)&&/\.cmd$/i.test(instance.command)
-    this.batch=batch
     // Windows requires cmd.exe for native batch launchers.
     if(batch && [instance.command,...args].some(arg=>/[%!&|^"<>\r\n]/.test(arg)))throw Error('ACP 批处理启动参数包含不支持的字符')
     const executable=batch?(process.env.ComSpec||'cmd.exe'):instance.command
     const argv=batch?['/d','/s','/c','"'+[instance.command,...args].map(x=>'"'+x+'"').join(' ')+'"']:args
     this.process = spawn(executable, argv, {
-      cwd:instance.workspaceRef, env, windowsHide:true, stdio:'pipe', shell:false,windowsVerbatimArguments:batch
+      cwd:instance.workspaceRef, env, windowsHide:true, stdio:'pipe', shell:false,windowsVerbatimArguments:batch,
+      // Own the POSIX process group so a transport failure also stops Agent
+      // tools that outlive their immediate parent.
+      detached:process.platform!=='win32'
     })
     this.process.stderr.resume()
     this.process.stdin.on('error', e => this.stop(e))
@@ -62,11 +64,46 @@ export class Rpc extends EventEmitter {
       }
     })
   }
+  private terminateProcess() {
+    // A broken stdio transport does not imply that the child exited.  Close
+    // all pipes and terminate the process here as well as in the explicit
+    // close() path, otherwise the connector can lose the only reference to a
+    // still-running Agent and start a second one beside it.
+    try { this.process.stdin.destroy() } catch {}
+    try { this.process.stdout.destroy() } catch {}
+    try { this.process.stderr.destroy() } catch {}
+    const pid=this.process.pid
+    if(!pid)return
+    if(process.platform==='win32'){
+      // Run tree termination before killing the parent: cmd.exe may otherwise
+      // disappear before taskkill can discover its still-running descendants.
+      if(this.process.exitCode===null && this.process.signalCode===null){
+        const killer=spawn('taskkill',['/PID',String(pid),'/T','/F'],{windowsHide:true,stdio:'ignore'})
+        killer.once('error',()=>{try{this.process.kill()}catch{}})
+        killer.unref()
+      }
+    }else{
+      try { process.kill(-pid,'SIGTERM') } catch {}
+    }
+    if(!this.terminationTimer){
+      this.terminationTimer=setTimeout(()=>{
+        this.terminationTimer=undefined
+        // The group may still have live tools after the Agent itself exited.
+        if(process.platform!=='win32'){
+          try { process.kill(-pid,'SIGKILL') } catch {}
+        }else if(this.process.exitCode===null && this.process.signalCode===null){
+          try { this.process.kill('SIGKILL') } catch {}
+        }
+      },1000)
+      this.terminationTimer.unref()
+    }
+  }
   stop(err:Error) {
     if (this.closed) return
     this.closed = true
     for(const waiter of this.pending.values()) waiter.fail(err)
     this.pending.clear()
+    this.terminateProcess()
     this.emit('closed',err)
   }
   send(msg:object,written?:(err?:Error|null)=>void) {
@@ -96,11 +133,6 @@ export class Rpc extends EventEmitter {
     })
   }
   close() {
-    this.process.stdin.end()
-    if(this.batch && process.platform==='win32' && this.process.pid){
-      try{spawn('taskkill',['/PID',String(this.process.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'}).unref()}catch{}
-    }
-    this.process.kill()
     this.stop(new Error('原生连接已关闭'))
   }
 }

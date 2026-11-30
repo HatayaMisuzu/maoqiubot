@@ -1,15 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import WebSocket from 'ws'
 import { startServer } from '../server/index.ts'
 import { openDatabase, owner } from '../server/db/index.ts'
-import { initHome, homeApi } from '../server/home/index.ts'
+import { homeApi } from '../server/home/index.ts'
 import { latestValidGoalHandoff } from '../server/goals/handoff.ts'
 
 async function eventually(fn, timeoutMs = 5000) {
@@ -54,7 +53,7 @@ async function createFixture(t, options = {}) {
   return { app, dir, base, api, get now() { return fakeNow }, advance(ms) { fakeNow += ms } }
 }
 
-test('案例 A：Goal 模式自主委派工作 Bot、休眠等待回执、自动续跑核对证据后完成，且无证据时拒绝宣称完成', async t => {
+test('案例 A：Goal 模式自主委派工作 Bot、休眠等待回执、逐条件验收后完成，且无证据时拒绝宣称完成', async t => {
   const workspace = mkdtempSync(join(tmpdir(), 'maoqiu-case-a-'))
   t.after(() => rmSync(workspace, { recursive: true, force: true }))
   writeFileSync(join(workspace, 'deliverable.txt'), 'test_exit_code=0\nfeature_implemented=true')
@@ -135,7 +134,6 @@ test('案例 A：Goal 模式自主委派工作 Bot、休眠等待回执、自动
   await eventually(async () => (await api(`/goals/${goal.id}`)).status === 'waiting_dependency')
   const midGoal = await api(`/goals/${goal.id}`)
   assert.equal(midGoal.linkedTasks.length, 1)
-  const taskId = midGoal.linkedTasks[0].id
   const runId = midGoal.linkedTasks[0].runId
 
   // Controlled work bot receives task command!
@@ -156,6 +154,14 @@ test('案例 A：Goal 模式自主委派工作 Bot、休眠等待回执、自动
     event: { key: 'case-a-done', seq: 1, kind: 'completed', data: { text: '功能实现并测试通过', paths: ['deliverable.txt'] }, commandId: cmd.id, runId, instanceId: 'worker-a' }
   }))
 
+  // A readable file containing a self-reported exit marker cannot establish
+  // this natural-language requirement. The owner must check it explicitly.
+  await eventually(async () => (await api(`/goals/${goal.id}`)).status === 'blocked')
+  await api(`/tasks/${midGoal.linkedTasks[0].id}/review`, {
+    runId,
+    checks: [{ criterion: 'deliverable.txt 可读且测试通过', met: true, evidence: '已检查交付文件并核对实际测试结果。' }]
+  })
+  await api(`/goals/${goal.id}/wake`, {})
   await eventually(async () => (await api(`/goals/${goal.id}`)).status === 'completed')
   const finished = await api(`/goals/${goal.id}`)
   assert.equal(finished.status, 'completed')

@@ -10,6 +10,7 @@ import { transaction } from '../server/db/index.ts';
 const test = base.extend({
   workbench: async ({ page }, use) => {
     const dir = await mkdtemp(join(tmpdir(), 'maoqiu-nextgen-e2e-'));
+    const modelCalls = [];
     const provider = {
       name: 'e2e-fixture-provider',
       async generate(prompt) {
@@ -29,7 +30,18 @@ const test = base.extend({
           };
         }
         const ctx = JSON.parse(prompt.slice(prompt.indexOf('\n') + 1));
+        modelCalls.push(ctx.currentEvent);
         if (ctx.currentEvent?.kind === 'goal_turn') {
+          if (ctx.currentEvent.title === '拒绝虚构测试证据') {
+            return {
+              action: 'propose_complete', text: '模型声称测试已通过',
+              phase: 'reported-complete',
+              evidence: [{ summary: '不存在的测试结果', evidenceKind: 'test_exit', refId: 'e2e-missing-test', exitCode: 0 }]
+            };
+          }
+          if (!ctx.toolResults?.length) {
+            return { action: 'tool', tool: 'home_record_save', arguments: JSON.stringify({ type: 'note', body: '阶段基线已建立：本轮已保存实际观察记录，P95 指标仍待测量。' }) };
+          }
           return {
             action: 'schedule_next',
             text: '目标第一轮探索完成，已记录阶段基线。',
@@ -58,7 +70,7 @@ const test = base.extend({
         expect(res.ok, JSON.stringify(value)).toBe(true);
         return value;
       };
-      await use({ api, app, baseUrl, login: () => page.goto(baseUrl + '/login?ticket=' + app.ticket) });
+      await use({ api, app, baseUrl, modelCalls, login: () => page.goto(baseUrl + '/login?ticket=' + app.ticket) });
       expect(errors).toEqual([]);
     } finally {
       const close = app.close();
@@ -106,6 +118,8 @@ test('主会话上下文面板展示真实预算、执行手动压缩与混合�
 });
 
 test('自动化中心完整闭环：创建/立即执行/暂停/恢复/查看记录/删除计划，及持续目标详情控制', async ({ page, workbench }) => {
+  const project = await workbench.api('/projects', { name: '持续目标观察项目' });
+  await workbench.api('/chat/policy', { homeContent: true });
   await page.setViewportSize({ width: 1366, height: 900 });
   await workbench.login();
 
@@ -147,6 +161,7 @@ test('自动化中心完整闭环：创建/立即执行/暂停/恢复/查看记�
   await dialog.getByLabel('目标标题').fill('持续优化接口延迟');
   await dialog.getByLabel('原始目标与背景').fill('每轮分析热点路径并记录前后延迟指标');
   await dialog.getByLabel('运行模式').selectOption('iteration');
+  await dialog.getByLabel('所属项目范围').selectOption(project.id);
   await dialog.getByRole('textbox', { name: '验收条件（每行一条）' }).fill('P95 延迟低于 50ms');
   await dialog.getByRole('button', { name: '创建并启动目标' }).click();
   await expect(dialog).toBeHidden();
@@ -154,8 +169,20 @@ test('自动化中心完整闭环：创建/立即执行/暂停/恢复/查看记�
   // Automatically navigates to Goal Detail view
   await expect(page.locator('#heading')).toHaveText('持续优化接口延迟');
   await expect(page.locator('#content')).toContainText('P95 延迟低于 50ms');
-  // Wait for first autonomous iteration to complete & show real evidence
-  await expect(page.locator('#content')).toContainText('阶段基线已建立', { timeout: 6000 });
+  // The host must verify a real saved record; the model's nonexistent reference
+  // remains an unverified claim and cannot stand in for that record.
+  const evidenceCard = page.locator('#content section.record').filter({ hasText: '已核对成果与证据' });
+  await expect(evidenceCard).toContainText('工具 home_record_save 返回可核对回执', { timeout: 6000 });
+  const goalId = new URLSearchParams((await page.evaluate(() => location.hash)).split('?')[1]).get('goal');
+  const goal = await workbench.api('/goals/' + goalId);
+  const recordEvidence = goal.evidenceRefs.find(ev => ev.evidenceKind === 'home_record');
+  expect(recordEvidence).toBeTruthy();
+  const savedRecord = await workbench.api('/records/' + recordEvidence.refId);
+  expect(savedRecord.body).toContain('阶段基线已建立');
+  expect(savedRecord.projectId).toBe(project.id);
+  expect(goal.evidenceRefs.some(ev => ev.refId === 'e2e-ev-1')).toBe(false);
+  expect(goal.handoffs.some(h => h.unverifiedClaims.some(c => c.summary === '阶段基线已建立'))).toBe(true);
+  expect(goal.status).toBe('waiting_schedule');
 
   // Append user instruction via Edit dialog
   await page.locator('#tools').getByRole('button', { name: '追加指令 / 调整预算' }).click();
@@ -172,4 +199,67 @@ test('自动化中心完整闭环：创建/立即执行/暂停/恢复/查看记�
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: '确认停止' }).click();
   await expect(page.locator('#content')).toContainText('已停止');
+});
+
+test('目标详情拒绝将不存在的模型测试引用显示为已核对成果或完成目标', async ({ page, workbench }) => {
+  await workbench.login();
+  await page.locator('#nav').getByRole('button', { name: '自动化', exact: true }).click();
+  await page.locator('#tools').getByRole('button', { name: '新建持续目标' }).click();
+  const dialog = page.locator('#dialog');
+  await dialog.getByLabel('目标标题').fill('拒绝虚构测试证据');
+  await dialog.getByLabel('原始目标与背景').fill('只有真实测试回执才能通过验收');
+  await dialog.getByRole('textbox', { name: '验收条件（每行一条）' }).fill('测试通过');
+  await dialog.getByRole('button', { name: '创建并启动目标' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('#heading')).toHaveText('拒绝虚构测试证据');
+  await expect(page.locator('#content')).toContainText('尚未收集到可核对的验收证据');
+  await expect(page.locator('#content')).toContainText('已核对成果与证据（0）');
+  const goalId = new URLSearchParams((await page.evaluate(() => location.hash)).split('?')[1]).get('goal');
+  const goal = await workbench.api('/goals/' + goalId);
+  expect(goal.status).toBe('blocked');
+  expect(goal.evidenceRefs).toEqual([]);
+  expect(goal.linkedTasks).toEqual([]);
+  expect(goal.handoffs.some(h => h.unverifiedClaims.some(c => c.summary === '不存在的测试结果'))).toBe(true);
+});
+
+test('编辑自动计划执行方式双向生效：改提醒后不调用模型，改执行后建立工作话题', async ({ page, workbench }) => {
+  await workbench.login();
+  await page.locator('#nav').getByRole('button', { name: '自动化', exact: true }).click();
+  await page.locator('#tools').getByRole('button', { name: '新建自动计划' }).click();
+  const dialog = page.locator('#dialog');
+  await dialog.getByLabel('计划名称').fill('执行方式切换回归');
+  await dialog.getByLabel('任务指令或提醒内容').fill('验证实际执行方式');
+  await dialog.getByLabel('执行方式').selectOption('agent_turn');
+  await dialog.getByRole('button', { name: '创建计划' }).click();
+  await expect(dialog).toBeHidden();
+  const scheduleCard = page.locator('#content article.record').filter({ hasText: '执行方式切换回归' });
+  const created = (await workbench.api('/automations/schedules')).items.find(s => s.name === '执行方式切换回归');
+  expect(created.actionKind).toBe('agent_turn');
+  expect(created.workThreadId).toBeTruthy();
+
+  await scheduleCard.getByRole('button', { name: '编辑', exact: true }).click();
+  await dialog.getByLabel('执行方式').selectOption('reminder');
+  await dialog.getByRole('button', { name: '保存修改' }).click();
+  await expect(dialog).toBeHidden();
+  const reminder = await workbench.api('/automations/schedules/' + created.id);
+  expect(reminder.actionKind).toBe('reminder');
+  expect(reminder.workThreadId).toBeNull();
+  const callsBeforeReminder = workbench.modelCalls.length;
+  await scheduleCard.getByRole('button', { name: '立即执行', exact: true }).click();
+  await expect.poll(async () => (await workbench.api('/automations/schedules/' + created.id + '/occurrences')).items.filter(o => o.status === 'completed').length).toBe(1);
+  expect(workbench.modelCalls.length).toBe(callsBeforeReminder);
+
+  await scheduleCard.getByRole('button', { name: '编辑', exact: true }).click();
+  await dialog.getByLabel('执行方式').selectOption('agent_turn');
+  await dialog.getByRole('button', { name: '保存修改' }).click();
+  await expect(dialog).toBeHidden();
+  const agent = await workbench.api('/automations/schedules/' + created.id);
+  expect(agent.actionKind).toBe('agent_turn');
+  expect(agent.workThreadId).toBeTruthy();
+  expect(agent.workThreadId).not.toBe(created.workThreadId);
+  await scheduleCard.getByRole('button', { name: '立即执行', exact: true }).click();
+  await expect.poll(async () => (await workbench.api('/automations/schedules/' + created.id + '/occurrences')).items.filter(o => o.status === 'completed').length).toBe(2);
+  expect(workbench.modelCalls.filter(ev => ev?.kind === 'automation_turn')).toHaveLength(1);
+  const execution = await workbench.api('/threads/' + agent.workThreadId);
+  expect(execution.messages.some(m => m.text === '测试回复成功')).toBe(true);
 });
