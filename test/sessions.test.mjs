@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { startServer } from '../server/index.ts'
 import { historyRead,historySearch,mainThread,readShareMaterial } from '../server/sessions.ts'
-import { openDatabase } from '../server/db/index.ts'
+import { openDatabase,transaction } from '../server/db/index.ts'
+import { message } from '../server/tasks/index.ts'
 
 test('并发初始化与重开只有一个永久主聊',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'maoqiu-race-'))
@@ -96,4 +97,44 @@ test('HTTP 会话创建幂等、中文历史、分享延迟发送、重置与软
   assert.deepEqual(first.refs.map(r=>r.id),[sent.shareId])
   const again=await api(target+'/messages',{text:'下一轮'})
   assert.deepEqual((await api(target)).messages.find(m=>m.id===again.messageId).refs,[])
+})
+
+test('rewindMessage 精确撤回目标用户消息及后续回复并返回原文本供重新编辑',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'maoqiu-rewind-'))
+  const app=startServer({port:0,dataDir:dir,chat:false})
+  t.after(async()=>{
+    const close=app.close()
+    app.server.closeAllConnections()
+    await close
+    rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100})
+  })
+  await once(app.server,'listening')
+  const baseUrl='http://127.0.0.1:'+app.server.address().port
+  const api=async(path,body)=>{
+    const res=await fetch(baseUrl+'/api/v1'+path,{
+      method:body?'POST':'GET',
+      headers:{Authorization:'Bearer '+app.auth.cfg.ownerToken,'Content-Type':'application/json'},
+      body:body?JSON.stringify(body):undefined
+    })
+    const data=await res.json()
+    assert.equal(res.ok,true,JSON.stringify(data))
+    return data
+  }
+  const main=await api('/threads/main')
+  let m1,m2
+  transaction(app.db,()=>{
+    m1=message(app.db,main.id,'user','message','第一轮保留')
+    message(app.db,main.id,'assistant','message','第一轮回复保留')
+    m2=message(app.db,main.id,'user','message','第二轮需要撤销编辑')
+    message(app.db,main.id,'assistant','message','第二轮旧回复')
+    message(app.db,main.id,'user','message','第三轮也应一并撤回')
+  })
+  const rewound=await api(`/threads/${main.id}/lifecycle`,{action:'rewindMessage',messageId:m2})
+  assert.equal(rewound.rewound.messageId,m2)
+  assert.equal(rewound.rewound.text,'第二轮需要撤销编辑')
+  assert.equal(rewound.rewound.removedCount,3)
+  const snap=await api(`/threads/${main.id}`)
+  const visibleTexts=snap.messages.filter(m=>m.kind!=='deleted_message').map(m=>m.text)
+  assert.deepEqual(visibleTexts,['第一轮保留','第一轮回复保留'])
+  assert.ok(m1)
 })

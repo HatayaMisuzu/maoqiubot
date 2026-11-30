@@ -9,10 +9,11 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { startServer } from '../server/index.ts'
 import { message } from '../server/tasks/index.ts'
 import { transaction } from '../server/db/index.ts'
-import { computeBudget, estimateTextTokens, isContextLengthError, normalizeUsage } from '../server/context/budget.ts'
+import { DEFAULT_CONTEXT_WINDOW, computeBudget, estimateTextTokens, isContextLengthError, normalizeUsage } from '../server/context/budget.ts'
 import { defaultContextSettings } from '../server/context/settings.ts'
+import { buildContext, groupMessagesIntoTurns, selectDynamicRecentTurns } from '../server/context/builder.ts'
 import { runCompactionOnce } from '../server/context/compaction.ts'
-import { listActiveSegments } from '../server/context/segments.ts'
+import { listActiveSegments, saveSegment } from '../server/context/segments.ts'
 
 async function eventually(fn, timeoutMs = 4000) {
   const deadline = Date.now() + timeoutMs
@@ -26,10 +27,10 @@ async function eventually(fn, timeoutMs = 4000) {
 
 async function createFixture(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'maoqiu-ctx-'))
-  let app = startServer({ port: 0, dataDir: dir, chat: true, ...options })
+  const app = startServer({ port: 0, dataDir: dir, chat: true, ...options })
   await once(app.server, 'listening')
   t.after(async () => {
-    if (app) await app.close()
+    await app.close()
     rmSync(dir, { recursive: true, force: true })
   })
   const base = () => `http://127.0.0.1:${app.server.address().port}/api/v1`
@@ -64,29 +65,92 @@ async function mockHttpModel(t, handler) {
   return `http://127.0.0.1:${srv.address().port}/v1`
 }
 
-test('模型感知预算区分配置窗口与字符估算，准确估算中英混合及规范化用量', () => {
+test('256K 默认上下文预算、80%/92% 阈值、20~40 轮动态保留且移除 50000 字符截断', async t => {
+  // Token estimation, usage normalization, and overflow detection
   const zhTokens = estimateTextTokens('这是一个包含中文与 English code {"key":"value"} 的混合消息。')
   assert.ok(zhTokens > 15 && zhTokens < 80)
+  assert.deepEqual(normalizeUsage({ prompt_tokens: 320, completion_tokens: 45, total_tokens: 365 }), {
+    inputTokens: 320, outputTokens: 45, totalTokens: 365, reported: true
+  })
+  assert.deepEqual(normalizeUsage(undefined), { inputTokens: null, outputTokens: null, totalTokens: null, reported: false })
+  assert.equal(isContextLengthError({ code: 'context_length_exceeded', message: 'too long' }), true)
+  assert.equal(isContextLengthError(new Error('HTTP 502 bad gateway')), false)
+
+  // Default 256K settings & dynamic window budget
+  assert.equal(DEFAULT_CONTEXT_WINDOW, 256_000)
+  assert.equal(defaultContextSettings.softThresholdRatio, 0.80)
+  assert.equal(defaultContextSettings.hardThresholdRatio, 0.92)
+  assert.equal(defaultContextSettings.minRecentTurns, 20)
+  assert.equal(defaultContextSettings.maxRecentTurns, 40)
+
+  const defaultBudget = computeBudget(null, defaultContextSettings)
+  assert.equal(defaultBudget.contextWindow, 256_000)
+  assert.equal(defaultBudget.contextWindowSource, 'default_256k')
+  assert.equal(defaultBudget.availableInputTokens, defaultBudget.contextWindow - defaultBudget.outputReserve - defaultBudget.safetyMargin)
+  assert.equal(defaultBudget.softThresholdTokens, Math.floor(defaultBudget.availableInputTokens * 0.80))
+  assert.equal(defaultBudget.hardThresholdTokens, Math.floor(defaultBudget.availableInputTokens * 0.92))
+  assert.ok(defaultBudget.availableInputChars > 200_000)
 
   const legacyBudget = computeBudget({ id: 'old', inputChars: 8000, outputTokens: 1000 }, defaultContextSettings)
   assert.equal(legacyBudget.contextWindowSource, 'derived_from_input_chars')
   assert.ok(legacyBudget.availableInputChars <= 8000)
-  assert.ok(legacyBudget.softThresholdTokens < legacyBudget.hardThresholdTokens)
 
-  const explicitBudget = computeBudget({ id: 'explicit', inputChars: 60000, contextWindow: 8192, outputTokens: 1024 }, defaultContextSettings)
-  assert.equal(explicitBudget.contextWindowSource, 'configured')
-  assert.equal(explicitBudget.contextWindow, 8192)
-  assert.ok(explicitBudget.availableInputTokens <= 8192 - 1024)
+  const bigModelBudget = computeBudget({ id: 'big', inputChars: 24000, contextWindow: 256_000, outputTokens: 8192 }, defaultContextSettings)
+  assert.equal(bigModelBudget.contextWindowSource, 'configured')
+  assert.ok(bigModelBudget.availableInputTokens > 200_000 && bigModelBudget.availableInputChars > 200_000)
 
-  const u1 = normalizeUsage({ prompt_tokens: 320, completion_tokens: 45, total_tokens: 365 })
-  assert.deepEqual(u1, { inputTokens: 320, outputTokens: 45, totalTokens: 365, reported: true })
-  const u2 = normalizeUsage(undefined)
-  assert.deepEqual(u2, { inputTokens: null, outputTokens: null, totalTokens: null, reported: false })
-  assert.equal(isContextLengthError({ code: 'context_length_exceeded', message: 'too long' }), true)
-  assert.equal(isContextLengthError(new Error('HTTP 502 bad gateway')), false)
+  // Dynamic 20..40 recent turn retention adapts to per-turn token weight
+  const shortRows = Array.from({ length: 45 }, (_, i) => [
+    { id: `su-${i}`, role: 'user', text: `短问题 ${i}` },
+    { id: `sa-${i}`, role: 'assistant', text: `短回答 ${i}` }
+  ]).flat()
+  const shortSplit = selectDynamicRecentTurns(groupMessagesIntoTurns(shortRows), {
+    minRecentTurns: 20, maxRecentTurns: 40, targetRecentTokens: 120_000, hardCeilingTokens: 180_000
+  })
+  assert.equal(shortSplit.recentTurns.length, 40)
+  assert.equal(shortSplit.olderTurns.length, 5)
+
+  const heavyRows = Array.from({ length: 35 }, (_, i) => [
+    { id: `hu-${i}`, role: 'user', text: `长讨论 ${i}: ` + '中文技术架构详情段落'.repeat(300) },
+    { id: `ha-${i}`, role: 'assistant', text: `长回复 ${i}: ` + '详细实现方案与代码说明'.repeat(300) }
+  ]).flat()
+  const heavyTurns = groupMessagesIntoTurns(heavyRows)
+  const heavySplit = selectDynamicRecentTurns(heavyTurns, {
+    minRecentTurns: 20, maxRecentTurns: 40,
+    targetRecentTokens: heavyTurns[0].tokens * 24,
+    hardCeilingTokens: heavyTurns[0].tokens * 30
+  })
+  assert.ok(heavySplit.recentTurns.length >= 20 && heavySplit.recentTurns.length <= 26)
+  assert.equal(heavySplit.olderTurns.length + heavySplit.recentTurns.length, 35)
+
+  // buildContext allows > 60,000 chars on default 256K window without truncating or firing compaction prematurely
+  const { app, dir, api } = await createFixture(t, { chat: false })
+  const main = await api('/threads/main')
+  let latestId = ''
+  transaction(app.db, () => {
+    for (let i = 0; i < 22; i++) {
+      message(app.db, main.id, 'user', 'message', `第 ${i} 轮完整保留测试 ` + '技术背景说明 '.repeat(220))
+      latestId = message(app.db, main.id, 'assistant', 'message', `第 ${i} 轮答复 ` + '实现方案细节 '.repeat(220))
+    }
+    latestId = message(app.db, main.id, 'user', 'message', '当前最新提问')
+  })
+  const curRow = app.db.prepare('SELECT rowid AS sequence, id, text FROM messages WHERE id=?').get(latestId)
+  const built = await buildContext({
+    db: app.db, dir, thread: main,
+    current: { id: String(curRow.id), text: String(curRow.text), sequence: Number(curRow.sequence) },
+    currentEvent: { kind: 'user_message' }, persona: '你是小毛球', model: null, modelId: 'codex',
+    sharing: { mayShareProject: true, maySharePersonal: true, mayShareAttachments: true, mayShareHistory: true, personalInProject: true },
+    availableTools: [], toolBudget: { used: 0, softLimit: 10, hardLimit: 20 }, toolResults: [],
+    project: null, memory: [], explicitMaterials: [], sharedMaterialIds: [], attachments: [], rawAttachments: [],
+    tasks: [], instances: [], recentWeb: [], resetSequence: 0, resetVersion: 0, skipAutoRecall: true
+  })
+  assert.ok(built.estimatedChars > 60_000)
+  assert.equal(built.recentCount, 44)
+  assert.equal(built.softExceeded, false)
+  assert.equal(built.hardExceeded, false)
 })
 
-test('超长中英文混合会话低预算触发自动压缩、/compact、溢出受控重试与权限隔离', async t => {
+test('超长中英文混合会话低预算触发自动压缩、/compact、溢出受控重试、并发失效与权限隔离', async t => {
   const requests = []
   let failOnceWithOverflow = false
   let failNextCompaction = false
@@ -141,20 +205,11 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
 
   const { app, api } = await createFixture(t)
   const saved = await api('/chat/models', {
-    action: 'save',
-    name: '低预算测试模型',
-    baseUrl: endpoint,
-    model: 'fixture/low-window',
-    apiKey: 'fixture-key',
-    inputChars: 4200,
-    contextWindow: 1800,
-    outputTokens: 300,
-    sharePersonal: true,
-    shareProject: true,
-    shareAttachments: true
+    action: 'save', name: '低预算测试模型', baseUrl: endpoint, model: 'fixture/low-window', apiKey: 'fixture-key',
+    inputChars: 4200, contextWindow: 1800, outputTokens: 300,
+    sharePersonal: true, shareProject: true, shareAttachments: true
   })
-  const model = saved.models.at(-1)
-  await api('/chat/models', { action: 'select', id: model.id })
+  await api('/chat/models', { action: 'select', id: saved.models.at(-1).id })
   await api('/context/settings', { minRecentTurns: 3, maxRecentTurns: 6, softThresholdRatio: 0.65, hardThresholdRatio: 0.80 })
 
   const main = await api('/threads/main')
@@ -168,24 +223,19 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
     }
   })
 
-  // 1. Trigger turn that hits hard threshold -> compacts automatically and keeps raw messages intact
+  // 1. Hard threshold auto-compaction + provenance downgrade + raw messages intact
   const first = await api(`/threads/${main.id}/messages`, { text: '请确认当前进度和核心约束' })
   const reply1 = await eventually(async () => (await api(`/threads/${main.id}`)).messages.find(m => m.data.replyTo === first.messageId && m.role === 'assistant'))
   assert.match(reply1.text, /SQLite/)
+  assert.ok((await api(`/threads/${main.id}`)).messages.some(m => m.text.includes('蓝鲸-42')))
 
-  // Raw messages are still intact and readable!
-  const allMsgs = (await api(`/threads/${main.id}`)).messages
-  assert.ok(allMsgs.some(m => m.text.includes('蓝鲸-42')))
-
-  // Check context telemetry & provenance downgrade (unsourced user_explicit downgraded to model_inference)
   const status1 = await api(`/threads/${main.id}/context`)
   assert.equal(status1.budget.metricKind, 'reported')
   assert.equal(status1.budget.reportedUsage.inputTokens, 610)
   assert.ok(status1.segments.length >= 1)
-  const downgraded = status1.segments[0].items.find(i => i.text.includes('无来源伪造指令'))
-  assert.equal(downgraded?.kind, 'model_inference')
+  assert.equal(status1.segments[0].items.find(i => i.text.includes('无来源伪造指令'))?.kind, 'model_inference')
 
-  // 2. Test /compact slash command interception (NOT sent to chat LLM as ordinary user message)
+  // 2. /compact interception
   transaction(app.db, () => {
     for (let i = 20; i < 28; i++) {
       message(app.db, main.id, 'user', 'message', `新增讨论回合 ${i} 确认接口契约`)
@@ -198,7 +248,7 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
   assert.equal(compactRes.compaction.status, 'done')
   assert.equal(requests.filter(r => !r.isCompaction).length, beforeChatCalls)
 
-  // 3. Test failure does NOT overwrite valid segments
+  // 3. Compaction failure preserves valid segments
   failNextCompaction = true
   const prevSegCount = (await api(`/threads/${main.id}/context`)).segments.length
   transaction(app.db, () => {
@@ -207,31 +257,25 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
       message(app.db, main.id, 'assistant', 'message', `失败测试答复 ${i}`)
     }
   })
-  const failedCompact = await api(`/threads/${main.id}/context/compact`, {})
-  assert.equal(failedCompact.status, 'failed')
+  assert.equal((await api(`/threads/${main.id}/context/compact`, {})).status, 'failed')
   assert.equal((await api(`/threads/${main.id}/context`)).segments.length, prevSegCount)
 
-  // 4. Test controlled single overflow retry on provider context_length error
+  // 4. Controlled single overflow retry
   failOnceWithOverflow = true
   const overflowTurn = await api(`/threads/${main.id}/messages`, { text: '测试溢出一次受控重试' })
   const reply2 = await eventually(async () => (await api(`/threads/${main.id}`)).messages.find(m => m.data.replyTo === overflowTurn.messageId && m.role === 'assistant'))
   assert.match(reply2.text, /收到/)
 
-  // 5. Test stale candidate rejection when contextRevision mutates during compaction
+  // 5. Stale candidate rejection when contextRevision mutates mid-flight
   const staleRes = await runCompactionOnce({
-    db: app.db,
-    dir: app.dataDir,
-    threadId: main.id,
-    trigger: 'manual',
+    db: app.db, dir: app.dataDir, threadId: main.id, trigger: 'manual',
     providerOverride: {
       name: 'mutating-provider',
       async generate(prompt) {
-        // Simulate concurrent delete/reset changing contextRevision mid-flight
         app.db.prepare('UPDATE threads SET contextRevision=contextRevision+1 WHERE id=?').run(main.id)
         const parsed = JSON.parse(prompt.slice(prompt.indexOf('\n') + 1))
         return {
-          topic: '过期候选',
-          brief: '不应提交',
+          topic: '过期候选', brief: '不应提交',
           items: [{ kind: 'important_fact', text: 'stale', sourceMessageIds: [parsed.messages[0].id], observedAt: new Date().toISOString() }]
         }
       }
@@ -240,24 +284,184 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
   assert.equal(staleRes.status, 'stale')
   assert.ok(listActiveSegments(app.db, main.id, 0, 0).every(s => s.topic !== '过期候选'))
 
-  // 6. Permission change: restricted model (shareAttachments=false) must NOT receive segments built with attachments enabled
+  // 6. Permission isolation & reset invalidation
   const restricted = await api('/chat/models', {
-    action: 'save',
-    name: '受限模型',
-    baseUrl: endpoint,
-    model: 'fixture/restricted',
-    apiKey: 'fixture-key',
-    inputChars: 8000,
-    sharePersonal: true,
-    shareProject: true,
-    shareAttachments: false
+    action: 'save', name: '受限模型', baseUrl: endpoint, model: 'fixture/restricted', apiKey: 'fixture-key',
+    inputChars: 8000, sharePersonal: true, shareProject: true, shareAttachments: false
   })
   await api('/chat/models', { action: 'select', id: restricted.models.at(-1).id })
   const restrictedTurn = await api(`/threads/${main.id}/messages`, { text: '受限模型不读取含附件权限的分段' })
   const restrictedReply = await eventually(async () => (await api(`/threads/${main.id}`)).messages.find(m => m.data.replyTo === restrictedTurn.messageId && m.role === 'assistant'))
   assert.match(restrictedReply.text, /\/0段/)
 
-  // 7. Reset invalidates derived segments cleanly
   await api(`/threads/${main.id}/lifecycle`, { action: 'reset' })
   assert.equal((await api(`/threads/${main.id}/context`)).segments.length, 0)
+})
+
+test('长期多段压缩修复最新分段读取与覆盖范围，支持历史摘要分层合并并完整保留原始消息与混合检索召回', async t => {
+  const { app, dir, api } = await createFixture(t, { chat: false })
+  const main = await api('/threads/main')
+  const msgIds = []
+  transaction(app.db, () => {
+    for (let i = 0; i < 90; i++) {
+      const uText = i === 0
+        ? '绝对约束：代号玉兔-99 的架构必须保留原始消息与来源追溯。'
+        : `长对话用户轮次 ${i}：推进模块 M${i} 的接口设计与测试。`
+      msgIds.push(message(app.db, main.id, 'user', 'message', uText))
+      msgIds.push(message(app.db, main.id, 'assistant', 'message', `长对话答复 ${i}：已落地模块 M${i}。`))
+    }
+  })
+
+  // Seed 28 contiguous L1 segments (> old hard limit 24)
+  const rowMap = new Map(app.db.prepare('SELECT id, rowid FROM messages WHERE threadId=?').all(main.id).map(r => [String(r.id), Number(r.rowid)]))
+  transaction(app.db, () => {
+    for (let s = 0; s < 28; s++) {
+      const fromId = msgIds[s * 4], throughId = msgIds[s * 4 + 3]
+      saveSegment(app.db, {
+        threadId: main.id, projectId: null,
+        fromMessageId: fromId, throughMessageId: throughId,
+        fromRowid: rowMap.get(fromId), throughRowid: rowMap.get(throughId),
+        contextRevision: 0, resetVersion: 0, modelId: 'codex', shareScope: 'att:1|per:1|prj:1',
+        payload: {
+          level: 1, topic: `阶段分段 S${s}`,
+          brief: s === 0 ? '确立代号玉兔-99 核心约束。' : `完成了阶段 S${s} 的推进。`,
+          userIntent: '持续推进', decisions: [`决策 D${s}`],
+          constraints: s === 0 ? ['代号玉兔-99 必须保留原始消息'] : [],
+          importantFacts: [`事实 F${s}`], unresolvedQuestions: [], taskRefs: [], recentState: `阶段 S${s} 完成`,
+          items: [{ kind: 'important_fact', text: `事实 F${s}`, sourceMessageIds: [fromId], observedAt: new Date().toISOString() }]
+        }
+      })
+    }
+  })
+
+  const activeBefore = listActiveSegments(app.db, main.id, 0, 0)
+  assert.equal(activeBefore.length, 28)
+  assert.equal(activeBefore.at(-1).topic, '阶段分段 S27')
+  assert.equal(activeBefore.at(-1).throughRowid, rowMap.get(msgIds[27 * 4 + 3]))
+
+  const rollupCalls = []
+  const res = await runCompactionOnce({
+    db: app.db, dir, threadId: main.id, trigger: 'manual',
+    providerOverride: {
+      name: 'rollup-fixture',
+      async generate(prompt) {
+        const parsed = JSON.parse(prompt.slice(prompt.indexOf('\n') + 1))
+        if (parsed.mode === 'hierarchical_rollup') {
+          rollupCalls.push(parsed)
+          return {
+            topic: 'L2 合并历史总览（含玉兔-99）',
+            brief: '合并了早期多段历史，完整保留代号玉兔-99 约束及关键决策。',
+            userIntent: '长期项目推进',
+            decisions: parsed.segments.flatMap(s => s.decisions).slice(0, 10),
+            constraints: ['代号玉兔-99 必须保留原始消息'],
+            importantFacts: ['核心代号玉兔-99'], unresolvedQuestions: [], taskRefs: [],
+            recentState: '早期阶段已分层归档',
+            items: [{ kind: 'constraint', text: '代号玉兔-99 必须保留原始消息', sourceMessageIds: [parsed.segments[0].fromMessageId], observedAt: parsed.segments[0].createdAt }]
+          }
+        }
+        return {
+          topic: '新压缩原始对话分段', brief: '整理了最新超出保留窗口的对话轮次。',
+          userIntent: '继续开发', decisions: ['保留动态 20-40 轮窗口'], constraints: [],
+          importantFacts: ['新增段'], unresolvedQuestions: [], taskRefs: [], recentState: '最新段已完成',
+          items: [{ kind: 'important_fact', text: '新增段', sourceMessageIds: [parsed.messages[0].id], observedAt: parsed.messages[0].createdAt }]
+        }
+      }
+    }
+  })
+
+  assert.equal(res.status, 'done')
+  assert.equal(rollupCalls.length, 1)
+  assert.equal(res.rolledUp?.level, 2)
+  assert.ok(res.rolledUp.mergedSegmentIds.length >= 3)
+  assert.equal(res.rolledUp.fromMessageId, msgIds[0])
+  assert.equal(res.rolledUp.items[0].kind, 'constraint')
+
+  const activeAfter = listActiveSegments(app.db, main.id, 0, 0)
+  assert.ok(activeAfter.length < activeBefore.length)
+  assert.equal(activeAfter[0].level, 2)
+  assert.equal(Number(app.db.prepare("SELECT count(*) AS n FROM context_segments WHERE threadId=? AND status='superseded'").get(main.id).n), res.rolledUp.mergedSegmentIds.length)
+
+  await api(`/threads/${main.id}/context/rebuild`, { embeddings: false })
+  const retrieved = await api(`/threads/${main.id}/context/retrieve`, { query: '玉兔-99', limit: 6 })
+  assert.ok(retrieved.items.some(i => i.kind === 'message' && i.excerpt.includes('玉兔-99')))
+  assert.ok(retrieved.items.some(i => i.kind === 'segment' && i.id === res.rolledUp.segmentId))
+  assert.ok(retrieved.items.every(i => !res.rolledUp.mergedSegmentIds.includes(i.id)))
+})
+
+test('副会话（侧聊）同样支持 80% 软阈值后台异步压缩、92% 硬阈值与溢出恢复', async t => {
+  let overflowOnce = true
+  let compactionRequests = 0
+  const endpoint = await mockHttpModel(t, (_req, _res, input, json) => {
+    const sys = input.messages[0]?.content ?? ''
+    const user = input.messages.at(-1)?.content ?? ''
+    if (sys.includes('上下文压缩助手')) {
+      compactionRequests++
+      const parsed = JSON.parse(user)
+      const firstId = parsed.messages[0]?.id
+      json({
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              topic: '侧聊分段摘要', brief: '已将侧聊早期讨论归档。', userIntent: '侧聊验证',
+              decisions: ['侧聊同样支持动态压缩'], constraints: [], importantFacts: ['侧聊代号青鸾-7'],
+              unresolvedQuestions: [], taskRefs: [], recentState: '已完成',
+              items: [{ kind: 'important_fact', text: '侧聊代号青鸾-7', sourceMessageIds: [firstId], observedAt: parsed.messages[0]?.createdAt }]
+            })
+          }, finish_reason: 'stop'
+        }]
+      })
+      return
+    }
+    if (overflowOnce) {
+      overflowOnce = false
+      json({ error: { message: 'This model maximum context length is exceeded' } }, 400)
+      return
+    }
+    const ctx = JSON.parse(user)
+    json({ choices: [{ message: { content: `侧聊恢复成功(segments=${ctx.segments?.length ?? 0})` }, finish_reason: 'stop' }] })
+  })
+
+  const { app, api } = await createFixture(t)
+  const saved = await api('/chat/models', {
+    action: 'save', name: '侧聊测试模型', baseUrl: endpoint, model: 'fixture/side-ctx', apiKey: 'fixture-key',
+    contextWindow: 4096, outputTokens: 400, sharePersonal: true, shareProject: true, shareAttachments: true
+  })
+  await api('/chat/models', { action: 'select', id: saved.models.at(-1).id })
+  await api('/context/settings', { minRecentTurns: 3, maxRecentTurns: 6, softThresholdRatio: 0.80, hardThresholdRatio: 0.92 })
+
+  const side = await api('/threads', { title: '副会话压缩测试' })
+  transaction(app.db, () => {
+    for (let i = 0; i < 12; i++) {
+      message(app.db, side.id, 'user', 'message', i === 0 ? '侧聊核心事实：代号青鸾-7 需长期保留。' + '细节 '.repeat(40) : `侧聊第 ${i} 轮讨论 ` + '上下文内容 '.repeat(35))
+      message(app.db, side.id, 'assistant', 'message', `侧聊第 ${i} 轮答复 ` + '回应内容 '.repeat(30))
+    }
+  })
+
+  const sent = await api(`/threads/${side.id}/messages`, { text: '请确认侧聊溢出后自动压缩恢复' })
+  const reply = await eventually(async () => (await api(`/threads/${side.id}`)).messages.find(m => m.data.replyTo === sent.messageId && m.role === 'assistant'))
+  assert.match(reply.text, /侧聊恢复成功\(segments=[1-9]\d*\)/)
+  assert.ok(compactionRequests >= 1)
+
+  await api(`/threads/${side.id}/context/rebuild`, { embeddings: false })
+  const recalled = await api(`/threads/${side.id}/context/retrieve`, { query: '青鸾-7', limit: 5 })
+  assert.ok(recalled.items.some(i => i.kind === 'message' && i.excerpt.includes('青鸾-7')))
+
+  // 80% soft threshold queues async background compaction without blocking reply
+  const softSaved = await api('/chat/models', {
+    action: 'save', name: '软阈值测试模型', baseUrl: endpoint, model: 'fixture/soft-ctx', apiKey: 'fixture-key',
+    contextWindow: 12000, outputTokens: 1000, sharePersonal: true, shareProject: true, shareAttachments: true
+  })
+  await api('/chat/models', { action: 'select', id: softSaved.models.at(-1).id })
+  const softSide = await api('/threads', { title: '软阈值异步测试' })
+  transaction(app.db, () => {
+    for (let i = 0; i < 10; i++) {
+      message(app.db, softSide.id, 'user', 'message', `软阈值轮次 ${i}：` + '上下文分析记录'.repeat(58))
+      message(app.db, softSide.id, 'assistant', 'message', `软阈值答复 ${i}：` + '本轮讨论总结内容'.repeat(50))
+    }
+  })
+  const softSent = await api(`/threads/${softSide.id}/messages`, { text: '请回复确认软阈值异步触发' })
+  const softReply = await eventually(async () => (await api(`/threads/${softSide.id}`)).messages.find(m => m.data.replyTo === softSent.messageId && m.role === 'assistant'))
+  assert.match(softReply.text, /侧聊恢复成功/)
+  const softJob = app.db.prepare("SELECT trigger, status FROM context_compaction_jobs WHERE threadId=? AND trigger='soft_threshold' ORDER BY id DESC LIMIT 1").get(softSide.id)
+  assert.ok(softJob)
 })

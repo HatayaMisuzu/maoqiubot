@@ -1,11 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync,mkdirSync,rmSync,writeFileSync } from 'node:fs'
+import { mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { startServer } from '../server/index.ts'
+import { createThread } from '../server/tasks/index.ts'
+import { pluginHost } from '../server/plugins/host.ts'
+import { runRetrievalPipeline } from '../server/context/retrieval.ts'
 
 function fixture(){
   const dataDir=mkdtempSync(join(tmpdir(),'maoqiu-plugin-maint-'))
@@ -220,4 +223,89 @@ test('模型不能替用户授予插件代码和网络权限，普通审批不�
   }
   assert.equal(listed.data.plugins.find(item=>item.id==='auth-fixture').enabled,true)
   assert.ok(requestCount>=2)
+})
+
+test('项目范围插件隔离检索与全局扩展，包装器阻止越界输入',async t=>{
+  const {dataDir,app}=fixture()
+  t.after(async()=>{await app.close();rmSync(dataDir,{recursive:true,force:true,maxRetries:5,retryDelay:100})})
+  await once(app.server,'listening')
+  const base='http://127.0.0.1:'+app.server.address().port+'/api/v1'
+  const post=async(path,body)=>{
+    const res=await fetch(base+path,{method:'POST',headers:{Authorization:'Bearer '+app.auth.cfg.ownerToken,'Content-Type':'application/json'},body:JSON.stringify(body)})
+    const data=await res.json();assert.equal(res.status,200,data.error);return data
+  }
+  const projectA=await post('/projects',{name:'检索范围 A'})
+  const projectB=await post('/projects',{name:'检索范围 B'})
+  const threadA=createThread(app.db,dataDir,{instanceId:'main',projectId:projectA.id,title:'项目 A 查询'})
+  const threadB=createThread(app.db,dataDir,{instanceId:'main',projectId:projectB.id,title:'项目 B 查询'})
+  const personalThread=createThread(app.db,dataDir,{instanceId:'main',title:'个人查询'})
+
+  const pluginDir=join(dataDir,'scoped-plugin-store')
+  const plugins=pluginHost(pluginDir)
+  await plugins.ready
+  const manifest={
+    id:'project-scope-retriever',name:'Project scope retriever',version:'1.0.0',hostApi:1,
+    description:'Records which project queries reach this retriever.',entry:'index.mjs',capabilities:['retrievers']
+  }
+  const staged=await plugins.stageDraft(new Map([
+    ['plugin.json',Buffer.from(JSON.stringify(manifest))],
+    ['index.mjs',Buffer.from(`
+      import { appendFileSync } from 'node:fs'
+      import { join } from 'node:path'
+      export function activate(ctx) {
+        ctx.registerRetriever({
+          id: 'scope',
+          async retrieve(input) {
+            appendFileSync(join(ctx.dataDir, 'queries.jsonl'), JSON.stringify({ query: input.query, projectId: input.projectId }) + '\\n')
+            return []
+          }
+        })
+      }
+    `)]
+  ]),new AbortController().signal,projectA.id)
+  await plugins.manage({action:'activate',id:staged.id,digest:staged.digest,trustCode:true},new AbortController().signal)
+
+  const run=thread=>runRetrievalPipeline({db:app.db,dir:dataDir,thread,query:'检索回归触发查询内容',force:true,plugins})
+  await run(threadB)
+  await run(personalThread)
+  await run(threadA)
+
+  const callsPath=join(pluginDir,'plugins','data',manifest.id,'queries.jsonl')
+  const calls=readFileSync(callsPath,'utf8').trim().split('\n').map(line=>JSON.parse(line))
+  assert.deepEqual(calls.map(call=>call.projectId),[projectA.id])
+  assert.equal(calls[0].query,'检索回归触发查询内容')
+
+  const [aRetriever]=plugins.retrievers(projectA.id)
+  assert.ok(aRetriever)
+  assert.throws(()=>aRetriever.retrieve({query:'不应发送给 A 的 B 查询',projectId:projectB.id}),/项目范围插件不能检索其他项目或个人范围/)
+  assert.throws(()=>aRetriever.retrieve({query:'不应发送给 A 的个人查询',projectId:null}),/项目范围插件不能检索其他项目或个人范围/)
+  assert.equal(readFileSync(callsPath,'utf8').trim().split('\n').length,1)
+
+  const globalPlugins=pluginHost(join(dataDir,'global-contribution-scope'))
+  await globalPlugins.ready
+  const contributions=[
+    ['summarizers',"ctx.registerSummarizer({ id: 'scope', async summarize() { return {} } })"],
+    ['embeddings',"ctx.registerEmbeddingProvider({ id: 'scope', model: 'fixture', async embed() { return [] } })"],
+    ['condition_checkers',"ctx.registerConditionChecker({ id: 'scope', async check() { return { matched: false } } })"],
+    ['event_adapters',"ctx.registerEventAdapter({ id: 'scope', eventTypes: ['fixture.event'] })"],
+    ['events',"ctx.on('tool.finished', () => {})"]
+  ]
+  for(const [capability,registration] of contributions){
+    const draft=await globalPlugins.stageDraft(new Map([
+      ['plugin.json',Buffer.from(JSON.stringify({
+        id:'scoped-'+capability.replaceAll('_','-'),name:'Scope regression '+capability,
+        description:'Reject global contributions from a project-scoped package.',
+        version:'1.0.0',hostApi:1,entry:'index.mjs',capabilities:[capability]
+      }))],
+      ['index.mjs',Buffer.from(`export function activate(ctx) { ${registration} }`)]
+    ]),new AbortController().signal,projectA.id)
+    await assert.rejects(
+      globalPlugins.manage({action:'activate',id:draft.id,digest:draft.digest,trustCode:true},new AbortController().signal),
+      /项目范围插件不能注册全局/,capability+' must be rejected'
+    )
+  }
+  assert.equal(globalPlugins.summarizers().length,0)
+  assert.equal(globalPlugins.embeddingProviders().length,0)
+  assert.equal(globalPlugins.conditionCheckers().length,0)
+  assert.equal(globalPlugins.eventAdapters().length,0)
 })

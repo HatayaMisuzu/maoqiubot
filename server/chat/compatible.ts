@@ -39,6 +39,15 @@ async function receive(res:Response,frame?:(payload:unknown)=>void){
     return parseJson(pending)
   }finally{await reader.cancel().catch(()=>{})}
 }
+function upstreamErrorSummary(detail:string){
+  if(!detail)return ''
+  try{
+    const parsed=JSON.parse(detail)
+    const msg=parsed?.error?.message??parsed?.message
+    if(typeof msg==='string'&&msg.trim())return msg.replace(/\s+/g,' ').trim().slice(0,180)
+  }catch{}
+  return ''
+}
 async function request(config:Settings,path:string,body:object|null,signal?:AbortSignal,delta?:Generation['delta']){
   const {model,apiKey}=config,clock=AbortSignal.timeout(model.timeoutMs)
   const combined=signal?AbortSignal.any([clock,signal]):clock
@@ -50,7 +59,10 @@ async function request(config:Settings,path:string,body:object|null,signal?:Abor
       let detail=''
       try{detail=(await response.text()).slice(0,2000)}catch{await response.body?.cancel()}
       if(response.status>=300&&response.status<400)fail('模型端点尝试重定向，请填写最终地址',502)
-      if([401,403].includes(response.status))fail('模型认证失败，请检查密钥及模型权限',502)
+      if([401,403].includes(response.status)){
+        const reason=upstreamErrorSummary(detail)
+        fail(reason?'模型认证失败：'+reason:'模型认证失败，请检查密钥及模型权限',502)
+      }
       if(response.status===402)fail('模型服务报告额度不足',502)
       if(response.status===429)fail('模型服务限流，请稍后重试',502)
       if(response.status===404)fail('模型或协议接口不存在，可以手填模型 ID 或核对路径',502)

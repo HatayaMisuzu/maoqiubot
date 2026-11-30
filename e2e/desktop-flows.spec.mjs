@@ -65,6 +65,9 @@ test('任务卡打开对应工作话题', async ({ page, workbench }) => {
   });
 
   await login();
+  const foldBtn = page.locator('.history-fold-btn');
+  await expect(foldBtn).toBeVisible();
+  await foldBtn.click();
   const taskCard = page.getByRole('button', { name: /查看工作话题/ });
   await expect(taskCard).toBeVisible();
   await taskCard.click();

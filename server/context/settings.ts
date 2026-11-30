@@ -20,10 +20,10 @@ export type ContextSettings = {
 const fileName = 'context-settings.json'
 
 export const defaultContextSettings: ContextSettings = {
-  softThresholdRatio: 0.72,
-  hardThresholdRatio: 0.88,
-  minRecentTurns: 6,
-  maxRecentTurns: 12,
+  softThresholdRatio: 0.80,
+  hardThresholdRatio: 0.92,
+  minRecentTurns: 20,
+  maxRecentTurns: 40,
   compactionModelId: null,
   summarizerId: null,
   autoRecall: true,
@@ -37,17 +37,25 @@ export const defaultContextSettings: ContextSettings = {
 
 export function contextSettings(dir: string): ContextSettings {
   const saved = readLocal<Partial<ContextSettings>>(dir, fileName, {})
+  const hardThresholdRatio = typeof saved.hardThresholdRatio === 'number' && Number.isFinite(saved.hardThresholdRatio)
+    ? Math.min(0.98, Math.max(0.65, saved.hardThresholdRatio)) : defaultContextSettings.hardThresholdRatio
+  let softThresholdRatio = typeof saved.softThresholdRatio === 'number' && Number.isFinite(saved.softThresholdRatio)
+    ? Math.min(0.90, Math.max(0.5, saved.softThresholdRatio)) : defaultContextSettings.softThresholdRatio
+  if (softThresholdRatio >= hardThresholdRatio) {
+    softThresholdRatio = Math.max(0.5, Number((hardThresholdRatio - 0.05).toFixed(2)))
+  }
+  const maxRecentTurns = typeof saved.maxRecentTurns === 'number' && Number.isSafeInteger(saved.maxRecentTurns)
+    ? Math.min(80, Math.max(4, saved.maxRecentTurns)) : defaultContextSettings.maxRecentTurns
+  let minRecentTurns = typeof saved.minRecentTurns === 'number' && Number.isSafeInteger(saved.minRecentTurns)
+    ? Math.min(40, Math.max(2, saved.minRecentTurns)) : defaultContextSettings.minRecentTurns
+  if (minRecentTurns > maxRecentTurns) minRecentTurns = maxRecentTurns
   return {
     ...defaultContextSettings,
     ...saved,
-    softThresholdRatio: typeof saved.softThresholdRatio === 'number' && Number.isFinite(saved.softThresholdRatio)
-      ? Math.min(0.85, Math.max(0.5, saved.softThresholdRatio)) : defaultContextSettings.softThresholdRatio,
-    hardThresholdRatio: typeof saved.hardThresholdRatio === 'number' && Number.isFinite(saved.hardThresholdRatio)
-      ? Math.min(0.95, Math.max(0.65, saved.hardThresholdRatio)) : defaultContextSettings.hardThresholdRatio,
-    minRecentTurns: typeof saved.minRecentTurns === 'number' && Number.isSafeInteger(saved.minRecentTurns)
-      ? Math.min(24, Math.max(2, saved.minRecentTurns)) : defaultContextSettings.minRecentTurns,
-    maxRecentTurns: typeof saved.maxRecentTurns === 'number' && Number.isSafeInteger(saved.maxRecentTurns)
-      ? Math.min(48, Math.max(4, saved.maxRecentTurns)) : defaultContextSettings.maxRecentTurns,
+    softThresholdRatio,
+    hardThresholdRatio,
+    minRecentTurns,
+    maxRecentTurns,
     recallBudgetRatio: typeof saved.recallBudgetRatio === 'number' && Number.isFinite(saved.recallBudgetRatio)
       ? Math.min(0.35, Math.max(0.05, saved.recallBudgetRatio)) : defaultContextSettings.recallBudgetRatio,
     dreamingIntervalMinutes: typeof saved.dreamingIntervalMinutes === 'number' && Number.isSafeInteger(saved.dreamingIntervalMinutes)
@@ -66,24 +74,24 @@ export function saveContextSettings(dir: string, input: any, pluginIds?: { summa
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('上下文设置格式无效')
   const next = contextSettings(dir)
   if (input.softThresholdRatio !== undefined) {
-    if (typeof input.softThresholdRatio !== 'number' || !Number.isFinite(input.softThresholdRatio) || input.softThresholdRatio < 0.5 || input.softThresholdRatio > 0.85)
-      fail('软触发阈值须在 0.50 到 0.85 之间')
+    if (typeof input.softThresholdRatio !== 'number' || !Number.isFinite(input.softThresholdRatio) || input.softThresholdRatio < 0.5 || input.softThresholdRatio > 0.90)
+      fail('软触发阈值须在 0.50 到 0.90 之间')
     next.softThresholdRatio = input.softThresholdRatio
   }
   if (input.hardThresholdRatio !== undefined) {
-    if (typeof input.hardThresholdRatio !== 'number' || !Number.isFinite(input.hardThresholdRatio) || input.hardThresholdRatio < 0.65 || input.hardThresholdRatio > 0.95)
-      fail('硬触发阈值须在 0.65 到 0.95 之间')
+    if (typeof input.hardThresholdRatio !== 'number' || !Number.isFinite(input.hardThresholdRatio) || input.hardThresholdRatio < 0.65 || input.hardThresholdRatio > 0.98)
+      fail('硬触发阈值须在 0.65 到 0.98 之间')
     next.hardThresholdRatio = input.hardThresholdRatio
   }
   if (next.softThresholdRatio >= next.hardThresholdRatio) fail('软触发阈值须低于硬触发阈值')
   if (input.minRecentTurns !== undefined) {
-    if (typeof input.minRecentTurns !== 'number' || !Number.isSafeInteger(input.minRecentTurns) || input.minRecentTurns < 2 || input.minRecentTurns > 24)
-      fail('最小保留近期轮次须为 2 到 24 的整数')
+    if (typeof input.minRecentTurns !== 'number' || !Number.isSafeInteger(input.minRecentTurns) || input.minRecentTurns < 2 || input.minRecentTurns > 40)
+      fail('最小保留近期轮次须为 2 到 40 的整数')
     next.minRecentTurns = input.minRecentTurns
   }
   if (input.maxRecentTurns !== undefined) {
-    if (typeof input.maxRecentTurns !== 'number' || !Number.isSafeInteger(input.maxRecentTurns) || input.maxRecentTurns < 4 || input.maxRecentTurns > 48)
-      fail('最大保留近期轮次须为 4 到 48 的整数')
+    if (typeof input.maxRecentTurns !== 'number' || !Number.isSafeInteger(input.maxRecentTurns) || input.maxRecentTurns < 4 || input.maxRecentTurns > 80)
+      fail('最大保留近期轮次须为 4 到 80 的整数')
     next.maxRecentTurns = input.maxRecentTurns
   }
   if (next.minRecentTurns > next.maxRecentTurns) fail('最小近期轮次不能大于最大近期轮次')

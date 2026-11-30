@@ -8,6 +8,11 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import WebSocket from 'ws'
 import { startServer } from '../server/index.ts'
+import { openDatabase, owner } from '../server/db/index.ts'
+import { createThread, message } from '../server/tasks/index.ts'
+import { homeApi } from '../server/home/index.ts'
+import { createGoal, goalWorker } from '../server/goals/index.ts'
+import { automationWorker, createSchedule, getSchedule, listOccurrences, updateSchedule } from '../server/automation/index.ts'
 import { advanceScheduleTimes, computeInitialNextRun, nextCronTime, zonedParts } from '../server/automation/schedule-time.ts'
 
 async function eventually(fn, timeoutMs = 4000) {
@@ -306,4 +311,233 @@ test('自动任务调度：单次/周期/条件边沿/事件触发、去重、�
   ws.send(JSON.stringify({ type: 'event', event: { key: 'ev-done-1', seq: 1, kind: 'completed', data: { text: '构建成功' }, commandId: cmd.id, runId: cmd.runId, instanceId: cmd.instanceId } }))
   await eventually(async () => (await api(`/automations/schedules/${evSched.id}/occurrences`)).items.length === 1)
   assert.equal((await api(`/automations/schedules/${evSched.id}/occurrences`)).items[0].status, 'completed')
+})
+
+function dbScheduleFixture(t, options = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'maoqiu-schedule-edit-'))
+  const db = openDatabase(dir)
+  const originThreadId = db.prepare("SELECT id FROM threads WHERE kind='main'").get().id
+  let nowMs = Date.parse('2026-11-30T00:00:00Z')
+  const worker = automationWorker(db, dir, { clock: () => nowMs, ...options })
+  t.after(() => {
+    worker.close()
+    db.close()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  })
+  const base = {
+    name: '编辑计划回归', originThreadId, actionKind: 'reminder', timezone: 'UTC',
+    triggerKind: 'once', triggerConfig: { runAt: '2026-11-30T00:01:00Z' }
+  }
+  return {
+    db, dir, worker, originThreadId,
+    project: name => homeApi(db, { method: 'POST', path: '/projects', body: { name }, dataDir: dir, principal: owner, query: new URLSearchParams() }),
+    advance(ms) { nowMs += ms },
+    create: input => createSchedule(db, dir, { ...base, ...input }, { nowMs }),
+    update: (id, input) => updateSchedule(db, id, input, { nowMs, dir }),
+    read: id => getSchedule(db, id),
+    history: id => listOccurrences(db, id).items
+  }
+}
+
+test('编辑计划执行方式会改变实际行为并建立所需工作话题', async t => {
+  let providerCalls = 0
+  const f = await createFixture(t, {
+    initialNow: Date.parse('2026-11-30T00:00:00.000Z'),
+    chatProvider: {
+      name: 'schedule action switch fixture',
+      async generate() {
+        providerCalls++
+        return { action: 'reply', text: 'agent-turn ran' }
+      }
+    }
+  })
+  const origin = await f.api('/threads/main')
+  const agentToReminder = await f.api('/automations/schedules', {
+    name: 'agent 改提醒', originThreadId: origin.id, actionKind: 'agent_turn',
+    instruction: '改成不调用模型的提醒', triggerKind: 'once',
+    triggerConfig: { runAt: new Date(f.now + 60_000).toISOString() }, notifyPolicy: 'silent'
+  })
+  assert.ok(agentToReminder.workThreadId)
+  const savedReminder = await f.api(`/automations/schedules/${agentToReminder.id}`, {
+    expectedRevision: agentToReminder.revision, actionKind: 'reminder'
+  }, { method: 'PATCH' })
+  assert.equal(savedReminder.actionKind, 'reminder')
+  assert.equal(savedReminder.workThreadId, null)
+  f.advance(61_000)
+  await f.app.tickAutomation()
+  assert.equal(providerCalls, 0)
+  assert.equal((await f.api(`/automations/schedules/${agentToReminder.id}/occurrences`)).items[0].status, 'completed')
+
+  const reminderToAgent = await f.api('/automations/schedules', {
+    name: '提醒改 agent', originThreadId: origin.id, actionKind: 'reminder',
+    instruction: '切换后应真实执行模型轮次', triggerKind: 'once',
+    triggerConfig: { runAt: new Date(f.now + 60_000).toISOString() }, notifyPolicy: 'silent'
+  })
+  assert.equal(reminderToAgent.workThreadId, null)
+  const savedAgent = await f.api(`/automations/schedules/${reminderToAgent.id}`, {
+    expectedRevision: reminderToAgent.revision, actionKind: 'agent_turn'
+  }, { method: 'PATCH' })
+  assert.equal(savedAgent.actionKind, 'agent_turn')
+  assert.ok(savedAgent.workThreadId)
+  assert.notEqual(savedAgent.workThreadId, origin.id)
+  f.advance(61_000)
+  await f.app.tickAutomation()
+  await eventually(() => providerCalls === 1)
+  assert.equal((await f.api(`/automations/schedules/${reminderToAgent.id}/occurrences`)).items[0].status, 'completed')
+})
+
+test('计划编辑校验非法配置、更新排队上限、重算触发时间并保持项目与目标唤醒隔离', async t => {
+  const f = dbScheduleFixture(t)
+  const schedule = f.create()
+  const threadCount = () => f.db.prepare('SELECT count(*) AS count FROM threads').get().count
+  const threadsBefore = threadCount()
+  const invalid = [
+    { misfirePolicy: 'invalid' }, { overlapPolicy: 'invalid' }, { notifyPolicy: 'invalid' },
+    { maxQueued: 1.5 }, { maxQueued: 6 }, { maxCatchUp: 0 },
+    { timezone: 'Mars/Olympus' }, { triggerKind: 'calendar' },
+    { triggerKind: 'interval', triggerConfig: { runAt: '2026-11-30T01:00:00Z', intervalMs: 20_000 } },
+    { triggerKind: 'interval', triggerConfig: { intervalMs: 20_000, intervalMode: 'invalid' } },
+    { triggerKind: 'event', triggerConfig: { eventTypes: ['run.completed'], eventFilter: [] } },
+    { actionConfig: [] }, { budgetConfig: [] }, { budgetConfig: { maxModelCallsPerRun: true } },
+    { budgetConfig: { unsupported: 1 } },
+    { triggerKind: 'once', triggerConfig: { runAt: 'malformed' } },
+    { triggerKind: 'once', triggerConfig: { runAt: '2027-02-30T00:00:00Z' } },
+    { triggerKind: 'cron', triggerConfig: { cron: '0, 9 * * *' } }
+  ]
+  for (const input of invalid) {
+    const provided = { actionKind: 'agent_turn', ...input }
+    assert.throws(() => f.create(provided), e => e.status === 400, JSON.stringify(input))
+    assert.throws(() => f.update(schedule.id, provided), e => e.status === 400, JSON.stringify(input))
+  }
+  assert.deepEqual(f.read(schedule.id), schedule)
+  assert.equal(threadCount(), threadsBefore)
+
+  // Queue limit update cancels stale queued occurrences and applies new cap
+  const queued = f.create({
+    actionKind: 'agent_turn', triggerKind: 'event', triggerConfig: { eventTypes: ['fixture.ready'] },
+    overlapPolicy: 'queue', maxQueued: 2
+  })
+  const emit = eventId => f.worker.onHostEvent({ eventId, type: 'fixture.ready', source: 'host', projectId: null })
+  emit('a'); emit('b'); emit('c')
+  assert.equal(f.history(queued.id).length, 2)
+  const revised = f.update(queued.id, { maxQueued: 3, expectedRevision: queued.revision })
+  for (const entry of f.history(queued.id)) {
+    assert.equal(entry.status, 'cancelled')
+    assert.ok(entry.finishedAt)
+    assert.match(entry.error, /计划已修改/)
+    assert.equal(f.db.prepare('SELECT status FROM chat_jobs WHERE id=?').get(entry.chatJobId).status, 'cancelled')
+  }
+  emit('d'); emit('e'); emit('f'); emit('g')
+  const pending = f.history(queued.id).filter(item => item.status === 'queued')
+  assert.equal(pending.length, 3)
+  assert.ok(pending.every(item => JSON.parse(f.db.prepare('SELECT payload FROM chat_jobs WHERE id=?').get(item.chatJobId).payload).scheduleRevision === revised.revision))
+
+  // Trigger transitions, after_complete interval, and completed schedule immutability
+  assert.throws(() => f.update(schedule.id, { triggerKind: 'event' }), { status: 400 })
+  assert.equal(f.update(schedule.id, { triggerKind: 'interval', triggerConfig: { intervalMs: 20_000 } }).nextRunAt, '2026-11-30T00:00:20.000Z')
+  assert.equal(f.update(schedule.id, { triggerKind: 'cron', triggerConfig: { cron: '0 9 * * *' }, timezone: 'Asia/Shanghai' }).nextRunAt, '2026-11-30T01:00:00.000Z')
+  const switchedEvent = f.update(schedule.id, { triggerKind: 'event', triggerConfig: { eventTypes: ['run.completed'] } })
+  assert.equal(switchedEvent.nextRunAt, null)
+  assert.equal(switchedEvent.timezone, 'Asia/Shanghai')
+
+  const afterComplete = f.create({ triggerKind: 'interval', triggerConfig: { intervalMs: 20_000, intervalMode: 'after_complete', startAt: '2026-11-29T23:59:00Z' } })
+  await f.worker.tick()
+  assert.equal(f.read(afterComplete.id).nextRunAt, '2026-11-30T00:00:20.000Z')
+  f.advance(20_000)
+  await f.worker.tick()
+  assert.equal(f.read(afterComplete.id).nextRunAt, '2026-11-30T00:00:40.000Z')
+  assert.equal(f.history(afterComplete.id).length, 2)
+
+  const onceDone = f.create({ triggerConfig: { runAt: '2026-11-30T00:01:00Z' } })
+  f.advance(45_000)
+  await f.worker.tick()
+  assert.equal(f.read(onceDone.id).state, 'completed')
+  assert.equal(f.update(onceDone.id, { name: '已完成计划的新名称' }).state, 'completed')
+  const replaced = f.update(onceDone.id, { triggerKind: 'interval', triggerConfig: { intervalMs: 20_000 } })
+  assert.equal(replaced.state, 'completed')
+  assert.equal(replaced.nextRunAt, null)
+  f.advance(30_000)
+  await f.worker.tick()
+  assert.equal(f.history(onceDone.id).length, 1)
+
+  // Project/workThread & goal_wake boundaries
+  const project = f.project('计划编辑隔离')
+  const work = createThread(f.db, f.dir, { instanceId: 'main', title: '项目工作话题', projectId: project.id })
+  const personal = f.create({ actionKind: 'agent_turn', triggerKind: 'event', triggerConfig: { eventTypes: ['run.completed'] } })
+  assert.throws(() => f.update(personal.id, { workThreadId: work.id }), { status: 403 })
+  assert.throws(() => f.update(personal.id, { actionKind: 'goal_wake', actionConfig: { goalId: 'elsewhere' } }), { status: 403 })
+  assert.throws(() => f.create({ actionKind: 'goal_wake', actionConfig: { goalId: 'elsewhere' } }), { status: 403 })
+  const scoped = f.create({ projectId: project.id, actionKind: 'agent_turn', triggerKind: 'event', triggerConfig: { eventTypes: ['run.completed'] } })
+  assert.equal(f.update(scoped.id, { workThreadId: work.id }).workThreadId, work.id)
+  f.worker.onHostEvent({ eventId: 'scope', source: 'host', type: 'run.completed', projectId: project.id })
+  assert.equal(f.history(personal.id).length, 0)
+  assert.equal(f.history(scoped.id).length, 1)
+})
+
+test('已修改计划拒绝迟到条件匹配、目标唤醒只记真实接受、记忆整理超时可安全中止', { timeout: 4000 }, async t => {
+  // 1. Stale condition checker match after edit
+  const started = Promise.withResolvers()
+  const result = Promise.withResolvers()
+  const condFix = dbScheduleFixture(t, { plugins: { conditionChecker: () => ({ async check() { started.resolve(); return result.promise } }) } })
+  const condSched = condFix.create({ triggerKind: 'condition', triggerConfig: { checkerId: 'plugin:fixture', intervalMs: 10_000 } })
+  condFix.advance(10_000)
+  const condTick = condFix.worker.tick()
+  await started.promise
+  const updatedCond = condFix.update(condSched.id, { triggerKind: 'cron', triggerConfig: { cron: '0 9 * * *' } })
+  result.resolve({ matched: true, digest: 'old', summary: '原条件已匹配' })
+  await condTick
+  assert.equal(condFix.history(condSched.id).length, 0)
+  assert.deepEqual(condFix.read(condSched.id), updatedCond)
+
+  // 2. Goal wake schedule records only accepted wakes and locks goal link
+  let goals
+  const wakeFix = dbScheduleFixture(t, { onGoalWake: (id, key, event) => Boolean(goals.wakeGoal(id, key, 'schedule', event)) })
+  goals = goalWorker(wakeFix.db, wakeFix.dir)
+  const goal = createGoal(wakeFix.db, wakeFix.dir, {
+    originThreadId: wakeFix.originThreadId, title: '监控', goalText: '跟踪运行', mode: 'watch',
+    watchTrigger: { triggerKind: 'event', triggerConfig: { eventTypes: ['run.completed'] } }
+  })
+  const wakeSched = wakeFix.read(goal.scheduleId)
+  const edit = wakeFix.update(wakeSched.id, { name: '新名称' })
+  assert.equal(edit.workThreadId, goal.workThreadId)
+  assert.equal(edit.actionConfig.goalId, goal.id)
+  assert.throws(() => wakeFix.update(wakeSched.id, { actionKind: 'reminder' }), { status: 403 })
+  assert.throws(() => wakeFix.update(wakeSched.id, { actionConfig: { goalId: 'other' } }), { status: 403 })
+  wakeFix.worker.onHostEvent({ eventId: 'accepted', source: 'host', type: 'run.completed', projectId: null })
+  wakeFix.worker.onHostEvent({ eventId: 'waiting', source: 'host', type: 'run.completed', projectId: null })
+  assert.deepEqual(wakeFix.history(wakeSched.id).map(item => item.status), ['skipped', 'completed'])
+  assert.equal(wakeFix.read(wakeSched.id).budgetUsed.runs, 1)
+  assert.equal(wakeFix.db.prepare('SELECT count(*) AS n FROM goal_iterations WHERE goalId=?').get(goal.id).n, 1)
+
+  // 3. Dreaming schedule timeout aborts cleanly without late candidate write or blocking next schedule
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const dreamStarted = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  const dreamFix = dbScheduleFixture(t, { providerOverride: { name: '整理超时夹具', generate(_prompt, _attachments, options) {
+    dreamStarted.resolve(options.signal)
+    return late.promise
+  } } })
+  const quote = '长期偏好使用简短的报告正文'
+  const sourceId = message(dreamFix.db, dreamFix.originThreadId, 'user', 'message', quote)
+  const dreaming = dreamFix.create({ actionKind: 'dreaming', triggerKind: 'interval', triggerConfig: { intervalMs: 10_000 }, budgetConfig: { maxDurationMs: 5000 } })
+  dreamFix.advance(10_000)
+  const dreamTick = dreamFix.worker.tick()
+  const signal = await dreamStarted.promise
+  t.mock.timers.tick(5000)
+  assert.equal(signal.aborted, true)
+  t.mock.timers.tick(200)
+  await dreamTick
+  assert.equal(dreamFix.history(dreaming.id)[0].status, 'uncertain')
+  assert.match(dreamFix.history(dreaming.id)[0].error, /时长上限/)
+  assert.equal(dreamFix.read(dreaming.id).state, 'paused')
+  assert.equal(dreamFix.read(dreaming.id).budgetUsed.modelCalls, 1)
+
+  const reminder = dreamFix.create()
+  dreamFix.advance(60_000)
+  await dreamFix.worker.tick()
+  assert.equal(dreamFix.history(reminder.id)[0].status, 'completed')
+  late.resolve({ candidates: [{ body: quote, evidenceQuote: quote, sourceMessageIds: [sourceId] }] })
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(dreamFix.db.prepare('SELECT count(*) AS n FROM memory_candidates').get().n, 0)
 })

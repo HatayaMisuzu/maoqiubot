@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
-import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
 import {setTimeout as delay} from 'node:timers/promises'
 import {startServer} from '../server/index.ts'
+import {Dsh} from '../connector/adapters/dsh.ts'
+import {grantFiles} from '../connector/grant-files.ts'
 import {Store} from '../connector/store.ts'
 import {Rpc} from '../connector/rpc.ts'
 
@@ -401,4 +403,75 @@ test('connector serializes workspace writes, cancels queued inputs, and runs ind
     await app.close()
     rmSync(temp,{recursive:true,force:true,maxRetries:4,retryDelay:100})
   }
+})
+
+test('DSH reads setup notifications and stops when the session changes model before prompt',async t=>{
+  const dshModelAcp=String.raw`
+const {createInterface}=require('node:readline')
+const sessionId='native-a'
+const available=[{value:'first',name:'First'},{value:'second',name:'Second'}]
+const config=currentValue=>({configOptions:[{id:'pick-model',category:'model',type:'select',currentValue,options:available}]})
+const update=current=>({method:'session/update',params:{sessionId,update:{sessionUpdate:'config_option_update',...config(current)}}})
+const write=(...frames)=>process.stdout.write(frames.map(frame=>JSON.stringify({jsonrpc:'2.0',...frame})).join('\n')+'\n')
+for await (const line of createInterface({input:process.stdin})) {
+  const {id,method,params}=JSON.parse(line)
+  const reply=result=>({id,result})
+  if(method==='initialize')write(reply({protocolVersion:1}))
+  if(method==='session/new')write(update('first'),reply({sessionId}))
+  if(method==='session/set_config_option')write(reply(config(params.value)),update('first'))
+  if(method==='session/prompt')write(reply({stopReason:'end_turn'}))
+}
+`
+  const adapter=new Dsh({id:'fixture',name:'DSH fixture',adapterKey:'dsh',workspaceRef:process.cwd(),command:process.execPath,
+    args:['--input-type=commonjs','-e',`(async()=>{${dshModelAcp}})()`]})
+  t.after(()=>adapter.close())
+  await adapter.probe()
+  const sessionId=await adapter.open()
+  assert.equal(adapter.describeModels(sessionId).current,'first')
+
+  const command={id:'command',runId:'run',threadId:'thread',taskId:null,kind:'run',instanceId:'fixture',payload:{modelId:'second'}}
+  const models=[]
+  const run={sessionId,command,emit:(kind,data)=>{if(kind==='model_state')models.push(data.current)}}
+  await assert.rejects(adapter.run(run,{text:'fixture',files:[]}),{code:-32602,message:/未开始运行/})
+  assert.equal(models.at(-1),'first')
+  assert.equal(adapter.cancelBeforePrompt.has('run'),false)
+  assert.equal(adapter.accepted.has('run'),false)
+})
+
+test('connector credential cleanup isolates live grants and removes only expired orphaned files',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'maoqiu-grant-test-'))
+  const root=join(dir,'connector-grants')
+  const grants=grantFiles(root)
+  const live=grants.create()
+  const second=grants.create()
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  live.write('project.json',{token:'synthetic-first'})
+  second.write('communication.json',{token:'synthetic-second'})
+  assert.throws(()=>second.write('communication.json',{token:'synthetic-third'}),{code:'EEXIST'})
+  live.dispose()
+  live.dispose()
+  assert.equal(existsSync(live.dir),false)
+  assert.equal(existsSync(second.dir),true)
+
+  const script=`import { grantFiles } from './connector/grant-files.ts';
+    const item = grantFiles(process.argv[1]).create();
+    item.write('communication.json', { token: 'synthetic-orphan' });
+    process.stdout.write(item.dir);`
+  const child=spawn(process.execPath,['--input-type=module','-e',script,root],{windowsHide:true})
+  let orphan=''
+  child.stdout.on('data',value=>{orphan+=value})
+  assert.equal((await once(child,'close'))[0],0)
+  assert.ok(existsSync(orphan))
+  grants.sweep()
+  assert.ok(existsSync(orphan))
+  const extra=join(orphan,'unrelated.txt')
+  writeFileSync(extra,'leave intact')
+  const afterExpiry=Date.now()+25*60*60*1000
+  grants.sweep(afterExpiry)
+  assert.ok(existsSync(extra))
+  rmSync(extra)
+  grants.sweep(afterExpiry)
+  assert.equal(existsSync(orphan),false)
+  assert.equal(existsSync(second.dir),true)
+  second.dispose()
 })

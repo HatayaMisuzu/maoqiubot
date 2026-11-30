@@ -242,3 +242,60 @@ test('Home 渲染 Markdown 表格与代码，空间编辑支持返回上一步�
   expect(created).toBeTruthy();
   expect(Date.parse(created.dueAt)).toBe(new Date('2026-12-01T09:30').getTime());
 });
+
+test('图片草稿缩略图在重绘时复用 ObjectURL，并在切页、移除和发送后正确释放', async ({ page, workbench }) => {
+  await page.addInitScript(() => {
+    const create = URL.createObjectURL.bind(URL);
+    const revoke = URL.revokeObjectURL.bind(URL);
+    window.__thumbnailUrls = { created: [], revoked: [] };
+    URL.createObjectURL = blob => {
+      const value = create(blob);
+      window.__thumbnailUrls.created.push(value);
+      return value;
+    };
+    URL.revokeObjectURL = value => {
+      window.__thumbnailUrls.revoked.push(value);
+      return revoke(value);
+    };
+  });
+
+  await workbench.login();
+  await page.evaluate(() => { location.hash = '#chat?instance=main&draft=1'; });
+  await page.locator('#input').waitFor();
+  const image = {
+    name: 'thumbnail-fixture.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j8xoAAAAASUVORK5CYII=', 'base64')
+  };
+  const stats = () => page.evaluate(() => ({
+    created: [...window.__thumbnailUrls.created], revoked: [...window.__thumbnailUrls.revoked]
+  }));
+
+  await page.locator('#compose input[type=file]').setInputFiles(image);
+  await page.locator('#compose img.chip-thumb').waitFor();
+  expect((await stats()).created.length).toBe(1);
+
+  await page.evaluate(async () => {
+    document.getElementById('compose').dataset.key = '';
+    const { chat } = await import('/chat.js');
+    chat({}).draw();
+  });
+  expect((await stats()).created.length).toBe(1);
+  expect((await stats()).revoked.length).toBe(0);
+
+  await page.evaluate(() => { location.hash = '#home'; });
+  await page.waitForFunction(() => document.getElementById('heading')?.textContent === '项目与空间目录');
+  expect((await stats()).revoked.length).toBe(1);
+
+  await page.evaluate(() => { location.hash = '#chat?instance=main&draft=1'; });
+  await page.locator('#compose img.chip-thumb').waitFor();
+  expect((await stats()).created.length).toBe(2);
+  await page.locator('#compose .chip').filter({ hasText: 'thumbnail-fixture.png' }).click();
+  expect((await stats()).revoked.length).toBe(2);
+
+  await page.locator('#compose input[type=file]').setInputFiles({ ...image, name: 'sent-image.png' });
+  await page.locator('#input').fill('发送这张合成图片');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.locator('#input').waitFor();
+  await page.waitForFunction(() => window.__thumbnailUrls.created.length === 3 && window.__thumbnailUrls.revoked.length === 3);
+});

@@ -32,6 +32,8 @@ export type SegmentPayload = {
   taskRefs: string[]
   recentState: string
   items: SegmentItem[]
+  level?: number
+  mergedSegmentIds?: string[]
 }
 
 export type ContextSegmentRecord = SegmentPayload & {
@@ -50,6 +52,8 @@ export type ContextSegmentRecord = SegmentPayload & {
   shareScope: string
   tokenEstimate: number
   status: 'active' | 'superseded' | 'invalidated'
+  level: number
+  mergedSegmentIds: string[]
 }
 
 const allowedItemKinds = new Set<SegmentItemKind>([
@@ -121,6 +125,10 @@ export function validateSegmentPayload(raw: unknown, allowedMessageIds: Set<stri
 
 export function hydrateSegment(row: any): ContextSegmentRecord {
   const payload = JSON.parse(String(row.payload || '{}')) as Partial<SegmentPayload>
+  const level = typeof payload.level === 'number' && Number.isSafeInteger(payload.level) && payload.level >= 1 ? payload.level : 1
+  const mergedSegmentIds = Array.isArray(payload.mergedSegmentIds)
+    ? payload.mergedSegmentIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
+    : []
   return {
     segmentId: String(row.segmentId),
     threadId: String(row.threadId),
@@ -146,8 +154,40 @@ export function hydrateSegment(row: any): ContextSegmentRecord {
     unresolvedQuestions: Array.isArray(payload.unresolvedQuestions) ? payload.unresolvedQuestions : [],
     taskRefs: Array.isArray(payload.taskRefs) ? payload.taskRefs : [],
     recentState: String(payload.recentState ?? ''),
-    items: Array.isArray(payload.items) ? payload.items : []
+    items: Array.isArray(payload.items) ? payload.items : [],
+    level,
+    mergedSegmentIds
   }
+}
+
+function deduplicateCoveredSegments(segments: ContextSegmentRecord[]): ContextSegmentRecord[] {
+  if (segments.length <= 1) return segments
+  // Prefer wider higher-level segments when older overlapping slices exist.
+  const ordered = [...segments].sort((a, b) =>
+    a.fromRowid - b.fromRowid || b.throughRowid - a.throughRowid || b.level - a.level
+  )
+  const kept: ContextSegmentRecord[] = []
+  for (const seg of ordered) {
+    const prev = kept.at(-1)
+    if (prev && seg.fromRowid >= prev.fromRowid && seg.throughRowid <= prev.throughRowid) {
+      continue
+    }
+    kept.push(seg)
+  }
+  return kept.sort((a, b) => a.throughRowid - b.throughRowid || a.fromRowid - b.fromRowid)
+}
+
+export function latestActiveSegmentRowid(
+  db: DatabaseSync,
+  threadId: string,
+  resetVersion: number,
+  resetRowid: number
+): number {
+  const row = one(db, `
+    SELECT MAX(throughRowid) AS maxRowid FROM context_segments
+    WHERE threadId=? AND status='active' AND resetVersion=? AND fromRowid>?
+  `, threadId, resetVersion, resetRowid)
+  return Number(row?.maxRowid ?? 0)
 }
 
 export function listActiveSegments(
@@ -156,14 +196,15 @@ export function listActiveSegments(
   resetVersion: number,
   resetRowid: number,
   viewer?: { includeAttachments: boolean; includePersonal: boolean; includeProject: boolean },
-  limit = 24
+  limit = 200
 ): ContextSegmentRecord[] {
+  // Always read the newest active segments via throughRowid DESC (uses index) then restore chronological order.
   const rows = db.prepare(`
     SELECT * FROM context_segments
     WHERE threadId=? AND status='active' AND resetVersion=? AND fromRowid>?
-    ORDER BY throughRowid ASC LIMIT ?
-  `).all(threadId, resetVersion, resetRowid, limit)
-  const segments = rows.map(hydrateSegment)
+    ORDER BY throughRowid DESC LIMIT ?
+  `).all(threadId, resetVersion, resetRowid, limit).reverse()
+  const segments = deduplicateCoveredSegments(rows.map(hydrateSegment))
   if (!viewer) return segments
   return segments.filter(s => shareScopeAllowed(s.shareScope, viewer))
 }
@@ -184,11 +225,30 @@ export function saveSegment(db: DatabaseSync, params: {
   const segmentId = id()
   const createdAt = now()
   const tokenEstimate = estimateValueTokens(params.payload)
-  // Supersede overlapping older segments in the same range
-  db.prepare(`
-    UPDATE context_segments SET status='superseded'
+  // Find and supersede overlapping older segments in the same range, cleaning stale segment index entries.
+  const overlapping = db.prepare(`
+    SELECT segmentId FROM context_segments
     WHERE threadId=? AND status='active' AND fromRowid<=? AND throughRowid>=?
-  `).run(params.threadId, params.throughRowid, params.fromRowid)
+  `).all(params.threadId, params.throughRowid, params.fromRowid) as { segmentId: string }[]
+  if (overlapping.length) {
+    db.prepare(`
+      UPDATE context_segments SET status='superseded'
+      WHERE threadId=? AND status='active' AND fromRowid<=? AND throughRowid>=?
+    `).run(params.threadId, params.throughRowid, params.fromRowid)
+    if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_index_entries'")) {
+      const hasFts = Boolean(one(db, "SELECT 1 FROM sqlite_schema WHERE name='history_fts'"))
+      const findEntry = db.prepare("SELECT key FROM history_index_entries WHERE kind='segment' AND objectId=?")
+      const delEntry = db.prepare('DELETE FROM history_index_entries WHERE key=?')
+      const delFts = hasFts ? db.prepare('DELETE FROM history_fts WHERE rowid=?') : null
+      for (const old of overlapping) {
+        const entry = findEntry.get(old.segmentId) as { key?: number } | undefined
+        if (entry?.key != null) {
+          if (delFts) delFts.run(entry.key)
+          delEntry.run(entry.key)
+        }
+      }
+    }
+  }
   db.prepare(`
     INSERT INTO context_segments(
       segmentId, threadId, projectId, fromMessageId, throughMessageId,

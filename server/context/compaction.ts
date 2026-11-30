@@ -8,10 +8,13 @@ import { chatPolicy } from '../chat/tools.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { contextSettings } from './settings.ts'
 import { computeBudget } from './budget.ts'
-import { listActiveSegments, saveSegment, shareScopeFor, validateSegmentPayload, type ContextSegmentRecord } from './segments.ts'
+import { groupMessagesIntoTurns, selectDynamicRecentTurns } from './builder.ts'
+import { latestActiveSegmentRowid, listActiveSegments, saveSegment, shareScopeFor, validateSegmentPayload, type ContextSegmentRecord } from './segments.ts'
 import { indexSegment } from './index-store.ts'
 
 const compactionPrompt = '你是小毛球的上下文压缩助手。请将以下连续、完整的历史消息整理为一个严格合法的 JSON 对象（不要包含 Markdown 代码块或额外解释，不调用任何工具，不发出动作）。要求：1. 必须区分用户明确表达(user_explicit)、已确定决策(decision)、约束条件(constraint)、重要事实(important_fact)、工具真实回执(tool_receipt)、工作 Bot 自述(work_bot_report)、模型推断(model_inference)、未决问题(unresolved)。2. 模型推断绝不能升级为用户指令或约束。3. 每个 items 条目必须标注来自输入消息列表的真实 sourceMessageIds。4. 绝不记录密钥、令牌、密码或未提供的凭据。5. 闲聊保留话题连续性与原话语境，不擅自将短期情绪永久化；工作会话突出目标、路径、版本、验收与待办。输出字段：topic, brief, userIntent, decisions[], constraints[], importantFacts[], unresolvedQuestions[], taskRefs[], recentState, items[{kind, text, sourceMessageIds[], observedAt}]。'
+
+const rollupPrompt = '你是小毛球的上下文压缩助手（历史摘要分层合并）。请将以下多条按时间先后排列的历史分段摘要合并为一条更精炼的高层级结构化 JSON 摘要（不要包含 Markdown 代码块或额外解释，不调用任何工具）。要求：1. 完整保留尚有效的决策(decisions)、约束(constraints)、关键事实(importantFacts)、未决问题(unresolvedQuestions)与任务引用(taskRefs)，用新状态覆盖已过时状态但绝不编造新结论。2. 模型推断(model_inference)绝不能升级为用户指令或约束。3. 每个 items 条目必须保留来自原分段或输入消息的真实 sourceMessageIds。4. 绝不记录密钥、令牌或凭据。输出字段：topic, brief, userIntent, decisions[], constraints[], importantFacts[], unresolvedQuestions[], taskRefs[], recentState, items[{kind, text, sourceMessageIds[], observedAt}]。'
 
 function getResetInfo(db: DatabaseSync, threadId: string) {
   return one(db, `
@@ -88,17 +91,24 @@ function resolveCompactionProvider(
   }
 }
 
-function selectCompactableMessages(
+function activeChatModel(dir: string): ModelConfig | null {
+  const activeId = modelSettings(dir).activeId
+  if (activeId.startsWith('plugin:')) return null
+  try { return selectedModel(dir)?.model ?? null } catch { return null }
+}
+
+function selectCompactableBatch(
   db: DatabaseSync,
+  dir: string,
   threadId: string,
   resetSequence: number,
   resetVersion: number,
-  minKeepMessages: number,
+  settings: ReturnType<typeof contextSettings>,
+  compactionModel: ModelConfig | null,
   includeAttachments: boolean,
-  forceManual: boolean
-) {
-  const existingSegments = listActiveSegments(db, threadId, resetVersion, resetSequence, undefined, 100)
-  const lastSegRowid = existingSegments.at(-1)?.throughRowid ?? 0
+  trigger: 'soft_threshold' | 'hard_threshold' | 'manual' | 'overflow_retry'
+): { batch: any[]; hasMore: boolean; maxMessageChars: number } {
+  const lastSegRowid = latestActiveSegmentRowid(db, threadId, resetVersion, resetSequence)
   const cutoff = Math.max(resetSequence, lastSegRowid)
 
   const rows = db.prepare(`
@@ -111,18 +121,239 @@ function selectCompactableMessages(
       AND COALESCE(parent.kind,'')<>'deleted_message'
       AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
         AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
-    ORDER BY m.rowid ASC LIMIT 240
+    ORDER BY m.rowid ASC LIMIT 1200
   `).all(threadId, cutoff, resetSequence, Number(includeAttachments)) as any[]
 
   const conversational = rows.filter(r => r.kind === 'message' || r.kind === 'task_update')
-  const keepCount = forceManual ? Math.min(Math.max(2, Math.floor(minKeepMessages / 2)), Math.max(2, conversational.length - 2)) : minKeepMessages
-  if (conversational.length <= keepCount + (forceManual ? 1 : 3)) return []
+  const turns = groupMessagesIntoTurns(conversational)
+  if (turns.length <= 2) return { batch: [], hasMore: false, maxMessageChars: 8000 }
 
-  const endConversational = conversational[conversational.length - keepCount - 1]
-  if (!endConversational) return []
-  const maxSeq = Number(endConversational.sequence)
-  // Include tool receipts anchored within the selected message range so facts/receipts are preserved
-  return rows.filter(r => Number(r.sequence) <= maxSeq)
+  const chatModel = activeChatModel(dir)
+  const chatBudget = computeBudget(chatModel, settings)
+  const compBudget = computeBudget(compactionModel ?? chatModel, settings)
+  const batchTokenBudget = Math.max(1200, Math.min(48000, Math.floor(compBudget.availableInputTokens * 0.45)))
+  const maxMessageChars = Math.max(2400, Math.min(32000, Math.floor(batchTokenBudget * 1.4)))
+
+  const targetRecentTokens = Math.max(512, Math.floor(chatBudget.availableInputTokens * (trigger === 'overflow_retry' ? 0.32 : 0.62)))
+  const hardCeilingTokens = Math.max(768, Math.floor(chatBudget.availableInputTokens * (trigger === 'overflow_retry' ? 0.55 : 0.85)))
+
+  let minTurns = settings.minRecentTurns
+  let maxTurns = settings.maxRecentTurns
+  if (trigger === 'overflow_retry') {
+    minTurns = Math.max(2, Math.min(minTurns, Math.floor(turns.length / 2)))
+    maxTurns = Math.max(minTurns, Math.floor(maxTurns / 2))
+  }
+
+  let { olderTurns } = selectDynamicRecentTurns(turns, {
+    minRecentTurns: minTurns,
+    maxRecentTurns: maxTurns,
+    targetRecentTokens,
+    hardCeilingTokens
+  })
+
+  // For manual /compact or overflow_retry, allow compacting even when turn count is below default 20-turn keep window.
+  if (!olderTurns.length && (trigger === 'manual' || trigger === 'overflow_retry')) {
+    const fallbackKeep = trigger === 'overflow_retry'
+      ? Math.max(1, Math.min(2, turns.length - 1))
+      : Math.max(2, Math.min(Math.floor(settings.minRecentTurns / 2), Math.max(2, turns.length - 2)))
+    if (turns.length > fallbackKeep) {
+      olderTurns = turns.slice(0, turns.length - fallbackKeep)
+    }
+  }
+  if (!olderTurns.length) return { batch: [], hasMore: false, maxMessageChars }
+  const olderMsgCount = olderTurns.reduce((sum, t) => sum + t.messages.length, 0)
+  const olderTotalTokens = olderTurns.reduce((sum, t) => sum + t.tokens, 0)
+  const minMessagesForSegment = (trigger === 'manual' || trigger === 'overflow_retry') ? 2 : 4
+  if (olderMsgCount < minMessagesForSegment && olderTotalTokens < Math.min(1200, Math.floor(batchTokenBudget * 0.4))) {
+    return { batch: [], hasMore: false, maxMessageChars }
+  }
+
+  // Pack older turns by dynamic token budget so segments never split mid-turn or exceed model limits.
+  const selectedTurns: typeof olderTurns = []
+  let batchTokens = 0
+  for (const turn of olderTurns) {
+    if (selectedTurns.length > 0 && batchTokens + turn.tokens > batchTokenBudget) break
+    selectedTurns.push(turn)
+    batchTokens += turn.tokens
+  }
+  const hasMore = selectedTurns.length < olderTurns.length
+  const selectedConversational = selectedTurns.flatMap(t => t.messages)
+  const minSeq = Number(selectedConversational[0].sequence)
+  const maxSeq = Number(selectedConversational.at(-1)!.sequence)
+  // Include tool receipts anchored within the selected message range so facts/receipts are preserved.
+  const batch = rows.filter(r => Number(r.sequence) >= minSeq && Number(r.sequence) <= maxSeq)
+  return { batch, hasMore, maxMessageChars }
+}
+
+function selectRollupCandidates(
+  segments: ContextSegmentRecord[],
+  availableInputTokens: number,
+  batchTokenBudget: number,
+  force: boolean
+): ContextSegmentRecord[] {
+  const keepTail = force ? 1 : 2
+  if (segments.length <= keepTail + 1) return []
+  const totalSegTokens = segments.reduce((sum, s) => sum + s.tokenEstimate, 0)
+  const tokenTrigger = totalSegTokens >= Math.max(3000, Math.floor(availableInputTokens * 0.18))
+  const countTrigger = segments.length >= 6
+  if (!force && !tokenTrigger && !countTrigger) return []
+
+  const head = segments.slice(0, segments.length - keepTail)
+  const minGroup = force ? 2 : 3
+  // Find earliest contiguous run of segments with identical shareScope so permission isolation is never weakened.
+  for (let start = 0; start < head.length; start++) {
+    const scope = head[start].shareScope
+    const group: ContextSegmentRecord[] = []
+    let usedTokens = 0
+    for (let i = start; i < head.length && group.length < 8; i++) {
+      if (head[i].shareScope !== scope) break
+      const tok = Math.max(120, head[i].tokenEstimate)
+      if (group.length >= minGroup && usedTokens + tok > batchTokenBudget) break
+      group.push(head[i])
+      usedTokens += tok
+    }
+    if (group.length >= minGroup) return group
+  }
+  return []
+}
+
+async function rollupSegmentsOnce(params: {
+  db: DatabaseSync
+  dir: string
+  thread: any
+  startRevision: number
+  startResetVersion: number
+  startResetSeq: number
+  resolved: ReturnType<typeof resolveCompactionProvider>
+  settings: ReturnType<typeof contextSettings>
+  force: boolean
+  plugins?: PluginHost
+  signal?: AbortSignal
+}): Promise<{ status: 'done' | 'skipped' | 'stale' | 'failed'; segment?: ContextSegmentRecord; error?: string }> {
+  const { db, dir, thread, startRevision, startResetVersion, startResetSeq, resolved, settings, force, plugins, signal } = params
+  const threadId = String(thread.id)
+  const activeSegments = listActiveSegments(db, threadId, startResetVersion, startResetSeq, undefined, 200)
+  const chatBudget = computeBudget(activeChatModel(dir), settings)
+  const compBudget = computeBudget(resolved.model ?? activeChatModel(dir), settings)
+  const batchTokenBudget = Math.max(1500, Math.min(48000, Math.floor(compBudget.availableInputTokens * 0.45)))
+  const candidates = selectRollupCandidates(activeSegments, chatBudget.availableInputTokens, batchTokenBudget, force)
+  if (!candidates.length) return { status: 'skipped' }
+
+  const first = candidates[0]
+  const last = candidates[candidates.length - 1]
+  // Collect all valid original message IDs within the rolled-up span for strict provenance verification.
+  const spanRows = db.prepare(`
+    SELECT id FROM messages
+    WHERE threadId=? AND rowid>=? AND rowid<=? AND kind<>'deleted_message'
+  `).all(threadId, first.fromRowid, last.throughRowid) as { id: string }[]
+  const allowedIds = new Set<string>(spanRows.map(r => String(r.id)))
+  for (const seg of candidates) {
+    allowedIds.add(seg.fromMessageId)
+    allowedIds.add(seg.throughMessageId)
+    for (const item of seg.items) {
+      for (const mid of item.sourceMessageIds) allowedIds.add(mid)
+    }
+  }
+
+  const serializedForPrompt = candidates.map(seg => ({
+    segmentId: seg.segmentId,
+    level: seg.level,
+    fromMessageId: seg.fromMessageId,
+    throughMessageId: seg.throughMessageId,
+    createdAt: seg.createdAt,
+    topic: seg.topic,
+    brief: seg.brief,
+    userIntent: seg.userIntent,
+    decisions: seg.decisions,
+    constraints: seg.constraints,
+    importantFacts: seg.importantFacts,
+    unresolvedQuestions: seg.unresolvedQuestions,
+    taskRefs: seg.taskRefs,
+    recentState: seg.recentState,
+    items: seg.items
+  }))
+  const compatMessages = candidates.map(seg => ({
+    id: seg.fromMessageId,
+    throughMessageId: seg.throughMessageId,
+    role: 'summary',
+    kind: 'segment',
+    createdAt: seg.createdAt,
+    text: `[L${seg.level} 分段摘要] ${seg.topic}\n${seg.brief}` +
+      (seg.decisions.length ? `\n决策：${seg.decisions.join('；')}` : '') +
+      (seg.constraints.length ? `\n约束：${seg.constraints.join('；')}` : '') +
+      (seg.importantFacts.length ? `\n事实：${seg.importantFacts.join('；')}` : '')
+  }))
+
+  try {
+    signal?.throwIfAborted()
+    const pluginSummarizer = settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
+    let rawOutput: unknown
+    if (pluginSummarizer) {
+      rawOutput = await pluginSummarizer.summarize({
+        threadId,
+        projectId: thread.projectId ?? null,
+        messages: compatMessages,
+        signal
+      })
+    } else {
+      const payload = JSON.stringify({
+        mode: 'hierarchical_rollup',
+        threadId,
+        projectId: thread.projectId ?? null,
+        title: thread.title,
+        segmentCount: serializedForPrompt.length,
+        segments: serializedForPrompt,
+        messages: compatMessages
+      })
+      rawOutput = await resolved.provider.generate(rollupPrompt + '\n' + payload, [], {
+        plain: true,
+        systemOverride: rollupPrompt,
+        tools: [],
+        signal
+      })
+    }
+    signal?.throwIfAborted()
+    const parsed = parseCompactionOutput(rawOutput)
+    const validated = validateSegmentPayload(parsed, allowedIds, last.createdAt)
+    const nextLevel = Math.max(...candidates.map(c => c.level)) + 1
+    validated.level = nextLevel
+    validated.mergedSegmentIds = candidates.map(c => c.segmentId)
+
+    return transaction(db, (): { status: 'done' | 'stale'; segment?: ContextSegmentRecord } => {
+      const liveThread = one(db, 'SELECT state, contextRevision FROM threads WHERE id=?', threadId)
+      const liveReset = getResetInfo(db, threadId)
+      if (!liveThread || !['active', 'archived'].includes(String(liveThread.state)) ||
+          Number(liveThread.contextRevision ?? 0) !== startRevision ||
+          Number(liveReset.version ?? 0) !== startResetVersion) {
+        return { status: 'stale' }
+      }
+      const stillActive = one(db, `
+        SELECT count(*) AS n FROM context_segments
+        WHERE threadId=? AND status='active' AND segmentId IN (${candidates.map(() => '?').join(',')})
+      `, threadId, ...candidates.map(c => c.segmentId))
+      if (Number(stillActive?.n ?? 0) < candidates.length) {
+        return { status: 'stale' }
+      }
+      const segment = saveSegment(db, {
+        threadId,
+        projectId: thread.projectId ?? null,
+        fromMessageId: first.fromMessageId,
+        throughMessageId: last.throughMessageId,
+        fromRowid: first.fromRowid,
+        throughRowid: last.throughRowid,
+        contextRevision: startRevision,
+        resetVersion: startResetVersion,
+        modelId: resolved.modelId,
+        shareScope: first.shareScope,
+        payload: validated
+      })
+      indexSegment(db, segment)
+      changed(db, 'context', { threadId, action: 'rolled_up', segmentId: segment.segmentId, level: nextLevel })
+      return { status: 'done', segment }
+    })
+  } catch (e) {
+    return { status: 'failed', error: (e as Error).message || '历史摘要分层合并失败' }
+  }
 }
 
 function parseCompactionOutput(raw: unknown): unknown {
@@ -186,7 +417,7 @@ export async function runCompactionOnce(params: {
   providerOverride?: ChatProvider
   plugins?: PluginHost
   signal?: AbortSignal
-}): Promise<{ status: 'done' | 'skipped' | 'stale' | 'failed'; segment?: ContextSegmentRecord; error?: string; reason?: string }> {
+}): Promise<{ status: 'done' | 'skipped' | 'stale' | 'failed'; segment?: ContextSegmentRecord; rolledUp?: ContextSegmentRecord; batchesCompleted?: number; error?: string; reason?: string }> {
   const { db, dir, threadId, trigger, providerOverride, plugins, signal } = params
   const settings = contextSettings(dir)
 
@@ -212,131 +443,189 @@ export async function runCompactionOnce(params: {
     return { status: 'failed', error: err }
   }
 
-  const minKeep = Math.max(2, settings.minRecentTurns * 2)
-  const batch = selectCompactableMessages(db, threadId, startResetSeq, startResetVersion, minKeep, resolved.mayShareAttachments, trigger === 'manual' || trigger === 'overflow_retry')
-  if (!batch.length) {
+  const maxBatches = (trigger === 'hard_threshold' || trigger === 'overflow_retry') ? 3 : 1
+  let lastSegment: ContextSegmentRecord | undefined
+  let batchesCompleted = 0
+
+  for (let pass = 0; pass < maxBatches; pass++) {
+    const { batch, hasMore, maxMessageChars } = selectCompactableBatch(
+      db, dir, threadId, startResetSeq, startResetVersion,
+      settings, resolved.model, resolved.mayShareAttachments, trigger
+    )
+    if (!batch.length) break
+
+    const fromMsg = batch[0]
+    const throughMsg = batch[batch.length - 1]
     if (params.jobId) {
-      db.prepare("UPDATE context_compaction_jobs SET status='done', updatedAt=? WHERE id=?").run(now(), params.jobId)
+      db.prepare('UPDATE context_compaction_jobs SET fromMessageId=?, throughMessageId=?, updatedAt=? WHERE id=?')
+        .run(fromMsg.id, throughMsg.id, now(), params.jobId)
     }
-    updateContextRunCompaction(db, threadId, 'skipped', null)
-    return { status: 'skipped', reason: '当前没有足够的可压缩历史片段' }
-  }
 
-  const fromMsg = batch[0]
-  const throughMsg = batch[batch.length - 1]
-  if (params.jobId) {
-    db.prepare('UPDATE context_compaction_jobs SET fromMessageId=?, throughMessageId=?, updatedAt=? WHERE id=?')
-      .run(fromMsg.id, throughMsg.id, now(), params.jobId)
-  }
-
-  const allowedIds = new Set<string>(batch.map(m => String(m.id)))
-  const serializedMessages = batch.map(m => ({
-    id: String(m.id),
-    role: String(m.role),
-    kind: String(m.kind),
-    createdAt: String(m.createdAt),
-    text: String(m.text ?? '').slice(0, 2400)
-  }))
-
-  // Phase 2: Invoke summarizer / model WITHOUT holding SQLite write lock
-  let rawOutput: unknown
-  try {
-    signal?.throwIfAborted()
-    const pluginSummarizer = settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
-    if (pluginSummarizer) {
-      rawOutput = await pluginSummarizer.summarize({
-        threadId,
-        projectId: thread.projectId ?? null,
-        messages: serializedMessages,
-        signal
-      })
-    } else {
-      const payload = JSON.stringify({
-        threadId,
-        projectId: thread.projectId ?? null,
-        title: thread.title,
-        messageCount: serializedMessages.length,
-        messages: serializedMessages
-      })
-      rawOutput = await resolved.provider.generate(compactionPrompt + '\n' + payload, [], {
-        plain: true,
-        systemOverride: compactionPrompt,
-        tools: [],
-        signal
-      })
-    }
-    signal?.throwIfAborted()
-    const parsed = parseCompactionOutput(rawOutput)
-    const validated = validateSegmentPayload(parsed, allowedIds, String(throughMsg.createdAt))
-
-    // Phase 3: Re-verify version, reset boundary, thread state, and source existence atomically before commit
-    const committed = transaction(db, (): { status: 'done' | 'stale'; segment?: ContextSegmentRecord } => {
-      const liveThread = one(db, 'SELECT state, contextRevision FROM threads WHERE id=?', threadId)
-      const liveReset = getResetInfo(db, threadId)
-      if (!liveThread || !['active', 'archived'].includes(String(liveThread.state)) ||
-          Number(liveThread.contextRevision ?? 0) !== startRevision ||
-          Number(liveReset.version ?? 0) !== startResetVersion) {
-        if (params.jobId) {
-          db.prepare("UPDATE context_compaction_jobs SET status='stale', error='会话在压缩期间已变化，候选已丢弃', updatedAt=? WHERE id=?")
-            .run(now(), params.jobId)
-        }
-        updateContextRunCompaction(db, threadId, 'stale', '会话在压缩期间已变化，候选已丢弃')
-        return { status: 'stale' }
+    const allowedIds = new Set<string>(batch.map(m => String(m.id)))
+    const serializedMessages = batch.map(m => {
+      const text = String(m.text ?? '')
+      return {
+        id: String(m.id),
+        role: String(m.role),
+        kind: String(m.kind),
+        createdAt: String(m.createdAt),
+        text: text.length > maxMessageChars ? text.slice(0, maxMessageChars) + '…[单条超长消息节选]' : text
       }
-      // Verify boundary messages still exist and were not deleted
-      const stillValid = one(db, `
-        SELECT count(*) AS n FROM messages
-        WHERE threadId=? AND id IN (?, ?) AND kind<>'deleted_message'
-      `, threadId, fromMsg.id, throughMsg.id)
-      const expectedCount = fromMsg.id === throughMsg.id ? 1 : 2
-      if (Number(stillValid?.n ?? 0) < expectedCount) {
-        if (params.jobId) {
-          db.prepare("UPDATE context_compaction_jobs SET status='stale', error='来源消息已变更，候选已丢弃', updatedAt=? WHERE id=?")
-            .run(now(), params.jobId)
-        }
-        updateContextRunCompaction(db, threadId, 'stale', '来源消息已变更，候选已丢弃')
-        return { status: 'stale' }
-      }
-
-      const shareScope = shareScopeFor({
-        includeAttachments: resolved.mayShareAttachments,
-        includePersonal: resolved.maySharePersonal,
-        includeProject: resolved.mayShareProject
-      })
-      const segment = saveSegment(db, {
-        threadId,
-        projectId: thread.projectId ?? null,
-        fromMessageId: String(fromMsg.id),
-        throughMessageId: String(throughMsg.id),
-        fromRowid: Number(fromMsg.sequence),
-        throughRowid: Number(throughMsg.sequence),
-        contextRevision: startRevision,
-        resetVersion: startResetVersion,
-        modelId: resolved.modelId,
-        shareScope,
-        payload: validated
-      })
-      indexSegment(db, segment)
-      if (params.jobId) {
-        db.prepare("UPDATE context_compaction_jobs SET status='done', segmentId=?, error=NULL, updatedAt=? WHERE id=?")
-          .run(segment.segmentId, now(), params.jobId)
-      }
-      updateContextRunCompaction(db, threadId, 'done', null)
-      changed(db, 'context', { threadId, action: 'compacted', segmentId: segment.segmentId })
-      return { status: 'done', segment }
     })
-    return committed
-  } catch (e) {
-    const err = signal?.aborted ? '压缩任务已取消' : ((e as Error).message || '上下文压缩失败')
-    if (db.isOpen) {
-      if (params.jobId) {
-        db.prepare('UPDATE context_compaction_jobs SET status=?, error=?, updatedAt=? WHERE id=?')
-          .run(signal?.aborted ? 'cancelled' : 'failed', err, now(), params.jobId)
+
+    // Phase 2: Invoke summarizer / model WITHOUT holding SQLite write lock
+    let rawOutput: unknown
+    try {
+      signal?.throwIfAborted()
+      const pluginSummarizer = settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
+      if (pluginSummarizer) {
+        rawOutput = await pluginSummarizer.summarize({
+          threadId,
+          projectId: thread.projectId ?? null,
+          messages: serializedMessages,
+          signal
+        })
+      } else {
+        const payload = JSON.stringify({
+          threadId,
+          projectId: thread.projectId ?? null,
+          title: thread.title,
+          messageCount: serializedMessages.length,
+          messages: serializedMessages
+        })
+        rawOutput = await resolved.provider.generate(compactionPrompt + '\n' + payload, [], {
+          plain: true,
+          systemOverride: compactionPrompt,
+          tools: [],
+          signal
+        })
       }
-      updateContextRunCompaction(db, threadId, signal?.aborted ? 'cancelled' : 'failed', err)
+      signal?.throwIfAborted()
+      const parsed = parseCompactionOutput(rawOutput)
+      const validated = validateSegmentPayload(parsed, allowedIds, String(throughMsg.createdAt))
+      validated.level = 1
+
+      // Phase 3: Re-verify version, reset boundary, thread state, and source existence atomically before commit
+      const committed = transaction(db, (): { status: 'done' | 'stale'; segment?: ContextSegmentRecord } => {
+        const liveThread = one(db, 'SELECT state, contextRevision FROM threads WHERE id=?', threadId)
+        const liveReset = getResetInfo(db, threadId)
+        if (!liveThread || !['active', 'archived'].includes(String(liveThread.state)) ||
+            Number(liveThread.contextRevision ?? 0) !== startRevision ||
+            Number(liveReset.version ?? 0) !== startResetVersion) {
+          if (params.jobId) {
+            db.prepare("UPDATE context_compaction_jobs SET status='stale', error='会话在压缩期间已变化，候选已丢弃', updatedAt=? WHERE id=?")
+              .run(now(), params.jobId)
+          }
+          updateContextRunCompaction(db, threadId, 'stale', '会话在压缩期间已变化，候选已丢弃')
+          return { status: 'stale' }
+        }
+        // Verify boundary messages still exist and were not deleted
+        const stillValid = one(db, `
+          SELECT count(*) AS n FROM messages
+          WHERE threadId=? AND id IN (?, ?) AND kind<>'deleted_message'
+        `, threadId, fromMsg.id, throughMsg.id)
+        const expectedCount = fromMsg.id === throughMsg.id ? 1 : 2
+        if (Number(stillValid?.n ?? 0) < expectedCount) {
+          if (params.jobId) {
+            db.prepare("UPDATE context_compaction_jobs SET status='stale', error='来源消息已变更，候选已丢弃', updatedAt=? WHERE id=?")
+              .run(now(), params.jobId)
+          }
+          updateContextRunCompaction(db, threadId, 'stale', '来源消息已变更，候选已丢弃')
+          return { status: 'stale' }
+        }
+
+        const shareScope = shareScopeFor({
+          includeAttachments: resolved.mayShareAttachments,
+          includePersonal: resolved.maySharePersonal,
+          includeProject: resolved.mayShareProject
+        })
+        const segment = saveSegment(db, {
+          threadId,
+          projectId: thread.projectId ?? null,
+          fromMessageId: String(fromMsg.id),
+          throughMessageId: String(throughMsg.id),
+          fromRowid: Number(fromMsg.sequence),
+          throughRowid: Number(throughMsg.sequence),
+          contextRevision: startRevision,
+          resetVersion: startResetVersion,
+          modelId: resolved.modelId,
+          shareScope,
+          payload: validated
+        })
+        indexSegment(db, segment)
+        if (params.jobId) {
+          db.prepare("UPDATE context_compaction_jobs SET status='done', segmentId=?, error=NULL, updatedAt=? WHERE id=?")
+            .run(segment.segmentId, now(), params.jobId)
+        }
+        updateContextRunCompaction(db, threadId, 'done', null)
+        changed(db, 'context', { threadId, action: 'compacted', segmentId: segment.segmentId })
+        return { status: 'done', segment }
+      })
+      if (committed.status === 'stale') return committed
+      lastSegment = committed.segment
+      batchesCompleted++
+      if (!hasMore) break
+    } catch (e) {
+      if (batchesCompleted > 0 && lastSegment) break
+      const err = signal?.aborted ? '压缩任务已取消' : ((e as Error).message || '上下文压缩失败')
+      if (db.isOpen) {
+        if (params.jobId) {
+          db.prepare('UPDATE context_compaction_jobs SET status=?, error=?, updatedAt=? WHERE id=?')
+            .run(signal?.aborted ? 'cancelled' : 'failed', err, now(), params.jobId)
+        }
+        updateContextRunCompaction(db, threadId, signal?.aborted ? 'cancelled' : 'failed', err)
+      }
+      return { status: 'failed', error: err }
     }
+  }
+
+  // Phase 4: Hierarchical segment rollup when older leaf summaries accumulate (or when no raw batch was eligible).
+  const forceRollup = batchesCompleted === 0 && (trigger === 'manual' || trigger === 'overflow_retry')
+  const rollup = await rollupSegmentsOnce({
+    db, dir, thread, startRevision, startResetVersion, startResetSeq,
+    resolved, settings, force: forceRollup, plugins, signal
+  })
+
+  if (batchesCompleted > 0 && lastSegment) {
+    return {
+      status: 'done',
+      segment: lastSegment,
+      ...(rollup.status === 'done' && rollup.segment ? { rolledUp: rollup.segment } : {}),
+      batchesCompleted
+    }
+  }
+
+  if (rollup.status === 'done' && rollup.segment) {
+    if (params.jobId) {
+      db.prepare("UPDATE context_compaction_jobs SET status='done', segmentId=?, error=NULL, updatedAt=? WHERE id=?")
+        .run(rollup.segment.segmentId, now(), params.jobId)
+    }
+    updateContextRunCompaction(db, threadId, 'done', null)
+    return { status: 'done', segment: rollup.segment, rolledUp: rollup.segment, batchesCompleted: 0 }
+  }
+  if (rollup.status === 'stale') {
+    if (params.jobId) {
+      db.prepare("UPDATE context_compaction_jobs SET status='stale', error='会话在合并摘要期间已变化，候选已丢弃', updatedAt=? WHERE id=?")
+        .run(now(), params.jobId)
+    }
+    updateContextRunCompaction(db, threadId, 'stale', '会话在合并摘要期间已变化，候选已丢弃')
+    return { status: 'stale' }
+  }
+  if (rollup.status === 'failed' && forceRollup) {
+    const err = rollup.error ?? '历史摘要合并失败'
+    if (params.jobId) {
+      db.prepare("UPDATE context_compaction_jobs SET status='failed', error=?, updatedAt=? WHERE id=?")
+        .run(err, now(), params.jobId)
+    }
+    updateContextRunCompaction(db, threadId, 'failed', err)
     return { status: 'failed', error: err }
   }
+
+  if (params.jobId) {
+    db.prepare("UPDATE context_compaction_jobs SET status='done', updatedAt=? WHERE id=?").run(now(), params.jobId)
+  }
+  updateContextRunCompaction(db, threadId, 'skipped', null)
+  return { status: 'skipped', reason: '当前没有足够的可压缩历史片段' }
 }
 
 export function compactionWorker(db: DatabaseSync, dir: string, providerOverride?: ChatProvider, plugins?: PluginHost) {
@@ -390,7 +679,7 @@ export function contextStatus(db: DatabaseSync, dir: string, threadId: string, p
   }
   const fallbackBudget = computeBudget(model, settings)
   const reset = getResetInfo(db, threadId)
-  const segments = listActiveSegments(db, threadId, Number(reset.version ?? 0), Number(reset.sequence ?? 0), undefined, 50)
+  const segments = listActiveSegments(db, threadId, Number(reset.version ?? 0), Number(reset.sequence ?? 0), undefined, 200)
   const runRow = one(db, 'SELECT * FROM context_runs WHERE threadId=?', threadId)
   const lastJob = one(db, 'SELECT * FROM context_compaction_jobs WHERE threadId=? ORDER BY id DESC LIMIT 1', threadId)
   const messageCount = Number(one(db, `
@@ -442,6 +731,8 @@ export function contextStatus(db: DatabaseSync, dir: string, threadId: string, p
     memorySources: parsedLayers.memorySources ?? [],
     segments: segments.map(s => ({
       segmentId: s.segmentId,
+      level: s.level,
+      mergedSegmentIds: s.mergedSegmentIds,
       fromMessageId: s.fromMessageId,
       throughMessageId: s.throughMessageId,
       topic: s.topic,

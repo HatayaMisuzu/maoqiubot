@@ -48,6 +48,7 @@ export type ContextBuildInput = {
   lastReportedUsage?: NormalizedUsage | null
   signal?: AbortSignal
   skipAutoRecall?: boolean
+  emergencyTighten?: boolean
   fallbackInputChars?: number
 }
 
@@ -66,7 +67,79 @@ export type ContextBuildOutput = {
   segmentIds: string[]
   recalled: RetrievedItem[]
   layers: Record<string, { tokens: number; items: number }>
-  compactionEligible: { fromMessageId: string; throughMessageId: string; count: number } | null
+  compactionEligible: { fromMessageId: string; throughMessageId: string; count: number; estimatedTokens: number } | null
+  rollupEligible: boolean
+}
+
+export type TurnGroup<T = any> = {
+  messages: T[]
+  tokens: number
+}
+
+/**
+ * Group chronologically ordered conversational rows into logical user->assistant turns
+ * so dynamic retention and compaction always split cleanly on complete turn boundaries.
+ */
+export function groupMessagesIntoTurns<T extends { role?: unknown; text?: unknown }>(rows: T[]): TurnGroup<T>[] {
+  const turns: TurnGroup<T>[] = []
+  let current: T[] = []
+  for (const row of rows) {
+    if (String(row.role) === 'user' && current.length > 0) {
+      turns.push({
+        messages: current,
+        tokens: current.reduce((sum, m) => sum + estimateValueTokens(String(m.text ?? '')) + 16, 0)
+      })
+      current = [row]
+    } else {
+      current.push(row)
+    }
+  }
+  if (current.length > 0) {
+    turns.push({
+      messages: current,
+      tokens: current.reduce((sum, m) => sum + estimateValueTokens(String(m.text ?? '')) + 16, 0)
+    })
+  }
+  return turns
+}
+
+/**
+ * Dynamically retain between minRecentTurns and maxRecentTurns (default 20..40) complete recent turns
+ * based on actual token consumption within the model's context window.
+ */
+export function selectDynamicRecentTurns<T>(
+  turns: TurnGroup<T>[],
+  opts: {
+    minRecentTurns: number
+    maxRecentTurns: number
+    targetRecentTokens: number
+    hardCeilingTokens: number
+  }
+): { recentTurns: TurnGroup<T>[]; olderTurns: TurnGroup<T>[] } {
+  if (!turns.length) return { recentTurns: [], olderTurns: [] }
+  const maxTurns = Math.max(1, opts.maxRecentTurns)
+  const minTurns = Math.max(1, Math.min(opts.minRecentTurns, maxTurns))
+  let keptCount = 0
+  let usedTokens = 0
+  for (let i = turns.length - 1; i >= 0 && keptCount < maxTurns; i--) {
+    const turn = turns[i]
+    const nextTokens = usedTokens + turn.tokens
+    if (keptCount < minTurns) {
+      // Keep at least minRecentTurns unless a massive turn would exceed the hard ceiling
+      if (keptCount >= 2 && nextTokens > opts.hardCeilingTokens) break
+      usedTokens = nextTokens
+      keptCount++
+    } else {
+      if (nextTokens > opts.targetRecentTokens) break
+      usedTokens = nextTokens
+      keptCount++
+    }
+  }
+  const splitIdx = Math.max(0, turns.length - keptCount)
+  return {
+    olderTurns: turns.slice(0, splitIdx),
+    recentTurns: turns.slice(splitIdx)
+  }
 }
 
 function summarizeToolResult(value: unknown, maxChars = 4200): unknown {
@@ -93,16 +166,17 @@ function loadHistorySlice(
   currentSequence: number,
   resetSequence: number,
   resetVersion: number,
-  budgetChars: number,
+  budget: BudgetCalculation,
   settings: ReturnType<typeof contextSettings>,
-  sharing: ContextBuildInput['sharing']
+  sharing: ContextBuildInput['sharing'],
+  emergencyTighten = false
 ) {
   const viewer = {
     includeAttachments: sharing.mayShareAttachments,
     includePersonal: sharing.maySharePersonal,
     includeProject: sharing.mayShareProject
   }
-  const activeSegments = listActiveSegments(db, threadId, resetVersion, resetSequence, viewer, 24)
+  const activeSegments = listActiveSegments(db, threadId, resetVersion, resetSequence, viewer, 200)
   const latestSegmentRowid = activeSegments.at(-1)?.throughRowid ?? 0
 
   const legacySummary = sharing.mayShareAttachments
@@ -111,16 +185,13 @@ function loadHistorySlice(
     : null
   const legacyThrough = Number(legacySummary?.through ?? 0)
   const cutoff = Math.max(latestSegmentRowid, legacyThrough, resetSequence)
+  // Avoid duplicating legacy rolling summary once structured segments have already covered or surpassed it.
+  const previousSummary = legacySummary && legacyThrough > resetSequence && latestSegmentRowid < legacyThrough
+    ? String(legacySummary.body) : ''
 
-  // Reserve 2 messages per turn for minRecentTurns..maxRecentTurns
-  const targetRecentMessages = Math.max(
-    settings.minRecentTurns * 2,
-    Math.min(settings.maxRecentTurns * 2, Math.max(8, Math.min(64, Math.floor(budgetChars / 750))))
-  )
-  const historyLimit = Math.max(16, Math.min(160, Math.floor(budgetChars / 350)))
-  const textLimit = Math.max(1200, Math.min(10000, Math.floor(budgetChars / 6)))
-
-  const latest = db.prepare(`
+  // Fetch recent uncompacted conversational messages (ordered DESC then reversed so latest turns are never missed).
+  const fetchLimit = 1200
+  const allRows = db.prepare(`
     SELECT m.id, m.role, m.text, m.createdAt, m.rowid AS sequence,
            COALESCE(parent.rowid, m.rowid) AS anchor,
            json_extract(m.data,'$.communication.sender') AS sender
@@ -131,57 +202,67 @@ function loadHistorySlice(
       AND COALESCE(parent.kind,'')<>'deleted_message'
       AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
         AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
-      AND COALESCE(parent.rowid, m.rowid)<?
-    ORDER BY m.rowid DESC LIMIT ?
-  `).all(threadId, cutoff, resetSequence, Number(sharing.mayShareAttachments), currentSequence, targetRecentMessages).reverse() as any[]
-
-  const boundary = latest.length ? Math.min(currentSequence, ...latest.map(m => Number(m.sequence))) : currentSequence
-
-  const older = db.prepare(`
-    SELECT m.id, m.role, m.text, m.createdAt, m.rowid AS sequence,
-           json_extract(m.data,'$.communication.sender') AS sender
-    FROM messages m
-    LEFT JOIN messages parent ON parent.id=json_extract(m.data,'$.replyTo') AND parent.threadId=m.threadId
-    WHERE m.threadId=? AND m.kind IN ('message','task_update')
-      AND m.rowid>? AND COALESCE(parent.rowid, m.rowid)>?
-      AND COALESCE(parent.kind,'')<>'deleted_message'
-      AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
-        AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
       AND m.rowid<? AND COALESCE(parent.rowid, m.rowid)<?
-    ORDER BY m.rowid ASC LIMIT ?
-  `).all(threadId, cutoff, resetSequence, Number(sharing.mayShareAttachments), boundary, currentSequence, historyLimit) as any[]
+    ORDER BY m.rowid DESC LIMIT ?
+  `).all(threadId, cutoff, resetSequence, Number(sharing.mayShareAttachments), currentSequence, currentSequence, fetchLimit).reverse() as any[]
 
+  const tokenLimit = budget.availableInputTokens
+  const maxSingleMessageChars = Math.max(4000, Math.min(120000, Math.floor(tokenLimit * 0.35 * 2.5)))
   const formatEntry = (m: any) => {
     const text = String(m.text ?? '')
     return {
       id: String(m.id),
       role: String(m.role),
       sender: m.sender ? JSON.parse(String(m.sender)) : undefined,
-      text: text.length > textLimit ? text.slice(0, textLimit) + '…[历史消息节选]' : text
+      text: text.length > maxSingleMessageChars ? text.slice(0, maxSingleMessageChars) + '…[单条超长历史消息节选]' : text
     }
   }
 
-  const update = older.length >= (legacySummary || activeSegments.length ? 12 : 4) ? older : []
-  const compactionEligible = older.length >= 4
-    ? { fromMessageId: String(older[0].id), throughMessageId: String(older.at(-1)!.id), count: older.length }
+  const turns = groupMessagesIntoTurns(allRows)
+  const effectiveMinTurns = emergencyTighten ? Math.max(2, Math.floor(settings.minRecentTurns / 4)) : settings.minRecentTurns
+  const effectiveMaxTurns = emergencyTighten ? Math.max(4, Math.floor(settings.maxRecentTurns / 3)) : settings.maxRecentTurns
+  const targetRecentTokens = Math.max(512, Math.floor(tokenLimit * (emergencyTighten ? 0.32 : 0.62)))
+  const hardCeilingTokens = Math.max(768, Math.floor(tokenLimit * (emergencyTighten ? 0.55 : 0.85)))
+
+  const { olderTurns, recentTurns } = selectDynamicRecentTurns(turns, {
+    minRecentTurns: effectiveMinTurns,
+    maxRecentTurns: effectiveMaxTurns,
+    targetRecentTokens,
+    hardCeilingTokens
+  })
+
+  const latest = recentTurns.flatMap(t => t.messages)
+  const older = olderTurns.flatMap(t => t.messages)
+  const olderTokens = olderTurns.reduce((sum, t) => sum + t.tokens, 0)
+  const boundary = latest.length ? Math.min(currentSequence, ...latest.map(m => Number(m.sequence))) : currentSequence
+
+  const update = older.length >= (previousSummary || activeSegments.length ? 8 : 4) ? older : []
+  const compactionEligible = (older.length >= 4 || olderTokens >= 1200)
+    ? { fromMessageId: String(older[0].id), throughMessageId: String(older.at(-1)!.id), count: older.length, estimatedTokens: olderTokens }
     : null
+
+  const segmentTokens = activeSegments.reduce((sum, s) => sum + s.tokenEstimate, 0)
+  const rollupEligible = activeSegments.length >= 6 ||
+    (activeSegments.length >= 3 && segmentTokens >= Math.max(3000, Math.floor(tokenLimit * 0.18)))
 
   return {
     activeSegments,
-    previousSummary: legacySummary && legacyThrough > resetSequence ? String(legacySummary.body) : '',
+    previousSummary,
     recent: latest.map(formatEntry),
     olderMessages: older.map(formatEntry),
     through: update.at(-1)?.id ? String(update.at(-1)!.id) : undefined,
     recentStartRowid: boundary,
-    compactionEligible
+    compactionEligible,
+    rollupEligible
   }
 }
 
 export async function buildContext(input: ContextBuildInput): Promise<ContextBuildOutput> {
   const settings = contextSettings(input.dir)
-  const budget = computeBudget(input.model ?? null, settings, input.fallbackInputChars ?? 50000)
+  const budget = computeBudget(input.model ?? null, settings, input.fallbackInputChars)
+  const useCharBudget = budget.contextWindowSource === 'derived_from_input_chars'
   const charLimit = budget.availableInputChars
-  const tokenLimit = budget.availableInputTokens
+  const tokenLimit = input.emergencyTighten ? Math.max(512, Math.floor(budget.availableInputTokens * 0.72)) : budget.availableInputTokens
   const imageTokens = estimateImageTokens(input.rawAttachments, Boolean(input.model ? input.model.vision && input.sharing.mayShareAttachments : true))
   const toolSchemaTokens = estimateValueTokens(input.availableTools)
   const exchangesTokens = estimateValueTokens(input.exchanges ?? [])
@@ -189,7 +270,7 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
   const history = input.sharing.mayShareHistory
     ? loadHistorySlice(
         input.db, String(input.thread.id), input.current.sequence,
-        input.resetSequence, input.resetVersion, charLimit, settings, input.sharing
+        input.resetSequence, input.resetVersion, budget, settings, input.sharing, Boolean(input.emergencyTighten)
       )
     : {
         activeSegments: [] as ContextSegmentRecord[],
@@ -198,7 +279,8 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
         olderMessages: [] as any[],
         through: undefined,
         recentStartRowid: input.current.sequence,
-        compactionEligible: null
+        compactionEligible: null,
+        rollupEligible: false
       }
 
   const recentIds = new Set<string>([
@@ -251,20 +333,20 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
 
   const fixedChars = JSON.stringify(out).length
   const fixedTokens = estimateValueTokens(out) + imageTokens
-  if (fixedChars > charLimit || fixedTokens > tokenLimit) {
+  if ((useCharBudget && fixedChars > charLimit) || fixedTokens > tokenLimit) {
     fail('当前请求已超过模型可用的上下文预算，请缩短消息或调整设置')
   }
 
   // Fit persona (L0) with bounded room
   const remainingPersonaChars = Math.max(0, charLimit - JSON.stringify(out).length)
   out.persona = input.persona.slice(0, Math.min(input.persona.length, Math.floor(remainingPersonaChars / 2)))
-  while ((JSON.stringify(out).length > charLimit || estimateValueTokens(out) + imageTokens > tokenLimit) && out.persona.length) {
+  while (((useCharBudget && JSON.stringify(out).length > charLimit) || estimateValueTokens(out) + imageTokens > tokenLimit) && out.persona.length) {
     out.persona = out.persona.slice(0, Math.floor(out.persona.length / 2))
   }
 
   const fits = (candidate: Record<string, any>) => {
     const encoded = JSON.stringify(candidate)
-    if (encoded.length > charLimit) return false
+    if (useCharBudget && encoded.length > charLimit) return false
     const totalTok = estimateValueTokens(encoded) + imageTokens + exchangesTokens
     return totalTok <= tokenLimit
   }
@@ -294,7 +376,7 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
     let kept = input.availableTools
     while (kept.length > 0) {
       const enc = JSON.stringify(kept)
-      if (enc.length <= toolsCharCap && estimateValueTokens(enc) <= toolsTokCap) break
+      if ((!useCharBudget || enc.length <= toolsCharCap) && estimateValueTokens(enc) <= toolsTokCap) break
       kept = kept.slice(0, Math.max(0, Math.floor(kept.length * 0.75)))
     }
     add('availableTools', kept)
@@ -323,9 +405,10 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
   add('instances', input.instances)
   add('fileRoots', input.fileRoots)
 
-  // L3: Rolling summary (backward compatibility) + structured archived segments
+  // L3: Rolling summary (backward compatibility) + structured archived segments (supports hierarchical rollup levels)
   const compactSegments = history.activeSegments.map(s => ({
     segmentId: s.segmentId,
+    ...(s.level > 1 ? { level: s.level } : {}),
     fromMessageId: s.fromMessageId,
     throughMessageId: s.throughMessageId,
     topic: s.topic,
@@ -376,11 +459,11 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
 
   const softExceeded =
     estimatedInputTokens >= budget.softThresholdTokens ||
-    estimatedChars >= budget.softThresholdChars
+    (useCharBudget && estimatedChars >= budget.softThresholdChars)
   const hardExceeded =
     droppedHistory ||
     estimatedInputTokens >= budget.hardThresholdTokens ||
-    estimatedChars >= budget.hardThresholdChars
+    (useCharBudget && estimatedChars >= budget.hardThresholdChars)
 
   const layers = {
     L0_rules: { tokens: estimateValueTokens(out.persona) + toolSchemaTokens, items: input.availableTools.length },
@@ -469,7 +552,8 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
     segmentIds: (out.segments ?? []).map((s: any) => s.segmentId),
     recalled: finalRecalled,
     layers,
-    compactionEligible: history.compactionEligible
+    compactionEligible: history.compactionEligible,
+    rollupEligible: history.rollupEligible
   }
 }
 

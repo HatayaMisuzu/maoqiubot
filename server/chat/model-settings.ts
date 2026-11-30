@@ -76,7 +76,7 @@ function normalized(b:any,key:string):ModelConfig{
   }
   return {id:key,name,protocol,baseUrl:base.href.replace(/\/$/,''),model,allowLanHttp:b.allowLanHttp===true,temperature:b.temperature??undefined,
     chatPath:pathSuffix(b.chatPath,defaultPaths[protocol],protocol==='gemini'),modelsPath:pathSuffix(b.modelsPath,'/models'),headers,keyEnv,
-    inputChars:bounded(b.inputChars,'上下文字符预算',4000,120000,24000),...(contextWindow!==undefined?{contextWindow}:{}),
+    inputChars:bounded(b.inputChars,'上下文字符预算',4000,1000000,24000),...(contextWindow!==undefined?{contextWindow}:{}),
     outputTokens:bounded(b.outputTokens,'输出令牌预算',64,16384,1600),timeoutMs:bounded(b.timeoutMs,'模型超时毫秒数',250,180000,60000),
     outputLimitField:b.outputLimitField??'max_completion_tokens',
     structured:b.structured===true,tools:b.tools===true,vision:b.vision===true,stream:b.stream===true,

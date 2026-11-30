@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,7 +14,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { codexEnvironment } from '../contracts/codex-local.ts'
 import { agentEnvironment } from '../connector/rpc.ts'
 import { sanitizeConnectorConfig, transfer } from '../scripts/backup.ts'
-import { archiveExistingDist, resolveAgentManagerDir } from '../scripts/package-desktop.mjs'
+import { openDatabase } from '../server/db/index.ts'
+import { createThread, message } from '../server/tasks/index.ts'
+import { createGoal } from '../server/goals/index.ts'
+import { createSchedule } from '../server/automation/index.ts'
 import { startServer } from '../server/index.ts'
 import { agentMonitor } from '../server/tasks/agent-monitor.ts'
 import { dshSessionUsage } from '../server/tasks/dsh-monitor.ts'
@@ -23,7 +27,6 @@ const {
   normalizeStablePath, connectorSettings, settingsView, validateWorktreeRequest,
   readCodexLocalSummary, switchCodexProviderMode
 } = require('../desktop/connector-settings.cjs')
-const { createAgentManager } = require('../desktop/agent-manager.cjs')
 const { discoverHermes } = require('../desktop/hermes-discovery.cjs')
 
 test('环境隔离同时剥离 MAOQIU_PLUGIN_KEY_* 与 MAOQIU_MODEL_KEY_*', () => {
@@ -149,22 +152,60 @@ test('备份脱敏保留安全连接器配置并随 save/restore 完整往返', 
   assert.equal(restoredCfg.instances[0].env.HERMES_DATA_DIR_SUFFIX, '-test')
 })
 
-test('恢复备份时 --without-access 不复制访问配置', async t => {
+test('恢复备份时 --without-access（含 CLI）不复制访问配置，脱敏备份清空原始页令牌', async t => {
   const root = mkdtempSync(join(tmpdir(), 'maoqiu-restore-access-'))
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
   const dataDir = join(root, 'data')
   const app = startServer({ port: 0, dataDir, chat: false })
   await once(app.server, 'listening')
   await app.close()
+
+  const runToken = 'synthetic-run-' + randomUUID()
+  const communicationToken = 'synthetic-communication-' + randomUUID()
+  const db = openDatabase(dataDir)
+  try {
+    const thread = createThread(db, dataDir, { instanceId: 'main', title: 'synthetic grant fixture' })
+    const taskId = randomUUID()
+    const runId = randomUUID()
+    const at = new Date().toISOString()
+    db.prepare(`INSERT INTO tasks(id,originThreadId,workThreadId,instanceId,projectId,goal,brief,status,createdAt)
+      VALUES(?,?,?,'main',NULL,'fixture','{}','completed',?)`).run(taskId, thread.id, thread.id, at)
+    db.prepare(`INSERT INTO runs(id,threadId,taskId,instanceId,status,createdAt)
+      VALUES(?,?,?,'main','completed',?)`).run(runId, thread.id, taskId, at)
+    db.prepare(`INSERT INTO run_grants(runId,tokenHash,token,projectId,instanceId,expiresAt,permission)
+      VALUES(?,?,?,NULL,'main',?,'read')`).run(runId, 'hash-' + randomUUID(), runToken, new Date(Date.now() + 60_000).toISOString())
+    db.prepare(`INSERT INTO communication_grants(runId,token,tokenHash,expiresAt)
+      VALUES(?,?,?,?)`).run(runId, communicationToken, 'hash-' + randomUUID(), new Date(Date.now() + 60_000).toISOString())
+    assert.equal(db.prepare('PRAGMA foreign_key_check').all().length, 0)
+  } finally {
+    db.close()
+  }
+
   writeFileSync(join(dataDir, 'access.local.json'), JSON.stringify({
     ownerToken: 'o'.repeat(32), nodes: { local: 'n'.repeat(32) }
   }))
   const backup = join(root, 'backup')
   const restored = join(root, 'restored')
+  const sanitizedDir = join(root, 'sanitized')
   transfer(dataDir, backup, false, { includeAccess: true })
   assert.equal(readFileSync(join(backup, 'access.local.json'), 'utf8').includes('ownerToken'), true)
-  transfer(backup, restored, true, { includeAccess: false })
+  const cliRestore = spawnSync(process.execPath,
+    ['scripts/backup.ts', 'restore', backup, restored, '--without-access'],
+    { cwd: process.cwd(), encoding: 'utf8', timeout: 30_000 })
+  assert.equal(cliRestore.status, 0, cliRestore.stderr)
   assert.equal(readdirSync(restored).includes('access.local.json'), false)
+
+  transfer(dataDir, sanitizedDir, false, { includeAccess: false })
+  const sanitizedDb = new DatabaseSync(join(sanitizedDir, 'workbench.sqlite'), { readOnly: true })
+  try {
+    assert.equal(sanitizedDb.prepare('SELECT COUNT(*) AS count FROM run_grants').get().count, 0)
+    assert.equal(sanitizedDb.prepare('SELECT COUNT(*) AS count FROM communication_grants').get().count, 0)
+  } finally {
+    sanitizedDb.close()
+  }
+  const bytes = readFileSync(join(sanitizedDir, 'workbench.sqlite'))
+  assert.equal(bytes.includes(Buffer.from(runToken)), false)
+  assert.equal(bytes.includes(Buffer.from(communicationToken)), false)
 })
 
 test('API Bot 动态反映模型离线状态、强制非流式收集完整用量、支持取消并受 /agent-monitor 权限与统计约束', async t => {
@@ -390,56 +431,6 @@ test('桌面端 normalizeStablePath 支持未创建尾级子目录，validateWor
   assert.throws(() => validateWorktreeRequest(settings, app.db, 'codex-local', 'CODEX-LOCAL'), /已存在/)
   const validSource = validateWorktreeRequest(settings, app.db, 'codex-local', 'wt-clean')
   assert.equal(validSource.id, 'codex-local')
-
-  if (process.platform === 'win32') {
-    const binDir = join(root, 'build', 'agent-manager')
-    mkdirSync(binDir, { recursive: true })
-    copyFileSync(process.execPath, join(binDir, 'agent-manager.exe'))
-    const manager = createAgentManager({
-      root,
-      resourcesPath: '',
-      packaged: false,
-      userData: join(root, 'userData'),
-      stopConnector: async () => {},
-      resumeConnector: () => {},
-      assertIdle: () => {},
-      instanceHomes: () => ({ CODEX_HOME: root, DSH_HOME: root, HERMES_HOME: root })
-    })
-    assert.deepEqual(await manager.open('codex-local'), { available: true, active: true, instanceId: 'codex-local' })
-    await assert.rejects(() => manager.open('dsh-local'), /先关闭当前管理窗口后再切换/)
-    await manager.stop()
-    assert.equal(manager.status().active, false)
-    assert.equal(manager.status().instanceId, undefined)
-  }
-})
-
-test('resolveAgentManagerDir 与 archiveExistingDist 确保 dist 仅留新包并将旧包归档留档', t => {
-  const root = mkdtempSync(join(tmpdir(), 'maoqiu-dist-policy-'))
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
-
-  const legacyDir = join(root, 'dist', 'agent-manager')
-  mkdirSync(legacyDir, { recursive: true })
-  writeFileSync(join(legacyDir, 'agent-manager.exe'), 'legacy')
-  assert.equal(resolveAgentManagerDir(root), legacyDir)
-
-  const preferredDir = join(root, 'build', 'agent-manager')
-  mkdirSync(preferredDir, { recursive: true })
-  writeFileSync(join(preferredDir, 'agent-manager.exe'), 'preferred')
-  assert.equal(resolveAgentManagerDir(root), preferredDir)
-
-  const distDir = join(root, 'dist-stage-test')
-  const archiveDir = join(root, 'backups', 'desktop-packages')
-  mkdirSync(join(distDir, 'Xiaomaoqiu-win32-x64'), { recursive: true })
-  mkdirSync(join(distDir, 'stability-20261126'), { recursive: true })
-  writeFileSync(join(distDir, 'Xiaomaoqiu-win32-x64', 'marker.txt'), 'old-latest')
-  writeFileSync(join(distDir, 'stability-20261126', 'marker.txt'), 'old-stability')
-  mkdirSync(join(archiveDir, 'Xiaomaoqiu-win32-x64-20261128-110000'), { recursive: true })
-
-  const moved = archiveExistingDist({ distDir, archiveDir, keepName: 'Xiaomaoqiu-win32-x64', stamp: '20261128-110000' })
-  assert.equal(moved.length, 2)
-  assert.deepEqual(readdirSync(distDir), [])
-  assert.equal(readFileSync(join(archiveDir, 'Xiaomaoqiu-win32-x64-20261128-110000-2', 'marker.txt'), 'utf8'), 'old-latest')
-  assert.equal(readFileSync(join(archiveDir, 'stability-20261126', 'marker.txt'), 'utf8'), 'old-stability')
 })
 
 test('首次启动与后续扫描 Hermes 使用同一配置，直到用户确认添加', t => {
@@ -628,55 +619,64 @@ test('Codex 供应商切换核对配置与影响范围，同模式保留归档�
   assert.equal(app.db.prepare('SELECT runtimeScopeId FROM instances WHERE id=?').get('dsh-local').runtimeScopeId, dshScope)
 })
 
-test('createAgentManager.codexProviders 仅读取非敏感供应商摘要且缺库时返回空数组', t => {
-  const root = mkdtempSync(join(tmpdir(), 'maoqiu-am-codex-'))
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
-
-  const userData = join(root, 'userData')
-  const homes = {
-    CODEX_HOME: join(root, 'codex-home'),
-    DSH_HOME: join(root, 'dsh-home'),
-    HERMES_HOME: join(root, 'hermes-home')
-  }
-  const manager = createAgentManager({
-    root,
-    resourcesPath: '',
-    packaged: false,
-    userData,
-    stopConnector: async () => {},
-    resumeConnector: () => {},
-    assertIdle: () => {},
-    instanceHomes: () => homes
+test('启动恢复保留中断的后台轮次，标记需核对的自动执行并暂停关联计划', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'maoqiu-audit-recovery-'))
+  let app
+  t.after(async () => {
+    if (app) {
+      app.server.closeAllConnections()
+      await app.close()
+    }
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
+  const dataDir = join(root, 'data')
+  const db = openDatabase(dataDir)
+  let goalId, goalJobId, iterationId, scheduleId, scheduleJobId, occurrenceId
+  try {
+    const origin = createThread(db, dataDir, { instanceId: 'main', title: 'recovery source' })
+    const goal = createGoal(db, dataDir, {
+      title: 'interrupted goal', goalText: 'synthetic recovery fixture', originThreadId: origin.id,
+      startImmediately: true
+    })
+    goalId = goal.id
+    iterationId = randomUUID()
+    goalJobId = Number(db.prepare(`INSERT INTO chat_jobs(threadId,messageId,status,kind,payload)
+      VALUES(?,?,'working','goal_turn',?)`).run(goal.workThreadId,
+      db.prepare('SELECT id FROM messages WHERE threadId=? ORDER BY rowid DESC LIMIT 1').get(goal.workThreadId).id,
+      JSON.stringify({ goalId, iterationId, goalRevision: goal.revision, iterationNumber: 1, contextEpoch: 1 })).lastInsertRowid)
+    db.prepare(`INSERT INTO goal_iterations(id,goalId,goalRevision,iterationNumber,triggerKind,triggerKey,status,chatJobId,createdAt)
+      VALUES(?,?,1,1,'manual',?,'running',?,?)`).run(iterationId, goalId, 'crashed-goal-' + iterationId, goalJobId, new Date().toISOString())
+    db.prepare("UPDATE goals SET status='running' WHERE id=?").run(goalId)
 
-  assert.deepEqual(manager.codexProviders(homes), [])
+    const schedule = createSchedule(db, dataDir, {
+      name: 'interrupted automation', originThreadId: origin.id, actionKind: 'agent_turn',
+      instruction: 'synthetic recovery fixture', triggerKind: 'once',
+      triggerConfig: { runAt: new Date(Date.now() + 86_400_000).toISOString() }, timezone: 'UTC'
+    })
+    scheduleId = schedule.id
+    occurrenceId = randomUUID()
+    const scheduleThread = schedule.workThreadId
+    const scheduleMessageId = message(db, scheduleThread, 'system', 'activity', 'synthetic scheduled turn')
+    scheduleJobId = Number(db.prepare(`INSERT INTO chat_jobs(threadId,messageId,status,kind,payload)
+      VALUES(?,?,'working','automation_turn',?)`).run(scheduleThread, scheduleMessageId,
+      JSON.stringify({ scheduleId, occurrenceId, scheduleRevision: schedule.revision })).lastInsertRowid)
+    db.prepare(`INSERT INTO automation_occurrences(id,scheduleId,triggerKey,plannedAt,startedAt,status,chatJobId,createdAt)
+      VALUES(?,?,?, ?,?,'running',?,?)`).run(occurrenceId, scheduleId, 'crashed-occurrence-' + occurrenceId,
+      new Date().toISOString(), new Date().toISOString(), scheduleJobId, new Date().toISOString())
+  } finally {
+    db.close()
+  }
 
-  const scope = values => createHash('sha256')
-    .update(JSON.stringify(values.map(p => process.platform === 'win32' ? p.toLowerCase() : p)))
-    .digest('hex')
-  const dbDir = join(userData, 'agent-manager', scope([homes.DSH_HOME]), scope([homes.CODEX_HOME, homes.HERMES_HOME]))
-  mkdirSync(dbDir, { recursive: true })
-  const db = new DatabaseSync(join(dbDir, 'cc-switch.db'))
-  db.exec(`CREATE TABLE providers (
-    id TEXT PRIMARY KEY,
-    app_type TEXT NOT NULL,
-    name TEXT NOT NULL,
-    settings_config TEXT NOT NULL,
-    category TEXT,
-    is_current BOOLEAN NOT NULL DEFAULT 0
-  )`)
-  db.prepare('INSERT INTO providers VALUES(?,?,?,?,?,?)')
-    .run('codex-official', 'codex', 'OpenAI Official', '{"auth":{"token":"SECRET-TOKEN"}}', 'official', 0)
-  db.prepare('INSERT INTO providers VALUES(?,?,?,?,?,?)')
-    .run('default', 'codex', 'default', '{"env":{"OPENAI_API_KEY":"SECRET-KEY"}}', 'custom', 1)
-  db.prepare('INSERT INTO providers VALUES(?,?,?,?,?,?)')
-    .run('dsh-1', 'dsh', 'DSH Provider', '{"api_key":"SECRET-DSH"}', 'custom', 1)
-  db.close()
-
-  const listed = manager.codexProviders(homes)
-  assert.deepEqual(listed, [
-    { id: 'default', name: 'default', category: 'custom', isCurrent: true },
-    { id: 'codex-official', name: 'OpenAI Official', category: 'official', isCurrent: false }
-  ])
-  assert.equal(JSON.stringify(listed).includes('SECRET'), false)
+  app = startServer({ port: 0, dataDir, chat: false })
+  await once(app.server, 'listening')
+  assert.equal(app.db.prepare('SELECT status FROM chat_jobs WHERE id=?').get(goalJobId).status, 'failed')
+  assert.equal(app.db.prepare('SELECT status FROM chat_jobs WHERE id=?').get(scheduleJobId).status, 'failed')
+  assert.equal(app.db.prepare('SELECT status FROM goal_iterations WHERE id=?').get(iterationId).status, 'failed')
+  const interrupted = app.db.prepare('SELECT status,error,finishedAt FROM automation_occurrences WHERE id=?').get(occurrenceId)
+  assert.equal(interrupted.status, 'uncertain')
+  assert.match(interrupted.error, /核对执行结果/)
+  assert.ok(interrupted.finishedAt)
+  assert.equal(app.db.prepare('SELECT state FROM automation_schedules WHERE id=?').get(scheduleId).state, 'paused')
+  assert.equal(app.db.prepare('SELECT status FROM goals WHERE id=?').get(goalId).status, 'paused')
+  assert.equal(app.db.prepare("SELECT COUNT(*) AS count FROM chat_jobs WHERE kind IN ('goal_turn','automation_turn') AND status='queued'").get().count, 0)
 })

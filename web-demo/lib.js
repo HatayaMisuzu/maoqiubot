@@ -6,6 +6,7 @@ const paths = {
   key: 'M15 3a6 6 0 1 1-3 11l-6 6H3v-3l6-6a6 6 0 0 1 6-8z M16 7h.01',
   chevron: 'm9 5 7 7-7 7',
   chevronDown: 'm6 9 6 6 6-6',
+  chevronUp: 'm18 15-6-6-6 6',
   chevronRight: 'm9 6 6 6-6 6',
   chevronLeft: 'm15 6-6 6 6 6',
   chat: 'M20 15a3 3 0 0 1-3 3H8l-5 3V6a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3z',

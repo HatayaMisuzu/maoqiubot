@@ -511,7 +511,9 @@ export function diagnoseWorkbench(db: DatabaseSync, dir: string, opts: {
         ? Number(status.budget.reportedUsage.inputTokens)
         : Number(status.budget?.estimatedInputTokens || 0)
       const ratio = used / avail
-      if (ratio >= 0.7 || (status.messageCount >= 36 && (status.segments?.length ?? 0) === 0)) {
+      const softRatio = Number(status.settings?.softThresholdRatio ?? 0.8)
+      const maxTurns = Number(status.settings?.maxRecentTurns ?? 40)
+      if (ratio >= softRatio || (status.messageCount >= maxTurns * 2 + 12 && (status.segments?.length ?? 0) === 0)) {
         score -= 10
         const proposalId = addProposal({
           fingerprint: `diag:compact:${checkThreadId}:${Math.floor(status.messageCount / 10)}`,

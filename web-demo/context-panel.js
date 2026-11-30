@@ -55,10 +55,10 @@ export async function openContextSettings(threadId, onChanged, back, opts = {}) 
   const ui = form('上下文与后台记忆整理配置', [
     { key: 'autoRecall', label: '按需自动召回历史片段', options: toggleChoices, value: settings.autoRecall ? 'on' : 'off' },
     { key: 'dreamingEnabled', label: '后台记忆整理（提议候选，不自动覆盖确认事实）', options: toggleChoices, value: settings.dreamingEnabled ? 'on' : 'off' },
-    { key: 'softThresholdRatio', label: '软压缩触发阈值（0.50 - 0.85）', type: 'number', step: '0.01', min: 0.5, max: 0.85, value: settings.softThresholdRatio, advanced: true },
-    { key: 'hardThresholdRatio', label: '硬压缩触发阈值（0.65 - 0.95）', type: 'number', step: '0.01', min: 0.65, max: 0.95, value: settings.hardThresholdRatio, advanced: true },
-    { key: 'minRecentTurns', label: '最少保留近期完整轮次（2 - 24）', type: 'number', min: 2, max: 24, value: settings.minRecentTurns, advanced: true },
-    { key: 'maxRecentTurns', label: '最多保留近期完整轮次（4 - 48）', type: 'number', min: 4, max: 48, value: settings.maxRecentTurns, advanced: true },
+    { key: 'softThresholdRatio', label: '软压缩触发阈值（0.50 - 0.90，默认 0.80 后台异步压缩）', type: 'number', step: '0.01', min: 0.5, max: 0.9, value: settings.softThresholdRatio, advanced: true },
+    { key: 'hardThresholdRatio', label: '硬压缩触发阈值（0.65 - 0.98，默认 0.92 立即压缩）', type: 'number', step: '0.01', min: 0.65, max: 0.98, value: settings.hardThresholdRatio, advanced: true },
+    { key: 'minRecentTurns', label: '最少保留近期完整轮次（2 - 40，默认 20）', type: 'number', min: 2, max: 40, value: settings.minRecentTurns, advanced: true },
+    { key: 'maxRecentTurns', label: '最多保留近期完整轮次（4 - 80，默认 40）', type: 'number', min: 4, max: 80, value: settings.maxRecentTurns, advanced: true },
     { key: 'compactionModelId', label: '独立压缩模型（需已有资料共享权限）', options: compOptions, value: settings.compactionModelId || '', advanced: true },
     { key: 'summarizerId', label: '摘要策略', options: sumOptions, value: settings.summarizerId || '', advanced: true },
     { key: 'recallBudgetRatio', label: '历史召回预算上限占比（0.05 - 0.35）', type: 'number', step: '0.01', min: 0.05, max: 0.35, value: settings.recallBudgetRatio, advanced: true },
@@ -135,7 +135,7 @@ export async function openSegmentsAndRecallDialog(threadId, actions, back) {
 
   const segNodes = data.segments?.length
     ? data.segments.map(seg => el('details', 'fold-card',
-      el('summary', '', `${seg.topic} · ~${seg.tokenEstimate} tokens · ${at(seg.createdAt)}`),
+      el('summary', '', `${seg.level > 1 ? `[L${seg.level} 合并] ` : ''}${seg.topic} · ~${seg.tokenEstimate} tokens · ${at(seg.createdAt)}`),
       el('p', 'text', seg.brief),
       seg.constraints?.length ? el('small', 'muted', '约束：' + seg.constraints.join('；')) : null,
       seg.decisions?.length ? el('small', 'muted', '决策：' + seg.decisions.join('；')) : null,

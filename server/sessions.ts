@@ -98,7 +98,7 @@ export function historyRead(db:DatabaseSync,current:any,model:Sharing,args:any){
       includeAttachments:model?.shareAttachments!==false,
       includePersonal:model?.sharePersonal!==false,
       includeProject:model?.shareProject!==false
-    },24).map(s=>({segmentId:s.segmentId,fromMessageId:s.fromMessageId,throughMessageId:s.throughMessageId,topic:s.topic,brief:s.brief,createdAt:s.createdAt}))
+    },200).map(s=>({segmentId:s.segmentId,level:s.level,fromMessageId:s.fromMessageId,throughMessageId:s.throughMessageId,topic:s.topic,brief:s.brief,createdAt:s.createdAt}))
     return {threadId:target.id,summary:summary??null,segments}
   }
   const cursor=args.before?must(db,'SELECT rowid AS n FROM messages WHERE id=? AND threadId=?',required(args.before,'游标'),target.id).n:Number.MAX_SAFE_INTEGER
@@ -351,6 +351,43 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
       invalidateThreadDerivedContext(db,key)
       rebuildHistoryIndex(db,{threadId:key})
       break
+    }
+    case 'rewindMessage': {
+      if(thread.state!=='active'||thread.instanceId!=='main')fail('仅支持在活跃的小毛球会话中撤销编辑',409)
+      const mid=required(b.messageId,'消息 ID')
+      const target=must(db,"SELECT rowid,id,text,refs,data FROM messages WHERE threadId=? AND id=? AND role='user' AND kind='message'",key,mid)
+      const resetRow=one(db,'SELECT m.rowid AS r FROM thread_context_resets r JOIN messages m ON m.id=r.throughMessageId WHERE r.threadId=?',key)
+      if(resetRow&&Number(target.rowid)<=Number(resetRow.r))fail('该消息位于上下文重置之前，无法撤销编辑',409)
+      if(one(db,"SELECT id FROM chat_jobs WHERE threadId=? AND status IN ('working','queued','awaiting_approval','budget_paused') LIMIT 1",key))
+        fail('请先停止当前正在生成的回复，再撤销编辑',409)
+      const affected=db.prepare("SELECT id FROM messages WHERE threadId=? AND rowid>=? AND kind!='deleted_message'").all(key,target.rowid) as {id:string}[]
+      for(const row of affected){
+        db.prepare("UPDATE chat_jobs SET operation=NULL,checkpoint=NULL,inFlight=NULL WHERE messageId=?").run(row.id)
+        db.prepare('DELETE FROM memory_candidates WHERE messageId=?').run(row.id)
+        db.prepare('DELETE FROM thread_shares WHERE messageId=?').run(row.id)
+        deleteIndexEntry(db,'message',row.id)
+      }
+      db.prepare('DELETE FROM thread_summaries WHERE threadId=?').run(key)
+      db.prepare("UPDATE messages SET kind='deleted_message',text='',refs='[]',data='{}' WHERE threadId=? AND rowid>=? AND kind!='deleted_message'").run(key,target.rowid)
+      db.prepare('UPDATE threads SET contextRevision=contextRevision+1 WHERE id=?').run(key)
+      invalidateThreadDerivedContext(db,key)
+      rebuildHistoryIndex(db,{threadId:key})
+      let parsedRefs:unknown[]=[]
+      try{parsedRefs=JSON.parse(String(target.refs||'[]'))}catch{}
+      let parsedData:Record<string,unknown>={}
+      try{parsedData=JSON.parse(String(target.data||'{}'))}catch{}
+      changed(db,'thread',{threadId:key,instanceId:thread.instanceId,action:b.action})
+      return {
+        ...getThread(db,key),
+        scope:'workbench',
+        rewound:{
+          messageId:mid,
+          text:String(target.text||''),
+          refs:Array.isArray(parsedRefs)?parsedRefs:[],
+          attachmentIds:Array.isArray(parsedData.attachmentIds)?parsedData.attachmentIds:[],
+          removedCount:affected.length
+        }
+      }
     }
     default:fail('未知会话操作')
   }

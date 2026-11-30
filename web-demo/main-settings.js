@@ -79,7 +79,7 @@ export async function mainModels(refresh, load, back, opts = {}) {
         active ? el('span', 'badge online', '当前主聊') : model.disabled ? el('span', 'badge', '已停用') : null
       ),
       el('small', 'muted', model.protocol === 'codex'
-        ? '本机个人登录'
+        ? '跟随当前本机 Codex 状态（官方登录或 Agent 设置切换的供应商）'
         : external
           ? [model.model, protocolOptions.find(p => p.id === model.protocol)?.name, model.hasKey ? '已配置密钥' : '未配置密钥'].filter(Boolean).join(' · ')
           : '插件提供的文本模型'),
@@ -137,8 +137,8 @@ function edit(model, refresh, load, back, opts = {}) {
     ...Object.entries(features)
       .filter(([key]) => !basicFeatureKeys.has(key))
       .map(([key, label]) => ({ ...toggle(key, label, model[key]), advanced: true })),
-    { key: 'inputChars', label: '上下文字符预算', type: 'number', value: model.inputChars ?? 24000, required: true, advanced: true },
-    { key: 'contextWindow', label: '可选模型上下文窗口（令牌数，1024-2000000，留空按字符折算）', type: 'number', min: 1024, max: 2000000, value: model.contextWindow ?? '', advanced: true },
+    { key: 'contextWindow', label: '模型上下文窗口（Token，1024-2000000，默认 256000）', type: 'number', min: 1024, max: 2000000, value: model.contextWindow ?? (model.id ? '' : 256000), advanced: true },
+    { key: 'inputChars', label: '旧版兼容字符预算（仅未设置上下文窗口时生效）', type: 'number', value: model.inputChars ?? 24000, required: true, advanced: true },
     { key: 'outputTokens', label: '输出令牌预算', type: 'number', value: model.outputTokens ?? 1600, required: true, advanced: true },
     { key: 'outputLimitField', label: '输出预算接口字段', options: ['max_completion_tokens', 'max_tokens'].map(id => ({ id, name: id })), value: model.outputLimitField ?? 'max_completion_tokens', advanced: true },
     { key: 'timeoutMs', label: '模型响应超时（毫秒）', type: 'number', value: model.timeoutMs ?? 60000, required: true, advanced: true },

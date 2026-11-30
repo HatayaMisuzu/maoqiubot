@@ -5,7 +5,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { archiveExistingDist, publishDesktopPackage } from '../scripts/package-desktop.mjs'
+import { archiveExistingDist, publishDesktopPackage, resolveAgentManagerDir } from '../scripts/package-desktop.mjs'
 
 const packageName = 'Xiaomaoqiu-win32-x64'
 const operations = { cpSync, renameSync, rmSync }
@@ -67,6 +67,23 @@ test('默认发布只留完整新包，自定义输出保留其他内容', t => 
     assert.deepEqual(readFileSync(join(paths.target, 'Xiaomaoqiu.exe')), executableFixture)
     assert.equal(readFileSync(join(result.archived.find(item => item.name === packageName).to, 'marker'), 'utf8'), marker)
   }
+
+  const root = mkdtempSync(join(tmpdir(), 'maoqiu-am-dir-'))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const legacyDir = join(root, 'dist', 'agent-manager')
+  write(join(legacyDir, 'agent-manager.exe'), 'legacy')
+  assert.equal(resolveAgentManagerDir(root), legacyDir)
+  const preferredDir = join(root, 'build', 'agent-manager')
+  write(join(preferredDir, 'agent-manager.exe'), 'preferred')
+  assert.equal(resolveAgentManagerDir(root), preferredDir)
+
+  const distDir = join(root, 'dist-stage')
+  const archiveDir = join(root, 'archive-stage')
+  write(join(distDir, packageName, 'marker.txt'), 'old-latest')
+  mkdirSync(join(archiveDir, `${packageName}-20261128-110000`), { recursive: true })
+  const moved = archiveExistingDist({ distDir, archiveDir, keepName: packageName, stamp: '20261128-110000' })
+  assert.equal(moved.length, 1)
+  assert.equal(readFileSync(join(archiveDir, `${packageName}-20261128-110000-2`, 'marker.txt'), 'utf8'), 'old-latest')
 })
 
 test('构建路径相互重叠或经过联接时不移动旧包', t => {

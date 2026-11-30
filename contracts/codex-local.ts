@@ -13,3 +13,12 @@ export function codexEnvironment(source: NodeJS.ProcessEnv) {
   }
   return env
 }
+
+// Strip workbench secrets without overriding the user's active Codex provider settings.
+export function codexNativeEnvironment(source: NodeJS.ProcessEnv) {
+  const env = { ...source }
+  for (const key of Object.keys(env)) {
+    if (/^(?:NODE_OPTIONS$|NODE_PATH$|ELECTRON_RUN_AS_NODE$|MAOQIU_(?:EXPECTED_AGENT_SCOPES|CONNECTOR_GENERATION)$|(?:NODE|OWNER)_TOKEN$|MAOQIU_(?:MODEL|PLUGIN)_KEY_)/i.test(key)) delete env[key]
+  }
+  return env
+}

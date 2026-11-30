@@ -249,7 +249,72 @@ export const chat = actions => {
   let lastContentCount = 0;
   let lastRunSig = '';
   let lastPendingSig = '';
+  let lastFoldSig = '';
   let scrollListenerBound = false;
+
+  // Purely frontend launch-time history curtain for the pinned main thread.
+  // Resets on every workbench relaunch/reload without altering backend context, memory, or session state.
+  const mainLaunchFold = {
+    threadId: null,
+    hiddenIds: new Set(),
+    collapsed: false
+  };
+
+  function isVisibleMessage(m, t) {
+    if (m.kind === 'deleted_message') return false;
+    const comm = m.data?.communication;
+    const hasLinkedOtherTask = Boolean(m.taskId && m.taskId !== t?.taskId);
+    const hasClarificationNotice = Boolean(m.data?.communicationId && m.data?.workThreadId &&
+      ['clarification_notice', 'question_notice', 'blocked_notice', 'request_notice'].includes(comm?.type));
+    return !(!m.text && ['completed', 'accepted'].includes(m.kind) &&
+      !m.data?.webReferences?.length && !m.data?.webResult &&
+      !m.data?.usedMemories?.length && !m.data?.deliveryCheck &&
+      !m.data?.attachmentIds?.length && !m.refs?.length &&
+      !hasClarificationNotice && !m.data?.workThreadId && !hasLinkedOtherTask);
+  }
+
+  async function rewindAndEdit(t, m, allVisible) {
+    const idx = allVisible.findIndex(item => item.id === m.id);
+    const later = idx >= 0 ? allVisible.slice(idx + 1) : [];
+    const laterUserCount = later.filter(item => item.role === 'user' && item.kind === 'message').length;
+    if (laterUserCount > 0) {
+      const ok = await confirmDialog({
+        title: '撤销并重新编辑',
+        body: `将撤回这条消息及其后的 ${later.length} 条对话记录，并把原内容放回输入框继续编辑。确认继续吗？`,
+        confirmLabel: '撤销并编辑',
+        destructive: true
+      });
+      if (!ok) return;
+    }
+    const pendingJobs = (state.snapshot?.mainChat?.pending || [])
+      .filter(j => ['queued', 'working', 'awaiting_approval', 'budget_paused'].includes(j.status));
+    for (const job of pendingJobs) {
+      await api('/chat/cancel', { messageId: job.messageId }).catch(() => {});
+    }
+    const res = await api('/threads/' + url(t.id) + '/lifecycle', { action: 'rewindMessage', messageId: m.id });
+    for (const item of later) selectedMessages.delete(item.id);
+    selectedMessages.delete(m.id);
+    const d = currentDraft();
+    const rewound = res.rewound || { text: m.text || '', refs: [] };
+    d.text = rewound.text || m.text || '';
+    d.rewindNotice = '已撤回原消息，修改后按 Enter 重新发送';
+    if (Array.isArray(rewound.refs)) {
+      for (const ref of rewound.refs) {
+        if (ref?.type && ref.type !== 'attachment' && ref.id && !d.refs.some(r => r.id === ref.id)) {
+          d.refs.push({ type: ref.type, id: ref.id, excerpt: String(ref.title || ref.text || ref.id).slice(0, 26) });
+        }
+      }
+    }
+    $('compose').dataset.key = '';
+    await actions.refresh();
+    drawComposer();
+    const inp = $('input');
+    if (inp) {
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    }
+    notice('已撤回对话，原内容已放回输入框。');
+  }
 
   function renderPreviewNode(node, text) {
     const card = node.closest('.chat-preview-msg');
@@ -1306,42 +1371,8 @@ export const chat = actions => {
 
   function drawWelcome(ctx, agent) {
     if (ctx.isMain) {
-      const quick = el('div', 'quick-grid',
-        btn('', () => newThread('main'), 'quick-card', ''),
-        btn('', () => delegate(), 'quick-card', ''),
-        btn('', () => actions.openHome(), 'quick-card', '')
-      );
-      quick.children[0].append(
-        el('div', 'quick-card-head', icon('plus'), el('span', '', '新建侧边会话')),
-        el('small', '', '围绕单一话题展开讨论，保持主会话清爽。')
-      );
-      quick.children[1].append(
-        el('div', 'quick-card-head', icon('task'), el('span', '', '委派给工作 Bot')),
-        el('small', '', '把代码或专项任务交给工作 Bot 并追踪交付。')
-      );
-      quick.children[2].append(
-        el('div', 'quick-card-head', icon('folder'), el('span', '', '打开毛球之家')),
-        el('small', '', '查看项目简报、资料库与交接记录。')
-      );
-      const starters = [
-        ['帮我自检并优化工作台配置', '请对当前工作台做一次全面自检，检查上下文、记忆整理、模型与工具预算，给我最值得调整的建议。'],
-        ['调整你的回复更简洁直接', '以后回复请尽量简洁直接、先给结论再补细节；请帮我把这条习惯保存到你的人格设定里。'],
-        ['规划一个持续推进的目标', '我想创建一个持续推进的长期目标，请你先了解我的目标，帮我拆解验收条件和预算。'],
-        ['查看今天的工作 Bot 状态', '请帮我检查目前有哪些工作 Bot 在线、它们分别擅长什么，有没有需要处理的异常任务。']
-      ];
-      const starterBar = el('div', 'starter-section',
-        el('span', 'starter-label', '或者直接对小毛球说（设置和优化都可以交给它）'),
-        el('div', 'starter-chips', ...starters.map(([label, prompt]) =>
-          btn(label, () => {
-            seedDraftText(prompt);
-            $('input')?.focus();
-          }, 'starter-chip', 'sparkles')
-        ))
-      );
-      return el('div', 'chat-start',
+      return el('div', 'chat-start chat-start-minimal',
         banner('今天想一起', '做什么？'),
-        quick,
-        starterBar,
         agent?.capabilities?.error ? el('p', 'form-err', agent.capabilities.error) : null
       );
     }
@@ -1438,21 +1469,61 @@ export const chat = actions => {
 
     drawBanner(t);
 
-    if (!t?.sessionId && !snap?.messages?.length && !snap?.task && (!snap?.run || (snap.run.modelSetup && snap.run.status !== 'uncertain'))) {
+    const visibleMsgs = (snap?.messages || []).filter(m => isVisibleMessage(m, t));
+    if (!t?.sessionId && !visibleMsgs.length && !snap?.task && !((snap?.mainChat?.pending || []).length) && (!snap?.run || (snap.run.modelSetup && snap.run.status !== 'uncertain'))) {
+      if (ctx.isMainThread && t?.id && mainLaunchFold.threadId !== t.id) {
+        mainLaunchFold.threadId = t.id;
+        mainLaunchFold.hiddenIds = new Set();
+        mainLaunchFold.collapsed = false;
+      }
       lastContentThread = null;
       lastContentCount = 0;
       lastRunSig = '';
       lastPendingSig = '';
+      lastFoldSig = '';
       forceScrollBottom = false;
       content.replaceChildren(drawWelcome(ctx, agent));
       return;
     }
 
+    if (ctx.isMainThread && t?.id && mainLaunchFold.threadId !== t.id) {
+      mainLaunchFold.threadId = t.id;
+      const hasBlockingPending = (snap?.mainChat?.pending || []).some(j =>
+        j.proposal || ['queued', 'working', 'awaiting_approval', 'budget_paused'].includes(j.status));
+      if (visibleMsgs.length > 0 && !hasBlockingPending) {
+        mainLaunchFold.hiddenIds = new Set(visibleMsgs.map(m => m.id));
+        mainLaunchFold.collapsed = true;
+      } else {
+        mainLaunchFold.hiddenIds = new Set();
+        mainLaunchFold.collapsed = false;
+      }
+    }
+
+    let hiddenCount = 0;
+    let renderMsgs = visibleMsgs;
+    let foldState = 'none';
+    if (ctx.isMainThread && t?.id && mainLaunchFold.threadId === t.id && mainLaunchFold.hiddenIds.size > 0) {
+      const hiddenInView = visibleMsgs.filter(m => mainLaunchFold.hiddenIds.has(m.id));
+      hiddenCount = hiddenInView.length;
+      if (hiddenCount > 0) {
+        if (mainLaunchFold.collapsed) {
+          renderMsgs = visibleMsgs.filter(m => !mainLaunchFold.hiddenIds.has(m.id));
+          foldState = 'collapsed';
+        } else {
+          foldState = 'expanded';
+        }
+      } else {
+        mainLaunchFold.hiddenIds = new Set();
+        mainLaunchFold.collapsed = false;
+      }
+    }
+
     const msgCount = snap?.messages?.length || 0;
     const runSig = `${snap?.run?.id || ''}:${snap?.run?.status || ''}`;
     const pendingSig = (snap?.mainChat?.pending || []).map(j => `${j.messageId}:${j.status}:${j.proposal?.id || ''}`).join('|');
+    const foldSig = `${foldState}:${hiddenCount}`;
     if (!options.force && !isNew && !forceScrollBottom && t?.id && t.id === lastContentThread &&
-        msgCount === lastContentCount && runSig === lastRunSig && pendingSig === lastPendingSig) {
+        msgCount === lastContentCount && runSig === lastRunSig && pendingSig === lastPendingSig && foldSig === lastFoldSig) {
       const sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.toString().trim() && content.contains(sel.anchorNode)) {
         syncScrollBottomBtn(content);
@@ -1463,35 +1534,58 @@ export const chat = actions => {
     lastContentCount = msgCount;
     lastRunSig = runSig;
     lastPendingSig = pendingSig;
+    lastFoldSig = foldSig;
+
+    const foldBar = foldState === 'collapsed'
+      ? el('div', 'history-fold-bar',
+        btn(`显示之前的对话（${hiddenCount}${snap?.nextBefore ? '+' : ''} 条）`, () => {
+          mainLaunchFold.collapsed = false;
+          forceScrollBottom = true;
+          drawContent({ force: true });
+        }, 'history-fold-btn', 'chevronUp')
+      )
+      : foldState === 'expanded'
+        ? el('div', 'history-fold-bar',
+          btn('收起之前的对话', () => {
+            mainLaunchFold.collapsed = true;
+            drawContent({ force: true });
+          }, 'history-fold-btn quiet', 'chevronDown')
+        )
+        : null;
+
+    const box = runBox(snap);
+    const hasPendingCards = Boolean((snap?.mainChat?.pending || []).length);
+    if (foldState === 'collapsed' && renderMsgs.length === 0 && !box && !hasPendingCards && !agent?.capabilities?.error) {
+      forceScrollBottom = false;
+      content.replaceChildren(foldBar, drawWelcome(ctx, agent));
+      content.scrollTop = 0;
+      return;
+    }
 
     const stream = el('div', 'stream');
-    const box = runBox(snap);
+    if (foldBar) stream.append(foldBar);
     if (agent?.capabilities?.error) stream.append(el('p', 'form-err', agent.capabilities.error));
     if (box) stream.append(box);
-    if (snap.nextBefore) stream.append(btn('加载更早消息', actions.loadOlder, 'secondary btn-sm'));
+    if (snap.nextBefore && foldState !== 'collapsed') stream.append(btn('加载更早消息', actions.loadOlder, 'secondary btn-sm'));
 
-    for (const m of snap.messages || []) {
+    for (const m of renderMsgs) {
       const comm = m.data?.communication;
-      const hasLinkedOtherTask = Boolean(m.taskId && m.taskId !== t?.taskId);
-      const hasClarificationNotice = Boolean(m.data?.communicationId && m.data?.workThreadId &&
-        ['clarification_notice', 'question_notice', 'blocked_notice', 'request_notice'].includes(comm?.type));
-      if (!m.text && ['completed', 'accepted'].includes(m.kind) &&
-        !m.data?.webReferences?.length && !m.data?.webResult &&
-        !m.data?.usedMemories?.length && !m.data?.deliveryCheck &&
-        !m.data?.attachmentIds?.length && !m.refs?.length &&
-        !hasClarificationNotice && !m.data?.workThreadId && !hasLinkedOtherTask) {
-        continue;
-      }
+      const isUser = m.role === 'user';
       const role = comm ? actorLabel(comm.sender) : m.role === 'user' ? '你' : m.role === 'assistant' ? (agent?.name || '小毛球') : ({ activity: '原生活动', artifact: '成果', input_required: '请求回应', error: '执行错误' }[m.kind] || '工作台');
       const isSelected = selectedMessages.has(m.id);
       const article = el('article', 'msg' + (m.role === 'user' ? ' user' : '') + (m.kind === 'error' ? ' msg-error' : '') + (isSelected ? ' selected' : ''));
-      article.append(el('div', 'msg-meta', el('span', '', role), el('small', '', at(m.createdAt))));
+      const meta = isUser
+        ? el('div', 'msg-meta', el('small', '', at(m.createdAt)))
+        : el('div', 'msg-meta', el('span', '', role), el('small', '', at(m.createdAt)));
+      article.append(meta);
+      const bodyHost = isUser ? el('div', 'msg-bubble') : article;
+      if (isUser) article.append(bodyHost);
 
       if (m.text) {
         if (m.kind === 'activity') {
-          article.append(el('div', 'activity text', m.text));
+          bodyHost.append(el('div', 'activity text', m.text));
         } else {
-          article.append(renderMarkdown(m.text));
+          bodyHost.append(renderMarkdown(m.text));
         }
       }
 
@@ -1556,7 +1650,7 @@ export const chat = actions => {
       }
 
       if (m.refs?.length) {
-        article.append(el('div', 'reference-list',
+        bodyHost.append(el('div', 'reference-list',
           ...m.refs.filter(ref => ref.type !== 'attachment').map(ref =>
             el('span', 'ref-pill', (referenceTypes[ref.type] || '引用') + ' · ' + (ref.title || ref.text || ref.id).slice(0, 70))
           )
@@ -1564,11 +1658,13 @@ export const chat = actions => {
       }
 
       for (const id of m.data?.attachmentIds || []) {
-        article.append(btn('下载附件', () => download(id), 'secondary btn-xs', 'file'));
+        bodyHost.append(btn('下载附件', () => download(id), 'secondary btn-xs', 'file'));
       }
 
       if (m.text && ['message', 'artifact'].includes(m.kind)) {
+        const canRewind = t?.instanceId === 'main' && t?.state === 'active' && m.role === 'user' && m.kind === 'message';
         const tools = el('div', 'message-tools',
+          canRewind ? btn('撤销编辑', () => rewindAndEdit(t, m, visibleMsgs), 'ghost', 'undo') : null,
           btn('复制', () => copyText(m.text, '消息内容已复制'), 'ghost'),
           btn('引用', () => {
             const d = currentDraft();
@@ -1812,7 +1908,7 @@ export const chat = actions => {
       ? (state.snapshot?.mainChat?.pending || []).find(j => !j.proposal && ['queued', 'working'].includes(j.status))
       : null;
     const key = JSON.stringify([target.key, target.revision, t?.state, t?.nativeInvalid, unverified, contact?.settings?.enabled,
-      contact?.settings?.allowDirect, scopes, ctx.isMain ? state.snapshot?.mainChat?.model : null, activeMainJob?.messageId || null]);
+      contact?.settings?.allowDirect, scopes, ctx.isMain ? state.snapshot?.mainChat?.model : null, activeMainJob?.messageId || null, target.draft.rewindNotice || '']);
     if ($('compose').dataset.key === key && $('input')) return;
 
     $('compose').dataset.key = key;
@@ -2027,6 +2123,7 @@ export const chat = actions => {
         forceScrollBottom = true;
         created = !target.id;
         draft.unknownCreate = false;
+        delete draft.rewindNotice;
         if (draft.text.trim() === text) draft.text = '';
         for (const file of inputFiles) revokeThumbnail(draft, file);
         draft.files = draft.files.filter(file => !inputFiles.includes(file));
@@ -2095,7 +2192,19 @@ export const chat = actions => {
       }, 'stop-btn', 'stop')
       : null;
 
+    const rewindBanner = draft.rewindNotice
+      ? el('div', 'rewind-banner',
+        el('span', 'rewind-banner-text', icon('undo'), el('span', '', draft.rewindNotice)),
+        btn('关闭', () => {
+          delete draft.rewindNotice;
+          $('compose').dataset.key = '';
+          drawComposer();
+        }, 'ghost btn-xs')
+      )
+      : null;
+
     const composerBox = el('div', 'composer',
+      rewindBanner,
       draftBar,
       el('div', 'composer-inner',
         files,

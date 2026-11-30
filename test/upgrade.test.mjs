@@ -1460,7 +1460,7 @@ test('主聊下一轮读取人格、持久摘要及相关记忆，调用失败�
   const chat=await api('/threads',{projectId:p.id})
   const path='/threads/'+chat.id
   transaction(f.app.db,()=>{
-    for(let i=0;i<35;i++){
+    for(let i=0;i<45;i++){
       message(f.app.db,chat.id,'user','message',i===0?'约定保留星图标记':'旧消息 '+i)
       message(f.app.db,chat.id,'assistant','message','答复 '+i)
     }
@@ -1472,7 +1472,7 @@ test('主聊下一轮读取人格、持久摘要及相关记忆，调用失败�
   assert.equal(prompts[0].persona,'使用新称呼')
   assert.ok(prompts[0].olderMessages.some(m=>m.text.includes('约定保留')))
   assert.deepEqual(prompts[0].memory.map(r=>r.body),['星图使用摩羯座标记'])
-  assert.equal((await api(path)).messages.length,72)
+  assert.equal((await api(path)).messages.length,92)
   await f.reopen()
   await api('/chat/persona',{reset:true})
   shouldFail=true

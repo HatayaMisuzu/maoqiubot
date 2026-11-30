@@ -120,7 +120,6 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       let maySharePersonal=!model||model.sharePersonal
       let mayShareAttachments=!model||model.shareAttachments
       let mayShareWork=thread.projectId?mayShareProject:maySharePersonal
-      let budget=config?.model.inputChars??50000
       const startingContextRevision=Number((thread as any).contextRevision??0)
       let policy=chatPolicy(dir)
       let mayShareHistory=mayShareProject&&(thread.projectId?(!policy.personalInProject||maySharePersonal):maySharePersonal)
@@ -330,7 +329,6 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
               }:config?compatibleProvider(config):codexChat
               configSnapshot=JSON.stringify(config)
               core.model=model
-              budget=config?.model.inputChars??50000
               mayShareProject=!model||!thread.projectId||model.shareProject
               maySharePersonal=!model||model.sharePersonal
               mayShareAttachments=!model||model.shareAttachments
@@ -405,7 +403,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         check()
         hardStepLimit=Math.min(hardStepLimit,chatPolicy(dir).toolHardLimit??100)
         softStepLimit=Math.min(softStepLimit,hardStepLimit)
-        const build=(skipAutoRecall=false)=>buildContext({
+        const build=(skipAutoRecall=false,emergencyTighten=false)=>buildContext({
           db,dir,thread,current,currentEvent:meta.currentEvent,persona:meta.persona,
           model:config?.model??null,modelId:selected,
           sharing:{
@@ -422,14 +420,14 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           recentWeb:meta.recentWeb,skills:meta.skills,fileRoots:meta.fileRoots,
           budgetPausedJobs:meta.budgetPausedJobs,
           resetSequence,resetVersion:authorizedContext,plugins,
-          lastReportedUsage,signal:abort.signal,skipAutoRecall,fallbackInputChars:budget
+          lastReportedUsage,signal:abort.signal,skipAutoRecall,emergencyTighten
         })
-        let built=await build(overflowRetryUsed)
-        if(built.hardExceeded&&built.compactionEligible&&!hardCompactionAttempted&&!providerOverride){
+        let built=await build(overflowRetryUsed,overflowRetryUsed)
+        if(built.hardExceeded&&(built.compactionEligible||built.rollupEligible)&&!hardCompactionAttempted&&!providerOverride){
           hardCompactionAttempted=true
           const compacted=await runCompactionOnce({db,dir,threadId:thread.id,trigger:'hard_threshold',providerOverride,plugins,signal:abort.signal})
-          if(compacted.status==='done')built=await build(overflowRetryUsed)
-        }else if(built.softExceeded&&built.compactionEligible&&!providerOverride){
+          if(compacted.status==='done')built=await build(overflowRetryUsed,overflowRetryUsed)
+        }else if(built.softExceeded&&(built.compactionEligible||built.rollupEligible)&&!providerOverride){
           queueCompaction(db,thread.id,'soft_threshold')
         }
         const input=built.payload
@@ -452,7 +450,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           check()
           if(!overflowRetryUsed&&isContextLengthError(e)){
             overflowRetryUsed=true
-            if(built.compactionEligible){
+            if(built.compactionEligible||built.rollupEligible){
               await runCompactionOnce({db,dir,threadId:thread.id,trigger:'overflow_retry',providerOverride,plugins,signal:abort.signal})
             }
             continue

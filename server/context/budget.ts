@@ -8,10 +8,12 @@ export type NormalizedUsage = {
   reported: boolean
 }
 
+export const DEFAULT_CONTEXT_WINDOW = 256_000
+
 export type BudgetCalculation = {
   modelId: string
   contextWindow: number
-  contextWindowSource: 'configured' | 'derived_from_input_chars'
+  contextWindowSource: 'configured' | 'default_256k' | 'derived_from_input_chars'
   outputReserve: number
   safetyMargin: number
   availableInputTokens: number
@@ -86,23 +88,48 @@ export function estimateImageTokens(attachments: { contentType?: string }[], vis
 export function computeBudget(
   model: Pick<ModelConfig, 'id' | 'inputChars' | 'outputTokens' | 'contextWindow'> | null | undefined,
   settings: ContextSettings,
-  fallbackInputChars = 50000
+  fallbackInputChars?: number
 ): BudgetCalculation {
-  const inputChars = model?.inputChars ?? fallbackInputChars
-  const outputReserve = model?.outputTokens ?? 1600
   const hasExplicitWindow = typeof model?.contextWindow === 'number' && Number.isSafeInteger(model.contextWindow) && model.contextWindow >= 1024
-  // Conservative char-to-token conversion when contextWindow is not configured: ~2.2 chars/token average for mixed CJK/JSON.
-  const charsDerivedTokens = Math.max(1024, Math.floor(inputChars / 2.2))
-  const contextWindow = hasExplicitWindow ? model!.contextWindow! : charsDerivedTokens + outputReserve + Math.max(256, Math.round(charsDerivedTokens * 0.08))
-  const safetyMargin = Math.max(128, Math.min(2048, Math.round(contextWindow * 0.06)))
-  const windowAvailable = Math.max(512, contextWindow - outputReserve - safetyMargin)
-  // Always respect legacy inputChars limit as well so older model configs remain bounded and compatible.
-  const availableInputTokens = hasExplicitWindow ? Math.min(windowAvailable, Math.max(512, Math.floor(inputChars / 1.5))) : windowAvailable
-  const availableInputChars = hasExplicitWindow ? Math.min(inputChars, Math.floor(availableInputTokens * 3.2)) : inputChars
+  const useLegacyChars = !hasExplicitWindow && (
+    (model != null && typeof model.inputChars === 'number' && Number.isFinite(model.inputChars) && model.inputChars > 0) ||
+    (typeof fallbackInputChars === 'number' && Number.isFinite(fallbackInputChars) && fallbackInputChars > 0)
+  )
+
+  let contextWindow: number
+  let contextWindowSource: BudgetCalculation['contextWindowSource']
+  let outputReserve: number
+  let safetyMargin: number
+  let availableInputTokens: number
+  let availableInputChars: number
+
+  if (hasExplicitWindow || !useLegacyChars) {
+    contextWindow = hasExplicitWindow ? model!.contextWindow! : DEFAULT_CONTEXT_WINDOW
+    contextWindowSource = hasExplicitWindow ? 'configured' : 'default_256k'
+    const defaultOutputReserve = Math.min(16384, Math.max(1600, Math.round(contextWindow * 0.06)))
+    const requestedOutput = typeof model?.outputTokens === 'number' && Number.isFinite(model.outputTokens) && model.outputTokens > 0
+      ? model.outputTokens : defaultOutputReserve
+    outputReserve = Math.max(256, Math.min(Math.floor(contextWindow * 0.25), Math.round(requestedOutput)))
+    safetyMargin = Math.max(128, Math.min(16384, Math.round(contextWindow * 0.05)))
+    availableInputTokens = Math.max(512, contextWindow - outputReserve - safetyMargin)
+    // Dynamic char guardrail derived from actual token window (never capped by legacy 24k/50k inputChars).
+    availableInputChars = Math.max(2048, Math.floor(availableInputTokens * 4))
+  } else {
+    const inputChars = model?.inputChars ?? fallbackInputChars!
+    outputReserve = model?.outputTokens ?? 1600
+    // Conservative char-to-token conversion for legacy models without configured contextWindow.
+    const charsDerivedTokens = Math.max(1024, Math.floor(inputChars / 2.2))
+    contextWindow = charsDerivedTokens + outputReserve + Math.max(256, Math.round(charsDerivedTokens * 0.08))
+    contextWindowSource = 'derived_from_input_chars'
+    safetyMargin = Math.max(128, Math.min(4096, Math.round(contextWindow * 0.05)))
+    availableInputTokens = Math.max(512, contextWindow - outputReserve - safetyMargin)
+    availableInputChars = inputChars
+  }
+
   return {
     modelId: model?.id ?? 'codex',
     contextWindow,
-    contextWindowSource: hasExplicitWindow ? 'configured' : 'derived_from_input_chars',
+    contextWindowSource,
     outputReserve,
     safetyMargin,
     availableInputTokens,
