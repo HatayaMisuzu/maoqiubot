@@ -11,7 +11,7 @@ export type ToolCall={id:string;name:string;arguments:string;assistant?:unknown}
 export type ToolExchange={call:ToolCall;result:unknown}
 export type Generation={
   signal?:AbortSignal;tools?:ChatToolDefinition[];delta?:(text:string)=>void;plain?:boolean;
-  exchanges?:ToolExchange[];systemOverride?:string;
+  exchanges?:ToolExchange[];systemOverride?:string;decisionMode?:'goal';
 }
 export type ChatProvider={
   name:string
@@ -21,9 +21,10 @@ export type ChatProvider={
 export const codexChat:ChatProvider={
   name:'本机 Codex',
   async generate(prompt,attachments,options){
+    options?.signal?.throwIfAborted()
     const dir=mkdtempSync(join(tmpdir(),'maoqiu-chat-'))
     try {
-      const args=['exec',...codexServiceArgs,'--ephemeral','--skip-git-repo-check','--sandbox','read-only','--color','never','--output-schema',fileURLToPath(new URL('./decision.json',import.meta.url)),'-o',join(dir,'result.json')]
+      const args=['exec',...codexServiceArgs,'--ephemeral','--skip-git-repo-check','--sandbox','read-only','--color','never','--output-schema',fileURLToPath(new URL(options?.decisionMode==='goal'?'./goal-decision.json':'./decision.json',import.meta.url)),'-o',join(dir,'result.json')]
       for(const [index,a] of attachments.entries()){
         if(['image/png','image/jpeg','image/webp'].includes(a.contentType)){
           const file=join(dir,'image-'+index+'.'+a.contentType.split('/')[1])
@@ -36,8 +37,13 @@ export const codexChat:ChatProvider={
         const child=spawn(process.env.MAOQIU_CHAT_CODEX||'codex',args,{cwd:dir,env:codexEnvironment(process.env),stdio:['pipe','ignore','pipe'],windowsHide:true,timeout:180000,signal:options?.signal})
         let diagnostic=''
         child.stderr.setEncoding('utf8').on('data',x=>{diagnostic=(diagnostic+x).slice(-1500)})
-        child.once('error',()=>reject(new Error('无法启动主聊 Codex，请核对本机安装路径')))
+        child.once('error',()=>{
+          // Node reports AbortError as soon as the signal kills the child.
+          // Wait for close before removing the child's files.
+          if(!options?.signal?.aborted)reject(new Error('无法启动主聊 Codex，请核对本机安装路径'))
+        })
         child.once('close',(code,signal)=>{
+          if(options?.signal?.aborted){reject(options.signal.reason);return}
           if(code===0){resolve();return}
           let detail='主聊模型未返回结果，请检查 Codex 状态后重新发送'
           if(/401|unauthorized/i.test(diagnostic))detail='主聊认证失败，请核对本机 Codex 登录状态'

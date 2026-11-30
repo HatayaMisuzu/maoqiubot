@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test as base, expect } from '@playwright/test';
@@ -10,6 +10,7 @@ import { transaction } from '../server/db/index.ts';
 const test = base.extend({
   workbench: async ({ page }, use) => {
     const dir = await mkdtemp(join(tmpdir(), 'maoqiu-nextgen-e2e-'));
+    const workspace = await mkdtemp(join(tmpdir(), 'maoqiu-nextgen-workspace-e2e-'));
     const modelCalls = [];
     const provider = {
       name: 'e2e-fixture-provider',
@@ -38,6 +39,12 @@ const test = base.extend({
               phase: 'reported-complete',
               evidence: [{ summary: '不存在的测试结果', evidenceKind: 'test_exit', refId: 'e2e-missing-test', exitCode: 0 }]
             };
+          }
+          if (ctx.currentEvent.title === '自动核对真实交付文件') {
+            if (!ctx.toolResults?.length) return {
+              action: 'tool', tool: 'local_files_read', arguments: JSON.stringify({ root: 0, path: 'deliverable.txt' })
+            };
+            return { action: 'propose_complete', text: '本机交付文件已读取。' };
           }
           if (!ctx.toolResults?.length) {
             return { action: 'tool', tool: 'home_record_save', arguments: JSON.stringify({ type: 'note', body: '阶段基线已建立：本轮已保存实际观察记录，P95 指标仍待测量。' }) };
@@ -70,13 +77,14 @@ const test = base.extend({
         expect(res.ok, JSON.stringify(value)).toBe(true);
         return value;
       };
-      await use({ api, app, baseUrl, modelCalls, login: () => page.goto(baseUrl + '/login?ticket=' + app.ticket) });
+      await use({ api, app, baseUrl, modelCalls, workspace, login: () => page.goto(baseUrl + '/login?ticket=' + app.ticket) });
       expect(errors).toEqual([]);
     } finally {
       const close = app.close();
       app.server.closeAllConnections();
       await close;
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 });
@@ -220,6 +228,33 @@ test('目标详情拒绝将不存在的模型测试引用显示为已核对成�
   expect(goal.evidenceRefs).toEqual([]);
   expect(goal.linkedTasks).toEqual([]);
   expect(goal.handoffs.some(h => h.unverifiedClaims.some(c => c.summary === '不存在的测试结果'))).toBe(true);
+});
+
+test('目标自动核对用户指定的真实文件并显示完成，无须人工验收', async ({ page, workbench }) => {
+  await writeFile(join(workbench.workspace, 'deliverable.txt'), 'User-authorized real delivery\n');
+  await workbench.api('/chat/policy', { readRoots: [workbench.workspace] });
+  await workbench.login();
+  await page.locator('#nav').getByRole('button', { name: '自动化', exact: true }).click();
+  await page.locator('#tools').getByRole('button', { name: '新建持续目标' }).click();
+  const dialog = page.locator('#dialog');
+  await dialog.getByLabel('目标标题').fill('自动核对真实交付文件');
+  await dialog.getByLabel('原始目标与背景').fill('读取用户指定的交付文件');
+  await dialog.getByRole('textbox', { name: '验收条件（每行一条）' }).fill('交付文本可读');
+  await dialog.getByLabel('自动验收规则（可选 JSON）').fill(JSON.stringify([
+    { criterion: '交付文本可读', kind: 'file', path: 'deliverable.txt' }
+  ]));
+  await dialog.getByRole('button', { name: '创建并启动目标' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('#heading')).toHaveText('自动核对真实交付文件');
+  await expect(page.locator('#content')).toContainText('宿主核对 · 满足');
+  const goalId = new URLSearchParams((await page.evaluate(() => location.hash)).split('?')[1]).get('goal');
+  const goal = await workbench.api('/goals/' + goalId);
+  expect(goal.status).toBe('completed');
+  expect(goal.acceptanceResults[0]).toMatchObject({ criterion: '交付文本可读', status: 'verified', met: true });
+  expect(goal.evidenceRefs).toEqual(expect.arrayContaining([expect.objectContaining({ evidenceKind: 'file_read', refId: goal.acceptanceResults[0].refId })]));
+  const thread = await workbench.api('/threads/' + goal.workThreadId);
+  expect(thread.messages.some(message => message.id === goal.acceptanceResults[0].refId && message.role === 'system' && message.kind === 'tool')).toBe(true);
+  expect(thread.messages.some(message => message.kind === 'review')).toBe(false);
 });
 
 test('编辑自动计划执行方式双向生效：改提醒后不调用模型，改执行后建立工作话题', async ({ page, workbench }) => {

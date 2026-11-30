@@ -5,6 +5,7 @@ export type NativeAction='fork'|'archive'|'unarchive'|'delete'
 export type NativeHistory={items:{id:string;turnId:string;role:'user'|'assistant';text:string}[];nextBefore:string|null;archived?:boolean;source?:'native';fetchedAt?:string}
 export type UsageWindow={usedPercent:number;durationMinutes:number|null;resetsAt:number|null}
 export type NativeUsage={source:'codex_app_server'|null;fetchedAt:string|null;windows:UsageWindow[]}
+export type NativeCommandResult={command:string;cwd:string;exitCode:number;metrics:Record<string,number>}
 export type NodeInstanceRegistration={id:string;name:string;adapterKey:string;workspaceRef:string;profileId?:string;runtimeScopeId?:string;
   availableActions:string[];online?:boolean;version?:string;resume?:boolean;history?:boolean;sessionList?:boolean;sessionImport?:boolean;nativeHistory?:boolean;
   nativeActions?:NativeAction[];nativeBindingRelease?:boolean;usage?:boolean;error?:string;models?:ModelOption[]}

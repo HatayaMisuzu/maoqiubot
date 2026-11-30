@@ -10,7 +10,7 @@ function within(root:string,path:string){
   return !isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+sep)
 }
 
-export function checkDelivery(db:DatabaseSync,dir:string,task:any,runId?:string,roots:string[]=[],includeExcerpt=false){
+export function checkDelivery(db:DatabaseSync,dir:string,task:any,runId?:string,roots:string[]=[],includeExcerpt=false,includeDigest=false){
   const run=runId?must(db,'SELECT id,status,instanceId FROM runs WHERE id=? AND taskId=?',runId,task.id):latestRun(db,task.workThreadId)
   const receipts=run?db.prepare(`SELECT id,kind,data,refs FROM messages WHERE threadId=? AND json_extract(data,'$.runId')=?
     AND (kind IN ('artifact','completed','failed') OR json_extract(data,'$.type') IN ('handoff','delivery'))
@@ -40,9 +40,9 @@ export function checkDelivery(db:DatabaseSync,dir:string,task:any,runId?:string,
       for(const root of localRoots){
         if(!within(workspace,target)||!within(root,target))continue
         try{
-          const file=localFiles(root,relative(root,target),'archive')
+          const file=localFiles(root,relative(root,target),'archive',undefined,includeDigest)
           if(!('text' in file)||typeof file.text!=='string')continue
-          return {path,receiptId,status:'readable',bytes:file.bytes,
+          return {path,receiptId,status:'readable',bytes:file.bytes,...(file.digest?{digest:file.digest}:{}),
             ...(includeExcerpt?{excerpt:file.text.slice(0,500)}:{})}
         }catch{}
       }
@@ -63,6 +63,6 @@ export function checkDelivery(db:DatabaseSync,dir:string,task:any,runId?:string,
   })
   return {taskId:task.id,runId:run?.id??null,runStatus:run?.status??null,
     reportIds:receipts.filter(r=>r.kind!=='artifact').map(r=>r.id),
-    files,materials,criteria:task.brief.doneWhen??[],ownerReview:run?one(db,`SELECT id FROM messages WHERE threadId=?
-      AND kind='review' AND json_extract(data,'$.runId')=? ORDER BY rowid DESC LIMIT 1`,task.workThreadId,run.id)?.id??null:null}
+    files,materials,criteria:task.brief.doneWhen??[],ownerReview:run?one(db,`SELECT id FROM messages WHERE threadId=? AND taskId=?
+      AND role='user' AND kind='review' AND json_extract(data,'$.runId')=? ORDER BY rowid DESC LIMIT 1`,task.workThreadId,task.id,run.id)?.id??null:null}
 }

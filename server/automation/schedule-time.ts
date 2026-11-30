@@ -13,6 +13,7 @@ export type CronSpec = {
 export function assertValidTimeZone(tz: string): string {
   if (typeof tz !== 'string' || !tz.trim() || tz.length > 80) fail('时区无效，请使用合法 IANA 时区名称')
   const trimmed = tz.trim()
+  if (/^[+-]/.test(trimmed)) fail('时区无效，请使用合法 IANA 时区名称')
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).format(new Date(0))
   } catch {
@@ -27,8 +28,8 @@ function parseField(part: string, min: number, max: number, label: string, mapSe
   const values = new Set<number>()
   const wildcard = trimmed === '*'
   for (const seg of trimmed.split(',')) {
+    if (!/^(?:\*|\d+(?:-\d+)?)(?:\/\d+)?$/.test(seg)) fail('Cron 字段语法无效：' + seg)
     const [rangePart, stepPart] = seg.split('/')
-    if (seg.split('/').length > 2) fail('Cron 字段语法无效：' + seg)
     const step = stepPart === undefined ? 1 : Number(stepPart)
     if (!Number.isSafeInteger(step) || step < 1 || step > max - min + 1) fail('Cron 步长无效：' + seg)
     let start: number
@@ -205,6 +206,15 @@ function daysInMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate()
 }
 
+function scheduleInstant(value: unknown, label: string): number {
+  const match = typeof value === 'string' && /^(\d{4})-(\d\d)-(\d\d)T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:[zZ]|[+-]\d\d:\d\d)$/.exec(value)
+  const timestamp = match ? Date.parse(value as string) : NaN
+  if (!match || !Number.isFinite(timestamp) || Number(match[3]) > daysInMonth(Number(match[1]), Number(match[2]))) {
+    fail(`${label}须使用含时区的有效 ISO 时间`)
+  }
+  return timestamp
+}
+
 export function nextCronTime(expr: string, tz: string, afterMs: number): { utcMs: number; dstAdjusted: 'none' | 'spring_forward_gap' | 'fall_back_first' } {
   const validTz = assertValidTimeZone(tz)
   const spec = parseCron(expr)
@@ -253,11 +263,7 @@ export function computeInitialNextRun(
   assertValidTimeZone(timezone)
   if (triggerKind === 'event') return null
   if (triggerKind === 'once') {
-    const raw = triggerConfig.runAt
-    if (typeof raw !== 'string' || !/(?:Z|[+-]\d\d:\d\d)$/.test(raw) || !Number.isFinite(Date.parse(raw))) {
-      fail('单次任务时间须使用含时区的 ISO 时间')
-    }
-    const targetMs = Date.parse(raw)
+    const targetMs = scheduleInstant(triggerConfig.runAt, '单次任务时间')
     if (!allowPastOnce && targetMs <= nowMs) fail('单次自动任务的时间须晚于当前时间')
     return new Date(targetMs).toISOString()
   }
@@ -268,13 +274,14 @@ export function computeInitialNextRun(
     return new Date(next.utcMs).toISOString()
   }
   if (triggerKind === 'interval' || triggerKind === 'condition') {
-    const intervalMs = Number(triggerConfig.intervalMs)
+    const raw = triggerConfig.intervalMs
+    const intervalMs = typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : NaN
     if (!Number.isSafeInteger(intervalMs) || intervalMs < 10_000 || intervalMs > 30 * 86400_000) {
       fail('轮询/间隔周期须为 10 秒到 30 天之间的整数毫秒')
     }
-    const startAt = typeof triggerConfig.startAt === 'string' && Number.isFinite(Date.parse(triggerConfig.startAt))
-      ? Math.max(nowMs, Date.parse(triggerConfig.startAt))
-      : nowMs + intervalMs
+    const startAt = triggerConfig.startAt === undefined
+      ? nowMs + intervalMs
+      : Math.max(nowMs, scheduleInstant(triggerConfig.startAt, '间隔开始时间'))
     return new Date(startAt).toISOString()
   }
   fail('不支持的触发类型')

@@ -66,6 +66,7 @@ export type Core={db:DatabaseSync;dir:string;thread:any;current:any;model?:Pick<
   allowedInstances:any[];materials:any[];attachmentIds:string[];signal:AbortSignal;actor:'user'|'work_bot'|'system';
   /** Immutable scope retained by system turns while tool routing changes the working view. */
   backgroundProjectId?:string|null; backgroundAllowedInstanceIds?:ReadonlySet<string>;
+  captureFileDigest?:boolean;
   historyVersions?:Map<string,HistorySource>;
   coordination?:{taskId:string;runId:string};
   plugins?:PluginHost;webDestinations?:Set<string>;webSources?:Map<string,{url:string;title:string;retrievedAt:string;body?:string}>}
@@ -494,24 +495,27 @@ const tools=[
   define('automation_manage','查询、创建、修改、暂停、恢复、取消、删除或查看自动任务计划（单次、Cron周期、间隔、条件、事件）。创建与修改需用户确认。',
     {action:'string',id:'string',name:'string',actionKind:'string',instruction:'string',triggerKind:'string',triggerConfig:'object',
       actionConfig:'object',timezone:'string',misfirePolicy:'string',overlapPolicy:'string',notifyPolicy:'string',
-      budgetConfig:'object',expectedRevision:'integer',allowDelegate:'boolean',confirm:'boolean'},['action'],{
+      maxCatchUp:'integer',maxQueued:'integer',workThreadId:'string',budgetConfig:'object',expectedRevision:'integer',allowDelegate:'boolean',confirm:'boolean'},['action'],{
       allowed:c=>c.actor==='user',
       confirm:a=>!['list','get','history'].includes(String(a.action)),
       execute:(c,a)=>{
         const action=String(a.action)
         if(action==='list')return {items:listSchedules(c.db,{projectId:c.thread.projectId??null,hasProjectFilter:true})}
-        if(action==='get')return getSchedule(c.db,required(a.id,'计划 ID'))
-        if(action==='history')return listOccurrences(c.db,required(a.id,'计划 ID'))
         if(action==='create')return createSchedule(c.db,c.dir,{...a,originThreadId:c.thread.id,projectId:c.thread.projectId??null,sourceMessageId:c.current.id},{actor:c.actor==='user'?'user':'system'})
-        if(action==='update')return updateSchedule(c.db,required(a.id,'计划 ID'),a)
-        if(action==='pause')return pauseSchedule(c.db,required(a.id,'计划 ID'),a.expectedRevision)
-        if(action==='resume')return resumeSchedule(c.db,required(a.id,'计划 ID'),a.expectedRevision)
-        if(action==='cancel')return cancelSchedule(c.db,required(a.id,'计划 ID'),{expectedRevision:a.expectedRevision})
-        if(action==='delete')return deleteSchedule(c.db,required(a.id,'计划 ID'),a.confirm===true)
+        const scheduleId=required(a.id,'计划 ID')
+        const schedule=getSchedule(c.db,scheduleId)
+        if(schedule.projectId!==(c.thread.projectId??null))fail('自动任务计划不在当前话题范围内',403)
+        if(action==='get')return schedule
+        if(action==='history')return listOccurrences(c.db,scheduleId)
+        if(action==='update')return updateSchedule(c.db,scheduleId,a,{dir:c.dir})
+        if(action==='pause')return pauseSchedule(c.db,scheduleId,a.expectedRevision)
+        if(action==='resume')return resumeSchedule(c.db,scheduleId,a.expectedRevision)
+        if(action==='cancel')return cancelSchedule(c.db,scheduleId,{expectedRevision:a.expectedRevision})
+        if(action==='delete')return deleteSchedule(c.db,scheduleId,a.confirm===true)
         fail('不支持的自动任务操作')
       }}),
   define('goal_manage','查询、创建、调整、暂停、恢复或停止持续推进目标（支持 goal/iteration/watch 模式）。变更操作需用户确认。',
-    {action:'string',id:'string',title:'string',goalText:'string',mode:'string',acceptanceCriteria:'array',constraints:'array',
+    {action:'string',id:'string',title:'string',goalText:'string',mode:'string',acceptanceCriteria:'array',acceptanceChecks:'array',constraints:'array',
       allowedInstances:'array',budgetConfig:'object',notifyPolicy:'string',maxNoProgress:'integer',appendInstruction:'string',
       watchTrigger:'object',expectedRevision:'integer',confirm:'boolean'},['action'],{
       allowed:c=>c.actor==='user',
@@ -661,7 +665,7 @@ function workThread(c:Core,id:string){
 function file(c:Core,a:any,operation:'list'|'read'|'write'|'open'|'archive'){
   const p=chatPolicy(c.dir),root=(operation==='write'?p.writeRoots:p.readRoots)[a.root]
   if(!root)fail('没有授权该资料目录',403)
-  try{return localFiles(allowedRoot(root,c.dir),a.path??'',operation,a.body)}
+  try{return localFiles(allowedRoot(root,c.dir),a.path??'',operation,a.body,Boolean(c.captureFileDigest&&operation==='read'))}
   catch(e){if((e as {status?:number}).status)throw e;fail('本机文件不可用、不可读取或同名文件已存在',409)}
 }
 function enabled(c:Core,t:Tool,policy:Policy){

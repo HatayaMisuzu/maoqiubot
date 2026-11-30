@@ -4,6 +4,14 @@ export function hasHistoryFts(db: DatabaseSync) {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='history_fts'").get())
 }
 
+export function initGoalAcceptanceSchema(db: DatabaseSync) {
+  db.exec(`
+    ALTER TABLE goals ADD COLUMN acceptanceChecks TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE goals ADD COLUMN acceptanceResults TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE goal_handoffs ADD COLUMN acceptanceResults TEXT NOT NULL DEFAULT '[]';
+  `)
+}
+
 export function initNextGenSchema(db: DatabaseSync) {
   const jobCols = new Set(db.prepare('PRAGMA table_info(chat_jobs)').all().map((c: any) => String(c.name)))
   if (!jobCols.has('payload')) db.exec('ALTER TABLE chat_jobs ADD COLUMN payload TEXT')

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fail } from '../db/index.ts'
@@ -30,7 +31,7 @@ export function workspaceDirectory(root:string,name:string,create:boolean){
   }
   return {path:realpathSync(path),created:!existing}
 }
-export function localFiles(root:string,input:string,action:'list'|'read'|'write'|'open'|'archive',text?:string){
+export function localFiles(root:string,input:string,action:'list'|'read'|'write'|'open'|'archive',text?:string,includeDigest=false){
   const parts=input.split(/[\\/]+/)
   if(isAbsolute(input)||parts.some(p=>p==='..'||p.endsWith('.')||p.endsWith(' ')||/[:*?<>|"\0]/.test(p)||
     /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(p))||hasSecretPath(input))fail('文件路径越出授权范围',403)
@@ -58,7 +59,9 @@ export function localFiles(root:string,input:string,action:'list'|'read'|'write'
   }
   const file=statSync(dest)
   if(!file.isFile()||file.size>64*1024)fail('文件过大或不是普通文本文件')
-  const content=readFileSync(dest,'utf8')
+  const bytes=readFileSync(dest)
+  const content=bytes.toString('utf8')
   if(content.includes('\0'))fail('不支持二进制文件')
-  return {root,path:input,bytes:file.size,text:action==='archive'?content:content.slice(0,12000)}
+  return {root,path:input,bytes:bytes.length,text:action==='archive'?content:content.slice(0,12000),
+    digest:includeDigest?createHash('sha256').update(bytes).digest('hex'):undefined}
 }

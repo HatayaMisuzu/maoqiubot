@@ -449,11 +449,11 @@ test('插件扩展能力（摘要器/向量/检索/条件检查器/事件适配�
   assert.equal((await api(`/automations/schedules/${evSched.id}`)).state, 'paused')
 })
 
-test('v11 旧数据库平滑升级至 v12：保留旧消息、摘要、提醒、记忆与任务，且可重复打开无重复提醒', t => {
+test('v11 旧数据库平滑升级至 v13：保留旧消息、摘要、提醒、记忆与任务，且可重复打开无重复提醒', t => {
   const dir = mkdtempSync(join(tmpdir(), 'maoqiu-v11-mig-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
 
-  // Create a v12 DB, populate realistic v11 tables, then roll back ONLY v12 tables & set PRAGMA user_version=11 to simulate a genuine v11 fixture!
+  // Populate v11 tables, then remove the new tables to form a v11 fixture.
   const seed = openDatabase(dir)
   const mainThread = seed.prepare("SELECT * FROM threads WHERE kind='main'").get()
   const proj = homeApi(seed, { method: 'POST', path: '/projects', body: { name: 'v11 遗留项目' }, dataDir: dir, principal: owner, query: new URLSearchParams() })
@@ -480,10 +480,11 @@ test('v11 旧数据库平滑升级至 v12：保留旧消息、摘要、提醒、
   `)
   seed.close()
 
-  // Reopen twice to verify idempotent v11 -> v12 migration
+  // Reopen twice to verify the migration and its persisted state.
   for (let i = 0; i < 2; i++) {
     const db = openDatabase(dir)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 12)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 13)
+    assert.ok(db.prepare('PRAGMA table_info(goals)').all().some(column => column.name === 'acceptanceChecks'))
     assert.equal(db.prepare("SELECT text FROM messages WHERE id='v11-m1'").get().text, '这是 v11 保留的旧消息')
     assert.equal(db.prepare('SELECT body FROM thread_summaries WHERE threadId=?').get(mainThread.id).body, 'v11 旧摘要正文')
     assert.equal(db.prepare("SELECT count(*) AS n FROM daily_items WHERE kind='reminder'").get().n, 1)

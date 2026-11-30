@@ -1,5 +1,7 @@
 # 小毛球工作台：上下文引擎、自动化调度与持续目标升级报告
 
+> 下文基线和验证统计记录最初的 v12 升级。2026-11-30 针对审查基线 `73112e0` 的 F01–F05 后续修复、v13 验收字段、实际回归结果及未验证项见仓库根目录 [REPORT.md](../REPORT.md)。
+
 ## 1. 基线与版本信息
 
 - **仓库目录**：`E:\xiaomaoqiu`（分支 `main`）
@@ -140,6 +142,26 @@
    - 在目标详情页可实时追踪当前阶段、关联工作话题、已核对证据、跨上下文 Handoff 记录与迭代日志，并随时追加新指令、在硬限内调整预算、暂停、恢复、手动推进一轮或彻底停止。
 5. **插件扩展**：
    - 在插件 `plugin.json` 的 `capabilities` 中按需声明 `summarizers`、`embeddings`、`retrievers`、`condition_checkers`、`event_adapters`，并在 `activate(ctx)` 中注册对应处理器；经所有者代码审查信任后生效。
+
+### 持续目标的验收方式
+
+在创建或编辑目标时保留每条「验收条件」的原文。按需在「自动验收规则」填写 JSON 数组，也可以在目标 API 或 `goal_manage` 中传入 `acceptanceChecks`。每条规则的 `criterion` 对应一条原文，未配置规则的条件使用工作任务的所有者验收。
+
+```json
+[
+  {"criterion": "运行单元测试", "kind": "test", "command": "node --test test/goal.test.mjs"},
+  {"criterion": "交付报告可读", "kind": "file", "path": "report.md"},
+  {"criterion": "P95 低于 50 ms", "kind": "metric", "command": "node benchmark.mjs", "metric": "p95_ms", "operator": "<", "value": 50},
+  {"criterion": "交付说明清晰", "kind": "model"}
+]
+```
+
+- `test` 以目标授权委派的 Codex 工作运行所报告的原生命令结果为准，命令文字须与实际工作话题中的执行记录一致。成功条件为明确的整数退出码 `0`。命令在该委派配置的工作目录内执行。连接器读取 `commandExecution` 完成回执并关联具体运行，同一工作任务分多轮执行时可保留各轮仍适用的验收证据。 [Codex app-server 协议](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md)
+- `file` 检查当前授权目录中的实际文本内容。可指定绝对路径。如果只有一个资料读取目录，也可填写相对该目录的路径。对于授权工作 Bot 报告的交付物，相对路径以它的工作目录为准。
+- `metric` 使用同类原生命令的成功回执，要求输出是一个 JSON 对象，例如 `{"p95_ms":42}`。取指定键的有限数值，支持 `<`、`<=`、`=`、`>=`、`>`。
+- `model` 明确授权模型根据成果评估一条主观条件。目标详情会显示模型判断及其依据。旧目标的自然语言条件和所有者核对继续有效，详情和交接分别展示宿主核对、模型评估、人工确认及待核对状态。
+
+所有条件满足时可完成目标。只有工作 Bot 的文字确认、通用产物退出码或模型提供的虚构引用时，客观条件保持待核对。无明确条件的目标仍需目标范围内的可核对成果，监控目标也可依据真实的计划触发结算。
 
 ---
 

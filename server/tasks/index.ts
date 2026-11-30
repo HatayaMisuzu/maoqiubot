@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { budgetOverride } from '../chat/budget.ts'
-import type { NodeEvent, Actor, Audience, Communication } from '../../contracts/node.ts'
+import type { NodeEvent, Actor, Audience, Communication, NativeCommandResult } from '../../contracts/node.ts'
 import { id, now, fail, required, changed, must, one, unpack, owner } from '../db/index.ts'
 import { recordBotUsage } from '../db/bot-usage.ts'
 import { addTaskRecord, homeApi, prepareProjectContext } from '../home/index.ts'
@@ -784,13 +784,43 @@ function advance(db:DatabaseSync,run:any,thread:any) {
   if(payload.communication)payload.communication.runId=next.id
   db.prepare("UPDATE commands SET status='queued',payload=? WHERE id=?").run(JSON.stringify(payload),first.id)
 }
+function nativeCommandResult(raw:any):NativeCommandResult|undefined {
+  if(typeof raw?.command!=='string'||!raw.command.trim()||raw.command.length>2000||
+    typeof raw.cwd!=='string'||!raw.cwd.trim()||raw.cwd.length>1200||!Number.isSafeInteger(raw.exitCode)||
+    !raw.metrics||typeof raw.metrics!=='object'||Array.isArray(raw.metrics))return
+  const entries=Object.entries(raw.metrics)
+  if(entries.length>30||entries.some(([key,value])=>!/^[A-Za-z_][\w.-]{0,79}$/.test(key)||typeof value!=='number'||!Number.isFinite(value)))return
+  return {command:raw.command.trim(),cwd:raw.cwd,exitCode:raw.exitCode,metrics:Object.fromEntries(entries)} as NativeCommandResult
+}
+export function goalRunSource(db:DatabaseSync,taskId:string,runId?:string) {
+  return one(db,`SELECT i.id AS iterationId, i.goalId, i.goalRevision, j.threadId
+    FROM commands c JOIN chat_jobs j ON j.messageId=json_extract(c.payload,'$.communication.sourceMessageId') AND j.kind='goal_turn'
+    JOIN goal_iterations i ON i.chatJobId=j.id
+    WHERE c.taskId=? AND c.kind='run' AND (? IS NULL OR c.runId=?)
+      AND json_extract(c.payload,'$.communication.type') IN ('assignment','task_continue')
+    ORDER BY c.rowid LIMIT 1`,taskId,runId??null,runId??null)
+}
+function goalCommandResult(db:DatabaseSync,task:any,runId:string,raw:any):NativeCommandResult|undefined {
+  if(!task?.brief?.goalId)return
+  const result=nativeCommandResult(raw)
+  if(!result)return
+  const source=goalRunSource(db,task.id,runId)
+  if(source?.goalId!==task.brief.goalId||source.threadId!==task.originThreadId)return
+  const bindings=db.prepare(`SELECT json_extract(rule.value,'$.metric') AS name
+    FROM goals g, json_each(g.acceptanceChecks) rule
+    WHERE g.id=? AND g.projectId IS ? AND g.workThreadId=? AND json_extract(rule.value,'$.kind')='metric'
+      AND json_extract(rule.value,'$.command')=?`).all(task.brief.goalId,task.projectId,task.originThreadId,result.command)
+  const metrics=Object.fromEntries(bindings.flatMap(({name})=>
+    typeof name==='string'&&Object.hasOwn(result.metrics,name)?[[name,result.metrics[name]]]:[]))
+  return {...result,metrics}
+}
 export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
   required(e.key,'event key')
   if(!Number.isSafeInteger(e.seq)||e.seq<0) fail('无效事件序号')
   const run=must(db,'SELECT r.*,i.adapterKey,c.payload AS commandPayload,c.kind AS commandKind FROM runs r JOIN instances i ON i.id=r.instanceId JOIN commands c ON c.runId=r.id WHERE r.id=? AND i.id=? AND i.nodeId=? AND c.id=?',e.runId,e.instanceId,nodeId,e.commandId)
   const ins=db.prepare('INSERT OR IGNORE INTO node_events VALUES(?,?,?,?)').run(nodeId,run.id,e.seq,e.key)
   if(!ins.changes) return
-  const kind=e.kind,{usage,...data}=e.data??{},thread=getThread(db,run.threadId)
+  const kind=e.kind,{usage,commandResult:reportedCommandResult,nativeCommandEventKey:_eventKey,...data}=e.data??{},thread=getThread(db,run.threadId)
   if(!['accepted','message','activity','artifact','input_required','model_state','completed','failed','blocked','cancelled'].includes(kind)) fail('未知节点事件')
   const command=JSON.parse(run.commandPayload),dispatchedScope=command.dispatch?.runtimeScopeId??null
   const inst=instance(db,run.instanceId)
@@ -876,7 +906,12 @@ export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
     if(nodeId==='local'&&run.adapterKey==='codex')recordBotUsage(db,run.id,now(),'codex_turn',usage)
   }
   const addressed=JSON.parse(run.commandPayload).communication
-  const nativeMessage=kind!=='accepted'?message(db,thread.id,'assistant',kind,String(data.text??''),{...data,runId:run.id},[],run.taskId,{
+  const commandResult=kind==='activity'&&run.adapterKey==='codex'&&run.commandKind==='run'&&
+    data.stage==='item/completed'&&['completed','failed'].includes(data.status)&&
+    typeof data.itemId==='string'&&data.itemId.length>0&&data.itemId.length<=160?goalCommandResult(db,task,run.id,reportedCommandResult):undefined
+  const nativeMessage=kind!=='accepted'?message(db,thread.id,'assistant',kind,String(data.text??''),{
+    ...data,runId:run.id,...(commandResult?{commandResult,nativeCommandEventKey:e.key}:{})
+  },[],run.taskId,{
     sender:{kind:'work_bot',id:run.instanceId},recipient:addressed?.sender?.kind==='main_bot'?botAudience('main'):userAudience,
     type:kind==='completed'?'delivery':kind,replyTo:addressed?.messageId,
     visibility:addressed?.sender?.kind==='main_bot'&&!['input_required','artifact','failed','blocked'].includes(kind)?'bot_internal':'user_visible'

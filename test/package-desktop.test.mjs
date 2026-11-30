@@ -28,7 +28,7 @@ function stageRelease(path) {
     'resources/agent-manager/LICENSE-CC-Switch.txt', 'resources/agent-manager/THIRD_PARTY_NOTICES-agent-manager.txt'
   ]) write(join(path, file))
   for (const file of [
-    'THIRD_PARTY_NOTICES.md', 'connector/config.example.json', 'server/chat/decision.json', 'scripts/project-api.ts',
+    'THIRD_PARTY_NOTICES.md', 'connector/config.example.json', 'server/chat/decision.json', 'server/chat/goal-decision.json', 'scripts/project-api.ts',
     'scripts/backup.ts', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs', 'desktop/agent-manager.cjs',
     'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs', 'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs',
     'server/index.ts', 'server/db/index.ts', 'connector/index.ts', 'connector/store.ts', 'contracts/agent-runtime.ts',

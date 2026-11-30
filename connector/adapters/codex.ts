@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import {Native} from './base.ts'
 import {agentEnvironment} from '../rpc.ts'
 import type {Input,Run,Adapter} from '../types.ts'
-import type {ModelOption,ModelState,NativeAction,NativeHistory,UsageWindow} from '../../contracts/node.ts'
+import type {ModelOption,ModelState,NativeAction,NativeCommandResult,NativeHistory,UsageWindow} from '../../contracts/node.ts'
 
 function inputs(input:Input) {
   return [{type:'text',text:input.text,text_elements:[]},...input.files.map(f=>f.mime.startsWith('image/')
@@ -18,6 +18,24 @@ type TokenUsage=TokenCounts & {model:string|null}
 function tokenCounts(value:any):TokenCounts|undefined {
   if(!value || !usageFields.every(key=>Number.isSafeInteger(value[key])&&value[key]>=0))return
   return {inputTokens:value.inputTokens,outputTokens:value.outputTokens,totalTokens:value.totalTokens}
+}
+
+function completedCommand(item:any):NativeCommandResult|undefined {
+  if(item.type!=='commandExecution'||!['completed','failed'].includes(item.status)||
+    typeof item.command!=='string'||!item.command||item.command.length>2000||
+    typeof item.cwd!=='string'||!item.cwd||item.cwd.length>1200||!Number.isSafeInteger(item.exitCode))return
+  const output=item.aggregatedOutput
+  let metrics:Record<string,number>={}
+  if(typeof output==='string'&&output.length<=8000){
+    try{
+      const parsed=JSON.parse(output)
+      if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)){
+        metrics=Object.fromEntries(Object.entries(parsed).filter(([key,value])=>
+          /^[A-Za-z_][\w.-]{0,79}$/.test(key)&&typeof value==='number'&&Number.isFinite(value)).slice(0,30)) as Record<string,number>
+      }
+    }catch{}
+  }
+  return {command:item.command,cwd:item.cwd,exitCode:item.exitCode,metrics}
 }
 
 function terminal(turn:any,emit:Run['emit'],usage?:TokenUsage) {
@@ -294,7 +312,8 @@ export class Codex extends Native implements Adapter {
         run.emit('message',{text:i.text,itemId:i.id})
       else if(['commandExecution','fileChange','mcpToolCall','webSearch','dynamicToolCall','imageGeneration'].includes(i.type)){
         const detail=i.command||i.tool||i.query||i.type
-        run.emit('activity',{text:String(detail),itemId:i.id,stage:msg.method,status:i.status})
+        const commandResult=msg.method==='item/completed'&&p.turnId&&p.turnId===run.nativeRunId?completedCommand(i):undefined
+        run.emit('activity',{text:String(detail),itemId:i.id,stage:msg.method,status:i.status,...(commandResult?{commandResult}:{})})
         if(i.type==='fileChange' && msg.method==='item/completed' && i.status==='completed')
           for(const change of i.changes??[]) run.emit('artifact',{text:change.path,path:change.path,scope:'local',itemId:i.id})
       }
@@ -323,7 +342,11 @@ export class Codex extends Native implements Adapter {
     if(!this.matchesThread(thread,run.sessionId))return false
     const turn=thread.turns?.find((x:any)=>x.id===run.nativeRunId)
     if(!turn || !['completed','interrupted','failed'].includes(turn.status)) return false
-    for(const item of turn.items??[]) if(item.type==='agentMessage') run.emit('message',{itemId:item.id,text:item.text})
+    for(const item of turn.items??[]){
+      if(item.type==='agentMessage')run.emit('message',{itemId:item.id,text:item.text})
+      const commandResult=completedCommand(item)
+      if(commandResult)run.emit('activity',{text:commandResult.command,itemId:item.id,stage:'item/completed',status:item.status,commandResult})
+    }
     return terminal(turn,run.emit)
   }
 }

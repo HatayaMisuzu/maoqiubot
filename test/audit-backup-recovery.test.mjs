@@ -54,7 +54,7 @@ test('脱敏备份删除运行与通信授权后原始 SQLite 页面不保留合
   assert.equal(bytes.includes(Buffer.from(communicationToken)), false, 'communication grant token must not remain in SQLite pages')
 })
 
-test('启动恢复顺序不会重排中断的后台轮次，并将关联记录标记失败', async t => {
+test('启动恢复保留中断的后台轮次，标记需核对的自动执行并暂停关联计划', async t => {
   const root = mkdtempSync(join(tmpdir(), 'maoqiu-audit-recovery-'))
   let app
   t.after(async () => {
@@ -108,7 +108,11 @@ test('启动恢复顺序不会重排中断的后台轮次，并将关联记录�
   assert.equal(app.db.prepare('SELECT status FROM chat_jobs WHERE id=?').get(goalJobId).status, 'failed')
   assert.equal(app.db.prepare('SELECT status FROM chat_jobs WHERE id=?').get(scheduleJobId).status, 'failed')
   assert.equal(app.db.prepare('SELECT status FROM goal_iterations WHERE id=?').get(iterationId).status, 'failed')
-  assert.equal(app.db.prepare('SELECT status FROM automation_occurrences WHERE id=?').get(occurrenceId).status, 'failed')
+  const interrupted = app.db.prepare('SELECT status,error,finishedAt FROM automation_occurrences WHERE id=?').get(occurrenceId)
+  assert.equal(interrupted.status, 'uncertain')
+  assert.match(interrupted.error, /核对执行结果/)
+  assert.ok(interrupted.finishedAt)
+  assert.equal(app.db.prepare('SELECT state FROM automation_schedules WHERE id=?').get(scheduleId).state, 'paused')
   assert.equal(app.db.prepare('SELECT status FROM goals WHERE id=?').get(goalId).status, 'paused')
   assert.equal(app.db.prepare("SELECT COUNT(*) AS count FROM chat_jobs WHERE kind IN ('goal_turn','automation_turn') AND status='queued'").get().count, 0)
 })

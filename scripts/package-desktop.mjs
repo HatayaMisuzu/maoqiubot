@@ -15,6 +15,7 @@ const runtimeFiles = new Set([
   'THIRD_PARTY_NOTICES.md',
   'connector/config.example.json',
   'server/chat/decision.json',
+  'server/chat/goal-decision.json',
   'scripts/project-api.ts',
   'scripts/backup.ts'
 ])

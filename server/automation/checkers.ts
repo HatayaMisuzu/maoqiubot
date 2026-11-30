@@ -110,7 +110,7 @@ export async function runConditionChecker(params: {
       : ['completed', 'awaiting_review', 'failed', 'blocked']
     if (!taskId) return { matched: false, summary: '未指定任务 ID', digest: 'invalid', error: '缺少 taskId' }
     const task = one(db, 'SELECT id, projectId, originThreadId, status, workThreadId FROM tasks WHERE id=?', taskId)
-    if (!task || (projectId !== null && task.projectId !== projectId)) {
+    if (!task || task.projectId !== projectId) {
       return { matched: false, summary: '任务不存在或不在当前授权范围内', digest: 'missing' }
     }
     const run = one(db, 'SELECT id, status FROM runs WHERE taskId=? ORDER BY rowid DESC LIMIT 1', taskId)

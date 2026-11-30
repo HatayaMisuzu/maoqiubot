@@ -43,11 +43,11 @@ function parseDreamingCandidates(raw: unknown): any[] {
   return []
 }
 
-function resolveDreamingProvider(dir: string, projectId: string | null, providerOverride?: ChatProvider, plugins?: PluginHost) {
+function resolveDreamingProvider(dir: string, projectId: string | null, providerOverride?: ChatProvider, plugins?: PluginHost, modelId?: string) {
   if (providerOverride) return { provider: providerOverride, allowed: true }
   const settings = contextSettings(dir)
   const activeId = modelSettings(dir).activeId
-  const targetId = settings.compactionModelId || activeId
+  const targetId = modelId || settings.compactionModelId || activeId
   if (targetId.startsWith('plugin:')) {
     const pm = plugins?.provider(targetId)
     if (!pm) return { provider: null, allowed: false, reason: '所选插件模型未启用' }
@@ -79,6 +79,9 @@ export async function runDreamingPass(params: {
   force?: boolean
   limit?: number
   signal?: AbortSignal
+  modelId?: string
+  isCurrent?: () => boolean
+  onModelCall?: () => void
 }): Promise<DreamingRunResult> {
   const { db, dir, providerOverride, plugins, signal } = params
   const settings = contextSettings(dir)
@@ -118,7 +121,7 @@ export async function runDreamingPass(params: {
     return { scopeKey, scannedMessages: 0, proposedCount: 0, skippedDuplicate: 0, skippedSensitive: 0, status: 'skipped', candidateIds: [] }
   }
 
-  const resolved = resolveDreamingProvider(dir, projectId, providerOverride, plugins)
+  const resolved = resolveDreamingProvider(dir, projectId, providerOverride, plugins, params.modelId)
   if (!resolved.allowed || !resolved.provider) {
     const err = resolved.reason ?? '缺少已授权的模型提供方'
     db.prepare(`
@@ -148,6 +151,7 @@ export async function runDreamingPass(params: {
       scope: projectId ? { projectId } : { personal: true },
       messages: safeMessages.map(m => ({ id: String(m.id), threadId: String(m.threadId), createdAt: String(m.createdAt), text: String(m.text).slice(0, 1200) }))
     })
+    params.onModelCall?.()
     const output = await resolved.provider.generate(dreamingPrompt + '\n' + payload, [], {
       plain: true,
       systemOverride: dreamingPrompt,
@@ -155,6 +159,7 @@ export async function runDreamingPass(params: {
       signal
     })
     signal?.throwIfAborted()
+    if (params.isCurrent && !params.isCurrent()) throw new Error('计划已修改，原记忆整理轮次已中止')
 
     const rawCandidates = parseDreamingCandidates(output).slice(0, 12)
     const msgById = new Map<string, any>(safeMessages.map(m => [String(m.id), m]))
@@ -251,7 +256,7 @@ export async function runDreamingPass(params: {
     return { scopeKey, scannedMessages: messages.length, proposedCount, skippedDuplicate, skippedSensitive, status: 'done', candidateIds }
   } catch (e) {
     const err = (e as Error).message || '后台记忆整理失败'
-    if (db.isOpen) {
+    if (db.isOpen && !signal?.aborted && (!params.isCurrent || params.isCurrent())) {
       db.prepare(`
         INSERT INTO dreaming_state(scopeKey, lastMessageRowid, lastRunAt, lastStatus, lastError, extractedCount)
         VALUES(?,?,?,'failed',?,0)

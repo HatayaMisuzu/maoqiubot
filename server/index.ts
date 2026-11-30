@@ -72,7 +72,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     notify:opts.desktop?.notify,
     plugins,
     providerOverride:opts.chatProvider,
-    onGoalWake:(goalId,triggerKey,payload)=>{goals.wakeGoal(goalId,triggerKey,'schedule',payload)},
+    onGoalWake:(goalId,triggerKey,payload)=>Boolean(goals.wakeGoal(goalId,triggerKey,'schedule',payload)),
     onSystemJobQueued:()=>{if(opts.chat!==false)void systemTurns?.tick()}
   })
   const unsubscribeTaskEvents=onTaskLifecycleEvent(db,event=>{
@@ -335,6 +335,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         if(Array.isArray(result?.cancelledJobs)){
           for(const jid of result.cancelledJobs)systemTurns.abort(Number(jid))
         }
+        systemTurns.revalidate()
         chat.revalidate()
         coordination.revalidate()
         if(b.action==='inspect'&&/^\/runs\/[^/]+\/recovery$/.test(path))nodes.inspect(result.runId)
@@ -406,9 +407,12 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       return nodes.readUsage(instanceId)
     },
     async close(){
-    clearInterval(interval);clearInterval(heartbeat);unsubscribeTaskEvents();automation.close();compaction.abort();systemTurns.abort();nodes.close();apiBots.close();chat.abort();coordination.abort()
+    clearInterval(interval);clearInterval(heartbeat);unsubscribeTaskEvents();compaction.abort();nodes.close();apiBots.close();chat.abort();coordination.abort()
+    const closingAutomation=automation.close()
+    const closingSystemTurns=systemTurns.close()
     for(const r of streams.keys())r.end()
     await new Promise<void>((done)=>server.close(()=>done()))
+    await Promise.all([closingAutomation,closingSystemTurns])
     db.close()
   }}
 }

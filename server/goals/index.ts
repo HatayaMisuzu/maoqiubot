@@ -1,12 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required, unpack } from '../db/index.ts'
 import { createThread, getTask, getThread, message } from '../tasks/index.ts'
-import { checkDelivery } from '../chat/delivery.ts'
-import { chatPolicy } from '../chat/tools.ts'
 import { createSchedule, cancelSchedule, pauseSchedule, resumeSchedule } from '../automation/index.ts'
 import type { NormalizedUsage } from '../context/budget.ts'
 import { createGoalHandoff, latestValidGoalHandoff, listGoalHandoffs, type UnverifiedClaim, type VerifiedAchievement } from './handoff.ts'
-import { evidenceCoversCriteria, verifyGoalEvidence } from './evidence.ts'
+import { collectGoalRunEvidence, evaluateGoalAcceptance, parseGoalAcceptanceChecks, verifyGoalEvidence, type EvidenceCandidate } from './evidence.ts'
 
 export type GoalMode = 'goal' | 'iteration' | 'watch'
 export type GoalStatus =
@@ -57,7 +55,7 @@ export const emptyGoalBudgetUsed = (): GoalBudgetUsed => ({
 export function hydrateGoal(row: any) {
   if (!row) return null
   return unpack(row, [
-    'acceptanceCriteria', 'constraints', 'allowedInstances', 'allowedTools',
+    'acceptanceCriteria', 'acceptanceChecks', 'acceptanceResults', 'constraints', 'allowedInstances', 'allowedTools',
     'waitingDependency', 'evidenceRefs', 'artifactRefs', 'budgetConfig', 'budgetUsed', 'userNotes'
   ])
 }
@@ -129,6 +127,7 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
   if (originThread.projectId && projectId !== originThread.projectId) fail('目标所属项目与来源话题不匹配', 403)
 
   const acceptanceCriteria = cleanList(b.acceptanceCriteria ?? b.doneWhen)
+  const acceptanceChecks = parseGoalAcceptanceChecks(b.acceptanceChecks === undefined ? [] : b.acceptanceChecks, acceptanceCriteria)
   const constraints = cleanList(b.constraints)
   const allowedInstances = cleanList(b.allowedInstances, 20, 128)
   const allowedTools = Array.isArray(b.allowedTools) ? cleanList(b.allowedTools, 40, 80) : null
@@ -167,28 +166,28 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
       overlapPolicy: 'skip',
       notifyPolicy: 'silent',
       paused: initialStatus === 'draft'
-    }, { nowMs })
+    }, { nowMs, internalGoalWake: true })
     scheduleId = sched.id
   }
 
   db.prepare(`
     INSERT INTO goals(
       id, revision, title, goalText, mode, status, projectId, originThreadId, workThreadId,
-      sourceMessageId, scheduleId, acceptanceCriteria, constraints, allowedInstances,
+      sourceMessageId, scheduleId, acceptanceCriteria, acceptanceChecks, constraints, allowedInstances,
       allowedTools, modelId, currentPhase, iterationCount, noProgressStreak, maxNoProgress,
       waitingDependency, evidenceRefs, artifactRefs, budgetConfig, budgetUsed,
       nextWakeAt, notifyPolicy, lastProgress, pauseReason, lastError, userNotes, createdAt, updatedAt
-    ) VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'init',0,0,?,NULL,'[]','[]',?,?,?,?,'目标已创建',NULL,NULL,'[]',?,?)
+    ) VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'init',0,0,?,NULL,'[]','[]',?,?,?,?,'目标已创建',NULL,NULL,'[]',?,?)
   `).run(
     goalId, title, goalText, mode, initialStatus, projectId, originThread.id, workThread.id,
-    b.sourceMessageId ?? null, scheduleId, JSON.stringify(acceptanceCriteria), JSON.stringify(constraints),
+    b.sourceMessageId ?? null, scheduleId, JSON.stringify(acceptanceCriteria), JSON.stringify(acceptanceChecks), JSON.stringify(constraints),
     JSON.stringify(allowedInstances), allowedTools ? JSON.stringify(allowedTools) : null, modelId,
     maxNoProgress, JSON.stringify(budgetConfig), JSON.stringify(emptyGoalBudgetUsed()),
     initialStatus === 'ready' ? nowIso : null, notifyPolicy, nowIso, nowIso
   )
 
   message(db, workThread.id, 'system', 'activity', `已启动持续目标「${title}」（模式：${mode}）。\n原目标：${goalText}`, {
-    goalId, mode, acceptanceCriteria, constraints
+    goalId, mode, acceptanceCriteria, acceptanceChecks, constraints
   })
   changed(db, 'goal', { goalId, action: 'created', status: initialStatus, projectId })
   return getGoal(db, goalId)
@@ -228,115 +227,168 @@ export function listGoals(db: DatabaseSync, filter: { projectId?: string | null;
   return rows.map(hydrateGoal)
 }
 
+function cancelUnstartedGoalTurns(db: DatabaseSync, goalId: string, at: string, reason: string) {
+  db.prepare(`
+    UPDATE chat_jobs SET status='cancelled', operation=NULL
+    WHERE kind='goal_turn' AND status IN ('queued','working') AND id IN (
+      SELECT chatJobId FROM goal_iterations WHERE goalId=? AND status='queued' AND startedAt IS NULL
+    )
+  `).run(goalId)
+  db.prepare(`
+    UPDATE goal_iterations SET status='cancelled', finishedAt=?, error=?
+    WHERE goalId=? AND status='queued' AND startedAt IS NULL
+  `).run(at, reason, goalId)
+}
+
+function repairCancelledGoalTurns(db: DatabaseSync, at: string, goalId?: string) {
+  db.prepare(`
+    UPDATE goal_iterations SET status='cancelled', finishedAt=?, error='关联排队任务已取消'
+    WHERE status='queued' AND startedAt IS NULL AND (? IS NULL OR goalId=?) AND EXISTS (
+      SELECT 1 FROM chat_jobs j WHERE j.id=goal_iterations.chatJobId AND j.kind='goal_turn' AND j.status='cancelled'
+    )
+  `).run(at, goalId ?? null, goalId ?? null)
+}
+
+function linkedScheduleState(db: DatabaseSync, goal: any): string | null {
+  if (!goal.scheduleId) return null
+  const schedule = one(db, 'SELECT state, actionKind, actionConfig, projectId, workThreadId FROM automation_schedules WHERE id=?', goal.scheduleId)
+  if (!schedule || schedule.actionKind !== 'goal_wake' || JSON.parse(String(schedule.actionConfig)).goalId !== goal.id ||
+      schedule.projectId !== goal.projectId || schedule.workThreadId !== goal.workThreadId) {
+    fail('目标关联计划不存在或关联信息不匹配', 409)
+  }
+  return String(schedule.state)
+}
+
 export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { actor?: 'user' | 'system'; nowMs?: number } = {}) {
   if (opts.actor === 'system') fail('持续目标的授权与预算须由用户调整', 403)
-  const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
-  if (b.expectedRevision !== undefined && Number(b.expectedRevision) !== Number(current.revision)) {
-    fail('目标版本已变化，请刷新后再修改', 409)
-  }
-  const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString()
-  const title = b.title !== undefined ? required(b.title, '目标标题').slice(0, 120) : current.title
-  const goalText = b.goalText !== undefined ? required(b.goalText, '目标内容').slice(0, 6000) : current.goalText
-  const acceptanceCriteria = b.acceptanceCriteria !== undefined ? cleanList(b.acceptanceCriteria) : current.acceptanceCriteria
-  const constraints = b.constraints !== undefined ? cleanList(b.constraints) : current.constraints
-  const notifyPolicy = b.notifyPolicy !== undefined ? String(b.notifyPolicy) : current.notifyPolicy
-  if (!['always', 'on_complete', 'on_change', 'on_error', 'silent'].includes(notifyPolicy)) fail('通知策略无效')
-  const maxNoProgress = b.maxNoProgress !== undefined ? Math.max(1, Math.min(20, Number(b.maxNoProgress) || 3)) : current.maxNoProgress
-  const budgetConfig = b.budgetConfig !== undefined ? parseGoalBudget({ ...current.budgetConfig, ...b.budgetConfig }) : current.budgetConfig
-  const userNotes = [...(Array.isArray(current.userNotes) ? current.userNotes : [])]
-  if (typeof b.appendInstruction === 'string' && b.appendInstruction.trim()) {
-    const noteText = b.appendInstruction.trim().slice(0, 2000)
-    userNotes.push({ text: noteText, at: nowIso, revision: current.revision + 1 })
-    message(db, current.workThreadId, 'system', 'activity', `用户追加目标指令（v${current.revision + 1}）：${noteText}`, { goalId, userInstruction: true })
-  }
-  let status: GoalStatus = current.status
-  let pauseReason: string | null = current.pauseReason
-  let nextWakeAt: string | null = current.nextWakeAt
-  if (status === 'budget_paused' && !isGoalBudgetExceeded(budgetConfig, current.budgetUsed)) {
-    status = current.mode === 'watch' ? 'waiting_schedule' : 'ready'
-    pauseReason = null
-    if (status === 'ready') nextWakeAt = nowIso
-  }
+  return inTransaction(db, () => {
+    const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
+    if (b.expectedRevision !== undefined && Number(b.expectedRevision) !== Number(current.revision)) {
+      fail('目标版本已变化，请刷新后再修改', 409)
+    }
+    const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString()
+    const title = b.title !== undefined ? required(b.title, '目标标题').slice(0, 120) : current.title
+    const goalText = b.goalText !== undefined ? required(b.goalText, '目标内容').slice(0, 6000) : current.goalText
+    const acceptanceCriteria = b.acceptanceCriteria !== undefined ? cleanList(b.acceptanceCriteria) : current.acceptanceCriteria
+    const retainedChecks = (current.acceptanceChecks ?? []).filter((check: { criterion: string }) => acceptanceCriteria.includes(check.criterion))
+    const acceptanceChecks = parseGoalAcceptanceChecks(b.acceptanceChecks === undefined ? retainedChecks : b.acceptanceChecks, acceptanceCriteria)
+    const criteriaChanged = JSON.stringify(acceptanceCriteria) !== JSON.stringify(current.acceptanceCriteria) ||
+      JSON.stringify(acceptanceChecks) !== JSON.stringify(current.acceptanceChecks)
+    if (criteriaChanged && current.status === 'completed') fail('已完成目标保留原验收条件，请新建目标核对其他条件', 409)
+    const constraints = b.constraints !== undefined ? cleanList(b.constraints) : current.constraints
+    const notifyPolicy = b.notifyPolicy !== undefined ? String(b.notifyPolicy) : current.notifyPolicy
+    if (!['always', 'on_complete', 'on_change', 'on_error', 'silent'].includes(notifyPolicy)) fail('通知策略无效')
+    const maxNoProgress = b.maxNoProgress !== undefined ? Math.max(1, Math.min(20, Number(b.maxNoProgress) || 3)) : current.maxNoProgress
+    const budgetConfig = b.budgetConfig !== undefined ? parseGoalBudget({ ...current.budgetConfig, ...b.budgetConfig }) : current.budgetConfig
+    const userNotes = [...(Array.isArray(current.userNotes) ? current.userNotes : [])]
+    if (typeof b.appendInstruction === 'string' && b.appendInstruction.trim()) {
+      const noteText = b.appendInstruction.trim().slice(0, 2000)
+      userNotes.push({ text: noteText, at: nowIso, revision: current.revision + 1 })
+      message(db, current.workThreadId, 'system', 'activity', `用户追加目标指令（v${current.revision + 1}）：${noteText}`, { goalId, userInstruction: true })
+    }
+    let status: GoalStatus = current.status
+    let pauseReason: string | null = current.pauseReason
+    let nextWakeAt: string | null = current.nextWakeAt
+    if (status === 'running' || (status === 'budget_paused' && !isGoalBudgetExceeded(budgetConfig, current.budgetUsed))) {
+      status = current.mode === 'watch' ? 'waiting_schedule' : 'ready'
+      pauseReason = null
+      if (status === 'ready') nextWakeAt = nowIso
+    }
 
-  db.prepare(`
-    UPDATE goals
-    SET revision=revision+1, title=?, goalText=?, acceptanceCriteria=?, constraints=?,
-        notifyPolicy=?, maxNoProgress=?, budgetConfig=?, userNotes=?,
-        status=?, pauseReason=?, nextWakeAt=?, updatedAt=?
-    WHERE id=?
-  `).run(
-    title, goalText, JSON.stringify(acceptanceCriteria), JSON.stringify(constraints),
-    notifyPolicy, maxNoProgress, JSON.stringify(budgetConfig), JSON.stringify(userNotes.slice(-40)),
-    status, pauseReason, nextWakeAt, nowIso, goalId
-  )
-  changed(db, 'goal', { goalId, action: 'updated', status, projectId: current.projectId })
-  return getGoal(db, goalId)
+    cancelUnstartedGoalTurns(db, goalId, nowIso, '目标已更新，原轮次未开始')
+    const acceptanceResults = current.status !== 'completed' &&
+      (criteriaChanged || current.goalText !== goalText || userNotes.length !== current.userNotes?.length) ? [] : current.acceptanceResults
+
+    db.prepare(`
+      UPDATE goals
+      SET revision=revision+1, title=?, goalText=?, acceptanceCriteria=?, acceptanceChecks=?, acceptanceResults=?, constraints=?,
+          notifyPolicy=?, maxNoProgress=?, budgetConfig=?, userNotes=?,
+          status=?, pauseReason=?, nextWakeAt=?, updatedAt=?
+      WHERE id=?
+    `).run(
+      title, goalText, JSON.stringify(acceptanceCriteria), JSON.stringify(acceptanceChecks), JSON.stringify(acceptanceResults), JSON.stringify(constraints),
+      notifyPolicy, maxNoProgress, JSON.stringify(budgetConfig), JSON.stringify(userNotes.slice(-40)),
+      status, pauseReason, nextWakeAt, nowIso, goalId
+    )
+    changed(db, 'goal', { goalId, action: 'updated', status, projectId: current.projectId })
+    return getGoal(db, goalId)
+  })
 }
 
 export function pauseGoal(db: DatabaseSync, goalId: string, expectedRevision?: number, reason = '用户已暂停') {
-  const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
-  if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) fail('目标版本已变化，请刷新后重试', 409)
-  if (['completed', 'cancelled'].includes(current.status)) fail('已结束的目标无法暂停', 409)
-  const at = now()
-  db.prepare("UPDATE goals SET status='paused', pauseReason=?, nextWakeAt=NULL, revision=revision+1, updatedAt=? WHERE id=?")
-    .run(reason.slice(0, 400), at, goalId)
-  // Cancel any queued (not-yet-started) goal_turn jobs for this goal
-  db.prepare(`
-    UPDATE chat_jobs SET status='cancelled', operation=NULL
-    WHERE kind='goal_turn' AND status='queued' AND json_extract(payload,'$.goalId')=?
-  `).run(goalId)
-  if (current.scheduleId) {
-    try { pauseSchedule(db, current.scheduleId, undefined, '关联目标已暂停') } catch {}
-  }
-  changed(db, 'goal', { goalId, action: 'paused', status: 'paused', projectId: current.projectId })
-  return getGoal(db, goalId)
+  return inTransaction(db, () => {
+    const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
+    if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) fail('目标版本已变化，请刷新后重试', 409)
+    if (['completed', 'cancelled'].includes(current.status)) fail('已结束的目标无法暂停', 409)
+    const scheduleState = linkedScheduleState(db, current)
+    const at = now()
+    db.prepare("UPDATE goals SET status='paused', pauseReason=?, nextWakeAt=NULL, revision=revision+1, updatedAt=? WHERE id=?")
+      .run(reason.slice(0, 400), at, goalId)
+    cancelUnstartedGoalTurns(db, goalId, at, `目标已暂停：${reason.slice(0, 400)}`)
+    if (scheduleState && !['paused', 'completed', 'cancelled'].includes(scheduleState)) {
+      pauseSchedule(db, current.scheduleId, undefined, '关联目标已暂停')
+    }
+    changed(db, 'goal', { goalId, action: 'paused', status: 'paused', projectId: current.projectId })
+    return getGoal(db, goalId)
+  })
 }
 
 export function resumeGoal(db: DatabaseSync, goalId: string, expectedRevision?: number, nowMs = Date.now()) {
-  const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
-  if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) fail('目标版本已变化，请刷新后重试', 409)
-  if (!['draft', 'paused', 'budget_paused', 'blocked', 'failed'].includes(current.status)) fail('目标当前状态无需恢复', 409)
-  const exceeded = isGoalBudgetExceeded(current.budgetConfig, current.budgetUsed)
-  if (exceeded) fail('无法恢复目标：' + exceeded + '，请先在允许范围内调整预算', 409)
-  const at = new Date(nowMs).toISOString()
-  const nextStatus: GoalStatus = current.mode === 'watch' ? 'waiting_schedule' : 'ready'
-  db.prepare(`
-    UPDATE goals
-    SET status=?, pauseReason=NULL, lastError=NULL, noProgressStreak=0,
-        nextWakeAt=?, revision=revision+1, updatedAt=?
-    WHERE id=?
-  `).run(nextStatus, nextStatus === 'ready' ? at : null, at, goalId)
-  if (current.scheduleId) {
-    try { resumeSchedule(db, current.scheduleId, undefined, nowMs) } catch {}
-  }
-  changed(db, 'goal', { goalId, action: 'resumed', status: nextStatus, projectId: current.projectId })
-  return getGoal(db, goalId)
+  return inTransaction(db, () => {
+    const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
+    if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) fail('目标版本已变化，请刷新后重试', 409)
+    if (!['draft', 'paused', 'budget_paused', 'blocked', 'failed'].includes(current.status)) fail('目标当前状态无需恢复', 409)
+    const exceeded = isGoalBudgetExceeded(current.budgetConfig, current.budgetUsed)
+    if (exceeded) fail('无法恢复目标：' + exceeded + '，请先在允许范围内调整预算', 409)
+    const at = new Date(nowMs).toISOString()
+    repairCancelledGoalTurns(db, at, goalId)
+    const dependencyRun = goalDependencyRun(db, current, current.waitingDependency)
+    const dependency = activeGoalDependency(db, current, current.waitingDependency)
+    const scheduleState = linkedScheduleState(db, current)
+    if (scheduleState === 'cancelled' || (scheduleState === 'completed' && current.mode === 'watch' && !dependencyRun)) {
+      fail('关联计划已结束，无法继续监控', 409)
+    }
+    if (scheduleState && !['active', 'completed'].includes(scheduleState)) {
+      resumeSchedule(db, current.scheduleId, undefined, nowMs)
+    }
+    const nextStatus: GoalStatus = dependency ? 'waiting_dependency' : current.mode === 'watch' && !dependencyRun ? 'waiting_schedule' : 'ready'
+    db.prepare(`
+      UPDATE goals
+      SET status=?, pauseReason=NULL, lastError=NULL, noProgressStreak=0,
+          waitingDependency=?, nextWakeAt=?, revision=revision+1, updatedAt=?
+      WHERE id=?
+    `).run(nextStatus, current.waitingDependency ? JSON.stringify(dependency ?? current.waitingDependency) : null,
+      nextStatus === 'ready' ? at : null, at, goalId)
+    changed(db, 'goal', { goalId, action: 'resumed', status: nextStatus, projectId: current.projectId })
+    return getGoal(db, goalId)
+  })
 }
 
 export function stopGoal(db: DatabaseSync, goalId: string, expectedRevision?: number, reason = '已由用户停止') {
-  const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
-  if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) fail('目标版本已变化，请刷新后重试', 409)
-  const at = now()
-  const activeJobs = db.prepare(`
-    SELECT id FROM chat_jobs
-    WHERE kind='goal_turn' AND status IN ('queued','working','awaiting_approval','budget_paused')
-      AND json_extract(payload,'$.goalId')=?
-  `).all(goalId) as { id: number }[]
-  db.prepare(`
-    UPDATE chat_jobs SET status='cancelled', operation=NULL
-    WHERE kind='goal_turn' AND status IN ('queued','working','awaiting_approval','budget_paused')
-      AND json_extract(payload,'$.goalId')=?
-  `).run(goalId)
-  db.prepare("UPDATE goal_iterations SET status='cancelled', finishedAt=?, error=? WHERE goalId=? AND status IN ('queued','running','waiting_dependency','waiting_approval')")
-    .run(at, reason, goalId)
-  db.prepare("UPDATE goals SET status='cancelled', pauseReason=?, waitingDependency=NULL, nextWakeAt=NULL, revision=revision+1, updatedAt=? WHERE id=?")
-    .run(reason.slice(0, 400), at, goalId)
-  if (current.scheduleId) {
-    try { cancelSchedule(db, current.scheduleId, { cancelActiveRun: true }) } catch {}
-  }
-  message(db, current.workThreadId, 'system', 'activity', `持续目标已停止：${reason}`, { goalId })
-  changed(db, 'goal', { goalId, action: 'cancelled', status: 'cancelled', projectId: current.projectId })
-  return { goal: getGoal(db, goalId), cancelledJobs: activeJobs.map(j => Number(j.id)) }
+  return inTransaction(db, () => {
+    const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
+    if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) fail('目标版本已变化，请刷新后重试', 409)
+    const at = now()
+    const activeJobs = db.prepare(`
+      SELECT id FROM chat_jobs
+      WHERE kind='goal_turn' AND status IN ('queued','working','awaiting_approval','budget_paused')
+        AND json_extract(payload,'$.goalId')=?
+    `).all(goalId) as { id: number }[]
+    db.prepare(`
+      UPDATE chat_jobs SET status='cancelled', operation=NULL
+      WHERE kind='goal_turn' AND status IN ('queued','working','awaiting_approval','budget_paused')
+        AND json_extract(payload,'$.goalId')=?
+    `).run(goalId)
+    cancelUnstartedGoalTurns(db, goalId, at, reason)
+    db.prepare("UPDATE goals SET status='cancelled', pauseReason=?, waitingDependency=NULL, nextWakeAt=NULL, revision=revision+1, updatedAt=? WHERE id=?")
+      .run(reason.slice(0, 400), at, goalId)
+    const scheduleState = linkedScheduleState(db, current)
+    const scheduleJobs = scheduleState && !['completed', 'cancelled'].includes(scheduleState)
+      ? cancelSchedule(db, current.scheduleId, { cancelActiveRun: true }).cancelledJobs : []
+    message(db, current.workThreadId, 'system', 'activity', `持续目标已停止：${reason}`, { goalId })
+    changed(db, 'goal', { goalId, action: 'cancelled', status: 'cancelled', projectId: current.projectId })
+    return { goal: getGoal(db, goalId), cancelledJobs: [...activeJobs.map(j => Number(j.id)), ...scheduleJobs] }
+  })
 }
 
 export function deleteGoal(db: DatabaseSync, goalId: string, confirm = false) {
@@ -365,9 +417,10 @@ export type GoalTurnOutcome = {
   metricsBefore?: string
   metricsAfter?: string
   progressed?: boolean
-  evidence?: VerifiedAchievement[]
+  evidence?: EvidenceCandidate[]
   /** Model supplied claims remain unverified until the host checks their references. */
   evidenceClaims?: VerifiedAchievement[]
+  acceptanceAssessments?: unknown
   unverifiedClaims?: UnverifiedClaim[]
   nextStep?: string
   delayMs?: number
@@ -382,6 +435,25 @@ export type GoalTurnOutcome = {
   taskId?: string | null
   runId?: string | null
   error?: string
+  uncertain?: boolean
+}
+
+function goalDependencyRun(db: DatabaseSync, goal: any, dependency: GoalTurnOutcome['waitingDependency']) {
+  if (!dependency?.taskId) return null
+  return one(db, `
+    SELECT r.id, r.taskId, r.status, r.threadId FROM runs r JOIN tasks t ON t.id=r.taskId
+    WHERE t.id=? AND t.projectId IS ? AND t.originThreadId=? AND t.workThreadId=r.threadId
+      AND json_extract(t.brief,'$.goalId')=? AND (? IS NULL OR r.id=?)
+    ORDER BY r.rowid DESC LIMIT 1
+  `, dependency.taskId, goal.projectId, goal.workThreadId, goal.id, dependency.runId ?? null, dependency.runId ?? null)
+}
+
+const terminalDependencyStates = ['completed', 'failed', 'blocked', 'cancelled']
+
+function activeGoalDependency(db: DatabaseSync, goal: any, dependency: GoalTurnOutcome['waitingDependency']) {
+  const run = goalDependencyRun(db, goal, dependency)
+  if (!run || terminalDependencyStates.includes(run.status)) return null
+  return { ...dependency, taskId: run.taskId, runId: run.id, workThreadId: run.threadId }
 }
 
 export function notifyGoalUpdate(
@@ -421,6 +493,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
   onSystemJobQueued?: () => void
 } = {}) {
   const clock = opts.clock ?? (() => Date.now())
+  repairCancelledGoalTurns(db, new Date(clock()).toISOString())
 
   // Recover stale running iterations on restart
   const staleIters = db.prepare("SELECT * FROM goal_iterations WHERE status='running'").all() as any[]
@@ -428,8 +501,8 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     const job = iter.chatJobId ? one(db, 'SELECT status FROM chat_jobs WHERE id=?', iter.chatJobId) : null
     if (!job || ['failed', 'cancelled', 'done'].includes(String(job.status))) {
       db.prepare("UPDATE goal_iterations SET status='failed', finishedAt=?, error='工作台重启时原推进轮次中断' WHERE id=?").run(now(), iter.id)
-      db.prepare("UPDATE goals SET status='paused', pauseReason='工作台重启时原推进轮次中断，请核对后恢复', updatedAt=? WHERE id=? AND status='running'")
-        .run(now(), iter.goalId)
+      db.prepare("UPDATE goals SET status='paused', pauseReason='工作台重启时原推进轮次中断，请核对后恢复', updatedAt=? WHERE id=? AND status='running' AND revision=?")
+        .run(now(), iter.goalId, iter.goalRevision)
     }
   }
 
@@ -443,8 +516,11 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     return inTransaction(db, () => {
       const goal = hydrateGoal(one(db, 'SELECT * FROM goals WHERE id=?', goalId))
       if (!goal) return null
-      if (['completed', 'cancelled', 'paused', 'budget_paused', 'waiting_approval'].includes(goal.status)) return null
-      if (goal.status === 'running') return null
+      const waiting = ['waiting_dependency', 'waiting_approval'].includes(goal.status)
+      const waitingForEvent = goal.status === 'waiting_dependency' && goal.waitingDependency?.kind === 'event'
+      if (waiting && triggerKind !== 'dependency_event' && !(waitingForEvent && ['manual', 'schedule'].includes(triggerKind))) return null
+      if (!waiting && !['ready', 'waiting_schedule'].includes(goal.status) &&
+          !(triggerKind === 'manual' && ['draft', 'blocked', 'failed'].includes(goal.status))) return null
 
       const exceeded = isGoalBudgetExceeded(goal.budgetConfig, goal.budgetUsed)
       if (exceeded) {
@@ -458,7 +534,8 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       const activeIter = one(db, "SELECT id FROM goal_iterations WHERE goalId=? AND status IN ('queued','running') LIMIT 1", goal.id)
       if (activeIter) return null
 
-      const nextIterNum = Number(goal.iterationCount ?? 0) + 1
+      const lastIteration = one(db, 'SELECT max(iterationNumber) AS value FROM goal_iterations WHERE goalId=?', goal.id)
+      const nextIterNum = Math.max(Number(lastIteration?.value ?? 0), Number(goal.iterationCount ?? 0)) + 1
       const latestHandoff = latestValidGoalHandoff(db, goal.id)
       const contextEpoch = latestHandoff ? latestHandoff.contextEpoch : 1
       const iterId = id()
@@ -512,11 +589,12 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     inTransaction(db, () => {
       const goal = hydrateGoal(one(db, 'SELECT * FROM goals WHERE id=?', goalId))
       const iter = one(db, 'SELECT * FROM goal_iterations WHERE id=? AND goalId=?', iterationId, goalId)
-      if (!goal || !iter) return
+      if (!goal || !iter || Number(iter.goalRevision) !== expectedRevision || !['queued', 'running'].includes(iter.status)) return
+      const started = iter.status === 'running'
 
       // Always record real usage even if goal was paused/revised mid-flight
       const used: GoalBudgetUsed = { ...emptyGoalBudgetUsed(), ...goal.budgetUsed }
-      used.iterations += 1
+      used.iterations += Number(started)
       used.modelCalls += outcome.modelCallsUsed
       used.toolSteps += outcome.toolStepsUsed
       if (outcome.usage?.reported) {
@@ -532,52 +610,89 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         ? outcome.modelCallsUsed : 0)
 
       // If user paused/cancelled/updated goal mid-flight, do not overwrite user state or auto-dispatch next step!
-      if (['paused', 'cancelled'].includes(goal.status) || Number(goal.revision) !== expectedRevision) {
+      if (goal.status !== 'running' || Number(goal.revision) !== expectedRevision) {
         db.prepare(`
           UPDATE goal_iterations
           SET status='cancelled', finishedAt=?, summary=?, usageJson=?, error=?
           WHERE id=?
         `).run(nowIso, outcome.summary.slice(0, 1500), outcome.usage ? JSON.stringify(outcome.usage) : null,
-          '目标在推进期间被修改或暂停，保留已记录结果且不再自动派发', iterationId)
-        db.prepare('UPDATE goals SET iterationCount=iterationCount+1, budgetUsed=?, updatedAt=? WHERE id=?')
-          .run(JSON.stringify(used), nowIso, goal.id)
+          outcome.uncertain ? outcome.error ?? outcome.summary : '目标在推进期间被修改或暂停，保留已记录结果且不再自动派发', iterationId)
+        db.prepare('UPDATE goals SET iterationCount=iterationCount+?, budgetUsed=? WHERE id=?')
+          .run(Number(started), JSON.stringify(used), goal.id)
         return
       }
 
-      const candidateEvidence: VerifiedAchievement[] = (outcome.evidence ?? []).filter(e => e && typeof e.refId === 'string' && e.refId.trim().length > 0)
       const unverifiedClaims = [...(outcome.unverifiedClaims ?? [])]
       for (const claim of outcome.evidenceClaims ?? []) {
         if (claim?.summary) unverifiedClaims.push({ summary: String(claim.summary).slice(0, 600), source: 'model', observedAt: nowIso })
       }
 
-      const hostEvidence: VerifiedAchievement[] = []
-      // Also check delivery evidence for any linked completed task in this iteration
-      if (outcome.taskId) {
-        try {
-          const task = getTask(db, outcome.taskId)
-          const check = checkDelivery(db, dir, task, outcome.runId ?? undefined, chatPolicy(dir).readRoots)
-          const readableFiles = check.files.filter(f => f.status === 'readable')
-          const availableMats = check.materials.filter(m => m.status === 'available')
-          if (readableFiles.length || availableMats.length) {
-            hostEvidence.push({
-              summary: `任务 ${task.id.slice(0, 8)} 核对到 ${readableFiles.length} 个可读成果与 ${availableMats.length} 条可访问引用`,
-            evidenceKind: 'delivery_check',
-              refId: task.id,
-              verifiedAt: nowIso
-            })
-          }
-        } catch {}
-      }
-
-      const verification = verifyGoalEvidence(db, dir, goal, [...(Array.isArray(goal.evidenceRefs) ? goal.evidenceRefs : []), ...candidateEvidence, ...hostEvidence])
-      const verifiedEvidence = verification.verified
+      const previous = (Array.isArray(goal.evidenceRefs) ? goal.evidenceRefs : []) as VerifiedAchievement[]
+      const runEvidence = outcome.taskId ? collectGoalRunEvidence(db, goal, outcome.taskId, outcome.runId ?? undefined) : []
+      const verification = verifyGoalEvidence(db, dir, goal, [
+        ...previous,
+        ...previous.filter(e => e.evidenceKind === 'task_receipt').map(e => ({ evidenceKind: 'delivery_check' as const, refId: e.refId })),
+        ...(outcome.evidence ?? []), ...runEvidence
+      ], { iterationId })
       unverifiedClaims.push(...verification.unverified)
-      const allEvidence = verifiedEvidence.slice(-50)
+      const refOf = (e: VerifiedAchievement) => `${e.evidenceKind}:${e.refId}`
+      const keyOf = (e: VerifiedAchievement) => e.progressKey ?? refOf(e)
+      const evidenceByKey = new Map<string, VerifiedAchievement>()
+      for (const evidence of verification.verified) {
+        const key = keyOf(evidence)
+        const prior = evidenceByKey.get(key)
+        if ((prior?.sourceOrder ?? 0) > (evidence.sourceOrder ?? 0)) continue
+        if (prior?.version !== evidence.version) evidenceByKey.delete(key)
+        evidenceByKey.set(key, evidence)
+      }
+      const allEvidence = [...evidenceByKey.values()].slice(-50)
       const nextPhase = outcome.phase?.trim() ? outcome.phase.trim().slice(0, 120) : goal.currentPhase
       const phaseChanged = nextPhase !== goal.currentPhase
-      const progressed = outcome.progressed === true || verifiedEvidence.length > 0 || Boolean(outcome.taskId) || outcome.action === 'delegate'
-      const nextNoProgress = progressed ? 0 : Number(goal.noProgressStreak ?? 0) + 1
+      const previousEvidence = new Map(previous.map(e => [keyOf(e), e]))
+      const seenRefs = new Set(previous.map(refOf))
+      const missingKeys = allEvidence.filter(e => !previousEvidence.has(keyOf(e))).flatMap(e => [keyOf(e), refOf(e)])
+      if (missingKeys.length) {
+        // The goal summary retains only the newest evidence. Evicted or temporarily
+        // unreadable evidence must still compare against its last observed version.
+        const history = db.prepare(`
+          SELECT e.value FROM goal_iterations i JOIN json_each(i.evidenceJson) e
+          WHERE i.goalId=? AND i.iterationNumber<? AND i.status NOT IN ('cancelled','queued','running')
+            AND COALESCE(json_extract(e.value,'$.progressKey'), json_extract(e.value,'$.evidenceKind') || ':' || json_extract(e.value,'$.refId'))
+              IN (SELECT value FROM json_each(?))
+          ORDER BY i.iterationNumber DESC
+        `).all(goal.id, iter.iterationNumber, JSON.stringify(missingKeys))
+        for (const row of history) {
+          const evidence = JSON.parse(String(row.value)) as VerifiedAchievement
+          if (!previousEvidence.has(keyOf(evidence))) previousEvidence.set(keyOf(evidence), evidence)
+          seenRefs.add(refOf(evidence))
+        }
+      }
+      const newEvidence = allEvidence.filter(e => {
+        const prior = previousEvidence.get(keyOf(e))
+        if (prior) return prior.version !== e.version && (e.sourceOrder ?? 0) >= (prior.sourceOrder ?? 0)
+        return !seenRefs.has(refOf(e))
+      })
+      const job = iter.triggerKind === 'schedule' && goal.scheduleId
+        ? unpack(one(db, 'SELECT payload FROM chat_jobs WHERE id=?', iter.chatJobId), ['payload']) : null
+      const observation = goal.mode === 'watch' && !!job?.payload?.eventData?.occurrenceId && !!one(db, `
+        SELECT 1 FROM automation_occurrences WHERE id=? AND scheduleId=? AND status='completed'
+      `, job.payload.eventData.occurrenceId, goal.scheduleId)
+      const commandRefs = new Set(verification.details.filter(item => item.details.command).map(item => item.evidence.refId))
+      const progressed = observation || newEvidence.some(e => ['file_read', 'delivery_check'].includes(e.evidenceKind) || commandRefs.has(e.refId))
+      // Allow a phase transition one exploratory turn after objective progress (or at the start).
+      const previousTurn = one(db, `
+        SELECT progressed FROM goal_iterations WHERE goalId=? AND iterationNumber<? AND startedAt IS NOT NULL
+          AND status NOT IN ('cancelled','queued','running') ORDER BY iterationNumber DESC LIMIT 1
+      `, goal.id, iter.iterationNumber)
+      const canExplore = (phaseChanged || newEvidence.some(e => e.evidenceKind === 'home_record')) && !outcome.error &&
+        (!previousTurn || previousTurn.progressed === 1)
+      const priorNoProgress = Number(goal.noProgressStreak ?? 0)
+      const activeDependency = outcome.action === 'delegate' || outcome.action === 'wait'
+        ? activeGoalDependency(db, goal, outcome.waitingDependency ?? (outcome.taskId
+          ? { kind: 'task', taskId: outcome.taskId, runId: outcome.runId ?? undefined } : undefined)) : null
+      const nextNoProgress = progressed ? 0 : priorNoProgress + Number(!canExplore && !(activeDependency && outcome.action === 'wait'))
       const budgetExceeded = isGoalBudgetExceeded(goal.budgetConfig, used)
+      const acceptance = evaluateGoalAcceptance(goal, verification, outcome.acceptanceAssessments, { observation })
 
       let nextStatus: GoalStatus = goal.status
       let iterStatus = 'completed'
@@ -586,7 +701,15 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       let waitingDep: any = null
       let notifyKind: 'progress' | 'completed' | 'paused' | 'blocked' | 'error' = 'progress'
 
-      if (budgetExceeded) {
+      if (outcome.uncertain) {
+        iterStatus = 'failed'
+        nextStatus = 'paused'
+        pauseReason = (outcome.error ?? outcome.summary).slice(0, 400)
+        notifyKind = 'error'
+      } else if (outcome.action === 'propose_complete' && !outcome.error && acceptance.passed) {
+        nextStatus = 'completed'
+        notifyKind = 'completed'
+      } else if (budgetExceeded) {
         iterStatus = 'budget_paused'
         nextStatus = 'budget_paused'
         pauseReason = budgetExceeded
@@ -597,24 +720,15 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         pauseReason = outcome.error.slice(0, 400)
         notifyKind = 'error'
       } else if (outcome.action === 'propose_complete') {
-        // Goal mode requires verifiable evidence to transition to completed!
-        const hasEvidence = evidenceCoversCriteria(goal.acceptanceCriteria, verifiedEvidence, verification.details)
-        if (hasEvidence) {
-          nextStatus = 'completed'
-          notifyKind = 'completed'
-        } else {
-          // Cannot mark completed without evidence!
-          unverifiedClaims.push({ summary: '模型提议完成但缺少可核对证据', source: 'model', observedAt: nowIso })
-          nextStatus = nextNoProgress >= goal.maxNoProgress ? 'paused' : 'blocked'
-          pauseReason = '模型提议完成，但尚未收集到可核对的验收证据，请核对成果或补充检查'
-          notifyKind = 'blocked'
-        }
-      } else if (outcome.action === 'delegate' || outcome.action === 'wait') {
+        unverifiedClaims.push({ summary: '模型提议完成但缺少可核对证据', source: 'model', observedAt: nowIso })
+        nextStatus = nextNoProgress >= goal.maxNoProgress ? 'paused' : 'blocked'
+        pauseReason = '模型提议完成，但尚未收集到可核对的验收证据，请核对成果或补充检查'
+        notifyKind = 'blocked'
+      } else if (nextNoProgress < goal.maxNoProgress && (activeDependency ||
+          (outcome.action === 'wait' && !outcome.taskId && goal.mode !== 'watch'))) {
         iterStatus = 'waiting_dependency'
         nextStatus = 'waiting_dependency'
-        waitingDep = outcome.waitingDependency ?? (outcome.taskId ? {
-          kind: 'task', taskId: outcome.taskId, runId: outcome.runId ?? undefined, since: nowIso
-        } : { kind: 'event', since: nowIso })
+        waitingDep = { ...(activeDependency ?? { kind: 'event', reason: outcome.summary.slice(0, 400) }), since: nowIso }
       } else if (outcome.action === 'request_approval') {
         iterStatus = 'waiting_approval'
         nextStatus = 'waiting_approval'
@@ -629,20 +743,15 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         iterStatus = 'no_progress'
         nextStatus = 'paused'
         pauseReason = `连续 ${nextNoProgress} 轮未产生可核对进展，已自动暂停等待检查`
+        waitingDep = activeDependency
         notifyKind = 'paused'
       } else if (goal.mode === 'watch') {
         // Watch mode returns to sleep until next scheduled/event wake
         nextStatus = 'waiting_schedule'
       } else if (outcome.action === 'schedule_next' || goal.mode === 'iteration' || goal.mode === 'goal') {
-        if (budgetExceeded) {
-          nextStatus = 'budget_paused'
-          pauseReason = budgetExceeded
-          notifyKind = 'paused'
-        } else {
-          const delayMs = Math.max(0, Math.min(3600_000, Number(outcome.delayMs ?? 200)))
-          nextStatus = delayMs > 0 ? 'waiting_schedule' : 'ready'
-          nextWakeAt = new Date(nowMs + delayMs).toISOString()
-        }
+        const delayMs = Math.max(0, Math.min(3600_000, Number(outcome.delayMs ?? 200)))
+        nextStatus = delayMs > 0 ? 'waiting_schedule' : 'ready'
+        nextWakeAt = new Date(nowMs + delayMs).toISOString()
       }
 
       // Create persistent Handoff at phase boundaries, context pressure, or iteration transitions
@@ -666,6 +775,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
           phase: nextPhase,
           verifiedAchievements: allEvidence.slice(-15),
           unverifiedClaims: unverifiedClaims.slice(-10),
+          acceptanceResults: acceptance.results,
           refs: {
             taskIds: linkedTaskRows.map(r => String(r.id)),
             runIds: linkedTaskRows.map(r => r.runId).filter(Boolean).map(String),
@@ -694,7 +804,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         outcome.metricsBefore ?? null,
         outcome.metricsAfter ?? null,
         Number(progressed),
-        JSON.stringify(verifiedEvidence),
+        JSON.stringify(newEvidence),
         outcome.summary.slice(0, 2000),
         outcome.nextStep ?? null,
         outcome.usage ? JSON.stringify(outcome.usage) : null,
@@ -705,27 +815,30 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
 
       db.prepare(`
         UPDATE goals
-        SET status=?, currentPhase=?, iterationCount=iterationCount+1, noProgressStreak=?,
-            waitingDependency=?, evidenceRefs=?, budgetUsed=?, nextWakeAt=?,
+        SET status=?, currentPhase=?, iterationCount=iterationCount+?, noProgressStreak=?,
+            waitingDependency=?, evidenceRefs=?, acceptanceResults=?, budgetUsed=?, nextWakeAt=?,
             lastProgress=?, pauseReason=?, lastError=?, updatedAt=?
         WHERE id=?
       `).run(
         nextStatus,
         nextPhase,
+        Number(started),
         nextNoProgress,
         waitingDep ? JSON.stringify(waitingDep) : null,
         JSON.stringify(allEvidence),
+        JSON.stringify(acceptance.results),
         JSON.stringify(used),
         nextWakeAt,
-        outcome.summary.slice(0, 1000),
+        progressed ? outcome.summary.slice(0, 1000) : goal.lastProgress,
         pauseReason,
         outcome.error ?? null,
         nowIso,
         goal.id
       )
 
-      const updatedGoal = { ...goal, status: nextStatus, lastProgress: outcome.summary }
-      notifyGoalUpdate(db, updatedGoal, pauseReason ? `${outcome.summary}\n${pauseReason}` : outcome.summary, notifyKind, opts.notify)
+      if (notifyKind !== 'progress' || progressed || goal.notifyPolicy === 'always') {
+        notifyGoalUpdate(db, { ...goal, status: nextStatus }, pauseReason ? `${outcome.summary}\n${pauseReason}` : outcome.summary, notifyKind, opts.notify)
+      }
       changed(db, 'goal', { goalId: goal.id, status: nextStatus, iterationId, phase: nextPhase })
     })
   }
@@ -746,12 +859,14 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     } catch { return }
     if (!goalId) return
     const goal = hydrateGoal(one(db, 'SELECT * FROM goals WHERE id=?', goalId))
-    if (!goal) return
-    if (['completed', 'cancelled', 'paused', 'budget_paused'].includes(goal.status)) return
+    if (!goal || !['waiting_dependency', 'waiting_approval'].includes(goal.status)) return
+    const run = goalDependencyRun(db, goal, goal.waitingDependency)
+    if (!run || run.taskId !== event.taskId || run.id !== event.runId) return
     if (!['completed', 'failed', 'blocked', 'delivery', 'handoff', 'question', 'input_required'].includes(event.kind)) return
 
     if (event.kind === 'input_required') {
-      db.prepare("UPDATE goals SET status='waiting_approval', pauseReason=?, updatedAt=? WHERE id=? AND status IN ('waiting_dependency','running')")
+      if (goal.status === 'waiting_approval') return
+      db.prepare("UPDATE goals SET status='waiting_approval', pauseReason=?, updatedAt=? WHERE id=? AND status='waiting_dependency'")
         .run('工作 Bot 正等待原生授权，请在工作话题中确认后恢复目标', new Date(clock()).toISOString(), goal.id)
       notifyGoalUpdate(db, { ...goal, status: 'waiting_approval' }, '关联工作 Bot 正等待你的原生授权。', 'paused', opts.notify)
       changed(db, 'goal', { goalId: goal.id, status: 'waiting_approval', taskId: event.taskId })
@@ -773,13 +888,31 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     if (!db.isOpen) return
     const nowIso = new Date(clock()).toISOString()
     const due = db.prepare(`
-      SELECT id, iterationCount FROM goals
+      SELECT * FROM goals
       WHERE status IN ('ready','waiting_schedule') AND nextWakeAt IS NOT NULL AND nextWakeAt<=?
       ORDER BY nextWakeAt ASC LIMIT 10
-    `).all(nowIso) as { id: string; iterationCount: number }[]
+    `).all(nowIso)
     for (const row of due) {
-      const triggerKind = row.iterationCount === 0 ? 'initial' : 'continue'
-      wakeGoal(String(row.id), `${triggerKind}:${row.iterationCount + 1}:${nowIso}`, triggerKind)
+      const goal = hydrateGoal(row)
+      const triggerKind = goal.iterationCount === 0 ? 'initial' : 'continue'
+      const run = goalDependencyRun(db, goal, goal.waitingDependency)
+      const event = run && terminalDependencyStates.includes(run.status)
+        ? { taskId: run.taskId, runId: run.id, kind: run.status, status: run.status } : undefined
+      wakeGoal(goal.id, `${triggerKind}:${goal.revision}:${goal.iterationCount + 1}:${nowIso}`, triggerKind, event)
+    }
+    // Recover completed dependencies after a restart or when a run was cancelled before receipt.
+    const settled = db.prepare(`
+      SELECT g.id AS goalId, r.id AS runId, r.taskId, r.status
+      FROM goals g JOIN runs r ON r.id=json_extract(g.waitingDependency,'$.runId')
+      JOIN tasks t ON t.id=r.taskId AND t.id=json_extract(g.waitingDependency,'$.taskId')
+      WHERE g.status IN ('waiting_dependency','waiting_approval') AND r.status IN ('completed','failed','blocked','cancelled')
+        AND t.originThreadId=g.workThreadId AND t.projectId IS g.projectId AND json_extract(t.brief,'$.goalId')=g.id
+      LIMIT 10
+    `).all()
+    for (const row of settled) {
+      wakeGoal(String(row.goalId), `dep-settled:${row.runId}:${row.status}`, 'dependency_event', {
+        taskId: row.taskId, runId: row.runId, kind: row.status, status: row.status
+      })
     }
   }
 

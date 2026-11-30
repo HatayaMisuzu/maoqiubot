@@ -23,6 +23,27 @@ const goalModeLabels = {
   watch: '监控型目标 (Watch)'
 };
 
+const acceptanceStatus = {
+  pending: '待核对', verified: '宿主核对', owner_confirmed: '人工确认', model_assessed: '模型评估'
+};
+
+function acceptanceRules(value = []) {
+  return { key: 'acceptanceChecks', label: '自动验收规则（可选 JSON）', type: 'textarea',
+    value: value.length ? JSON.stringify(value, null, 2) : '',
+    placeholder: '[{"criterion":"交付报告已归档","kind":"file","path":"report.md"}]' };
+}
+
+function readAcceptanceRules(value) {
+  if (!value?.trim()) return [];
+  try { return JSON.parse(value); }
+  catch { throw new Error('自动验收规则须为有效的 JSON 数组'); }
+}
+
+function acceptanceResultLabel(result) {
+  if (!result || result.status === 'pending') return acceptanceStatus.pending;
+  return `${acceptanceStatus[result.status]} · ${result.met ? '满足' : '未满足'}${result.observed != null ? ` · 实测 ${result.observed}` : ''}`;
+}
+
 const notifyLabels = {
   always: '每次都通知',
   on_complete: '完成或出错时通知',
@@ -89,6 +110,10 @@ export function automationView(actions) {
   async function openCreateScheduleDialog(existing = null) {
     const checkersRes = await api('/automations/checkers').catch(() => ({ items: [] }));
     const checkers = checkersRes.items || [];
+    const originalChecker = existing?.triggerConfig?.checkerId;
+    if (originalChecker && !checkers.some(checker => checker.id === originalChecker)) {
+      checkers.unshift({ id: originalChecker, name: '当前检查器未启用' });
+    }
     const originId = state.mainThread?.id || state.threads.find(t => t.instanceId === 'main')?.id;
     if (!originId) throw Error('未找到可用的主会话，请先打开对话工作台。');
 
@@ -105,7 +130,7 @@ export function automationView(actions) {
       ...(!existing ? [{ key: 'projectId', label: '作用范围', options: projectOptions, value: existing?.projectId || '' }] : []),
       {
         key: 'actionKind', label: '执行方式',
-        options: [
+        options: existing?.actionKind === 'goal_wake' ? [{ id: 'goal_wake', name: '唤醒关联持续目标' }] : [
           { id: 'reminder', name: '程序提醒（直接通知，不调用模型）' },
           { id: 'agent_turn', name: '自动唤醒小毛球执行（独立会话）' },
           { id: 'deterministic', name: '确定性系统通知' },
@@ -127,7 +152,7 @@ export function automationView(actions) {
       },
       { key: 'runAt', label: '单次触发时间（trigger=once 时填写）', type: 'datetime-local', value: defaultRunAt },
       { key: 'cron', label: 'Cron 表达式（trigger=cron，如 0 9 * * 1-5 或 @daily）', value: existing?.triggerConfig?.cron || '0 9 * * *' },
-      { key: 'intervalSeconds', label: '间隔秒数（trigger=interval/condition，最少 10 秒）', type: 'number', min: 10, max: 2592000, value: Math.round((existing?.triggerConfig?.intervalMs || 300000) / 1000) },
+      { key: 'intervalSeconds', label: '间隔秒数（trigger=interval/condition，最少 10 秒）', type: 'number', min: 10, max: 2592000, step: 0.001, value: (existing?.triggerConfig?.intervalMs || 300000) / 1000 },
       {
         key: 'checkerId', label: '条件检查器（trigger=condition）',
         options: checkers.length ? checkers.map(c => ({ id: c.id, name: `${c.name} (${c.id})` })) : [{ id: 'home_query', name: '毛球之家记录检查 (home_query)' }],
@@ -145,67 +170,70 @@ export function automationView(actions) {
         ],
         value: existing?.misfirePolicy || 'coalesce'
       },
+      { key: 'maxCatchUp', label: '最多补跑次数（仅限补跑策略）', type: 'number', min: 1, max: 10, value: existing?.maxCatchUp ?? 1, required: true },
+      {
+        key: 'overlapPolicy', label: '上一轮未结束时的策略',
+        options: [{ id: 'skip', name: '跳过' }, { id: 'coalesce', name: '合并为一次' }, { id: 'queue', name: '进入队列' }],
+        value: existing?.overlapPolicy || 'skip'
+      },
+      { key: 'maxQueued', label: '最多排队轮数（仅限排队策略）', type: 'number', min: 1, max: 5, value: existing?.maxQueued ?? 1, required: true },
       {
         key: 'notifyPolicy', label: '通知策略',
         options: Object.entries(notifyLabels).map(([id, name]) => ({ id, name })),
         value: existing?.notifyPolicy || 'on_change'
       },
       { key: 'maxRunsTotal', label: '总运行次数硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing?.budgetConfig?.maxRunsTotal ?? '' },
-      { key: 'maxModelCallsTotal', label: '累计模型调用硬上限', type: 'number', min: 1, max: 100000, value: existing?.budgetConfig?.maxModelCallsTotal ?? 200 }
+      { key: 'maxModelCallsTotal', label: '累计模型调用硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing ? (existing.budgetConfig?.maxModelCallsTotal ?? '') : 200 }
     ];
 
     form(existing ? '编辑自动任务计划' : '新建自动任务计划', fields, existing ? '保存修改' : '创建计划', async values => {
       const triggerKind = values.triggerKind;
+      const originalConfig = triggerKind === existing?.triggerKind ? existing.triggerConfig : null;
       let triggerConfig = {};
       if (triggerKind === 'once') {
-        triggerConfig = { runAt: withLocalTimezone(values.runAt) };
+        triggerConfig = { runAt: originalConfig && values.runAt === defaultRunAt ? originalConfig.runAt : withLocalTimezone(values.runAt) };
       } else if (triggerKind === 'cron') {
         triggerConfig = { cron: values.cron.trim() };
       } else if (triggerKind === 'interval') {
-        triggerConfig = { intervalMs: Number(values.intervalSeconds) * 1000, intervalMode: 'fixed' };
+        triggerConfig = { ...(originalConfig ?? { intervalMode: 'fixed' }), intervalMs: Math.round(Number(values.intervalSeconds) * 1000) };
       } else if (triggerKind === 'condition') {
         let parsedArgs = {};
         try { parsedArgs = JSON.parse(values.checkerArgs || '{}'); } catch { throw Error('条件参数须为合法 JSON 对象'); }
         triggerConfig = {
+          ...(originalConfig ?? { edgeTriggered: true }),
           checkerId: values.checkerId,
           args: parsedArgs,
-          intervalMs: Number(values.intervalSeconds) * 1000,
-          edgeTriggered: true
+          intervalMs: Math.round(Number(values.intervalSeconds) * 1000)
         };
       } else if (triggerKind === 'event') {
-        triggerConfig = { eventTypes: values.eventTypes.split(',').map(s => s.trim()).filter(Boolean) };
+        triggerConfig = { ...originalConfig, eventTypes: values.eventTypes.split(',').map(s => s.trim()).filter(Boolean) };
       }
       const budgetConfig = {
         maxRunsTotal: values.maxRunsTotal === '' ? null : Number(values.maxRunsTotal),
-        maxModelCallsTotal: values.maxModelCallsTotal === '' ? 200 : Number(values.maxModelCallsTotal)
+        maxModelCallsTotal: values.maxModelCallsTotal === '' ? null : Number(values.maxModelCallsTotal)
+      };
+      const settings = {
+        name: values.name,
+        actionKind: values.actionKind,
+        instruction: values.instruction,
+        triggerKind,
+        triggerConfig,
+        timezone: values.timezone,
+        misfirePolicy: values.misfirePolicy,
+        maxCatchUp: Number(values.maxCatchUp),
+        overlapPolicy: values.overlapPolicy,
+        maxQueued: Number(values.maxQueued),
+        notifyPolicy: values.notifyPolicy,
+        budgetConfig
       };
       if (existing) {
         await api('/automations/schedules/' + url(existing.id), {
-          expectedRevision: existing.revision,
-          name: values.name,
-          actionKind: values.actionKind,
-          instruction: values.instruction,
-          triggerKind,
-          triggerConfig,
-          timezone: values.timezone,
-          misfirePolicy: values.misfirePolicy,
-          notifyPolicy: values.notifyPolicy,
-          budgetConfig
+          ...settings, expectedRevision: existing.revision
         }, 'PATCH');
         notice('自动任务计划已更新。');
       } else {
         await api('/automations/schedules', {
-          name: values.name,
-          originThreadId: originId,
-          projectId: values.projectId || null,
-          actionKind: values.actionKind,
-          instruction: values.instruction,
-          triggerKind,
-          triggerConfig,
-          timezone: values.timezone,
-          misfirePolicy: values.misfirePolicy,
-          notifyPolicy: values.notifyPolicy,
-          budgetConfig
+          ...settings, originThreadId: originId, projectId: values.projectId || null
         });
         notice('自动任务计划已创建。');
       }
@@ -234,6 +262,7 @@ export function automationView(actions) {
       },
       { key: 'projectId', label: '所属项目范围', options: projectOptions, value: '' },
       { key: 'acceptanceCriteria', label: '验收条件（每行一条）', type: 'textarea', placeholder: '例如：\n相关测试退出码为 0\n交付报告已归档' },
+      acceptanceRules(),
       { key: 'constraints', label: '硬性约束（每行一条）', type: 'textarea', placeholder: '例如：\n仅修改指定项目目录\n不得擅自推送' },
       { key: 'maxIterations', label: '最大迭代轮数上限（1 - 500）', type: 'number', min: 1, max: 500, value: 12 },
       { key: 'maxTotalModelCalls', label: '累计模型调用硬上限', type: 'number', min: 1, max: 5000, value: 80 },
@@ -252,6 +281,7 @@ export function automationView(actions) {
         originThreadId: originId,
         projectId: values.projectId || null,
         acceptanceCriteria: splitLines(values.acceptanceCriteria),
+        acceptanceChecks: readAcceptanceRules(values.acceptanceChecks),
         constraints: splitLines(values.constraints),
         maxNoProgress: Number(values.maxNoProgress),
         notifyPolicy: values.notifyPolicy,
@@ -290,6 +320,7 @@ export function automationView(actions) {
     form('调整目标 / 追加指令 · ' + goal.title, [
       { key: 'appendInstruction', label: '向持续目标追加新指令（留空不追加）', type: 'textarea', placeholder: '下一轮推进将读取最新目标版本与你的追加说明' },
       { key: 'acceptanceCriteria', label: '验收条件（每行一条）', type: 'textarea', value: (goal.acceptanceCriteria || []).join('\n') },
+      acceptanceRules(goal.acceptanceChecks ?? []),
       { key: 'constraints', label: '硬性约束（每行一条）', type: 'textarea', value: (goal.constraints || []).join('\n') },
       { key: 'maxIterations', label: '最大迭代轮数上限', type: 'number', min: 1, max: 500, value: goal.budgetConfig?.maxIterations ?? 12 },
       { key: 'maxTotalModelCalls', label: '累计模型调用上限', type: 'number', min: 1, max: 5000, value: goal.budgetConfig?.maxTotalModelCalls ?? 80 },
@@ -304,6 +335,7 @@ export function automationView(actions) {
         expectedRevision: goal.revision,
         appendInstruction: values.appendInstruction?.trim() || undefined,
         acceptanceCriteria: splitLines(values.acceptanceCriteria),
+        acceptanceChecks: readAcceptanceRules(values.acceptanceChecks),
         constraints: splitLines(values.constraints),
         notifyPolicy: values.notifyPolicy,
         budgetConfig: {
@@ -366,7 +398,11 @@ export function automationView(actions) {
       ),
       goal.pauseReason ? el('p', 'form-err', '暂停 / 阻塞原因：' + goal.pauseReason) : null,
       goal.acceptanceCriteria?.length
-        ? el('div', '', el('strong', '', '验收条件'), el('ul', '', ...goal.acceptanceCriteria.map(c => el('li', '', c))))
+        ? el('div', '', el('strong', '', '验收条件'), el('ul', '', ...goal.acceptanceCriteria.map(c => {
+          const result = goal.acceptanceResults?.find(item => item.criterion === c);
+          return el('li', '', c, el('div', 'muted', acceptanceResultLabel(result)),
+            result?.rationale ? el('small', '', result.rationale) : null);
+        })))
         : null,
       goal.constraints?.length
         ? el('div', '', el('strong', '', '硬性约束'), el('ul', '', ...goal.constraints.map(c => el('li', '', c))))
@@ -414,6 +450,7 @@ export function automationView(actions) {
       ...(goal.handoffs?.length ? goal.handoffs.map(h => el('details', 'fold-card',
         el('summary', '', `Epoch ${h.contextEpoch} · 第 ${h.iterationNumber} 轮 · ${h.phase}${h.invalidated ? '（已失效）' : ''} · ${at(h.createdAt)}`),
         el('small', 'muted', `原因：${h.reason} · 已核对成果 ${h.verifiedAchievements?.length || 0} 条 · 待核对声明 ${h.unverifiedClaims?.length || 0} 条`),
+        ...(h.acceptanceResults?.map(result => el('p', 'muted', `${result.criterion} · ${acceptanceResultLabel(result)}`)) ?? []),
         h.nextStep ? el('p', 'text', '建议下一步：' + h.nextStep) : null
       )) : [el('p', 'muted', '尚无跨上下文交接记录。')])
     );

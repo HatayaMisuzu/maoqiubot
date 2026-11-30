@@ -107,6 +107,37 @@ test('RPC 真实 EPIPE 会终止忽略 SIGTERM 的 Agent 及仍在执行的后�
   assert.equal(readFileSync(heartbeat).length, size, 'old Agent tools must stop before a replacement starts')
 })
 
+test('Windows RPC 断开后终止仍在工作的原生 Agent 进程树', { skip: process.platform !== 'win32' }, async t => {
+  const script = String.raw`
+    const {spawn}=require('node:child_process');
+    const child=spawn(process.execPath,['-e',"process.stdout.write('ready');setInterval(()=>{},1000)"],
+      {stdio:['ignore','pipe','ignore'],windowsHide:true});
+    child.stdout.once('data',()=>process.stdout.write(JSON.stringify({method:'ready',params:{pid:child.pid}})+'\n'));
+    setInterval(()=>{},1000);
+  `
+  const rpc = new Rpc({ id:'windows-pipe-tree', name:'Agent process tree fixture', adapterKey:'dsh',
+    workspaceRef:process.cwd(), command:process.execPath, args:['-e',script] })
+  let descendantPid
+  const alive = pid => {
+    if (!pid) return false
+    try { process.kill(pid, 0); return true }
+    catch (error) { if (error.code === 'ESRCH') return false; throw error }
+  }
+  t.after(() => {
+    rpc.close()
+    if (alive(descendantPid)) process.kill(descendantPid)
+  })
+  const [ready] = await once(rpc, 'incoming', { signal: AbortSignal.timeout(5000) })
+  descendantPid = ready.params.pid
+  assert.equal(alive(descendantPid), true)
+  const closed = once(rpc.process, 'close', { signal: AbortSignal.timeout(5000) })
+  rpc.process.stdin.destroy(Object.assign(new Error('EPIPE'), { code: 'EPIPE' }))
+  await closed
+  const end = Date.now() + 3000
+  while (alive(descendantPid) && Date.now() < end) await delay(25)
+  assert.equal(alive(descendantPid), false)
+})
+
 test('connector keeps other instances online when a pinned runtime changes',async()=>{
   const temp=realpathSync(mkdtempSync(join(tmpdir(),'maoqiu-changed-scope-')))
   const app=startServer({port:0,dataDir:join(temp,'server'),chat:false})

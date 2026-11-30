@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { id, now, one, unpack } from '../db/index.ts'
+import type { AcceptanceResult } from './evidence.ts'
 
 export type VerifiedAchievement = {
   summary: string
@@ -7,6 +8,9 @@ export type VerifiedAchievement = {
   refId: string
   exitCode?: number
   verifiedAt: string
+  progressKey?: string
+  version?: string
+  sourceOrder?: number
 }
 
 export type UnverifiedClaim = {
@@ -25,6 +29,7 @@ export type GoalHandoffRecord = {
   phase: string
   verifiedAchievements: VerifiedAchievement[]
   unverifiedClaims: UnverifiedClaim[]
+  acceptanceResults: AcceptanceResult[]
   refs: {
     workspaceRef?: string | null
     nativeSessionIds?: string[]
@@ -42,7 +47,7 @@ export type GoalHandoffRecord = {
 }
 
 function hydrateHandoff(row: any): GoalHandoffRecord {
-  const unpacked = unpack(row, ['verifiedAchievements', 'unverifiedClaims', 'refsJson', 'constraintsJson', 'budgetSnapshot', 'blockersJson'])
+  const unpacked = unpack(row, ['verifiedAchievements', 'unverifiedClaims', 'acceptanceResults', 'refsJson', 'constraintsJson', 'budgetSnapshot', 'blockersJson'])
   return {
     id: String(unpacked.id),
     goalId: String(unpacked.goalId),
@@ -53,6 +58,7 @@ function hydrateHandoff(row: any): GoalHandoffRecord {
     phase: String(unpacked.phase),
     verifiedAchievements: Array.isArray(unpacked.verifiedAchievements) ? unpacked.verifiedAchievements : [],
     unverifiedClaims: Array.isArray(unpacked.unverifiedClaims) ? unpacked.unverifiedClaims : [],
+    acceptanceResults: Array.isArray(unpacked.acceptanceResults) ? unpacked.acceptanceResults : [],
     refs: unpacked.refsJson && typeof unpacked.refsJson === 'object' ? unpacked.refsJson : {},
     constraints: Array.isArray(unpacked.constraintsJson) ? unpacked.constraintsJson : [],
     budgetSnapshot: unpacked.budgetSnapshot && typeof unpacked.budgetSnapshot === 'object' ? unpacked.budgetSnapshot : {},
@@ -72,6 +78,7 @@ export function createGoalHandoff(db: DatabaseSync, params: {
   phase: string
   verifiedAchievements: VerifiedAchievement[]
   unverifiedClaims: UnverifiedClaim[]
+  acceptanceResults?: AcceptanceResult[]
   refs: GoalHandoffRecord['refs']
   constraints: string[]
   budgetSnapshot: Record<string, unknown>
@@ -100,15 +107,16 @@ export function createGoalHandoff(db: DatabaseSync, params: {
     INSERT INTO goal_handoffs(
       id, goalId, goalRevision, iterationNumber, contextEpoch, reason, phase,
       verifiedAchievements, unverifiedClaims, refsJson, constraintsJson,
-      budgetSnapshot, blockersJson, nextStep, invalidated, createdAt
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)
+      budgetSnapshot, blockersJson, nextStep, invalidated, createdAt, acceptanceResults
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)
   `).run(
     handoffId, params.goalId, params.goalRevision, params.iterationNumber, params.contextEpoch,
     params.reason, params.phase.slice(0, 120),
     JSON.stringify(safeVerified), JSON.stringify(safeUnverified),
     JSON.stringify(params.refs ?? {}), JSON.stringify(params.constraints.slice(0, 30)),
     JSON.stringify(params.budgetSnapshot ?? {}), JSON.stringify(params.blockers.slice(0, 20)),
-    params.nextStep ? params.nextStep.slice(0, 800) : null, createdAt
+    params.nextStep ? params.nextStep.slice(0, 800) : null, createdAt,
+    JSON.stringify(params.acceptanceResults ?? [])
   )
   return hydrateHandoff(one(db, 'SELECT * FROM goal_handoffs WHERE id=?', handoffId))
 }

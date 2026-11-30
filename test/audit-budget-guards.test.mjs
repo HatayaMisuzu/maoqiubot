@@ -188,11 +188,11 @@ for (const kind of ['goal', 'schedule']) {
 
 test('自动计划的预算累计将混合用量中的缺失调用保留下来', t => {
   const root = mkdtempSync(join(tmpdir(), 'maoqiu-audit-schedule-budget-'))
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
   const app = startServer({ port: 0, dataDir: root, chat: false })
   t.after(async () => {
     app.server.closeAllConnections()
     await app.close()
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
   const origin = app.db.prepare("SELECT * FROM threads WHERE instanceId='main' AND projectId IS NULL ORDER BY rowid LIMIT 1").get()
   const schedule = createSchedule(app.db, root, {

@@ -1,0 +1,60 @@
+{
+  "type": "object",
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": ["reply", "tool", "delegate", "wait", "request_approval", "propose_complete", "block", "schedule_next"]
+    },
+    "text": {"type": "string"},
+    "summary": {"type": "string"},
+    "tool": {"type": "string"},
+    "arguments": {"type": "string"},
+    "instanceId": {"type": "string"},
+    "goal": {"type": "string"},
+    "constraints": {"type": "array", "items": {"type": "string"}},
+    "doneWhen": {"type": "array", "items": {"type": "string"}},
+    "phase": {"type": ["string", "null"]},
+    "hypothesis": {"type": ["string", "null"]},
+    "metricsBefore": {"type": ["string", "null"]},
+    "metricsAfter": {"type": ["string", "null"]},
+    "progressed": {"type": ["boolean", "null"]},
+    "nextStep": {"type": ["string", "null"]},
+    "delayMs": {"type": ["number", "null"]},
+    "handoffRequired": {"type": "boolean"},
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "summary": {"type": "string"},
+          "evidenceKind": {
+            "type": "string",
+            "enum": ["task_receipt", "delivery_check", "test_exit", "home_record", "file_read", "tool_receipt"]
+          },
+          "refId": {"type": "string"}
+        },
+        "required": ["summary", "evidenceKind", "refId"],
+        "additionalProperties": false
+      }
+    },
+    "acceptanceAssessments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "criterion": {"type": "string"},
+          "met": {"type": "boolean"},
+          "rationale": {"type": "string"}
+        },
+        "required": ["criterion", "met", "rationale"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "action", "text", "summary", "tool", "arguments", "instanceId", "goal", "constraints", "doneWhen",
+    "phase", "hypothesis", "metricsBefore", "metricsAfter", "progressed", "nextStep", "delayMs", "handoffRequired",
+    "evidence", "acceptanceAssessments"
+  ],
+  "additionalProperties": false
+}
