@@ -5,6 +5,7 @@ import type { DB, Context, Principal } from './common.ts';
 import { initSpaces, createSpace, spaceApi } from './spaces.ts';
 import { memoryCandidates, search } from './search.ts';
 import { resetChatContext, sharedRecordSql } from './visibility.ts';
+import { authoritativeProjectSpecs } from '../subbots/specs.ts';
 
 const recordTypes = ['requirement','decision','preference','note','conclusion','handoff','comment','reply','todo','result','progress','start','artifact','verified','next','blocked','failure','stopped','partial','completed'];
 const maxAttachmentBytes=16*1024*1024;
@@ -283,11 +284,12 @@ function brief(db:DB,p:Principal,id:string,strictSources=false) {
     }
   }
   const externalChecks=by('verified').filter(r=>r.submitter!=='owner');
+  const authoritativeSpecs=authoritativeProjectSpecs(db,id);
   return {project,requirements:by('requirement'),preferences:[...by('preference'),...personalPrefs],decisions:by('decision'),latestWork,
     handoffs:by('handoff'),openItems,pendingVerification,
     verified:[...by('verified').filter(r=>r.submitter==='owner').map(r=>({...r,verificationSource:'user'})),...verified],
     claimedVerification:[...externalChecks.map(r=>({...r,verificationSource:'self_reported'})),...claimedVerification],
-    nextSteps:[...by('next'),...nextSteps],records};
+    nextSteps:[...by('next'),...nextSteps],records,authoritativeSpecs};
 }
 const claimsConfirmation=(value:unknown)=>['user','confirmed','observed'].some(status=>status===value);
 const confirmed=(r:any)=>['owner','server'].includes(r.confirmationBy??r.submitter) && claimsConfirmation(r.confirmation);
@@ -321,7 +323,7 @@ export function prepareProjectContext(db:DB,id:string) {
     ...factRecord(r),body:r.body.slice(0,1800),version:r.extra?.version,
     remaining:Array.isArray(r.extra?.remaining)?r.extra.remaining.slice(0,8).filter((v:any)=>typeof v==='string').map((v:string)=>v.slice(0,400)):[]
   }));
-  return {project:{id,name:data.project.name},facts,handoffs,openItems:data.openItems.slice(0,12).map(item=>item.slice(0,500)),
+  return {project:{id,name:data.project.name},authoritativeSpecs:data.authoritativeSpecs,facts,handoffs,openItems:data.openItems.slice(0,12).map(item=>item.slice(0,500)),
     pendingVerification:data.pendingVerification.slice(0,6).map(r=>({...r,criteria:r.criteria.slice(0,6).map((s:string)=>s.slice(0,400))})),
     ...(factBudget<=0?{moreFacts:true}:{})};
 }

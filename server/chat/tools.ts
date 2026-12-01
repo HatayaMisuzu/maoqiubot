@@ -36,6 +36,22 @@ import {
   dismissOptimizationProposal, listOptimizations, revertOptimizationProposal,
   unifiedWorkbenchConfig, updateModelSafeParams
 } from '../self-improve/index.ts'
+import type { ExecutionPrincipal } from './principal.ts'
+import {
+  checkMainBotSubbotAuthorization, createSubbot, forbiddenSubbotTools, getSubbot, listSubbots,
+  normalizeSubbotManagementPolicy, subbotImpact, subbotLifecycle, subbotManagementPolicy, updateSubbot,
+  type SubbotManagementPolicy
+} from '../subbots/index.ts'
+import { createProjectSpec, getProjectSpec, listProjectSpecs, updateProjectSpec } from '../subbots/specs.ts'
+import { forgetBotMemory, listBotMemories, saveBotMemory, updateBotMemory } from '../subbots/memories.ts'
+import {
+  addTeamMember, createTeam, getTeam, listBotMessages, listTeams, removeTeamMember,
+  sendBotMessage, supervisionOverview, updateTeam
+} from '../subbots/teams.ts'
+import {
+  createDeliverable, getDeliverable, listDeliverables, updateDeliverable, verifyDeliverableOnDisk
+} from '../deliverables/index.ts'
+import { localFilesEdit, localFilesSearch, processStructuredData } from './data-tools.ts'
 
 export type DesktopBridge={
   status():unknown; restart():Promise<unknown>; save(settings:unknown):unknown;
@@ -54,11 +70,15 @@ export type ToolServices={desktop?:DesktopBridge;listSessions?(inst:any,cursor:s
   probeModelCapability?(modelId:string,capability:string,signal?:AbortSignal):Promise<unknown>}
 
 type Policy={task:boolean;memory:boolean;homeContent:boolean;homeSpace:boolean;personalInProject:boolean;readRoots:string[];writeRoots:string[];
-  pluginCreator?:boolean;desktop?:boolean;memoryCandidates?:boolean;routineWrites?:boolean;routineRouting?:boolean;projectDirectories?:boolean;toolBudget?:number;toolHardLimit?:number}
+  pluginCreator?:boolean;desktop?:boolean;memoryCandidates?:boolean;routineWrites?:boolean;routineRouting?:boolean;projectDirectories?:boolean;toolBudget?:number;toolHardLimit?:number;
+  subbotManagement?:SubbotManagementPolicy}
 const policyFile='chat-policy.json'
-export const chatPolicy=(dir:string)=>readLocal<Policy>(dir,policyFile,{
-  task:true,memory:true,homeContent:false,homeSpace:false,personalInProject:false,readRoots:[],writeRoots:[]
-})
+export const chatPolicy=(dir:string)=>{
+  const raw=readLocal<Policy>(dir,policyFile,{
+    task:true,memory:true,homeContent:false,homeSpace:false,personalInProject:false,readRoots:[],writeRoots:[]
+  })
+  return {...raw,subbotManagement:subbotManagementPolicy(dir)}
+}
 export function saveChatPolicy(dir:string,b:any){
   const p=chatPolicy(dir)
   for(const key of ['task','memory','homeContent','homeSpace','personalInProject','pluginCreator','desktop','memoryCandidates','routineWrites','routineRouting','projectDirectories'] as const){
@@ -77,11 +97,17 @@ export function saveChatPolicy(dir:string,b:any){
     p[key]=b[key]
   }
   if((p.toolBudget??10)>(p.toolHardLimit??100))fail('软工具预算不能高于硬上限')
+  if(b.subbotManagement!==undefined){
+    p.subbotManagement=normalizeSubbotManagementPolicy(b.subbotManagement,p.subbotManagement)
+  }
   writeLocal(dir,policyFile,p)
   return p
 }
 export type Core={db:DatabaseSync;dir:string;thread:any;current:any;model?:Pick<ModelConfig,'shareProject'|'sharePersonal'|'shareAttachments'>;
-  allowedInstances:any[];materials:any[];attachmentIds:string[];signal:AbortSignal;actor:'user'|'work_bot'|'system';
+  allowedInstances:any[];materials:any[];attachmentIds:string[];signal:AbortSignal;actor:'user'|'work_bot'|'system'|'subbot';
+  principal?:ExecutionPrincipal;
+  onWakeSubbot?:(subbotId:string,msg:any)=>void;
+  discoveredTools?:Set<string>;
   /** Immutable scope retained by system turns while tool routing changes the working view. */
   backgroundProjectId?:string|null; backgroundAllowedInstanceIds?:ReadonlySet<string>;
   captureFileDigest?:boolean;
@@ -134,7 +160,7 @@ function recordForScope(c:Core,id:string,asOwner=false){
 }
 const scopeQuery=(c:Core):Record<string,string>=>c.thread.projectId?{projectId:c.thread.projectId}:{scope:'personal'}
 const idPath=(v:unknown)=>encodeURIComponent(required(v,'标识'))
-const tools=[
+const tools:Tool[]=[
   define('home_project_directory','把授权根目录下的现有目录登记为逻辑项目；明确要求全新软件时可新建子目录。返回实际可复用实例。',{
     name:'string',directory:'string',root:'integer',createDirectory:'boolean'},['name','directory','root'],{
     group:'homeContent',confirm:true,allowed:c=>!c.thread.projectId&&c.actor==='user'&&(!c.model||c.model.shareProject&&c.model.shareAttachments),
@@ -353,9 +379,13 @@ const tools=[
         .map(({id,enabled,loaded,error})=>({id,enabled,loaded,hasError:!!error}))??[]
       return {offlineBots:c.allowedInstances.filter(i=>!i.online).map(({id,name})=>({id,name})),tasks,coordination,extensions}
     }}),
-  define('task_delegate','创建工作任务。协调策略默认为 notify；仅用户明确要求时选择 assist 或 handoff，后者须指定 handoffTargets。',
-    {instanceId:'string',goal:'string',workThreadId:'string',taskId:'string',routeReason:'string',constraints:'array',doneWhen:'array',refs:'array',coordination:'string',handoffTargets:'array'},['instanceId','goal'],
+  define('task_delegate','创建工作任务。可指定 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；仅用户明确要求时选择 assist 或 handoff。',
+    {instanceId:'string',goal:'string',workThreadId:'string',taskId:'string',routeReason:'string',constraints:'array',doneWhen:'array',refs:'array',coordination:'string',handoffTargets:'array',dependsOnTaskIds:'array',teamId:'string',priority:'integer'},['instanceId','goal'],
     {group:'task',confirm:true,execute:(c,a)=>{
+      if(c.actor==='subbot'||c.principal?.executorKind==='subbot'){
+        const perms=c.principal?.subbotPermissions
+        if(!perms?.allowDelegate||!perms.allowedDelegateIds.includes(String(a.instanceId)))fail('该小毛球未获准向目标 Bot 委派任务',403)
+      }
       if(!c.allowedInstances.some(i=>i.id===a.instanceId))fail('实例不在当前授权范围',403)
       if(a.routeReason!==undefined&&(typeof a.routeReason!=='string'||a.routeReason.length>1000))fail('路由依据最多 1000 字符')
       if(a.taskId){
@@ -383,12 +413,20 @@ const tools=[
     }}),
   define('home_search','按关键词查当前范围的来源、笔记、交接和记录',{query:'string',kind:'string'},['query'],
     {execute:(c,a)=>{
+      if(c.actor==='subbot'||c.principal?.executorKind==='subbot'){
+        if(!c.principal?.subbotPermissions?.allowHomeRead)fail('此小毛球未获准读取毛球之家资料',403)
+        if(!c.thread.projectId&&!c.principal.subbotPermissions.allowPersonalMemory)fail('此小毛球未获准读取个人资料',403)
+      }
       if(c.model&&!c.model.shareAttachments&&a.kind==='source')fail('此模型未获授权读取原件资料',403)
       const kind=c.model&&!c.model.shareAttachments?'record':a.kind
       return home(c,'GET','/search',{}, {...scopeQuery(c),q:a.query,limit:'20',...(kind?{kind}:{})})
     }}),
   define('home_get','读取当前项目简报、记录、已授权来源、附件元数据或空间',{kind:'string',id:'string'},['kind'],
     {execute:(c,a)=>{
+      if(c.actor==='subbot'||c.principal?.executorKind==='subbot'){
+        if(!c.principal?.subbotPermissions?.allowHomeRead)fail('此小毛球未获准读取毛球之家资料',403)
+        if(!c.thread.projectId&&!c.principal.subbotPermissions.allowPersonalMemory)fail('此小毛球未获准读取个人资料',403)
+      }
       const project=c.thread.projectId
       if(a.kind==='record')return recordForScope(c,a.id)
       if(a.kind==='brief'&&project){
@@ -416,9 +454,14 @@ const tools=[
     }}),
   define('home_record_save','在当前项目保存记录、待办或交接',{type:'string',body:'string',refs:'array',sourceId:'string',remaining:'array',version:'string'},['type','body'],
     {group:'homeContent',confirm:true,project:true,execute:(c,a)=>{
+      if(c.actor==='subbot'||c.principal?.executorKind==='subbot'){
+        if(!c.principal?.subbotPermissions?.allowHomeWrite)fail('此小毛球未获准写入毛球之家记录',403)
+        if(!['note','handoff','todo'].includes(String(a.type)))fail('小毛球仅可写入普通笔记、待办或交接，不能直接写入项目权威规范或决策',403)
+      }
       if(!['note','decision','requirement','handoff','todo'].includes(a.type))fail('该记录类型需所有者直接操作')
+      const author=(c.actor==='subbot'||c.principal?.executorKind==='subbot')?(one(c.db,'SELECT displayName FROM subbots WHERE id=?',c.principal?.executorId)?.displayName??c.principal?.executorId??'小毛球'):'毛球'
       return home(c,'POST','/projects/'+idPath(c.thread.projectId)+'/records',{type:a.type,body:a.body,refs:a.refs,sourceId:a.sourceId,
-        author:'小毛球',extra:{...trail(c),remaining:a.remaining,version:a.version}})
+        author,extra:{...trail(c),remaining:a.remaining,version:a.version,executorId:c.principal?.executorId??'main'}})
     }}),
   define('home_record_update','修订当前项目的一条普通记录，保留原版本',{id:'string',expectedRevision:'integer',body:'string'},['id','expectedRevision','body'],
     {group:'homeContent',confirm:true,project:true,execute:(c,a)=>{
@@ -450,9 +493,18 @@ const tools=[
       const preview=home(c,'POST',endpoint,{...a,mode:'preview'})
       return a.mode==='apply'?home(c,'POST',endpoint,a):preview
     }}),
-  define('memory_search','查找当前项目或个人范围内的记忆',{query:'string'},['query'],{execute:(c,a)=>
-    home(c,'GET','/search',{}, {...scopeQuery(c),q:a.query,kind:'record',limit:'20'})}),
+  define('memory_search','查找当前项目或个人范围内的记忆',{query:'string'},['query'],{execute:(c,a)=>{
+    if(c.actor==='subbot'||c.principal?.executorKind==='subbot'){
+      if(!c.thread.projectId&&!c.principal?.subbotPermissions?.allowPersonalMemory)fail('此小毛球未获准读取个人长期记忆',403)
+      if(c.thread.projectId&&!c.principal?.subbotPermissions?.allowHomeRead)fail('此小毛球未获准读取项目资料',403)
+    }
+    return home(c,'GET','/search',{}, {...scopeQuery(c),q:a.query,kind:'record',limit:'20'})
+  }}),
   define('memory_get','读取一条当前范围的记忆及修订',{id:'string'},['id'],{execute:(c,a)=>{
+    if(c.actor==='subbot'||c.principal?.executorKind==='subbot'){
+      if(!c.thread.projectId&&!c.principal?.subbotPermissions?.allowPersonalMemory)fail('此小毛球未获准读取个人长期记忆',403)
+      if(c.thread.projectId&&!c.principal?.subbotPermissions?.allowHomeRead)fail('此小毛球未获准读取项目资料',403)
+    }
     recordForScope(c,a.id)
     return home(c,'GET','/records/'+idPath(a.id),{},{history:'1'})
   }}),
@@ -510,10 +562,10 @@ const tools=[
   define('utility_daily','查询、创建、修改或处理当前范围的待办和提醒。dueAt 使用含时区的 ISO 时间。',
     {action:'string',id:'string',kind:'string',body:'string',dueAt:'string',expectedRevision:'integer'},['action'],{
       confirm:a=>a.action!=='list',execute:(c,a)=>dailyAction(c.db,c.thread,a)}),
-  define('automation_manage','查询、创建、修改、暂停、恢复、取消、删除或查看自动任务计划（单次、Cron周期、间隔、条件、事件）。创建与修改需用户确认。',
+  define('automation_manage','查询、创建、修改、暂停、恢复、取消、删除或查看自动任务计划（单次、Cron周期、间隔、条件、事件；可指定 executorBotId 由毛球或小毛球执行）。创建与修改需用户确认。',
     {action:'string',id:'string',name:'string',actionKind:'string',instruction:'string',triggerKind:'string',triggerConfig:'object',
       actionConfig:'object',timezone:'string',misfirePolicy:'string',overlapPolicy:'string',notifyPolicy:'string',
-      maxCatchUp:'integer',maxQueued:'integer',workThreadId:'string',budgetConfig:'object',expectedRevision:'integer',allowDelegate:'boolean',confirm:'boolean'},['action'],{
+      maxCatchUp:'integer',maxQueued:'integer',workThreadId:'string',budgetConfig:'object',expectedRevision:'integer',allowDelegate:'boolean',executorBotId:'string',confirm:'boolean'},['action'],{
       allowed:c=>c.actor==='user',
       confirm:a=>!['list','get','history'].includes(String(a.action)),
       execute:(c,a)=>{
@@ -532,10 +584,10 @@ const tools=[
         if(action==='delete')return deleteSchedule(c.db,scheduleId,a.confirm===true)
         fail('不支持的自动任务操作')
       }}),
-  define('goal_manage','查询、创建、调整、暂停、恢复或停止持续推进目标（支持 goal/iteration/watch 模式）。变更操作需用户确认。',
+  define('goal_manage','查询、创建、调整、暂停、恢复或停止持续推进目标（支持 goal/iteration/watch 模式，可指定 executorBotId 与 teamId）。变更操作需用户确认。',
     {action:'string',id:'string',title:'string',goalText:'string',mode:'string',acceptanceCriteria:'array',acceptanceChecks:'array',constraints:'array',
       allowedInstances:'array',budgetConfig:'object',notifyPolicy:'string',maxNoProgress:'integer',appendInstruction:'string',
-      watchTrigger:'object',expectedRevision:'integer',confirm:'boolean'},['action'],{
+      watchTrigger:'object',executorBotId:'string',teamId:'string',expectedRevision:'integer',confirm:'boolean'},['action'],{
       allowed:c=>c.actor==='user',
       confirm:a=>!['list','get'].includes(String(a.action)),
       execute:(c,a)=>{
@@ -564,7 +616,7 @@ const tools=[
         .slice(0,30).map(({skill})=>{const {root,projectId,...meta}=skill;return meta})
     }}),
   define('skill_read','按 ID 读取 Skill 正文或 references/、assets/ 中的文本',{id:'string',path:'string'},['id'],{
-    allowed:c=>c.actor==='user'&&(!c.model||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)),execute:(c,a)=>{
+    allowed:c=>(c.actor==='user'||c.actor==='subbot')&&(!c.model||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)),execute:(c,a)=>{
       const skill=c.plugins?.skills(c.thread.projectId).find(s=>s.id===a.id)
       if(!skill)fail('当前范围内没有该 Skill',404)
       const path=a.path??'SKILL.md'
@@ -866,6 +918,202 @@ const tools=[
         if(action==='revert')return revertOptimizationProposal(c.db,c.dir,proposalId,{plugins:c.plugins})
         fail('不支持的优化提案操作')
       }}),
+  // ─── Multi-Bot, Shared Specs, Working Memory, Messaging, File/Data, Tool Catalog & Deliverables ───
+  define('tool_catalog_search','搜索当前主体已获授权且可用的工具目录（不会暴露未授权工具或插件）。',{query:'string',limit:'integer'},[],{
+    public:true,allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',execute:(c,a)=>{
+      const q=String(a.query??'').trim().toLowerCase()
+      const limit=Math.max(1,Math.min(40,typeof a.limit==='number'?a.limit:20))
+      const all=toolsFor(c)
+      const matched=q?all.filter(t=>t.name.toLowerCase().includes(q)||t.description.toLowerCase().includes(q)):all
+      return {totalAuthorized:all.length,items:matched.slice(0,limit).map(({name,description})=>({name,description}))}
+    }}),
+  define('tool_schema_read','按需读取一个已授权工具的完整参数 Schema 以便调用。',{name:'string'},['name'],{
+    public:true,allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',execute:(c,a)=>{
+      const name=required(a.name,'工具名称')
+      const entry=builtin.get(name)??c.plugins?.tools.get(name)
+      if(!entry||!available(c,entry))fail('该工具不存在或不在当前授权范围内',403)
+      c.discoveredTools?.add(name)
+      return {name:entry.name,description:entry.description,parameters:entry.parameters}
+    }}),
+  define('subbot_manage','管理内部小毛球：list/get/impact/memories 查看；create 创建；update 调整职责/模型/权限/项目；pause/resume/archive/restore/delete 管理生命周期。超出预授权范围时须由用户确认。',
+    {action:'string',id:'string',displayName:'string',rolePrompt:'string',lifecyclePolicy:'string',modelMode:'string',modelId:'string',
+      projectIds:'array',personalScope:'boolean',permissions:'object',expectedRevision:'integer',includeArchived:'boolean',confirm:'boolean'},['action'],{
+      public:true,allowed:c=>c.actor==='user',
+      confirm:a=>!['list','get','impact','memories'].includes(String(a.action)),
+      execute:(c,a)=>{
+        const action=String(a.action)
+        if(action==='list')return {items:listSubbots(c.db,c.dir,{includeArchived:a.includeArchived===true,projectId:c.thread.projectId??undefined,plugins:c.plugins})}
+        if(action==='create'){
+          checkMainBotSubbotAuthorization(c.db,c.dir,'create',a)
+          const projectIds=a.projectIds!==undefined?a.projectIds:(c.thread.projectId?[c.thread.projectId]:[])
+          return createSubbot(c.db,c.dir,{...a,projectIds},{actor:'main_bot',sourceMessageId:c.current.id,plugins:c.plugins})
+        }
+        const subId=required(a.id,'小毛球 ID')
+        if(action==='get')return getSubbot(c.db,c.dir,subId,c.plugins)
+        if(action==='impact')return subbotImpact(c.db,subId)
+        if(action==='memories'){
+          return {items:listBotMemories(c.db,subId,{projectId:c.thread.projectId??null,hasProjectFilter:c.thread.projectId!=null,limit:30})}
+        }
+        if(action==='update'){
+          checkMainBotSubbotAuthorization(c.db,c.dir,'update',a)
+          return updateSubbot(c.db,c.dir,subId,a,{actor:'main_bot',plugins:c.plugins})
+        }
+        if(['pause','resume','archive','restore','delete'].includes(action)){
+          checkMainBotSubbotAuthorization(c.db,c.dir,action as any,a)
+          return subbotLifecycle(c.db,c.dir,subId,{action,expectedRevision:a.expectedRevision,confirm:a.confirm===true},{actor:'main_bot',plugins:c.plugins})
+        }
+        fail('不支持的小毛球管理操作')
+      }}),
+  define('team_manage','管理项目协作小组：list/get 查看；create 创建小组；update 更新小组；add_member/remove_member 调整成员与职责。',
+    {action:'string',id:'string',projectId:'string',name:'string',description:'string',leadBotId:'string',status:'string',
+      members:'array',botId:'string',role:'string',responsibilities:'string',canDirectCommunicate:'boolean',expectedRevision:'integer'},['action'],{
+      public:true,allowed:c=>c.actor==='user',
+      confirm:a=>!['list','get'].includes(String(a.action)),
+      execute:(c,a)=>{
+        const action=String(a.action)
+        const pid=a.projectId??c.thread.projectId??null
+        if(action==='list')return {items:listTeams(c.db,{projectId:pid??undefined})}
+        if(action==='get')return getTeam(c.db,required(a.id,'小组 ID'))
+        checkMainBotSubbotAuthorization(c.db,c.dir,'team',{...a,projectId:pid})
+        if(action==='create')return createTeam(c.db,{...a,projectId:required(pid,'projectId')},{actor:'main_bot'})
+        const teamId=required(a.id,'小组 ID')
+        if(action==='update')return updateTeam(c.db,teamId,a)
+        if(action==='add_member')return addTeamMember(c.db,teamId,a)
+        if(action==='remove_member')return removeTeamMember(c.db,teamId,required(a.botId,'botId'))
+        fail('不支持的小组操作')
+      }}),
+  define('project_spec_manage','读取或维护当前项目的唯一权威共享规范（requirement/constraint/decision/acceptance）。小毛球仅可读，不可写入权威规范。',
+    {action:'string',id:'string',category:'string',title:'string',body:'string',status:'string',expectedVersion:'integer',includeArchived:'boolean'},['action'],{
+      project:true,allowed:c=>c.actor==='user'||(c.actor==='subbot'&&c.principal?.subbotPermissions?.allowHomeRead!==false)||c.actor==='system',
+      confirm:a=>['create','update','archive'].includes(String(a.action)),
+      execute:(c,a)=>{
+        const action=String(a.action)
+        const projectId=required(c.thread.projectId,'projectId')
+        if(action==='list')return {items:listProjectSpecs(c.db,projectId,{includeArchived:a.includeArchived===true,category:a.category})}
+        if(action==='get'||action==='history'){
+          const spec=getProjectSpec(c.db,required(a.id,'规范 ID'),action==='history')
+          if(spec.projectId!==projectId)fail('规范不属于当前项目',403)
+          return spec
+        }
+        if(c.actor!=='user')fail('只有所有者或获准的主 Bot 可修改项目权威规范，小毛球仅可读取',403)
+        if(action==='create')return createProjectSpec(c.db,projectId,a,{author:'毛球',sourceKind:'main_bot',sourceRef:c.current.id})
+        const specId=required(a.id,'规范 ID')
+        const existing=getProjectSpec(c.db,specId)
+        if(existing.projectId!==projectId)fail('规范不属于当前项目',403)
+        if(action==='update')return updateProjectSpec(c.db,specId,a,{author:'毛球',sourceKind:'main_bot',sourceRef:c.current.id})
+        if(action==='archive')return updateProjectSpec(c.db,specId,{status:'archived',expectedVersion:a.expectedVersion},{author:'毛球',sourceKind:'main_bot',sourceRef:c.current.id})
+        fail('不支持的项目规范操作')
+      }}),
+  define('bot_memory_manage','读写小毛球自己的隔离工作记忆（按 Bot 与项目范围严格隔离）。不污染个人长期记忆或项目权威规范。',
+    {action:'string',botId:'string',id:'string',kind:'string',factKey:'string',body:'string',query:'string',expectedRevision:'integer'},['action'],{
+      public:true,allowed:c=>c.actor==='subbot'||c.actor==='user'||(c.actor==='system'&&c.principal?.executorKind==='subbot'),
+      execute:(c,a)=>{
+        const action=String(a.action)
+        const isSub=c.actor==='subbot'||c.principal?.executorKind==='subbot'
+        const targetBotId=isSub?required(c.principal?.executorId,'executorId'):required(a.botId,'botId')
+        if(isSub&&a.botId&&a.botId!==targetBotId)fail('小毛球只能访问自己的工作记忆，禁止跨 Bot 读取',403)
+        const scopeProject=c.thread.projectId??null
+        if(action==='list'||action==='search'){
+          return {items:listBotMemories(c.db,targetBotId,{projectId:scopeProject,hasProjectFilter:true,query:a.query})}
+        }
+        if(!isSub)fail('主 Bot 仅可通过此工具读取小毛球工作记忆，写入由对应小毛球或所有者在界面完成',403)
+        if(action==='save')return saveBotMemory(c.db,targetBotId,a,{projectId:scopeProject,sourceRef:c.current.id})
+        if(action==='update')return updateBotMemory(c.db,targetBotId,required(a.id,'记忆 ID'),a,scopeProject)
+        if(action==='forget')return forgetBotMemory(c.db,targetBotId,required(a.id,'记忆 ID'),a.expectedRevision,scopeProject)
+        fail('不支持的工作记忆操作')
+      }}),
+  define('bot_message_send','向毛球或同一活跃项目小组内的成员 Bot 发送结构化协作消息（支持 assign/progress/question/reply/handoff/blocked/delivery/review/completed）。内部消息不能提升权限。',
+    {recipientBotId:'string',kind:'string',body:'string',teamId:'string',taskId:'string',replyTo:'string',dedupKey:'string',refs:'array',wakeRecipient:'boolean'},['recipientBotId','kind','body'],{
+      allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+      execute:(c,a)=>{
+        const sender=c.actor==='subbot'
+          ? {id:required(c.principal?.executorId,'executorId'),kind:'subbot' as const}
+          : c.actor==='system'
+            ? {id:c.principal?.executorId??'system',kind:(c.principal?.executorKind==='subbot'?'subbot':'system') as 'subbot'|'system'}
+            : {id:'main',kind:'main_bot' as const}
+        return sendBotMessage(c.db,{
+          ...a,
+          projectId:c.thread.projectId??null,
+          taskId:a.taskId??c.principal?.taskId??c.thread.taskId??null,
+          runId:c.principal?.runId??null,
+          teamId:a.teamId??c.principal?.teamId??null
+        },sender,{onWakeSubbot:c.onWakeSubbot})
+      }}),
+  define('bot_messages_list','查询当前项目、小组或任务的 Bot 间协作通信与监督记录。',{teamId:'string',taskId:'string',limit:'integer'},[],{
+    allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+    execute:(c,a)=>{
+      const botId=c.actor==='subbot'?c.principal?.executorId:undefined
+      return {items:listBotMessages(c.db,{projectId:c.thread.projectId??null,teamId:a.teamId,taskId:a.taskId,botId,limit:a.limit})}
+    }}),
+  define('supervision_overview','读取当前范围（或指定项目）所有任务、依赖、小组、过期规范标记与异常阻塞的真实监督总览。',{projectId:'string'},[],{
+    public:true,allowed:c=>c.actor==='user'||c.actor==='system',
+    execute:(c,a)=>supervisionOverview(c.db,a.projectId??c.thread.projectId??null)}),
+  define('local_files_search','在授权可读目录中按文件名或正文片段搜索文本和数据文件。',{root:'integer',path:'string',query:'string',limit:'integer'},['root'],{
+    file:'read',execute:(c,a)=>{
+      const roots=effectiveRoots(c,'read')
+      const root=roots[a.root]
+      if(!root)fail('没有授权该资料目录',403)
+      return localFilesSearch(allowedRoot(root,c.dir),a.path??'',a.query??'',a.limit??30)
+    }}),
+  define('local_files_edit','在授权可写目录内对文本/数据文件进行原子局部替换（replace）、追加（append）或覆盖（overwrite）。',
+    {root:'integer',path:'string',mode:'string',find:'string',replace:'string',body:'string',replaceAll:'boolean'},['root','path','mode'],{
+      file:'write',confirm:true,execute:(c,a)=>{
+        const roots=effectiveRoots(c,'write')
+        const root=roots[a.root]
+        if(!root)fail('没有授权该可写目录',403)
+        return localFilesEdit(allowedRoot(root,c.dir),required(a.path,'path'),{
+          mode:a.mode as any,find:a.find,replace:a.replace,body:a.body,replaceAll:a.replaceAll===true
+        })
+      }}),
+  define('data_process','在进程内安全解析、筛选、排序、分组和汇总 CSV/TSV/JSON 结构化数据（支持直接传入 data 或从授权只读目录读取 root+path），无 shell 权限。',
+    {format:'string',data:'string',root:'integer',path:'string',filter:'object',groupBy:'string',aggregate:'object',sortBy:'object',limit:'integer'},[],{
+      public:true,allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+      execute:(c,a)=>{
+        let raw=typeof a.data==='string'?a.data:''
+        let fmt=a.format as 'csv'|'tsv'|'json'|undefined
+        if(!raw&&a.path!==undefined){
+          const roots=effectiveRoots(c,'read')
+          const root=roots[a.root??0]
+          if(!root)fail('没有授权该资料目录',403)
+          const loaded=localFiles(allowedRoot(root,c.dir),required(a.path,'path'),'read') as any
+          raw=String(loaded?.body??'')
+          if(!fmt){
+            const lower=String(a.path).toLowerCase()
+            fmt=lower.endsWith('.json')?'json':lower.endsWith('.tsv')?'tsv':'csv'
+          }
+        }
+        return processStructuredData({...a,format:fmt??'csv',data:raw} as any)
+      }}),
+  define('deliverable_create','生成真实并经过结构校验的交付文件（md/docx/pdf/xlsx），归档为受控附件并可选写入授权目录。',
+    {format:'string',title:'string',filename:'string',content:'string',sheets:'array',sourceRefs:'array',taskId:'string',localPath:'string',writeRootIndex:'integer'},['format','title'],{
+      allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+      confirm:a=>Boolean(a.localPath),
+      execute:(c,a)=>createDeliverable(c.db,c.dir,a,{
+        botId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
+        projectId:c.thread.projectId??null,
+        taskId:a.taskId??c.principal?.taskId??c.thread.taskId??null,
+        runId:c.principal?.runId??null,
+        authorizedWriteRoots:effectiveRoots(c,'write')
+      })}),
+  define('deliverable_update','基于版本校验更新已有交付物（支持 expectedVersion 乐观锁防止多 Bot 互相覆盖）。',
+    {id:'string',expectedVersion:'integer',title:'string',filename:'string',content:'string',sheets:'array',sourceRefs:'array',localPath:'string',writeRootIndex:'integer'},['id'],{
+      allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+      confirm:a=>Boolean(a.localPath),
+      execute:(c,a)=>updateDeliverable(c.db,c.dir,required(a.id,'交付物 ID'),a,{
+        botId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
+        projectId:c.thread.projectId??null,
+        authorizedWriteRoots:effectiveRoots(c,'write')
+      })}),
+  define('deliverable_verify','重新从磁盘和附件读取交付物，校验哈希、格式结构及可读内容。',{id:'string'},['id'],{
+    public:true,allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+    execute:(c,a)=>{
+      const item=getDeliverable(c.db,required(a.id,'交付物 ID'))
+      if(c.thread.projectId&&item.projectId!==c.thread.projectId)fail('交付物不属于当前项目',403)
+      return verifyDeliverableOnDisk(c.db,c.dir,item.id)
+    }}),
+  define('deliverable_list','列出当前范围或任务已生成的交付物及校验状态。',{taskId:'string',limit:'integer'},[],{
+    public:true,allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+    execute:(c,a)=>({items:listDeliverables(c.db,{projectId:c.thread.projectId??null,hasProjectFilter:true,taskId:a.taskId,limit:a.limit})})}),
 ]
 function desktop(c:Core){
   if(!c.desktop)fail('此工作台没有桌面宿主',409)
@@ -887,27 +1135,105 @@ function workThread(c:Core,id:string){
   botAllowed(c,thread.instanceId)
   return thread
 }
+function effectiveRoots(c:Core,kind:'read'|'write'):string[]{
+  const p=chatPolicy(c.dir)
+  const ownerRoots=kind==='write'?p.writeRoots:p.readRoots
+  if(c.actor==='subbot'||c.principal?.executorKind==='subbot'){
+    const perms=c.principal?.subbotPermissions
+    if(!perms)return []
+    const subRoots=kind==='write'?perms.writeRoots:perms.readRoots
+    const ownerSet=new Set(ownerRoots)
+    return subRoots.filter(r=>ownerSet.has(r))
+  }
+  return ownerRoots
+}
 function file(c:Core,a:any,operation:'list'|'read'|'write'|'open'|'archive'){
-  const p=chatPolicy(c.dir),root=(operation==='write'?p.writeRoots:p.readRoots)[a.root]
+  const roots=effectiveRoots(c,operation==='write'?'write':'read'),root=roots[a.root]
   if(!root)fail('没有授权该资料目录',403)
   try{return localFiles(allowedRoot(root,c.dir),a.path??'',operation,a.body,Boolean(c.captureFileDigest&&operation==='read'))}
   catch(e){if((e as {status?:number}).status)throw e;fail('本机文件不可用、不可读取或同名文件已存在',409)}
 }
+function subbotLiveAuthorized(c:Core,strict=false):boolean{
+  if(c.principal?.executorKind!=='subbot'||!c.principal.subbotPermissions)return false
+  const row=one(c.db,'SELECT lifecycleState,revision,projectIdsJson,personalScope FROM subbots WHERE id=?',c.principal.executorId) as any
+  if(!row||row.lifecycleState!=='active'){
+    if(strict)fail('小毛球已暂停、归档或删除，已拒绝工具调用',403)
+    return false
+  }
+  if(c.principal.subbotRevision!==undefined&&Number(row.revision)!==c.principal.subbotRevision){
+    if(strict)fail('小毛球权限或配置已在途中变化，已立即拦截后续工具访问',409)
+    return false
+  }
+  const projectId=c.thread.projectId??null
+  if(projectId===null){
+    if(!row.personalScope){
+      if(strict)fail('小毛球未获准在个人范围访问',403)
+      return false
+    }
+  }else{
+    let pids:string[]=[]
+    try{pids=JSON.parse(String(row.projectIdsJson||'[]'))}catch{}
+    if(!pids.includes(projectId)){
+      if(strict)fail('小毛球未获准访问该项目',403)
+      return false
+    }
+  }
+  return true
+}
+function subbotEntryAuthorized(c:Core,entry:RegisteredTool<Core>):boolean{
+  const perms=c.principal?.subbotPermissions
+  if(!perms||forbiddenSubbotTools.has(entry.name))return false
+  if(c.principal?.allowedToolsOverride&&!c.principal.allowedToolsOverride.has(entry.name))return false
+  const pluginId=(entry as RegisteredTool<Core>&{pluginId?:string}).pluginId
+  if(pluginId)return perms.allowedPlugins.includes(pluginId)
+  return perms.allowedTools.includes(entry.name)
+}
 function enabled(c:Core,t:Tool,policy:Policy){
+  const roots=t.file?effectiveRoots(c,t.file):null
   return (!t.group||policy[t.group])&&(!t.project||c.thread.projectId)&&(!t.creator||policy.pluginCreator&&c.actor==='user')&&
     (!c.model||!c.thread.projectId||c.model.shareProject||t.public)&&
-    (!t.file||(!c.model||c.model.shareAttachments)&&(t.file==='read'?policy.readRoots.length:policy.writeRoots.length)>0)&&
+    (!t.file||(!c.model||c.model.shareAttachments)&&(roots?.length??0)>0)&&
     (!c.model||c.thread.projectId||c.model.sharePersonal||Boolean(t.file)||t.public)&&t.allowed?.(c)!==false
 }
-const builtin=new Map(tools.map(tool=>[tool.name,toolEntry({...tool,allowed:(c:Core)=>enabled(c,tool,chatPolicy(c.dir))})]))
+const builtin=new Map<string,RegisteredTool<Core>>(tools.map(tool=>[tool.name,toolEntry({...tool,allowed:(c:Core)=>enabled(c,tool,chatPolicy(c.dir))})]))
 const coordinationTools=new Set(['task_progress','task_communications','task_check_delivery','task_coordination_status','utility_calculate','utility_clock'])
-const available=(c:Core,entry:RegisteredTool<Core>)=>
-  (c.actor==='user'||!!c.coordination&&coordinationTools.has(entry.name))&&entry.allowed?.(c)!==false
-export function toolsFor(c:Core){
+const available=(c:Core,entry:RegisteredTool<Core>):boolean=>{
+  if(c.actor==='subbot'){
+    if(!subbotLiveAuthorized(c,false)||!subbotEntryAuthorized(c,entry))return false
+    return entry.allowed?.(c)!==false
+  }
+  if(c.actor==='system'&&c.principal?.executorKind==='subbot'){
+    if(!subbotLiveAuthorized(c,false)||!subbotEntryAuthorized(c,entry))return false
+    return entry.allowed?.(c)!==false
+  }
+  return (c.actor==='user'||!!c.coordination&&coordinationTools.has(entry.name))&&entry.allowed?.(c)!==false
+}
+export function toolsFor(c:Core):ChatToolDefinition[]{
   return [...builtin.values(),...(c.plugins?.tools.values()??[])].filter(t=>available(c,t))
     .map(({name,description,parameters})=>({name,description,parameters}))
 }
+const coreDiscoveryToolNames=new Set([
+  'tool_catalog_search','tool_schema_read','utility_clock','utility_calculate',
+  'bot_memory_manage','project_spec_manage','bot_message_send','bot_messages_list',
+  'task_list','task_progress','task_delegate','task_control','subbot_manage','team_manage',
+  'supervision_overview','home_search','home_get','deliverable_create','deliverable_verify'
+])
+export function selectActiveTools(c:Core,maxDirect=28):ChatToolDefinition[]{
+  const all=toolsFor(c)
+  if(all.length<=maxDirect)return all
+  const selected=all.filter(t=>coreDiscoveryToolNames.has(t.name)||c.discoveredTools?.has(t.name))
+  for(const t of all){
+    if(selected.length>=maxDirect)break
+    if(!selected.some(x=>x.name===t.name))selected.push(t)
+  }
+  return selected
+}
+const subbotDirectGrantedTools=new Set([
+  'local_files_write','local_files_edit','home_record_save','home_record_update',
+  'home_collection_entries','task_delegate','task_control','deliverable_create','deliverable_update'
+])
 export function toolCall(c:Core,name:string,raw:string,pluginAuthorization?:{digest:string;trustCode:boolean;allowNetwork:boolean;pluginRevision?:number}){
+  if(c.actor==='subbot'||c.principal?.executorKind==='subbot')subbotLiveAuthorized(c,true)
   const entry=builtin.get(name)??c.plugins?.tools.get(name)
   if(!entry||!available(c,entry))fail('当前未授权该工具或资料范围',403)
   const args=parseTool(entry,raw)
@@ -921,15 +1247,33 @@ export function toolCall(c:Core,name:string,raw:string,pluginAuthorization?:{dig
     if(c.actor!=='user'||c.model&&!c.model.shareProject||c.thread.projectId&&c.thread.projectId!==projectId)fail('当前模型或会话未获准路由到该项目',403)
     if(!one(c.db,'SELECT 1 FROM projects WHERE id=?',projectId))fail('路由项目不存在',404)
     if(!c.thread.projectId){
-      let routed=routingBots(c.db,projectId,c.dir)
+      let routed=routingBots(c.db,projectId,c.dir,c.plugins)
       if(c.backgroundAllowedInstanceIds)
         routed=routed.filter(instance=>c.backgroundAllowedInstanceIds!.has(String(instance.id)))
       c={...c,thread:{...c.thread,projectId},allowedInstances:routed,materials:[],attachmentIds:[]}
     }
   }
-  const needsConfirmation=typeof entry.confirm==='function'?entry.confirm(args):entry.confirm===true
-  const confirm=needsConfirmation&&!routineWrite(c,name,args)
-  if(confirm&&c.actor!=='user')fail('这项操作须由真实用户发起并确认',403)
+  let needsConfirmation=typeof entry.confirm==='function'?entry.confirm(args):entry.confirm===true
+  // Pre-authorized Maoqiu subbot/team management skips per-call confirmation within bounds
+  if(c.actor==='user'&&needsConfirmation&&(name==='subbot_manage'||name==='team_manage')){
+    const act=name==='team_manage'?'team':String(args.action)
+    if(['create','update','pause','resume','archive','restore','delete','team'].includes(act)){
+      const auth=checkMainBotSubbotAuthorization(c.db,c.dir,act as any,{...args,projectId:args.projectId??c.thread.projectId})
+      if(auth.preAuthorized)needsConfirmation=false
+    }
+  }
+  let confirm=needsConfirmation&&!routineWrite(c,name,args)
+  if(c.actor==='subbot'){
+    if(confirm&&subbotDirectGrantedTools.has(name)){
+      confirm=false
+    }else if(confirm&&c.principal?.instructionOrigin!=='user_direct'){
+      fail('这项操作超出小毛球自主授权范围，须由所有者或毛球明确确认',403)
+    }
+  }else if(c.actor==='system'&&c.principal?.executorKind==='subbot'){
+    // Allow background system turns executed by a subbot to inspect confirm and apply their explicit allowlist without spoofing actor='user'.
+  }else if(confirm&&c.actor!=='user'){
+    fail('这项操作须由真实用户发起并确认',403)
+  }
   const risk=(entry as RegisteredTool<Core>&{risk?:string}).risk
   const retrySafe=risk==='read'||!needsConfirmation&&!routineWrite(c,name,args)
   const authorizedPluginAction=name==='plugin_activate'||name==='plugin_switch'&&args.action==='rollback'

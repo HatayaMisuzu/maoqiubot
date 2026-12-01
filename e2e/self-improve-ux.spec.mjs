@@ -58,7 +58,7 @@ test('极简首屏、模型药丸与精简设置、紧致用户气泡及 Codex �
 
   await page.locator('#tools').getByRole('button', { name: '设置', exact: true }).click();
   await expect(page.locator('#dialog .agent-assist-tip')).toBeVisible();
-  await expect(page.locator('#dialog')).toContainText('直接交给小毛球');
+  await expect(page.locator('#dialog')).toContainText('直接交给毛球');
   await page.locator('#dialog').getByRole('button', { name: '关闭' }).last().click();
 
   await page.locator('#input').fill('小毛球在么');

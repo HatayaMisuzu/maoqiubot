@@ -138,6 +138,7 @@ function ensureThreadIndexed(db: DatabaseSync, threadId: string) {
 function liveAuthorizeMessage(
   db: DatabaseSync,
   messageId: string,
+  currentInstanceId: string,
   currentProjectId: string | null,
   model: Sharing,
   includePersonalInProject: boolean
@@ -153,7 +154,7 @@ function liveAuthorizeMessage(
     WHERE m.id=?
   `, messageId)
   if (!row) return { ok: false }
-  if (row.instanceId !== 'main' || !['active', 'archived'].includes(String(row.threadState))) return { ok: false }
+  if (String(row.instanceId) !== currentInstanceId || !['active', 'archived'].includes(String(row.threadState))) return { ok: false }
   if (!['message', 'task_update'].includes(String(row.kind))) return { ok: false }
   if (row.parentKind === 'deleted_message') return { ok: false }
   const data = JSON.parse(String(row.data || '{}'))
@@ -181,6 +182,7 @@ function liveAuthorizeMessage(
 function liveAuthorizeSegment(
   db: DatabaseSync,
   segmentId: string,
+  currentInstanceId: string,
   currentProjectId: string | null,
   model: Sharing,
   includePersonalInProject: boolean
@@ -194,7 +196,7 @@ function liveAuthorizeSegment(
     LEFT JOIN thread_context_resets r ON r.threadId=s.threadId
     WHERE s.segmentId=?
   `, segmentId)
-  if (!row || row.status !== 'active' || row.instanceId !== 'main' || !['active', 'archived'].includes(String(row.threadState))) return { ok: false }
+  if (!row || row.status !== 'active' || String(row.instanceId) !== currentInstanceId || !['active', 'archived'].includes(String(row.threadState))) return { ok: false }
   if (Number(row.resetVersion) !== Number(row.liveResetVersion) || Number(row.fromRowid) <= Number(row.resetRowid)) return { ok: false }
   const sameProject = row.projectId === currentProjectId
   const allowedPersonal = currentProjectId !== null && includePersonalInProject && row.projectId === null && (!model || model.sharePersonal)
@@ -212,6 +214,7 @@ function loadNeighbors(
   db: DatabaseSync,
   threadId: string,
   sourceRowid: number,
+  currentInstanceId: string,
   currentProjectId: string | null,
   model: Sharing,
   includePersonalInProject: boolean
@@ -227,7 +230,7 @@ function loadNeighbors(
   const out: { id: string; role: string; text: string; createdAt: string }[] = []
   for (const candidate of [prev, next]) {
     if (!candidate) continue
-    const auth = liveAuthorizeMessage(db, String(candidate.id), currentProjectId, model, includePersonalInProject)
+    const auth = liveAuthorizeMessage(db, String(candidate.id), currentInstanceId, currentProjectId, model, includePersonalInProject)
     if (auth.ok && auth.row) {
       out.push({
         id: String(auth.row.id),
@@ -248,6 +251,8 @@ export async function runRetrievalPipeline(params: {
   topicHint?: string
   model?: Sharing
   includePersonalInProject?: boolean
+  allowPersonalMemory?: boolean
+  allowHomeRead?: boolean
   limit?: number
   excludeMessageIds?: Set<string>
   excludeBeforeRowid?: number
@@ -258,7 +263,11 @@ export async function runRetrievalPipeline(params: {
   signal?: AbortSignal
 }): Promise<RetrievalResult> {
   const { db, dir, thread, model, plugins } = params
-  const includePersonal = params.includePersonalInProject === true
+  const currentInstanceId = String(thread.instanceId || 'main')
+  const isMainBot = currentInstanceId === 'main'
+  const includePersonal = isMainBot && params.includePersonalInProject === true
+  const allowPersonalMemory = params.allowPersonalMemory ?? isMainBot
+  const allowHomeRead = params.allowHomeRead ?? true
   const query = params.query.trim()
   const demand: RecallDemand = params.force ? 'high' : classifyRecallDemand(query, Boolean(thread.projectId))
   const ftsEnabled = hasHistoryFts(db)
@@ -318,12 +327,14 @@ export async function runRetrievalPipeline(params: {
         SELECT e.kind, e.objectId, e.threadId, e.createdAt, bm25(history_fts) AS rankScore
         FROM history_fts
         JOIN history_index_entries e ON e.key=history_fts.rowid
+        JOIN threads t ON t.id=e.threadId
         WHERE history_fts MATCH ?
+          AND t.instanceId=?
           AND (e.projectId IS ? OR (?=1 AND e.projectId IS NULL))
           AND (? IS NULL OR e.createdAt >= ?)
           AND (? IS NULL OR e.createdAt <= ?)
         ORDER BY rankScore ASC, e.sourceRowid DESC LIMIT 40
-      `).all(ftsQuery, thread.projectId ?? null, Number(includePersonal && thread.projectId != null),
+      `).all(ftsQuery, currentInstanceId, thread.projectId ?? null, Number(includePersonal && thread.projectId != null),
         timeFilter.from ?? null, timeFilter.from ?? null, timeFilter.to ?? null, timeFilter.to ?? null) as any[]
       rows.forEach((row, idx) => {
         const sameThreadBoost = row.threadId === thread.id ? 1.25 : 1.0
@@ -338,13 +349,15 @@ export async function runRetrievalPipeline(params: {
   const fallbackTerms = (!ftsEnabled ? expandedTerms : shortTerms.length ? shortTerms : expandedTerms.slice(0, 8)).slice(0, 12)
   if (fallbackTerms.length) {
     const scopeRows = db.prepare(`
-      SELECT key, kind, objectId, threadId, createdAt, body, sourceRowid
-      FROM history_index_entries
-      WHERE (projectId IS ? OR (?=1 AND projectId IS NULL))
-        AND (? IS NULL OR createdAt >= ?)
-        AND (? IS NULL OR createdAt <= ?)
-      ORDER BY sourceRowid DESC LIMIT 400
-    `).all(thread.projectId ?? null, Number(includePersonal && thread.projectId != null),
+      SELECT e.key, e.kind, e.objectId, e.threadId, e.createdAt, e.body, e.sourceRowid
+      FROM history_index_entries e
+      JOIN threads t ON t.id=e.threadId
+      WHERE t.instanceId=?
+        AND (e.projectId IS ? OR (?=1 AND e.projectId IS NULL))
+        AND (? IS NULL OR e.createdAt >= ?)
+        AND (? IS NULL OR e.createdAt <= ?)
+      ORDER BY e.sourceRowid DESC LIMIT 400
+    `).all(currentInstanceId, thread.projectId ?? null, Number(includePersonal && thread.projectId != null),
       timeFilter.from ?? null, timeFilter.from ?? null, timeFilter.to ?? null, timeFilter.to ?? null) as any[]
     const scored: { kind: 'message' | 'segment'; objectId: string; hits: number; sameThread: boolean; rowid: number }[] = []
     for (const row of scopeRows) {
@@ -370,8 +383,8 @@ export async function runRetrievalPipeline(params: {
   }
 
   // 2. Structured facts / MaoQiu Home records channel (with revision & validity awareness)
-  const canReadProject = !model || !thread.projectId || model.shareProject
-  const canReadPersonal = !model || model.sharePersonal
+  const canReadProject = allowHomeRead && (!model || !thread.projectId || model.shareProject)
+  const canReadPersonal = allowPersonalMemory && (!model || model.sharePersonal)
   const recordScopes: (string | null)[] = []
   if (thread.projectId && canReadProject) recordScopes.push(String(thread.projectId))
   if ((!thread.projectId && canReadPersonal) || (thread.projectId && includePersonal && canReadPersonal)) recordScopes.push(null)
@@ -437,13 +450,16 @@ export async function runRetrievalPipeline(params: {
             SELECT e.kind, e.objectId, e.threadId, e.createdAt, v.vector
             FROM history_embeddings v
             JOIN history_index_entries e ON e.key=v.entryKey
+            JOIN threads t ON t.id=e.threadId
             WHERE v.providerId=? AND v.model=? AND v.dimensions=? AND v.version=?
+              AND t.instanceId=?
               AND (e.projectId IS ? OR (?=1 AND e.projectId IS NULL))
               AND (? IS NULL OR e.createdAt >= ?)
               AND (? IS NULL OR e.createdAt <= ?)
             ORDER BY e.sourceRowid DESC LIMIT 400
           `).all(
             embeddingBackend.providerId, embeddingBackend.model, qEmb.dimensions, embeddingBackend.version,
+            currentInstanceId,
             thread.projectId ?? null, Number(includePersonal && thread.projectId != null),
             timeFilter.from ?? null, timeFilter.from ?? null, timeFilter.to ?? null, timeFilter.to ?? null
           ) as any[]
@@ -504,7 +520,7 @@ export async function runRetrievalPipeline(params: {
     if (results.length >= limit) break
     if (cand.kind === 'message') {
       if (exclude.has(cand.objectId)) continue
-      const auth = liveAuthorizeMessage(db, cand.objectId, thread.projectId ?? null, model, includePersonal)
+      const auth = liveAuthorizeMessage(db, cand.objectId, currentInstanceId, thread.projectId ?? null, model, includePersonal)
       if (!auth.ok || !auth.row) continue
       if (params.excludeBeforeRowid && auth.row.threadId === thread.id && Number(auth.row.sourceRowid) >= params.excludeBeforeRowid) continue
       const text = String(auth.row.text)
@@ -512,7 +528,7 @@ export async function runRetrievalPipeline(params: {
       if (seenText.has(dedupKey)) continue
       seenText.add(dedupKey)
       const neighbors = params.includeNeighbors !== false
-        ? loadNeighbors(db, String(auth.row.threadId), Number(auth.row.sourceRowid), thread.projectId ?? null, model, includePersonal)
+        ? loadNeighbors(db, String(auth.row.threadId), Number(auth.row.sourceRowid), currentInstanceId, thread.projectId ?? null, model, includePersonal)
         : undefined
       results.push({
         id: String(auth.row.id),
@@ -530,7 +546,7 @@ export async function runRetrievalPipeline(params: {
         neighbors
       })
     } else if (cand.kind === 'segment') {
-      const auth = liveAuthorizeSegment(db, cand.objectId, thread.projectId ?? null, model, includePersonal)
+      const auth = liveAuthorizeSegment(db, cand.objectId, currentInstanceId, thread.projectId ?? null, model, includePersonal)
       if (!auth.ok || !auth.row) continue
       const text = `${auth.row.topic}：${auth.row.brief}`
       const dedupKey = 'seg:' + auth.row.segmentId

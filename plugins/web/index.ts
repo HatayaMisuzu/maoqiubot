@@ -45,7 +45,7 @@ const proxyOptions=(config:Config)=>({proxy:config.proxy??'environment',proxyUrl
 
 export async function search(config:Config,a:Record<string,unknown>,ctx:ToolContext){
   const query=asString(a,'query')?.trim()
-  if(ctx.actor!=='user'||!query||!ctx.requestText?.trim())fail('公开搜索需要真实用户请求',403)
+  if(!['user','subbot'].includes(ctx.actor)||!query||!ctx.requestText?.trim())fail('公开搜索需要真实用户或已授权小毛球请求',403)
   if(containsCredential(query))
     fail('公开检索词中疑似包含凭据，请删去后重试',403)
   const provider=config.provider

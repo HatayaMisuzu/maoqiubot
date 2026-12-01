@@ -50,6 +50,8 @@ export type ContextBuildInput = {
   skipAutoRecall?: boolean
   emergencyTighten?: boolean
   fallbackInputChars?: number
+  allowPersonalMemory?: boolean
+  allowHomeRead?: boolean
 }
 
 export type ContextBuildOutput = {
@@ -308,6 +310,8 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
       topicHint,
       model: modelSharing,
       includePersonalInProject: input.sharing.personalInProject,
+      allowPersonalMemory: input.allowPersonalMemory,
+      allowHomeRead: input.allowHomeRead,
       excludeMessageIds: recentIds,
       excludeBeforeRowid: history.recentStartRowid,
       plugins: input.plugins,

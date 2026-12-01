@@ -210,8 +210,10 @@ export const phase = value => ({
   blocked: '受阻', awaiting_review: '待验收', partial: '部分交付', completed: '执行结束',
   verified: '验收通过', cancelled: '已停止', failed: '失败', uncertain: '送达待核对',
   waiting: '下一轮待发', held: '已挂起', sent: '已发送', received: '已接收', done: '已处理',
-  active: '启用中', paused: '已暂停', budget_paused: '预算暂停', ready: '待推进', draft: '草稿',
-  waiting_dependency: '等待工作 Bot', waiting_schedule: '等待下次计划', waiting_approval: '等待确认',
+  active: '启用中', paused: '已暂停', archived: '已归档', deleted: '已删除',
+  budget_paused: '预算暂停', ready: '待推进', draft: '草稿',
+  waiting_dependency: '等待前置任务', waiting_schedule: '等待下次计划', waiting_approval: '等待确认',
+  spec_outdated: '规范已更新', user_override: '用户直达优先',
   skipped: '已跳过', no_progress: '无新进展'
 }[value] ?? value ?? '');
 
@@ -276,7 +278,7 @@ export function form(title, fields, submit, onSave, opts = {}) {
     advancedFold = el('details', 'form-advanced',
       el('summary', '',
         el('span', '', opts.advancedLabel || `高级技术参数（${advancedNodes.length} 项）`),
-        el('small', 'advanced-hint', opts.advancedHint || '通常保持默认即可，也可直接让小毛球代为调整')
+        el('small', 'advanced-hint', opts.advancedHint || '通常保持默认即可，也可直接让毛球代为调整')
       ),
       el('div', 'form-advanced-body', ...advancedNodes)
     );
@@ -293,7 +295,7 @@ export function form(title, fields, submit, onSave, opts = {}) {
   const cancel = btn(opts.cancelLabel || '取消', () => dialog.close(), 'ghost');
   const foot = el('div', 'dialog-foot', cancel, save);
   if (typeof opts.askBot === 'function') {
-    const ask = btn(opts.askBotLabel || '让小毛球帮我配', () => {
+    const ask = btn(opts.askBotLabel || '让毛球帮我配', () => {
       dialog._removeCancelGuard?.();
       dialog.close();
       opts.askBot();
@@ -437,6 +439,17 @@ export async function download(id) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+export async function downloadDeliverable(id) {
+  const response = await fetch('/api/v1/deliverables/' + url(id) + '/download', { headers: headers() });
+  if (!response.ok) throw Error('无法下载交付物（' + response.status + '）');
+  const encoded = response.headers.get('Content-Disposition')?.split("filename*=UTF-8''")[1];
+  const a = el('a');
+  a.href = URL.createObjectURL(await response.blob());
+  a.download = encoded ? decodeURIComponent(encoded) : '交付物';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
 export const state = {
   threads: [],
   archivedThreads: [],
@@ -455,12 +468,20 @@ export const state = {
   connection: '正在连接'
 };
 
+export function isSubbot(agent) {
+  return Boolean(agent && (agent.botCategory === 'subbot' || agent.adapterKey === 'subbot'));
+}
+
 export function getMainBot(s = state) {
-  return s.instances.find(i => i.id === 'main') || { id: 'main', name: '小毛球', online: true };
+  return s.instances.find(i => i.id === 'main') || { id: 'main', name: '毛球', botCategory: 'main', online: true };
+}
+
+export function getSubbots(s = state) {
+  return s.instances.filter(i => isSubbot(i));
 }
 
 export function getWorkBots(s = state) {
-  return s.instances.filter(i => i.id !== 'main');
+  return s.instances.filter(i => i.id !== 'main' && !isSubbot(i));
 }
 
 export function nativeBindingUnverified(thread, agent) {
@@ -482,8 +503,13 @@ export function resolveActiveContext(s = state) {
   const instanceId = thread?.instanceId || s.instance || 'main';
   const agent = instanceId === 'main' ? getMainBot(s) : s.instances.find(i => i.id === instanceId) || null;
   const isMain = instanceId === 'main';
+  const subbotFlag = !isMain && isSubbot(agent);
   const isMainThread = Boolean(isMain && thread && s.mainThread?.id === thread.id);
   const isSideThread = Boolean(isMain && (!thread || !isMainThread));
   const isDraft = Boolean(!thread && s.draft);
-  return { instanceId, threadId: thread?.id || s.thread || null, thread, agent, isMain, isMainThread, isSideThread, isDraft };
+  return {
+    instanceId, threadId: thread?.id || s.thread || null, thread, agent,
+    isMain, isSubbot: subbotFlag, isInternalBot: isMain || subbotFlag,
+    isMainThread, isSideThread, isDraft
+  };
 }

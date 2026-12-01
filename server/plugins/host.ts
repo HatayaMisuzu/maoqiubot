@@ -144,12 +144,18 @@ export function pluginHost(dir:string){
         if(tool.network){if(!network.has(tool.network))fail('插件工具网络能力无效');permitted(tool.network)}
         const name=namespace+tool.name
         if(name.length>64||registeredTools.has(name)&&!active.get(manifest.id)?.tools.has(name))fail('插件工具名称过长或冲突')
-        return add(live.tools,name,toolEntry<Core>({name,description:tool.description,parameters:tool.parameters,async:true,
-          confirm:tool.risk==='confirm',allowed:c=>c.actor==='user'&&(!pkg.projectId||pkg.projectId===c.thread.projectId)&&
-            (!c.model||tool.network==='network.public'||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)),
-          execute:async(c,args)=>withLiveCall(()=>tool.execute(args,{actor:c.actor,threadId:c.thread.id,messageId:c.current.id,projectId:c.thread.projectId,
+        return add(live.tools,name,Object.assign(toolEntry<Core>({name,description:tool.description,parameters:tool.parameters,async:true,
+          confirm:tool.risk==='confirm',allowed:c=>{
+            if(c.actor==='subbot'){
+              if(!c.principal?.subbotPermissions?.allowedPlugins.includes(manifest.id))return false
+            }else if(c.actor!=='user')return false
+            return (!pkg.projectId||pkg.projectId===c.thread.projectId)&&
+              (!c.model||tool.network==='network.public'||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal))
+          },
+          execute:async(c,args)=>withLiveCall(()=>tool.execute(args,{actor:c.actor,executorId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
+            threadId:c.thread.id,messageId:c.current.id,projectId:c.thread.projectId,
             taskId:c.coordination?.taskId??c.thread.taskId??undefined,runId:c.coordination?.runId,
-            signal:c.signal,maxResultBytes:7500,requestText:c.current.text,authorizedDestinations:[...(c.webDestinations??[])]}))}))
+            signal:c.signal,maxResultBytes:7500,requestText:c.current.text,authorizedDestinations:[...(c.webDestinations??[])]}))}),{pluginId:manifest.id}))
       },
       registerProvider(provider){
         permitted('providers')

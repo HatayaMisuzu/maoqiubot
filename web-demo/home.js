@@ -1,4 +1,4 @@
-import { $, api, at, btn, confirmDialog, displayDialog, download, el, form, icon, items, notice, state, upload, url } from './lib.js';
+import { $, api, at, btn, confirmDialog, displayDialog, download, el, form, getSubbots, icon, items, notice, state, upload, url } from './lib.js';
 import { renderMarkdown } from './markdown.js';
 import { spaceEditor } from './space-editor.js';
 
@@ -545,15 +545,22 @@ export const home = actions => {
     }
 
     if (!project) throw new Error('找不到此项目。');
-    const [space, brief, timeline, workspaces] = await Promise.all([
+    const [space, brief, timeline, workspaces, specsRes, teamsRes, delivsRes] = await Promise.all([
       api('/spaces/' + url(project.spaceId)),
       personal ? null : api('/projects/' + url(pid) + '/brief'),
       personal ? [] : api('/projects/' + url(pid) + '/timeline'),
-      personal ? null : api('/projects/' + url(pid) + '/workspaces')
+      personal ? null : api('/projects/' + url(pid) + '/workspaces'),
+      personal ? null : api('/projects/' + url(pid) + '/specs').catch(() => ({ items: [] })),
+      personal ? null : api('/teams?projectId=' + url(pid)).catch(() => ({ items: [] })),
+      personal ? null : api('/deliverables?projectId=' + url(pid)).catch(() => ({ items: [] }))
     ]);
     const page = space.structure.pages.find(p => p.id === state.page) || space.structure.pages[0];
     const blocks = await Promise.all(page.blocks.map(b => section(b, space, brief, items(timeline))));
     if (!actions.current(serial)) return;
+
+    const specCount = items(specsRes).length;
+    const teamCount = items(teamsRes).length;
+    const delivCount = items(delivsRes).length;
 
     if (crumb) { crumb.hidden = false; crumb.className = 'crumb'; crumb.textContent = '毛球之家'; }
     $('heading').textContent = project.name;
@@ -561,7 +568,12 @@ export const home = actions => {
     $('subhead').textContent = personal ? '个人资料空间' : workspaceList.map(i => [i.name, i.workspaceRef].filter(Boolean).join(' · ')).join(' / ');
     $('tools').replaceChildren(
       btn('检索资料', () => search(personal ? null : pid, personal), 'secondary', 'search'),
-      ...(!personal ? [btn('绑定工作区', () => bindWorkspace(pid), 'secondary')] : [])
+      ...(!personal ? [
+        btn(`共享规范${specCount ? ' (' + specCount + ')' : ''}`, () => actions.openProjectSpecs?.(pid), 'secondary', 'shield'),
+        btn(`协作小组${teamCount ? ' (' + teamCount + ')' : ''}`, () => actions.openProjectTeams?.(pid), 'secondary', 'bot'),
+        btn(`交付物${delivCount ? ' (' + delivCount + ')' : ''}`, () => actions.openProjectDeliverables?.(pid), 'secondary', 'file'),
+        btn('绑定工作区', () => bindWorkspace(pid), 'secondary')
+      ] : [])
     );
 
     const pages = el('nav', 'pages', ...space.structure.pages.map(p => btn(p.title, () => actions.openHome(pid, p.id), page.id === p.id ? 'active' : 'ghost')));
@@ -582,8 +594,14 @@ export const home = actions => {
     let projectChatBar = null;
     if (!personal) {
       const chatButtons = [
-        btn('和小毛球聊此项目', () => actions.openDraft('main', pid), 'secondary btn-sm', 'yarn')
+        btn('和毛球聊此项目', () => actions.openDraft('main', pid), 'secondary btn-sm', 'yarn')
       ];
+      for (const sub of getSubbots()) {
+        const meta = sub.subbot || {};
+        if (meta.lifecycleState === 'active' && (meta.projectIds || []).includes(pid)) {
+          chatButtons.push(btn(`小毛球 ${sub.name} · 新话题`, () => actions.openDraft(sub.id, pid), 'secondary btn-sm', 'sparkles'));
+        }
+      }
       for (const w of workspaceList) {
         const inst = state.instances.find(i => i.id === w.instanceId);
         const allowed = inst && inst.settings?.enabled !== false && inst.settings?.allowDirect !== false &&
@@ -592,11 +610,11 @@ export const home = actions => {
           chatButtons.push(btn(inst.name + ' · 新建项目话题', () => actions.openDraft(inst.id, pid), 'secondary btn-sm', 'bot'));
         }
       }
-      if (!workspaceList.length) {
+      if (!workspaceList.length && !getSubbots().some(s => (s.subbot?.projectIds || []).includes(pid))) {
         chatButtons.push(btn('绑定工作区以开启工作 Bot 对话', () => bindWorkspace(pid), 'ghost btn-sm', 'sliders'));
       }
       projectChatBar = el('div', 'project-chat-bar',
-        el('span', 'project-chat-bar-title', '项目对话与执行'),
+        el('span', 'project-chat-bar-title', '项目对话与多 Bot 协作'),
         el('div', 'actions', ...chatButtons)
       );
     }

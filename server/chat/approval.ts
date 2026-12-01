@@ -4,6 +4,7 @@ import { message } from '../tasks/index.ts'
 import type { ToolCall, ToolExchange } from './provider.ts'
 
 export type Operation={id:string;tool:string;args:string;stamp:string;expires:number;approved?:boolean;call?:ToolCall;
+  executorKind?:'main_bot'|'subbot';executorId?:string;initiator?:string;projectId?:string|null;taskId?:string|null;
   pluginRevision?:number;
   pluginAuthorization?:{digest:string;trustCode:boolean;allowNetwork:boolean};
   continuation?:{steps:number;seen:string[];toolResults:unknown[];exchanges:ToolExchange[]}}
@@ -47,7 +48,8 @@ export function pendingChat(db:DatabaseSync,threadId:string){
     AND status IN ('queued','working','awaiting_approval','budget_paused') ORDER BY id`).all(threadId).map(({messageId,status,operation,checkpoint})=>{
     const data=status==='awaiting_approval'&&typeof operation==='string'?JSON.parse(operation) as Operation:null
     const budget=status==='budget_paused'&&typeof checkpoint==='string'?JSON.parse(checkpoint):null
-    return {messageId,status,proposal:data?{id:data.id,tool:data.tool,arguments:JSON.parse(data.args),expires:data.expires}:undefined,
+    return {messageId,status,proposal:data?{id:data.id,tool:data.tool,arguments:JSON.parse(data.args),expires:data.expires,
+      executorKind:data.executorKind??'main_bot',executorId:data.executorId??'main',initiator:data.initiator??'owner'}:undefined,
       budget:budget?{used:budget.steps,softLimit:budget.softStepLimit,hardLimit:budget.hardStepLimit}:undefined}
   })
 }

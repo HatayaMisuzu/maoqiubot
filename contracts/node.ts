@@ -10,7 +10,7 @@ export type NodeInstanceRegistration={id:string;name:string;adapterKey:string;wo
   availableActions:string[];online?:boolean;version?:string;resume?:boolean;history?:boolean;sessionList?:boolean;sessionImport?:boolean;nativeHistory?:boolean;
   nativeActions?:NativeAction[];nativeBindingRelease?:boolean;usage?:boolean;error?:string;models?:ModelOption[]}
 export type NodeHello={type:'hello';nodeId:string;receiptLookup?:boolean;cancelBeforeStart?:boolean;scopedCommands?:boolean;nativeBindingProofs?:boolean;instances:NodeInstanceRegistration[]}
-export type Actor={kind:'user'|'main_bot'|'work_bot'|'system'|'tool';id:string}
+export type Actor={kind:'user'|'main_bot'|'subbot'|'work_bot'|'system'|'tool';id:string}
 export type Audience={kind:'user'|'bot'|'task'|'system';id:string}
 export type Communication={sender:Actor;recipient:Audience;type:string;visibility:'user_visible'|'bot_internal'|'system';
   replyTo?:string;messageId?:string;threadId?:string;projectId?:string|null;taskId?:string|null;runId?:string;sourceMessageId?:string}

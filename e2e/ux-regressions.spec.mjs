@@ -232,7 +232,10 @@ test('Home 渲染 Markdown 表格与代码，空间编辑支持返回上一步�
   await dialog.getByRole('button', { name: '新增事项' }).click();
   await dialog.getByLabel('类型').selectOption('reminder');
   await dialog.getByLabel('内容').fill('检验 datetime-local 提醒');
-  await dialog.locator('input[type="datetime-local"]').fill('2026-12-01T09:30');
+  const futureDate = new Date(Date.now() + 7 * 86400_000);
+  const pad = n => String(n).padStart(2, '0');
+  const futureLocal = `${futureDate.getFullYear()}-${pad(futureDate.getMonth() + 1)}-${pad(futureDate.getDate())}T09:30`;
+  await dialog.locator('input[type="datetime-local"]').fill(futureLocal);
   await dialog.getByRole('button', { name: '保存' }).click();
   await expect(dialog).toContainText('检验 datetime-local 提醒');
 
@@ -240,7 +243,7 @@ test('Home 渲染 Markdown 表格与代码，空间编辑支持返回上一步�
   const daily = await api('/chat/daily?threadId=' + main.id);
   const created = daily.items.find(i => i.body === '检验 datetime-local 提醒');
   expect(created).toBeTruthy();
-  expect(Date.parse(created.dueAt)).toBe(new Date('2026-12-01T09:30').getTime());
+  expect(Date.parse(created.dueAt)).toBe(new Date(futureLocal).getTime());
 });
 
 test('图片草稿缩略图在重绘时复用 ObjectURL，并在切页、移除和发送后正确释放', async ({ page, workbench }) => {

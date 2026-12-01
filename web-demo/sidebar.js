@@ -1,5 +1,5 @@
 import {
-  $, btn, el, getMainBot, getWorkBots,
+  $, btn, el, getMainBot, getSubbots, getWorkBots,
   icon, iconBtn, localFlag, notice, resolveActiveContext, setLocalFlag, state
 } from './lib.js';
 import { hasDesktopSettings } from './desktop-settings.js';
@@ -208,13 +208,130 @@ export function createSidebar(actions) {
 
     return el('section', 'side-section main-bot-section',
       el('div', 'side-section-header',
-        el('span', 'side-section-title', mainBot.name || '小毛球'),
+        el('span', 'side-section-title', mainBot.name || '毛球'),
         el('div', 'side-section-tools',
           iconBtn('新建侧边会话', () => actions.newThread('main'), 'plus'),
-          iconBtn('搜索小毛球会话', () => actions.findThreads(mainBot), 'search')
+          iconBtn('搜索毛球会话', () => actions.findThreads(mainBot), 'search')
         )
       ),
       card
+    );
+  }
+
+  function renderSubbotsSection(ctx) {
+    const subbots = getSubbots();
+    const activeCount = subbots.filter(b => (b.subbot?.lifecycleState || (b.online ? 'active' : 'paused')) === 'active').length;
+    const listWrap = el('div', 'work-bots-list subbots-list');
+
+    if (!subbots.length) {
+      listWrap.append(el('div', 'bot-empty-card',
+        el('p', '', '创建内部小毛球，按角色独立并行处理文档、调研与数据任务。'),
+        btn('新建小毛球', () => actions.openCreateSubbot?.(), 'secondary btn-sm', 'plus')
+      ));
+    }
+
+    for (const bot of subbots) {
+      const isActiveBot = !ctx.isMain && ctx.instanceId === bot.id;
+      const meta = bot.subbot || {};
+      const lifecycle = meta.lifecycleState || (bot.online ? 'active' : 'paused');
+      const archived = lifecycle === 'archived';
+      const paused = lifecycle === 'paused';
+      const savedFold = localFlag(foldKeyBot(bot.id), null);
+      const isExpanded = savedFold === null ? isActiveBot : savedFold === true;
+
+      let activeThreads = state.threads.filter(t => t.instanceId === bot.id);
+      if (isActiveBot && ctx.thread && ctx.thread.state === 'active' && !activeThreads.some(t => t.id === ctx.thread.id)) {
+        activeThreads = [ctx.thread, ...activeThreads];
+      }
+
+      const card = el('div', 'bot-card subbot-card');
+      card.dataset.botId = bot.id;
+      card.dataset.botCategory = 'subbot';
+      if (isActiveBot) card.dataset.activeBot = 'true';
+      if (paused || archived) card.dataset.disabled = 'true';
+
+      const foldBtn = el('button', 'bot-fold-btn', icon(isExpanded ? 'chevronDown' : 'chevronRight'));
+      foldBtn.type = 'button';
+      foldBtn.title = isExpanded ? '收起会话' : '展开会话';
+      foldBtn.setAttribute('aria-expanded', String(isExpanded));
+      foldBtn.onclick = e => {
+        e.stopPropagation();
+        setLocalFlag(foldKeyBot(bot.id), !isExpanded);
+        render();
+      };
+
+      const modelBroken = meta.resolvedModel?.available === false;
+      const dotCls = archived ? 'dot' : modelBroken ? 'dot error' : paused ? 'dot working' : 'dot live';
+      const subText = archived
+        ? '已归档'
+        : paused
+          ? '已暂停'
+          : modelBroken
+            ? '模型不可用'
+            : (meta.resolvedModel?.modelName || (meta.modelMode === 'explicit' ? '指定模型' : '跟随主模型'));
+
+      const mainBtn = btn('', () => {
+        expandBot(bot.id);
+        actions.selectBot(bot.id);
+      }, 'bot-main-btn');
+      mainBtn.append(
+        el('i', dotCls),
+        el('div', 'bot-info',
+          el('div', 'bot-title-line',
+            el('span', 'bot-name', bot.name || bot.id)
+          ),
+          el('span', 'bot-sub-line' + (modelBroken ? ' subbot-model-warn' : ''), subText)
+        )
+      );
+      mainBtn.title = `${bot.name}（小毛球） · ${subText}`;
+
+      const headTools = el('div', 'bot-head-tools',
+        !archived ? iconBtn('新建话题', e => {
+          e?.stopPropagation?.();
+          expandBot(bot.id);
+          actions.newThread(bot.id);
+        }, 'plus') : null,
+        iconBtn('小毛球设置', e => {
+          e?.stopPropagation?.();
+          actions.openSubbotSettings?.(bot.id);
+        }, 'sliders')
+      );
+
+      card.append(el('div', 'bot-head', foldBtn, mainBtn, headTools));
+
+      if (isExpanded) {
+        const tree = el('div', 'tree-list');
+        if (isActiveBot && ctx.isDraft) {
+          tree.append(draftRow('新话题草稿', true));
+        }
+        for (const t of activeThreads) {
+          tree.append(threadRow(t, ctx.threadId, actions));
+        }
+        if (!activeThreads.length && !(isActiveBot && ctx.isDraft)) {
+          tree.append(el('div', 'tree-empty',
+            el('span', '', '暂无话题'),
+            !archived ? btn('新话题', () => actions.newThread(bot.id), 'ghost btn-xs') : null
+          ));
+        }
+        const footerActions = el('div', 'bot-footer-actions',
+          btn('记忆', () => actions.openSubbotMemories?.(bot.id), 'ghost', 'file'),
+          btn('设置与生命周期', () => actions.openSubbotSettings?.(bot.id), 'ghost', 'sliders')
+        );
+        card.append(el('div', 'bot-tree', tree, footerActions));
+      }
+
+      listWrap.append(card);
+    }
+
+    return el('section', 'side-section subbots-section',
+      el('div', 'side-section-header',
+        el('span', 'side-section-title', '小毛球', el('span', 'side-section-count', activeCount + '/' + subbots.length)),
+        el('div', 'side-section-tools',
+          iconBtn('小毛球管理授权', () => actions.openSubbotPolicy?.(), 'shield'),
+          iconBtn('新建小毛球', () => actions.openCreateSubbot?.(), 'plus')
+        )
+      ),
+      listWrap
     );
   }
 
@@ -335,7 +452,7 @@ export function createSidebar(actions) {
 
     return el('section', 'side-section work-bots-section',
       el('div', 'side-section-header',
-        el('span', 'side-section-title', '工作 Bot', el('span', 'side-section-count', onlineCount + '/' + bots.length)),
+        el('span', 'side-section-title', 'Agent 毛球', el('span', 'side-section-count', onlineCount + '/' + bots.length)),
         el('div', 'side-section-tools',
           iconBtn(hasDesktopSettings() ? 'Agent 设置' : 'Bot 监控', () => actions.openDesktopSettings(), 'sliders')
         )
@@ -401,6 +518,8 @@ export function createSidebar(actions) {
     const ctx = resolveActiveContext();
     list.append(
       renderMainBotSection(ctx),
+      el('hr', 'side-divider'),
+      renderSubbotsSection(ctx),
       el('hr', 'side-divider'),
       renderWorkBotsSection(ctx)
     );

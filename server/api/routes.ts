@@ -26,6 +26,20 @@ import {
   dismissOptimizationProposal, latestDiagnostic, listOptimizations,
   revertOptimizationProposal, unifiedWorkbenchConfig, updateModelSafeParams
 } from '../self-improve/index.ts'
+import {
+  createSubbot, getSubbot, isInternalBotInstance, isSubbotId, listSubbots,
+  onModelConfigChangedForSubbots, subbotImpact, subbotLifecycle, updateSubbot
+} from '../subbots/index.ts'
+import { forgetBotMemory, listBotMemories, saveBotMemory, updateBotMemory } from '../subbots/memories.ts'
+import { createProjectSpec, getProjectSpec, listProjectSpecs, updateProjectSpec } from '../subbots/specs.ts'
+import {
+  addTeamMember, createTeam, getTaskDependencies, getTeam, listBotMessages, listTeams,
+  removeTeamMember, sendBotMessage, setTaskDependencies, supervisionOverview, updateTeam
+} from '../subbots/teams.ts'
+import {
+  createDeliverable, getDeliverable, listDeliverables, readDeliverableContent,
+  updateDeliverable, verifyDeliverableOnDisk
+} from '../deliverables/index.ts'
 
 export function route(db:DatabaseSync,ctx:any){
   const {method,path,body:b,dataDir,principal,localRequest,query,plugins,nowMs}=ctx
@@ -40,6 +54,14 @@ export function route(db:DatabaseSync,ctx:any){
   if(area==='projects'&&key&&sub==='workspaces'){
     if(!principal.owner)fail('仅所有者可配置执行工作区',403)
     if(['GET','POST','DELETE'].includes(method))return projectWorkspaces(db,key,method,b)
+  }
+  if(area==='projects'&&key&&sub==='specs'){
+    if(!principal.owner)fail('项目规范限所有者访问',403)
+    if(method==='GET')return {items:listProjectSpecs(db,key,{includeArchived:query.get('includeArchived')==='1'})}
+    if(method==='POST'){
+      if(!localRequest)fail('创建项目规范限本机所有者',403)
+      return createProjectSpec(db,key,b,{author:'owner',sourceKind:'owner'})
+    }
   }
   if(['projects','spaces','collections','modules','records','sources','attachments','submissions','search'].includes(area)){
     const result=homeApi(db,ctx)
@@ -110,18 +132,21 @@ export function route(db:DatabaseSync,ctx:any){
       }
       if(typeof b.modelSelect==='string'&&b.modelSelect.trim()){
         updateModelSettings(dataDir,{action:'select',id:b.modelSelect.trim()},plugins?.providers())
+        onModelConfigChangedForSubbots(db,dataDir,plugins)
         changed(db,'instance',{})
         applied.push('modelSelect')
       }
       if(b.modelParams&&typeof b.modelParams==='object'){
         const mid=required(b.modelParams.modelId??b.modelParams.id,'modelId')
         updateModelSafeParams(dataDir,mid,b.modelParams.params??b.modelParams,plugins)
+        onModelConfigChangedForSubbots(db,dataDir,plugins)
         changed(db,'instance',{})
         applied.push('modelParams')
       }
       if(b.botSettings&&typeof b.botSettings==='object'){
         const iid=required(b.botSettings.instanceId,'instanceId')
-        if(iid==='main')fail('请通过主聊配置调整小毛球自身设置')
+        if(iid==='main')fail('请通过主聊配置调整毛球自身设置')
+        if(isSubbotId(db,iid))fail('小毛球请通过 /subbots 接口管理',409)
         saveBotSettings(db,iid,b.botSettings.settings??b.botSettings)
         changed(db,'instance',{instanceId:iid})
         applied.push('botSettings')
@@ -166,14 +191,14 @@ export function route(db:DatabaseSync,ctx:any){
       return {items:listSchedules(db,{projectId:query.get('projectId')||null,hasProjectFilter:query.has('projectId'),state:query.get('state')??undefined})}
     }
     if(path==='/automations/schedules'&&method==='POST'){
-      return createSchedule(db,dataDir,b,{nowMs})
+      return createSchedule(db,dataDir,b,{nowMs,plugins})
     }
     if(key==='schedules'&&sub){
       if(!tail&&method==='GET')return getSchedule(db,sub)
-      if(!tail&&method==='PATCH')return updateSchedule(db,sub,b,{nowMs,dir:dataDir})
+      if(!tail&&method==='PATCH')return updateSchedule(db,sub,b,{nowMs,dir:dataDir,plugins})
       if(!tail&&method==='DELETE')return deleteSchedule(db,sub,b.confirm===true||query.get('confirm')==='1')
       if(tail==='pause'&&method==='POST')return pauseSchedule(db,sub,b.expectedRevision,b.reason)
-      if(tail==='resume'&&method==='POST')return resumeSchedule(db,sub,b.expectedRevision,nowMs)
+      if(tail==='resume'&&method==='POST')return resumeSchedule(db,sub,b.expectedRevision,nowMs,{dir:dataDir,plugins})
       if(tail==='cancel'&&method==='POST')return cancelSchedule(db,sub,{expectedRevision:b.expectedRevision,cancelActiveRun:b.cancelActiveRun!==false})
       if(tail==='occurrences'&&method==='GET')return listOccurrences(db,sub,Number(query.get('limit')??30),Number(query.get('offset')??0))
     }
@@ -183,15 +208,96 @@ export function route(db:DatabaseSync,ctx:any){
     if(path==='/goals'&&method==='GET'){
       return {items:listGoals(db,{projectId:query.get('projectId')||null,hasProjectFilter:query.has('projectId'),status:query.get('status')??undefined})}
     }
-    if(path==='/goals'&&method==='POST')return createGoal(db,dataDir,b,{nowMs})
+    if(path==='/goals'&&method==='POST')return createGoal(db,dataDir,b,{nowMs,plugins})
     if(key){
       if(!sub&&method==='GET')return getGoal(db,key)
       if(!sub&&method==='PATCH')return updateGoal(db,key,b,{nowMs})
       if(!sub&&method==='DELETE')return deleteGoal(db,key,b.confirm===true||query.get('confirm')==='1')
       if(sub==='pause'&&method==='POST')return pauseGoal(db,key,b.expectedRevision,b.reason)
-      if(sub==='resume'&&method==='POST')return resumeGoal(db,key,b.expectedRevision,nowMs)
+      if(sub==='resume'&&method==='POST')return resumeGoal(db,key,b.expectedRevision,nowMs,{dir:dataDir,plugins})
       if(sub==='stop'&&method==='POST')return stopGoal(db,key,b.expectedRevision,b.reason)
       if(sub==='handoffs'&&method==='GET')return {items:listGoalHandoffs(db,key,Number(query.get('limit')??20))}
+    }
+  }
+  if(area==='subbots'){
+    if(!localRequest)fail('小毛球管理限本机所有者',403)
+    if(path==='/subbots'&&method==='GET'){
+      return {items:listSubbots(db,dataDir,{
+        includeArchived:query.get('includeArchived')!=='0',
+        includeDeleted:query.get('includeDeleted')==='1',
+        projectId:query.get('projectId')||undefined,
+        plugins
+      })}
+    }
+    if(path==='/subbots'&&method==='POST')return createSubbot(db,dataDir,b,{actor:'owner',plugins})
+    if(key){
+      if(!sub&&method==='GET')return getSubbot(db,dataDir,key,plugins)
+      if(!sub&&method==='PATCH')return updateSubbot(db,dataDir,key,b,{plugins})
+      if(sub==='impact'&&method==='GET')return subbotImpact(db,key)
+      if(sub==='lifecycle'&&method==='POST')return subbotLifecycle(db,dataDir,key,b,{actor:'owner'})
+      if(sub==='memories'){
+        if(!tail&&method==='GET')return {items:listBotMemories(db,key,{
+          projectId:query.get('projectId')||null,
+          hasProjectFilter:query.has('projectId'),
+          query:query.get('q')||undefined
+        })}
+        if(!tail&&method==='POST')return saveBotMemory(db,key,b,{projectId:b.projectId??null})
+        if(tail&&method==='PATCH')return updateBotMemory(db,key,tail,b,b.projectId)
+        if(tail&&method==='DELETE')return forgetBotMemory(db,key,tail,b.expectedRevision,b.projectId)
+      }
+    }
+  }
+  if(area==='teams'){
+    if(!localRequest)fail('协作小组管理限本机所有者',403)
+    if(path==='/teams'&&method==='GET')return {items:listTeams(db,{projectId:query.get('projectId')||undefined,includeArchived:query.get('includeArchived')==='1'})}
+    if(path==='/teams'&&method==='POST')return createTeam(db,b,{actor:'owner'})
+    if(key){
+      if(!sub&&method==='GET')return getTeam(db,key)
+      if(!sub&&method==='PATCH')return updateTeam(db,key,b)
+      if(sub==='members'&&!tail&&method==='POST')return addTeamMember(db,key,b)
+      if(sub==='members'&&tail&&method==='DELETE')return removeTeamMember(db,key,tail)
+    }
+  }
+  if(area==='specs'&&key&&!sub){
+    if(method==='GET')return getProjectSpec(db,key,query.get('revisions')!=='0')
+    if(method==='PATCH'){
+      if(!localRequest)fail('修改项目规范限本机所有者',403)
+      return updateProjectSpec(db,key,b,{author:'owner',sourceKind:'owner'})
+    }
+  }
+  if(path==='/bot-messages'){
+    if(!localRequest)fail('Bot 协作消息限本机所有者',403)
+    if(method==='GET')return {items:listBotMessages(db,{
+      projectId:query.get('projectId')||undefined,
+      taskId:query.get('taskId')||undefined,
+      teamId:query.get('teamId')||undefined,
+      botId:query.get('botId')||undefined,
+      limit:query.has('limit')?Number(query.get('limit')):undefined
+    })}
+    if(method==='POST')return sendBotMessage(db,b,{id:'owner',kind:'owner'},{onWakeSubbot:ctx.onWakeSubbot})
+  }
+  if(path==='/supervision'&&method==='GET'){
+    if(!localRequest)fail('监督总览限本机所有者',403)
+    return supervisionOverview(db,query.get('projectId')||undefined)
+  }
+  if(area==='deliverables'){
+    if(!localRequest)fail('交付物管理限本机所有者',403)
+    if(path==='/deliverables'&&method==='GET')return {items:listDeliverables(db,{
+      projectId:query.get('projectId')||null,
+      hasProjectFilter:query.has('projectId'),
+      taskId:query.get('taskId')||undefined,
+      format:query.get('format')||undefined,
+      limit:query.has('limit')?Number(query.get('limit')):undefined
+    })}
+    if(path==='/deliverables'&&method==='POST')return createDeliverable(db,dataDir,b,{
+      botId:b.botId||'main',projectId:b.projectId??null,taskId:b.taskId??null,authorizedWriteRoots:chatPolicy(dataDir).writeRoots
+    })
+    if(key){
+      if(!sub&&method==='GET')return query.get('content')==='1'?readDeliverableContent(db,dataDir,key):getDeliverable(db,key)
+      if(!sub&&method==='PATCH')return updateDeliverable(db,dataDir,key,b,{
+        botId:b.botId||'main',projectId:b.projectId??null,authorizedWriteRoots:chatPolicy(dataDir).writeRoots
+      })
+      if(sub==='verify'&&method==='POST')return verifyDeliverableOnDisk(db,dataDir,key)
     }
   }
   if(['/chat/models','/chat/policy'].includes(path)&&['GET','POST'].includes(method)){
@@ -199,6 +305,7 @@ export function route(db:DatabaseSync,ctx:any){
     if(path==='/chat/models'){
       if(method==='GET')return modelSettings(dataDir,plugins?.providers())
       const updated=updateModelSettings(dataDir,b,plugins?.providers())
+      onModelConfigChangedForSubbots(db,dataDir,plugins)
       changed(db,'instance',{})
       return updated
     }
@@ -220,11 +327,11 @@ export function route(db:DatabaseSync,ctx:any){
       AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.ok')=1`,job.threadId,job.messageId)
     message(db,job.threadId,'system','activity',prior?'已停止主聊生成。请查看本轮已执行的工具操作。':'已取消主聊生成。',{replyTo:job.messageId})
     changed(db,'chat',{threadId:job.threadId,messageId:job.messageId,status:'cancelled'})
-    return {jobId:job.id,messageId:job.messageId,status:'cancelled'}
+    return {jobId:job.id,kind:job.kind,messageId:job.messageId,status:'cancelled'}
   }
   function executionAccess(instanceId:string){
     const adapter=one(db,'SELECT adapterKey FROM instances WHERE id=?',instanceId)?.adapterKey
-    if(!localRequest && (adapter==='codex'||instanceId==='main'))fail('个人 ChatGPT 登录只支持同机使用工作台',403)
+    if(!localRequest && (adapter==='codex'||instanceId==='main'||adapter==='subbot'))fail('个人 ChatGPT 登录与本机小毛球只支持同机使用工作台',403)
   }
   if(area==='instances'&&key&&sub==='sessions'&&method==='POST'){
     if(!localRequest)fail('外部会话导入限本机所有者',403)
@@ -250,13 +357,14 @@ export function route(db:DatabaseSync,ctx:any){
   }
   if(area==='instances'&&key&&sub==='settings'&&['GET','POST'].includes(method)){
     if(!localRequest||key==='main')fail('工作 Bot 设置限本机所有者操作',403)
+    if(isSubbotId(db,key))fail('小毛球请通过 /subbots 接口管理',409)
     if(method==='GET')return botSettings(db,key)
     const settings=saveBotSettings(db,key,b)
     changed(db,'instance',{instanceId:key})
     return settings
   }
-  if(path==='/instances'&&method==='GET')return [{id:'main',name:'小毛球',online:true,availableActions:['message','delegate']},
-    ...listBots(db,dataDir).map(bot=>({...bot,...bot.settings}))]
+  if(path==='/instances'&&method==='GET')return [{id:'main',name:'毛球',botCategory:'main',online:true,availableActions:['message','delegate']},
+    ...listBots(db,dataDir,plugins).map(bot=>({...bot,...bot.settings}))]
   if(path==='/threads/main'&&method==='GET')return mainThread(db)
   if(path==='/threads'&&method==='GET'){
     if(query.get('state')==='purged'&&(!principal.owner||!localRequest))fail('已清理原生绑定目录限本机所有者',403)
@@ -278,7 +386,7 @@ export function route(db:DatabaseSync,ctx:any){
       return threadImpact(db,key)
     }
     if(sub==='budget'&&['GET','POST'].includes(method)){
-      if(!localRequest||thread.instanceId!=='main')fail('工具预算设置限本机小毛球会话',403)
+      if(!localRequest||!isInternalBotInstance(db,String(thread.instanceId)))fail('工具预算设置限本机毛球或小毛球会话',403)
       if(method==='GET')return {toolBudget:thread.toolBudget?JSON.parse(thread.toolBudget):null}
       if(!Object.hasOwn(b,'toolBudget'))fail('请提供工具预算或 null')
       const toolBudget=budgetOverride(dataDir,b.toolBudget)
@@ -287,7 +395,7 @@ export function route(db:DatabaseSync,ctx:any){
     }
     if(sub==='lifecycle'&&method==='POST'){
       if(b.action==='releaseNative'&&(!principal.owner||!localRequest))fail('原生会话解绑限本机所有者确认',403)
-      if(thread.instanceId!=='main'&&thread.sessionId&&['archive','restore','fork','deleteNative','releaseNative'].includes(b.action))executionAccess(thread.instanceId)
+      if(!isInternalBotInstance(db,String(thread.instanceId))&&thread.sessionId&&['archive','restore','fork','deleteNative','releaseNative'].includes(b.action))executionAccess(thread.instanceId)
       return threadLifecycle(db,key,b,dataDir)
     }
     if(['deleted','purged'].includes(thread.state))fail('会话已移出工作台；可在最近删除查看可恢复的会话',410)
@@ -301,11 +409,31 @@ export function route(db:DatabaseSync,ctx:any){
       const taskData=thread.taskId?taskView(db,thread.taskId):{run:latestRun(db,key),commands:db.prepare('SELECT * FROM commands WHERE threadId=? ORDER BY rowid').all(key).map(c=>unpack(c,['payload']))}
       const page=query.has('messageLimit')?messagePage(db,key,null,query.get('messageLimit')):{messages:messages(db,key)}
       const submittedArtifacts=!!taskData.run&&hasRunArtifacts(db,key,taskData.run.id)
-      const settings=thread.instanceId==='main'?modelSettings(dataDir,plugins?.providers()):null
-      const mainChat=settings?{
-        pending:pendingChat(db,thread.id),
-        model:settings.models.find(m=>m.id===settings.activeId)?.name
-      }:undefined
+      const isSub=isSubbotId(db,String(thread.instanceId))
+      let mainChat:any=undefined
+      if(thread.instanceId==='main'){
+        const settings=modelSettings(dataDir,plugins?.providers())
+        mainChat={
+          pending:pendingChat(db,thread.id),
+          model:settings.models.find(m=>m.id===settings.activeId)?.name
+        }
+      }else if(isSub){
+        const subbot=getSubbot(db,dataDir,String(thread.instanceId),plugins)
+        mainChat={
+          pending:pendingChat(db,thread.id),
+          model:subbot.resolvedModel?.modelName,
+          modelMode:subbot.modelMode,
+          modelAvailable:subbot.resolvedModel?.available??false,
+          modelReason:subbot.resolvedModel?.reason,
+          subbot:{
+            id:subbot.id,
+            displayName:subbot.displayName,
+            lifecycleState:subbot.lifecycleState,
+            rolePrompt:subbot.rolePrompt,
+            revision:subbot.revision
+          }
+        }
+      }
       return {thread,...page,...taskData,submittedArtifacts,mainChat,model:modelView(db,thread),cursor:one(db,'SELECT COALESCE(MAX(cursor),0) c FROM events').c}
     }
     if(sub==='messages'&&method==='GET')return messagePage(db,key,query.get('before'),query.get('limit'))
@@ -319,6 +447,14 @@ export function route(db:DatabaseSync,ctx:any){
   if(path==='/tasks'&&method==='POST'){executionAccess(required(b.instanceId,'instanceId'));return delegate(db,dataDir,b)}
   if(area==='tasks'&&key&&sub==='review'&&method==='POST')return reviewDelivery(db,key,b)
   if(area==='tasks'&&key&&sub==='communication'&&method==='GET')return taskCommunications(db,key)
+  if(area==='tasks'&&key&&sub==='dependencies'){
+    if(!localRequest)fail('任务依赖管理限本机所有者',403)
+    if(method==='GET')return getTaskDependencies(db,key)
+    if(method==='POST'){
+      if(!Array.isArray(b.dependsOnTaskIds))fail('dependsOnTaskIds 须为任务 ID 数组')
+      return setTaskDependencies(db,key,b.dependsOnTaskIds)
+    }
+  }
   if(area==='tasks'&&key&&sub==='coordination'&&method==='POST'){
     if(!localRequest)fail('协调授权限本机所有者',403)
     return manageCoordination(db,key,b)

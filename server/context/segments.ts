@@ -290,8 +290,10 @@ export function invalidateThreadDerivedContext(db: DatabaseSync, threadId: strin
 
 export function invalidateProjectDerivedContext(db: DatabaseSync, projectId: string | null) {
   if (!one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='context_segments'")) return
+  const hasSubbots = Boolean(one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='subbots'"))
+  const filter = hasSubbots ? "(instanceId='main' OR instanceId IN (SELECT id FROM subbots))" : "instanceId='main'"
   const threads = db.prepare(`
-    SELECT id FROM threads WHERE instanceId='main' AND (? IS NULL OR projectId=?)
+    SELECT id FROM threads WHERE ${filter} AND (? IS NULL OR projectId=?)
   `).all(projectId, projectId) as { id: string }[]
   for (const t of threads) invalidateThreadDerivedContext(db, String(t.id))
 }

@@ -1,4 +1,4 @@
-import { $, api, at, btn, confirmDialog, displayDialog, el, form, notice, phase, state, url } from './lib.js';
+import { $, api, at, btn, confirmDialog, displayDialog, el, form, getSubbots, items, notice, phase, state, url } from './lib.js';
 import { daily } from './main-settings.js';
 
 const triggerLabels = {
@@ -107,6 +107,20 @@ export function automationView(actions) {
     return state.projects.find(p => p.id === pid)?.name || pid.slice(0, 8);
   }
 
+  function executorName(botId) {
+    if (!botId || botId === 'main') return '毛球（主 Bot）';
+    const found = state.instances.find(i => i.id === botId);
+    return found ? `小毛球 · ${found.name}` : botId;
+  }
+
+  function executorOptions() {
+    const activeSubs = getSubbots().filter(s => (s.subbot?.lifecycleState || 'active') === 'active');
+    return [
+      { id: 'main', name: '毛球（主 Bot）' },
+      ...activeSubs.map(s => ({ id: s.id, name: `小毛球 · ${s.name}` }))
+    ];
+  }
+
   async function openCreateScheduleDialog(existing = null) {
     const checkersRes = await api('/automations/checkers').catch(() => ({ items: [] }));
     const checkers = checkersRes.items || [];
@@ -129,12 +143,17 @@ export function automationView(actions) {
       { key: 'name', label: '计划名称', value: existing?.name || '', required: true, placeholder: '例如 每日工作简报 / 监控构建结果' },
       ...(!existing ? [{ key: 'projectId', label: '作用范围', options: projectOptions, value: existing?.projectId || '' }] : []),
       {
+        key: 'executorBotId', label: '执行 Bot',
+        options: executorOptions(),
+        value: existing?.executorBotId || 'main'
+      },
+      {
         key: 'actionKind', label: '执行方式',
         options: existing?.actionKind === 'goal_wake' ? [{ id: 'goal_wake', name: '唤醒关联持续目标' }] : [
           { id: 'reminder', name: '程序提醒（直接通知，不调用模型）' },
-          { id: 'agent_turn', name: '自动唤醒小毛球执行（独立会话）' },
+          { id: 'agent_turn', name: '自动唤醒执行 Bot（独立会话）' },
           { id: 'deterministic', name: '确定性系统通知' },
-          { id: 'dreaming', name: '后台记忆整理（提取候选）' }
+          { id: 'dreaming', name: '后台记忆整理（仅毛球主 Bot）' }
         ],
         value: existing?.actionKind || 'reminder'
       },
@@ -216,6 +235,7 @@ export function automationView(actions) {
       };
       const settings = {
         name: values.name,
+        executorBotId: values.executorBotId || 'main',
         actionKind: values.actionKind,
         instruction: values.instruction,
         triggerKind,
@@ -267,9 +287,15 @@ export function automationView(actions) {
   async function openCreateGoalDialog() {
     const originId = state.mainThread?.id || state.threads.find(t => t.instanceId === 'main')?.id;
     if (!originId) throw Error('未找到可用的主会话。');
+    const teamsRes = await api('/teams').catch(() => ({ items: [] }));
+    const allTeams = items(teamsRes).filter(t => t.status === 'active');
     const projectOptions = [
       { id: '', name: '个人范围' },
       ...state.projects.map(p => ({ id: p.id, name: '项目 · ' + p.name }))
+    ];
+    const teamOptions = [
+      { id: '', name: '不绑定小组' },
+      ...allTeams.map(t => ({ id: t.id, name: `${t.name}（${projectName(t.projectId)}）` }))
     ];
     form('新建持续目标（Goal Engine）', [
       { key: 'title', label: '目标标题', required: true, placeholder: '例如 持续优化检索召回率 / 完成模块实现与验收' },
@@ -284,6 +310,8 @@ export function automationView(actions) {
         value: 'goal'
       },
       { key: 'projectId', label: '所属项目范围', options: projectOptions, value: '' },
+      { key: 'executorBotId', label: '执行 Bot', options: executorOptions(), value: 'main' },
+      { key: 'teamId', label: '关联项目协作小组（可选）', options: teamOptions, value: '' },
       { key: 'acceptanceCriteria', label: '验收条件（每行一条）', type: 'textarea', placeholder: '例如：\n相关测试退出码为 0\n交付报告已归档' },
       { ...acceptanceRules(), advanced: true },
       { key: 'constraints', label: '硬性约束（每行一条）', type: 'textarea', placeholder: '例如：\n仅修改指定项目目录\n不得擅自推送', advanced: true },
@@ -304,6 +332,8 @@ export function automationView(actions) {
         mode: values.mode,
         originThreadId: originId,
         projectId: values.projectId || null,
+        executorBotId: values.executorBotId || 'main',
+        teamId: values.teamId || undefined,
         acceptanceCriteria: splitLines(values.acceptanceCriteria),
         acceptanceChecks: readAcceptanceRules(values.acceptanceChecks),
         constraints: splitLines(values.constraints),
@@ -319,8 +349,8 @@ export function automationView(actions) {
     }, {
       wide: true,
       askBot: actions.promptMainBot ? () => actions.promptMainBot('我想规划一个持续推进的长期目标，请帮我拆解验收条件、约束和迭代预算并创建。') : null,
-      askBotLabel: '让小毛球帮我规划',
-      description: '后台推进在独立执行话题中记录细节，主会话仅接收关键进展摘要；预算和自动验收 JSON 已收起。'
+      askBotLabel: '让毛球帮我规划',
+      description: '后台推进在独立执行话题中记录细节，主会话仅接收关键进展摘要；支持指定毛球或小毛球执行，以及绑定项目协作小组。'
     });
   }
 
@@ -417,6 +447,8 @@ export function automationView(actions) {
       ),
       el('p', 'text', goal.goalText),
       el('div', 'kv-list',
+        el('div', 'kv-row', el('span', 'kv-key', '执行 Bot'), el('span', 'kv-val', executorName(goal.executorBotId))),
+        goal.teamId ? el('div', 'kv-row', el('span', 'kv-key', '协作小组'), el('span', 'kv-val', goal.teamId)) : null,
         el('div', 'kv-row', el('span', 'kv-key', '当前阶段'), el('span', 'kv-val', goal.currentPhase || 'init')),
         el('div', 'kv-row', el('span', 'kv-key', '已执行迭代'), el('span', 'kv-val', `${goal.iterationCount} 轮 · 连续无进展 ${goal.noProgressStreak}/${goal.maxNoProgress}`)),
         el('div', 'kv-row', el('span', 'kv-key', '累计用量'), el('span', 'kv-val', formatUsage(goal.budgetUsed))),
@@ -540,6 +572,7 @@ export function automationView(actions) {
           el('p', 'muted', (g.goalText || '').slice(0, 140)),
           el('small', 'muted', [
             goalModeLabels[g.mode] || g.mode,
+            executorName(g.executorBotId),
             projectName(g.projectId),
             `阶段 ${g.currentPhase}`,
             `第 ${g.iterationCount} 轮`,
@@ -577,6 +610,7 @@ export function automationView(actions) {
           el('small', 'muted', [
             triggerLabels[s.triggerKind] || s.triggerKind,
             actionLabels[s.actionKind] || s.actionKind,
+            executorName(s.executorBotId),
             projectName(s.projectId),
             s.nextRunAt ? `下次计划 ${localTimeStr(s.nextRunAt)} (${s.timezone})` : (s.triggerKind === 'event' ? '监听宿主事件中' : '无下次触发'),
             formatUsage(s.budgetUsed)

@@ -9,6 +9,7 @@ import { initChatBudget } from './chat-budget.ts'
 import { initBotSchema } from '../tasks/bots.ts'
 import { initBotUsage } from './bot-usage.ts'
 import { initGoalAcceptanceSchema, initNextGenSchema, initSelfImproveSchema } from './nextgen.ts'
+import { initMultiBotSchema } from './multibot.ts'
 import type { Principal } from '../home/common.ts'
 
 export const id = () => randomUUID()
@@ -105,7 +106,7 @@ export function openDatabase(dir: string) {
       ALTER TABLE threads ADD COLUMN nativeRuntimeScopeId TEXT;
       CREATE INDEX threads_native_binding ON threads(sessionId,nativeRuntimeScopeId) WHERE kind='native' AND sessionId IS NOT NULL;
       CREATE TABLE desktop_codex_switch(id TEXT PRIMARY KEY);
-    `),initNextGenSchema,initGoalAcceptanceSchema,initSelfImproveSchema])
+    `),initNextGenSchema,initGoalAcceptanceSchema,initSelfImproveSchema,initMultiBotSchema])
     db.exec('UPDATE instances SET online=0')
     db.function('maoqiu_fact_key',{deterministic:true},value=>typeof value==='string'?normalizeFactKey(value):null)
     return db

@@ -1,6 +1,6 @@
 import {
   $, api, at, banner, btn, confirmDialog, copyText, displayDialog,
-  download, el, form, getWorkBots, icon, iconBtn, items, nativeBindingUnverified, notice, phase,
+  download, el, form, getSubbots, getWorkBots, icon, iconBtn, isSubbot, items, nativeBindingUnverified, notice, phase,
   resolveActiveContext, state, upload, url
 } from './lib.js';
 import { renderMarkdown } from './markdown.js';
@@ -69,8 +69,8 @@ async function uploadedId(file, projectId) {
 }
 
 const instance = id => state.instances.find(i => i.id === id);
-const actorLabel = actor => actor?.kind === 'user' ? '你' : actor?.id === 'main' && actor?.kind !== 'tool' ? '小毛球' :
-  actor?.kind === 'tool' ? '主聊工具' : actor?.kind === 'system' ? '工作台' : instance(actor?.id)?.name || actor?.id || '工作台';
+const actorLabel = actor => actor?.kind === 'user' ? '你' : actor?.id === 'main' && actor?.kind !== 'tool' ? '毛球' :
+  actor?.kind === 'tool' ? '工具回执' : actor?.kind === 'system' ? '工作台' : instance(actor?.id)?.name || actor?.id || '工作台';
 const commTypes = {
   assignment: '委派', question: '澄清问题', request: '协作请求', progress: '进度', blocked: '阻塞',
   handoff: '交接', delivery: '交付', reply: '回复', control: '转达', review: '验收', recovery: '恢复记录',
@@ -133,7 +133,23 @@ const toolLabels = {
   plugin_activate: '启用插件扩展',
   plugin_switch: '切换插件状态',
   plugin_scaffold: '生成插件草稿',
-  utility_daily: '管理待办与提醒'
+  utility_daily: '管理待办与提醒',
+  tool_catalog_search: '检索已授权工具目录',
+  tool_schema_read: '读取工具参数定义',
+  subbot_manage: '管理小毛球',
+  team_manage: '管理协作小组',
+  project_spec_manage: '管理项目共享规范',
+  bot_memory_manage: '管理隔离工作记忆',
+  bot_message_send: '发送协作消息',
+  bot_messages_list: '查看协作消息',
+  supervision_overview: '查看毛球监督总览',
+  local_files_search: '搜索授权本地文件',
+  local_files_edit: '编辑授权本地文件',
+  data_process: '结构化数据处理',
+  deliverable_create: '生成并校验交付物',
+  deliverable_update: '更新交付物版本',
+  deliverable_verify: '核验交付物完整性',
+  deliverable_list: '查看项目交付物'
 };
 const humanToolName = name => toolLabels[name] || name;
 
@@ -380,7 +396,7 @@ export const chat = actions => {
   }
 
   function modelPicker(snapshot, agent) {
-    if (!agent || agent.id === 'main') return null;
+    if (!agent || agent.id === 'main' || isSubbot(agent)) return null;
 
     // Draft mode: allow pre-selecting from known capability models, or show actionable guidance
     if (!snapshot?.thread) {
@@ -614,9 +630,11 @@ export const chat = actions => {
   function delegate() {
     const target = chatTarget();
     if (!target) return;
-    const contacts = getWorkBots().filter(b => b.settings?.enabled !== false && b.settings?.allowDelegate !== false);
+    const activeSubs = getSubbots().filter(b => (b.subbot?.lifecycleState || 'active') === 'active' && b.settings?.enabled !== false && b.settings?.allowDelegate !== false);
+    const workBots = getWorkBots().filter(b => b.settings?.enabled !== false && b.settings?.allowDelegate !== false);
+    const contacts = [...activeSubs, ...workBots];
     if (!contacts.length) {
-      notice('暂无可委派的工作 Bot，请先接入或启用工作 Bot。', 'error');
+      notice('暂无可委派的小毛球或 Agent 毛球，请先创建或启用。', 'error');
       return;
     }
     const sourceProject = target.projectId || '';
@@ -645,7 +663,10 @@ export const chat = actions => {
     }
 
     const ui = form('委派任务', [
-      { key: 'instanceId', label: '执行者', options: contacts.map(i => ({ id: i.id, name: i.name + (i.online ? '' : '（离线）') })) },
+      { key: 'instanceId', label: '执行者', options: contacts.map(i => ({
+        id: i.id,
+        name: `[${isSubbot(i) ? '小毛球' : i.adapterKey === 'model-api' ? 'API' : 'Agent'}] ${i.name}${i.online ? '' : '（离线/不可用）'}`
+      })) },
       { key: 'goal', label: '任务目标', type: 'textarea', required: true },
       { key: 'constraints', label: '约束与注意事项' },
       { key: 'doneWhen', label: '交付条件' },
@@ -1263,7 +1284,8 @@ export const chat = actions => {
     const askBotFor = text => actions.promptMainBot ? () => actions.promptMainBot(text) : null;
     const commonEntries = [
       ['主聊模型', 'chat', () => mainModels(actions.refresh, actions.load, backHere, { askBot: askBotFor('请帮我查看并优化当前主聊模型配置。') }), '切换或添加对话模型'],
-      ['主聊人格设定', 'edit', () => editPersona(backHere), '自定义小毛球语气与协作习惯'],
+      ['小毛球管理授权', 'shield', () => actions.openSubbotPolicy?.(backHere), '配置毛球自主创建/管理小毛球的边界与开关'],
+      ['主聊人格设定', 'edit', () => editPersona(backHere), '自定义毛球语气与协作习惯'],
       ['自检与自优化中心', 'sparkles', () => actions.openSelfOptimize?.(backHere), '诊断工作台健康度与一键可回滚调优'],
       ['插件与 Skill', 'layers', () => extensions(backHere), '网页搜索、技能与业务扩展'],
       ...(thread ? [
@@ -1287,9 +1309,9 @@ export const chat = actions => {
     const assistTip = el('div', 'agent-assist-tip',
       el('div', 'agent-assist-tip-text',
         icon('sparkles'),
-        el('span', '', '技术参数无需逐项摸索，可以直接告诉小毛球想怎么调整。')
+        el('span', '', '技术参数无需逐项摸索，可以直接告诉毛球想怎么调整。')
       ),
-      actions.promptMainBot ? btn('直接交给小毛球', () => {
+      actions.promptMainBot ? btn('直接交给毛球', () => {
         $('dialog').close();
         actions.promptMainBot('我想调整一下工作台设置，请你先查看当前配置，然后问我具体想改善哪里。');
       }, 'secondary btn-xs') : null
@@ -1300,7 +1322,7 @@ export const chat = actions => {
       el('div', 'settings-group-label', '常用设置'),
       el('div', 'settings-list', ...commonEntries.map(renderRow)),
       el('details', 'tech-fold',
-        el('summary', '', '高级系统配置（默认托管给小毛球按需调整）'),
+        el('summary', '', '高级系统配置（默认托管给毛球按需调整）'),
         el('div', 'settings-list', ...advancedEntries.map(renderRow))
       )
     ], [btn('关闭', () => $('dialog').close(), 'ghost')]);
@@ -1377,6 +1399,35 @@ export const chat = actions => {
       );
     }
 
+    if (ctx.isSubbot) {
+      const meta = agent?.subbot || {};
+      const lifecycle = meta.lifecycleState || 'active';
+      const resolved = meta.resolvedModel || {};
+      const modelBroken = resolved.available === false;
+      const badgeTone = lifecycle === 'active' && !modelBroken ? 'online' : modelBroken ? 'error' : 'question';
+      const statusLabel = lifecycle === 'archived' ? '已归档' : lifecycle === 'paused' ? '已暂停' : modelBroken ? '模型不可用' : '小毛球 · 就绪';
+      return el('div', 'chat-start',
+        el('div', 'bot-welcome-card',
+          el('div', 'bot-welcome-head',
+            el('div', 'bot-welcome-title',
+              el('div', 'bot-welcome-icon', icon('sparkles')),
+              el('div', '',
+                el('h2', '', agent?.name || '小毛球'),
+                el('small', 'muted', (meta.rolePrompt || '内部子 Bot，发送首条消息即可直接对话。').slice(0, 140))
+              )
+            ),
+            el('span', 'badge ' + badgeTone, statusLabel)
+          ),
+          el('small', 'muted', `模型：${meta.modelMode === 'explicit' ? '指定模型' : '跟随主模型'} · ${resolved.modelName || '未解析'}`),
+          modelBroken ? el('p', 'form-err', resolved.reason || '模型配置已失效或停用，请先切换模型。') : null,
+          el('div', 'actions',
+            btn('小毛球设置', () => actions.openSubbotSettings?.(agent.id), 'secondary btn-sm', 'sliders'),
+            btn('工作记忆', () => actions.openSubbotMemories?.(agent.id), 'ghost btn-sm', 'file')
+          )
+        )
+      );
+    }
+
     const caps = agent?.capabilities || {};
     const statusLabel = agent?.settings?.enabled === false ? '已停用' : agent?.online ? '在线 · 就绪' : '离线';
     return el('div', 'chat-start',
@@ -1437,18 +1488,21 @@ export const chat = actions => {
     if (crumb) {
       crumb.hidden = false;
       crumb.className = 'crumb' + (ctx.isMain ? ' main-crumb' : '');
-      crumb.textContent = ctx.isMain ? '小毛球' : (agent?.name || '工作 Bot');
+      crumb.textContent = ctx.isMain ? '毛球' : ctx.isSubbot ? ('小毛球 · ' + (agent?.name || '')) : (agent?.name || 'Agent 毛球');
     }
 
-    $('heading').textContent = t?.title || (ctx.isMain ? '新侧边会话' : '新工作话题');
+    $('heading').textContent = t?.title || (ctx.isMain ? '新侧边会话' : ctx.isSubbot ? '新小毛球对话' : '新工作话题');
     const projectObj = (t?.projectId || (!t && state.project)) ? state.projects.find(p => p.id === (t?.projectId || state.project)) : null;
+    const subbotModelBroken = ctx.isSubbot && (snap?.mainChat?.modelAvailable === false || agent?.subbot?.resolvedModel?.available === false);
     const statusHint = t?.nativeInvalid ? '原生绑定失效'
       : nativeBindingUnverified(t, agent) ? '原生账号待核对'
         : t?.nativeArchived ? '原生已归档'
-          : agent && agent.id !== 'main' && !agent.online ? '节点离线' : null;
+          : subbotModelBroken ? ('模型不可用：' + (snap?.mainChat?.modelReason || agent?.subbot?.resolvedModel?.reason || '请检查模型设置'))
+            : ctx.isSubbot && agent?.subbot?.lifecycleState && agent.subbot.lifecycleState !== 'active' ? phase(agent.subbot.lifecycleState)
+              : agent && agent.id !== 'main' && !ctx.isSubbot && !agent.online ? '节点离线' : null;
     $('subhead').textContent = [
       projectObj?.name || null,
-      ctx.isMain ? snap?.mainChat?.model : null,
+      ctx.isMain ? snap?.mainChat?.model : ctx.isSubbot ? (snap?.mainChat?.model || agent?.subbot?.resolvedModel?.modelName) : null,
       statusHint
     ].filter(Boolean).join(' · ');
 
@@ -1458,8 +1512,13 @@ export const chat = actions => {
         btn('委派任务', delegate, 'secondary', 'task'),
         btn('设置', () => chatSettings(t), 'secondary', 'sliders')
       ]
-      : (modelBtn ? [modelBtn] : []);
-    if (agent && agent.id !== 'main') {
+      : ctx.isSubbot
+        ? [
+          btn('工作记忆', () => actions.openSubbotMemories?.(agent.id), 'secondary', 'file'),
+          btn('小毛球设置', () => actions.openSubbotSettings?.(agent.id), 'secondary', 'sliders')
+        ]
+        : (modelBtn ? [modelBtn] : []);
+    if (agent && agent.id !== 'main' && !ctx.isSubbot) {
       toolButtons.push(btn('Bot 设置', () => botSettings(agent), 'secondary', 'sliders'));
     }
     if (t) {
@@ -1662,7 +1721,7 @@ export const chat = actions => {
       }
 
       if (m.text && ['message', 'artifact'].includes(m.kind)) {
-        const canRewind = t?.instanceId === 'main' && t?.state === 'active' && m.role === 'user' && m.kind === 'message';
+        const canRewind = ctx.isInternalBot && t?.state === 'active' && m.role === 'user' && m.kind === 'message';
         const tools = el('div', 'message-tools',
           canRewind ? btn('撤销编辑', () => rewindAndEdit(t, m, visibleMsgs), 'ghost', 'undo') : null,
           btn('复制', () => copyText(m.text, '消息内容已复制'), 'ghost'),
@@ -1689,7 +1748,7 @@ export const chat = actions => {
             notice('原话已归档。');
           }), 'ghost')
         );
-        if (t?.instanceId === 'main' && m.kind === 'message') {
+        if (ctx.isInternalBot && m.kind === 'message') {
           tools.append(btn('删除', async () => {
             const ok = await confirmDialog({
               title: '删除消息',
@@ -1793,8 +1852,12 @@ export const chat = actions => {
           await actions.refresh();
         };
         const summaryRows = summarizeApprovalArgs(args);
+        const execBadge = job.proposal.executorId && job.proposal.executorId !== 'main'
+          ? el('small', 'muted', '发起执行者：' + (instance(job.proposal.executorId)?.name || job.proposal.executorId))
+          : null;
         stream.append(el('article', 'pending-card tone-question',
           el('div', 'status-card-title', '请确认 · ' + humanToolName(tool)),
+          execBadge,
           summaryRows.length ? el('div', 'approval-summary', ...summaryRows.map(([k, v]) =>
             el('div', 'approval-row', el('span', 'approval-row-key', k), el('span', 'approval-row-val', v))
           )) : null,
@@ -1833,9 +1896,10 @@ export const chat = actions => {
         ));
         continue;
       }
+      const speakerName = ctx.isMain ? '毛球' : (agent?.name || '小毛球');
       stream.append(el('div', 'pending-card tone-working',
         el('div', 'status-card-head',
-          el('span', 'status-card-title', el('i', 'dot working'), job.status === 'queued' ? '主聊等待处理…' : '小毛球正在回复…'),
+          el('span', 'status-card-title', el('i', 'dot working'), job.status === 'queued' ? '等待处理…' : speakerName + '正在回复…'),
           btn('取消生成', async () => {
             await api('/chat/cancel', { messageId: job.messageId });
             await actions.refresh();
@@ -1853,7 +1917,7 @@ export const chat = actions => {
     const previewNode = el('div', 'chat-preview-body');
     previewNode.id = 'chat-preview';
     const previewCard = el('article', 'msg chat-preview-msg',
-      el('div', 'msg-meta', el('span', '', '小毛球'), el('small', '', '正在生成…')),
+      el('div', 'msg-meta', el('span', '', ctx.isMain ? '毛球' : (agent?.name || '小毛球')), el('small', '', '正在生成…')),
       previewNode
     );
     renderPreviewNode(previewNode, activePreview ? previewEvent.text : '');
@@ -1874,6 +1938,16 @@ export const chat = actions => {
   }
 
   function buildScopeOptions(contact) {
+    if (isSubbot(contact)) {
+      const meta = contact.subbot || {};
+      const opts = [];
+      if (meta.personalScope) opts.push({ id: '', name: '个人范围' });
+      for (const pid of (meta.projectIds || [])) {
+        const p = state.projects.find(item => item.id === pid);
+        if (p) opts.push({ id: p.id, name: '项目 · ' + p.name });
+      }
+      return opts;
+    }
     const allowed = contact?.settings?.allowedProjects;
     if (Array.isArray(allowed)) {
       return allowed
@@ -1904,14 +1978,28 @@ export const chat = actions => {
     const contact = instance(target.instanceId);
     const scopes = target.id ? [] : buildScopeOptions(contact);
     const unverified = nativeBindingUnverified(t, contact);
-    const activeMainJob = ctx.isMain
+    const activeMainJob = ctx.isInternalBot
       ? (state.snapshot?.mainChat?.pending || []).find(j => !j.proposal && ['queued', 'working'].includes(j.status))
       : null;
+    const subbotLifecycle = isSubbot(contact) ? (contact?.subbot?.lifecycleState || 'active') : null;
+    const subbotModelOk = isSubbot(contact) ? (contact?.subbot?.resolvedModel?.available !== false) : true;
     const key = JSON.stringify([target.key, target.revision, t?.state, t?.nativeInvalid, unverified, contact?.settings?.enabled,
-      contact?.settings?.allowDirect, scopes, ctx.isMain ? state.snapshot?.mainChat?.model : null, activeMainJob?.messageId || null, target.draft.rewindNotice || '']);
+      contact?.settings?.allowDirect, subbotLifecycle, subbotModelOk, scopes, ctx.isInternalBot ? state.snapshot?.mainChat?.model : null, activeMainJob?.messageId || null, target.draft.rewindNotice || '']);
     if ($('compose').dataset.key === key && $('input')) return;
 
     $('compose').dataset.key = key;
+
+    if (isSubbot(contact) && (subbotLifecycle !== 'active' || !subbotModelOk)) {
+      replaceWithoutComposer(el('div', 'compose-disabled',
+        el('span', '', subbotLifecycle === 'archived'
+          ? '此小毛球已归档，请先恢复后再对话。'
+          : subbotLifecycle === 'paused'
+            ? '此小毛球已暂停，请先恢复后再对话。'
+            : '此小毛球所选模型不可用：' + (contact?.subbot?.resolvedModel?.reason || '请先切换有效模型。')),
+        btn('打开小毛球设置', () => actions.openSubbotSettings?.(contact.id), 'secondary btn-sm', 'sliders')
+      ));
+      return;
+    }
 
     if (t?.nativeInvalid || unverified) {
       replaceWithoutComposer(el('div', 'compose-disabled',
@@ -1967,7 +2055,7 @@ export const chat = actions => {
         el('span', '', ctx.isMain ? '新侧边会话草稿 · 首次发送时创建' : (contact?.name || '工作 Bot') + ' 新话题草稿 · 首次发送时创建'),
         el('label', 'inline', el('span', '', '范围'), scopeSelect)
       );
-      if (contact && contact.id !== 'main' && target.projectId && permitted) {
+      if (contact && contact.id !== 'main' && !isSubbot(contact) && target.projectId && permitted) {
         const hint = el('small', 'muted draft-workspace-hint');
         hint.hidden = true;
         draftBar.append(hint);
@@ -1985,7 +2073,11 @@ export const chat = actions => {
     input.id = 'input';
     input.rows = 1;
     input.value = draft.text;
-    input.placeholder = ctx.isMain ? '给小毛球发消息…' : '给 ' + (contact?.name || '工作 Bot') + ' 下达指令或补充要求…';
+    input.placeholder = ctx.isMain
+      ? '给毛球发消息…'
+      : ctx.isSubbot
+        ? '给小毛球「' + (contact?.name || '') + '」发消息…'
+        : '给 ' + (contact?.name || 'Agent 毛球') + ' 下达指令或补充要求…';
     input.setAttribute('aria-label', '消息内容');
 
     const files = el('div', 'chips');

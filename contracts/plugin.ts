@@ -1,14 +1,15 @@
 export const pluginApiVersion=1
 export type PluginCapability=
   |'tools'|'providers'|'skills'|'events'|'network.public'|'network.api'
-  |'summarizers'|'embeddings'|'retrievers'|'condition_checkers'|'event_adapters'
+  |'summarizers'|'embeddings'|'retrievers'|'condition_checkers'|'event_adapters'|'mcp.bridge'
 export type PluginManifest={
   id:string; name:string; version:string; hostApi:typeof pluginApiVersion; description:string;
   entry?:string; skills?:string[]; requires?:string[]; capabilities:PluginCapability[];
   configSchema?:object; httpTools?:DeclarativeTool[];
 }
 export type ToolContext={
-  actor:'user'|'work_bot'|'system'
+  actor:'user'|'work_bot'|'system'|'subbot'
+  executorId?:string
   threadId:string; messageId:string; projectId:string|null; taskId?:string; runId?:string
   requestText?:string; signal:AbortSignal; maxResultBytes:number
   authorizedDestinations:readonly string[]

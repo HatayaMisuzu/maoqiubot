@@ -13,6 +13,11 @@ import { agentManagement } from './agent-management.js';
 import { desktopSettings, hasDesktopSettings } from './desktop-settings.js';
 import { mainModels } from './main-settings.js';
 import { openSelfOptimizeDialog } from './self-optimize.js';
+import {
+  openCreateSubbotDialog, openProjectDeliverablesDialog, openProjectSpecsDialog,
+  openProjectTeamsDialog, openSubbotManagementPolicyDialog, openSubbotMemoriesDialog,
+  openSubbotSettingsDialog
+} from './subbots.js';
 
 initTheme();
 window.maoqiuDesktop?.setTheme?.(currentTheme());
@@ -77,6 +82,13 @@ const actions = {
   openDesktopSettings,
   openMainModels: () => mainModels(refresh, load, null, { askBot: () => promptMainBot('请帮我检查当前主聊模型配置，并告诉我是否需要调整参数或切换更合适的模型。') }),
   openSelfOptimize: back => openSelfOptimizeDialog(actions, back),
+  openCreateSubbot: opts => openCreateSubbotDialog(actions, opts),
+  openSubbotSettings: (id, back) => openSubbotSettingsDialog(id, actions, back),
+  openSubbotMemories: (id, back) => openSubbotMemoriesDialog(id, actions, back),
+  openSubbotPolicy: back => openSubbotManagementPolicyDialog(back),
+  openProjectSpecs: (pid, back) => openProjectSpecsDialog(pid, actions, back),
+  openProjectTeams: (pid, back) => openProjectTeamsDialog(pid, actions, back),
+  openProjectDeliverables: (pid, back) => openProjectDeliverablesDialog(pid, actions, back),
   promptMainBot,
   currentThreadId: () => state.thread || state.mainThread?.id || null,
   openThreadMenu: thread => chats.threadMenu(thread),
@@ -884,7 +896,7 @@ async function navigate() {
   const routeRevision = state.routeRevision;
   if (changed || prevView !== state.view || !$('content').children.length) {
     $('content').dataset.view = state.view;
-    $('heading').textContent = state.view === 'home' ? '毛球之家' : state.view === 'automation' ? '自动化中心' : '小毛球';
+    $('heading').textContent = state.view === 'home' ? '毛球之家' : state.view === 'automation' ? '自动化中心' : '毛球';
     $('subhead').textContent = '';
     $('tools').replaceChildren();
     chats.dispose();
@@ -969,7 +981,7 @@ async function flushRefresh() {
     for (const event of updates) {
       if (event.kind === 'reconnected') full = true;
       if (event.kind === 'context') inspectorUi.invalidateContext?.(event.threadId);
-      if (event.kind === 'presence' || event.kind === 'instance') instances = true;
+      if (event.kind === 'presence' || event.kind === 'instance' || event.kind === 'subbot') instances = true;
       if (event.kind === 'home' && /^\/projects(?:\/[^/]+)?$/.test(event.path)) projects = true;
       if (event.kind === 'thread') {
         const owner = event.instanceId || findThreadAny(event.threadId)?.instanceId;
@@ -983,9 +995,9 @@ async function flushRefresh() {
       renderChrome();
     }
     const redraw = full || instances || projects || main || updates.some(event =>
-      (state.view === 'home' && (event.kind === 'home' || event.taskId)) ||
-      (state.view === 'automation' && ['automation', 'goal', 'daily', 'run', 'task'].includes(event.kind)) ||
-      (state.view === 'chat' && (event.threadId === state.thread || event.kind === 'context')) ||
+      (state.view === 'home' && (event.kind === 'home' || event.taskId || ['project_spec', 'team', 'deliverable', 'bot_message'].includes(event.kind))) ||
+      (state.view === 'automation' && ['automation', 'goal', 'daily', 'run', 'task', 'subbot'].includes(event.kind)) ||
+      (state.view === 'chat' && (event.threadId === state.thread || ['context', 'bot_message'].includes(event.kind))) ||
       (event.taskId && (state.snapshot?.linkedTasks?.[event.taskId] || state.snapshot?.thread?.taskId === event.taskId)));
     if (redraw) await refresh();
   } catch (e) {

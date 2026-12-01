@@ -14,7 +14,7 @@ const validateManifest=validateSchema({type:'object',additionalProperties:false,
     entry:{type:'string',pattern:'\\.(?:mjs|js|ts)$',maxLength:120},configSchema:{type:'object'},
     skills:{type:'array',uniqueItems:true,maxItems:35,items:{type:'string',maxLength:160}},
     requires:{type:'array',uniqueItems:true,maxItems:10,items:identifier},
-    capabilities:{type:'array',uniqueItems:true,items:{enum:['tools','providers','skills','events','network.public','network.api','summarizers','embeddings','retrievers','condition_checkers','event_adapters']}},
+    capabilities:{type:'array',uniqueItems:true,items:{enum:['tools','providers','skills','events','network.public','network.api','summarizers','embeddings','retrievers','condition_checkers','event_adapters','mcp.bridge']}},
     httpTools:{type:'array',maxItems:20,items:{type:'object'}}
   }})
 export function pluginManifest(root:string):PluginManifest{

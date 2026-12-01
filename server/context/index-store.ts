@@ -6,12 +6,13 @@ import { requestEmbeddings } from '../chat/compatible.ts'
 import { contextSettings } from './settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import type { ContextSegmentRecord } from './segments.ts'
+import { isInternalBotInstance } from '../subbots/index.ts'
 
 const secretPattern = /(?:password|api[-_ ]?key|access token|private key|密码|密钥|令牌|私钥|\b(?:sk|ghp|xoxb|AIza)[-_][a-z0-9_-]{12,})/i
 
-export function isIndexableMessage(row: any): boolean {
+export function isIndexableMessage(row: any, db?: DatabaseSync): boolean {
   if (!row) return false
-  if (row.instanceId !== 'main') return false
+  if (row.instanceId !== 'main' && (!db || !isInternalBotInstance(db, String(row.instanceId)))) return false
   if (!['active', 'archived'].includes(String(row.threadState ?? 'active'))) return false
   if (!['message', 'task_update'].includes(String(row.kind))) return false
   const text = String(row.text ?? '').trim()
@@ -99,7 +100,7 @@ export function indexMessage(db: DatabaseSync, messageId: string): number | null
     LEFT JOIN thread_context_resets r ON r.threadId=m.threadId
     WHERE m.id=?
   `, messageId)
-  if (!row || !isIndexableMessage(row) || Number(row.sourceRowid) <= Number(row.resetRowid)) {
+  if (!row || !isIndexableMessage(row, db) || Number(row.sourceRowid) <= Number(row.resetRowid)) {
     deleteIndexEntry(db, 'message', messageId)
     return null
   }
@@ -183,14 +184,14 @@ export function rebuildHistoryIndex(
       FROM messages m
       JOIN threads t ON t.id=m.threadId
       LEFT JOIN thread_context_resets r ON r.threadId=m.threadId
-      WHERE m.rowid>? AND t.instanceId='main' AND t.state IN ('active','archived')
+      WHERE m.rowid>? AND (t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots)) AND t.state IN ('active','archived')
         AND (? IS NULL OR m.threadId=?)
       ORDER BY m.rowid ASC LIMIT ?
     `).all(lastRowid, options.threadId ?? null, options.threadId ?? null, batchSize)
     if (!rows.length) break
     for (const row of rows) {
       lastRowid = Number(row.sourceRowid)
-      if (!isIndexableMessage(row) || Number(row.sourceRowid) <= Number(row.resetRowid)) continue
+      if (!isIndexableMessage(row, db) || Number(row.sourceRowid) <= Number(row.resetRowid)) continue
       upsertEntry(db, {
         kind: 'message',
         objectId: String(row.id),
@@ -213,7 +214,7 @@ export function rebuildHistoryIndex(
   const segments = db.prepare(`
     SELECT s.* FROM context_segments s
     JOIN threads t ON t.id=s.threadId
-    WHERE s.status='active' AND t.instanceId='main' AND t.state IN ('active','archived')
+    WHERE s.status='active' AND (t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots)) AND t.state IN ('active','archived')
       AND (? IS NULL OR s.threadId=?)
   `).all(options.threadId ?? null, options.threadId ?? null)
   for (const row of segments) {
@@ -307,7 +308,7 @@ export async function indexMissingEmbeddings(
     SELECT e.key, e.projectId, e.hasAttachments, e.body
     FROM history_index_entries e
     JOIN threads t ON t.id=e.threadId
-    WHERE t.state IN ('active','archived') AND t.instanceId='main'
+    WHERE t.state IN ('active','archived') AND (t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots))
       AND (? IS NULL OR e.threadId=?)
       AND NOT EXISTS(
         SELECT 1 FROM history_embeddings v

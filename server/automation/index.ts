@@ -12,6 +12,7 @@ import { runDreamingPass } from '../context/dreaming.ts'
 import type { NormalizedUsage } from '../context/budget.ts'
 import { advanceScheduleTimes, assertValidTimeZone, computeInitialNextRun } from './schedule-time.ts'
 import { runConditionChecker } from './checkers.ts'
+import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
 
 export type ScheduleBudgetConfig = {
   maxStepsPerRun: number
@@ -225,9 +226,27 @@ function scheduleSettings(b: any, projectId: string | null) {
   }
 }
 
-function validatedWorkThread(db: DatabaseSync, value: unknown, projectId: string | null): string {
+function validateScheduleExecutor(
+  db: DatabaseSync,
+  dir: string | undefined,
+  executorBotId: string,
+  projectId: string | null,
+  plugins?: PluginHost,
+  actionKind?: string
+) {
+  if (executorBotId === 'main') return 'main'
+  if (actionKind === 'dreaming') fail('后台记忆整理计划须由毛球主 Bot 执行', 403)
+  const sub = assertSubbotScopeAllowed(db, executorBotId, projectId, true)
+  if (dir) {
+    const resolved = resolveSubbotModel(dir, sub, plugins)
+    if (!resolved.available) fail(`小毛球「${sub.displayName}」当前模型不可用：${resolved.reason ?? '模型配置无效'}`, 409)
+  }
+  return sub.id
+}
+
+function validatedWorkThread(db: DatabaseSync, value: unknown, projectId: string | null, executorBotId = 'main'): string {
   const thread = getThread(db, required(value, '工作会话 ID'))
-  if (thread.instanceId !== 'main' || thread.projectId !== projectId || !['active', 'archived'].includes(String(thread.state))) {
+  if (thread.instanceId !== executorBotId || thread.projectId !== projectId || !['active', 'archived'].includes(String(thread.state))) {
     fail('指定工作会话不在当前范围内', 403)
   }
   return String(thread.id)
@@ -250,12 +269,13 @@ function scheduleAuthorization(b: any) {
 }
 
 export function ensureAutomationWorkThread(db: DatabaseSync, dir: string, schedule: any): string {
+  const executorBotId = String(schedule.executorBotId || 'main')
   if (schedule.workThreadId) {
-    const existing = one(db, "SELECT id FROM threads WHERE id=? AND instanceId='main' AND projectId IS ? AND state IN ('active','archived')", schedule.workThreadId, schedule.projectId)
+    const existing = one(db, "SELECT id FROM threads WHERE id=? AND instanceId=? AND projectId IS ? AND state IN ('active','archived')", schedule.workThreadId, executorBotId, schedule.projectId)
     if (existing) return String(existing.id)
   }
   const thread = createThread(db, dir, {
-    instanceId: 'main',
+    instanceId: executorBotId,
     projectId: schedule.projectId ?? null,
     title: '自动任务 · ' + String(schedule.name).slice(0, 60),
     source: 'local'
@@ -264,13 +284,13 @@ export function ensureAutomationWorkThread(db: DatabaseSync, dir: string, schedu
   return thread.id
 }
 
-export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { nowMs?: number; actor?: 'user' | 'system'; internalGoalWake?: boolean } = {}) {
+export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { nowMs?: number; actor?: 'user' | 'system'; internalGoalWake?: boolean; plugins?: PluginHost } = {}) {
   if (opts.actor === 'system') fail('自动任务执行中不能擅自创建新的周期计划', 403)
   if (b.actionKind === 'goal_wake' && !opts.internalGoalWake) fail('目标唤醒计划须从持续目标创建', 403)
   const nowMs = opts.nowMs ?? Date.now()
   const name = required(b.name, '计划名称').slice(0, 120)
   const originThread = getThread(db, required(b.originThreadId, 'originThreadId'))
-  if (originThread.instanceId !== 'main') fail('自动任务来源会话须为小毛球会话')
+  if (!isInternalBotInstance(db, String(originThread.instanceId))) fail('自动任务来源会话须为毛球或小毛球会话')
   const projectId = b.projectId === undefined ? (originThread.projectId ?? null) : b.projectId == null || b.projectId === '' ? null : required(b.projectId, '项目 ID')
   if (projectId && !one(db, 'SELECT 1 FROM projects WHERE id=?', projectId)) fail('项目不存在', 404)
   if (originThread.projectId && projectId !== originThread.projectId) fail('自动任务所属项目与来源话题不匹配', 403)
@@ -281,6 +301,10 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
     actionKind: 'agent_turn', triggerKind: 'once', timezone: 'Asia/Shanghai', misfirePolicy: 'coalesce',
     maxCatchUp: 1, overlapPolicy: 'skip', maxQueued: 1, notifyPolicy: 'on_change', ...b
   }, projectId)
+  const requestedExecutor = b.executorBotId === undefined || b.executorBotId === null || b.executorBotId === ''
+    ? String(originThread.instanceId || 'main')
+    : required(b.executorBotId, '执行 Bot ID')
+  const executorBotId = validateScheduleExecutor(db, dir, requestedExecutor, projectId, opts.plugins, actionKind)
 
   const nextRunAt = computeInitialNextRun(triggerKind, triggerConfig, timezone, nowMs, b.allowPastOnce === true)
   const authorization = scheduleAuthorization(b)
@@ -291,6 +315,7 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
     actor: 'user',
     grantedAt: created,
     projectId,
+    executorBotId,
     allowDelegate: false,
     ...authorization,
     hardLimits: budgetConfig
@@ -301,29 +326,29 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
     let workThreadId: string | null = null
     if (b.workThreadId != null) {
       if (actionKind !== 'agent_turn' && actionKind !== 'goal_wake') fail('当前执行类型不使用工作会话')
-      workThreadId = validatedWorkThread(db, b.workThreadId, projectId)
+      workThreadId = validatedWorkThread(db, b.workThreadId, projectId, executorBotId)
     } else if (actionKind === 'agent_turn') {
       workThreadId = createThread(db, dir, {
-        instanceId: 'main', projectId,
+        instanceId: executorBotId, projectId,
         title: '自动任务 · ' + name.slice(0, 60), source: 'local'
       }).id
     }
     db.prepare(`
       INSERT INTO automation_schedules(
-        id, revision, name, projectId, originThreadId, workThreadId, sourceMessageId,
+        id, revision, name, projectId, originThreadId, workThreadId, sourceMessageId, executorBotId,
         actionKind, instruction, actionConfig, triggerKind, triggerConfig, timezone,
         nextRunAt, lastRunAt, lastOutcome, lastError, state, misfirePolicy, maxCatchUp,
         overlapPolicy, maxQueued, notifyPolicy, budgetConfig, budgetUsed, conditionState,
         authScope, createdAt, updatedAt
-      ) VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?)
+      ) VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
-      scheduleId, name, projectId, originThread.id, workThreadId, sourceMessageId,
+      scheduleId, name, projectId, originThread.id, workThreadId, sourceMessageId, executorBotId,
       actionKind, instruction, JSON.stringify(actionConfig), triggerKind, JSON.stringify(triggerConfig), timezone,
       nextRunAt, initialState, misfirePolicy, maxCatchUp, overlapPolicy, maxQueued, notifyPolicy,
       JSON.stringify(budgetConfig), JSON.stringify(emptyBudgetUsed()), JSON.stringify({}),
       JSON.stringify(authScope), created, created
     )
-    changed(db, 'automation', { scheduleId, action: 'created', projectId })
+    changed(db, 'automation', { scheduleId, action: 'created', projectId, executorBotId })
     return getSchedule(db, scheduleId)
   })
 }
@@ -357,7 +382,7 @@ export function listSchedules(db: DatabaseSync, filter: { projectId?: string | n
   return rows.map(hydrateSchedule)
 }
 
-export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opts: { nowMs?: number; dir?: string } = {}) {
+export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opts: { nowMs?: number; dir?: string; plugins?: PluginHost } = {}) {
   const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
   if (b.expectedRevision !== undefined && Number(b.expectedRevision) !== Number(current.revision)) {
     fail('自动任务已被更新，请刷新最新版本后重试', 409)
@@ -380,19 +405,25 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
   }, current.projectId)
   const { actionKind, actionConfig, triggerKind, triggerConfig, timezone, misfirePolicy, maxCatchUp,
     overlapPolicy, maxQueued, notifyPolicy, budgetConfig } = settings
-  const authScope = { ...current.authScope, ...scheduleAuthorization(b), hardLimits: budgetConfig }
+  const currentExecutor = String(current.executorBotId || 'main')
+  const executorBotId = b.executorBotId !== undefined
+    ? validateScheduleExecutor(db, opts.dir, required(b.executorBotId, '执行 Bot ID'), current.projectId, opts.plugins, actionKind)
+    : currentExecutor
+  const editsExecutor = executorBotId !== currentExecutor
+  if (editsExecutor && actionKind === 'goal_wake') fail('不能更改目标唤醒计划的执行 Bot', 403)
+  const authScope = { ...current.authScope, ...scheduleAuthorization(b), executorBotId, hardLimits: budgetConfig }
 
-  let workThreadId = editsActionKind ? null : current.workThreadId
+  let workThreadId = editsActionKind || editsExecutor ? null : current.workThreadId
   if (b.workThreadId !== undefined) {
     if (b.workThreadId != null && actionKind !== 'agent_turn' && actionKind !== 'goal_wake') fail('当前执行类型不使用工作会话')
-    workThreadId = b.workThreadId == null ? null : validatedWorkThread(db, b.workThreadId, current.projectId)
+    workThreadId = b.workThreadId == null ? null : validatedWorkThread(db, b.workThreadId, current.projectId, executorBotId)
   }
   if (actionKind === 'goal_wake' && (!isDeepStrictEqual(actionConfig, current.actionConfig) || workThreadId !== current.workThreadId)) {
     fail('不能更改目标唤醒计划的关联目标或工作会话', 403)
   }
 
   const settingsChanged = Object.entries(settings).some(([key, value]) => !isDeepStrictEqual(current[key], value))
-  if (!settingsChanged && name === current.name && instruction === current.instruction && workThreadId === current.workThreadId && isDeepStrictEqual(authScope, current.authScope)) {
+  if (!settingsChanged && !editsExecutor && name === current.name && instruction === current.instruction && workThreadId === current.workThreadId && isDeepStrictEqual(authScope, current.authScope)) {
     return getSchedule(db, scheduleId)
   }
 
@@ -411,24 +442,24 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
   return inTransaction(db, () => {
     if (actionKind === 'agent_turn' && !workThreadId) {
       workThreadId = createThread(db, opts.dir ?? '', {
-        instanceId: 'main', projectId: current.projectId,
+        instanceId: executorBotId, projectId: current.projectId,
         title: '自动任务 · ' + name.slice(0, 60), source: 'local'
       }).id
     }
     db.prepare(`
       UPDATE automation_schedules
-      SET revision=revision+1, name=?, instruction=?, actionKind=?, workThreadId=?, actionConfig=?, triggerKind=?, triggerConfig=?,
+      SET revision=revision+1, name=?, instruction=?, executorBotId=?, actionKind=?, workThreadId=?, actionConfig=?, triggerKind=?, triggerConfig=?,
           timezone=?, nextRunAt=?, misfirePolicy=?, maxCatchUp=?, overlapPolicy=?, maxQueued=?, notifyPolicy=?,
           budgetConfig=?, conditionState=?, authScope=?, state=?, updatedAt=?
       WHERE id=?
     `).run(
-      name, instruction, actionKind, workThreadId, JSON.stringify(actionConfig), triggerKind, JSON.stringify(triggerConfig),
+      name, instruction, executorBotId, actionKind, workThreadId, JSON.stringify(actionConfig), triggerKind, JSON.stringify(triggerConfig),
       timezone, nextRunAt, misfirePolicy, maxCatchUp, overlapPolicy, maxQueued, notifyPolicy, JSON.stringify(budgetConfig),
       JSON.stringify(triggerChanged ? {} : current.conditionState), JSON.stringify(authScope),
       nextState, at, scheduleId
     )
     cancelPendingScheduleOccurrences(db, scheduleId, at, '计划已修改，原轮次已取消')
-    changed(db, 'automation', { scheduleId, action: 'updated', projectId: current.projectId })
+    changed(db, 'automation', { scheduleId, action: 'updated', projectId: current.projectId, executorBotId })
     return getSchedule(db, scheduleId)
   })
 }
@@ -463,12 +494,16 @@ export function pauseSchedule(db: DatabaseSync, scheduleId: string, expectedRevi
   })
 }
 
-export function resumeSchedule(db: DatabaseSync, scheduleId: string, expectedRevision?: number, nowMs = Date.now()) {
+export function resumeSchedule(db: DatabaseSync, scheduleId: string, expectedRevision?: number, nowMs = Date.now(), opts?: { dir?: string; plugins?: PluginHost }) {
   const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
   if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) {
     fail('自动任务版本已变化，请刷新后重试', 409)
   }
   if (!['paused', 'budget_paused', 'failed'].includes(current.state)) fail('当前状态无需恢复', 409)
+  const executorBotId = String(current.executorBotId || 'main')
+  if (executorBotId !== 'main') {
+    validateScheduleExecutor(db, opts?.dir, executorBotId, current.projectId ?? null, opts?.plugins, current.actionKind)
+  }
   const exceeded = isScheduleBudgetExceeded(current.budgetConfig, current.budgetUsed)
   if (exceeded) fail('无法恢复：' + exceeded + '，请先提高允许预算', 409)
   let nextRunAt = current.nextRunAt
@@ -657,6 +692,22 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     eventPayload: Record<string, unknown> | null = null
   ): { occurrenceId: string; status: string; schedule: any } | null {
     const nowIso = new Date(clock()).toISOString()
+    const executorBotId = String(schedule.executorBotId || 'main')
+    if (executorBotId !== 'main') {
+      try {
+        const sub = assertSubbotScopeAllowed(db, executorBotId, schedule.projectId ?? null, true)
+        if (schedule.actionKind === 'agent_turn' && !opts.providerOverride) {
+          const resolved = resolveSubbotModel(dir, sub, opts.plugins)
+          if (!resolved.available) fail(`绑定小毛球「${sub.displayName}」模型不可用：${resolved.reason ?? '模型配置无效'}`, 409)
+        }
+      } catch (e) {
+        const reason = (e as Error).message || '绑定的小毛球不可用，计划已暂停'
+        db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active'")
+          .run(reason, nowIso, schedule.id)
+        changed(db, 'automation', { scheduleId: schedule.id, action: 'paused', reason })
+        return null
+      }
+    }
     const budgetExceeded = isScheduleBudgetExceeded(schedule.budgetConfig, schedule.budgetUsed)
     if (budgetExceeded) {
       db.prepare("UPDATE automation_schedules SET state='budget_paused', lastError=?, updatedAt=? WHERE id=?")
@@ -763,6 +814,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
       const jobPayload = {
         scheduleId: schedule.id,
         scheduleRevision: schedule.revision,
+        executorBotId,
         occurrenceId: occId,
         originThreadId: schedule.originThreadId,
         instruction: schedule.instruction,

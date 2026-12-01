@@ -7,6 +7,7 @@ import { invalidateThreadDerivedContext, listActiveSegments } from './context/se
 import { deleteIndexEntry, rebuildHistoryIndex } from './context/index-store.ts'
 import { hasHistoryFts } from './db/nextgen.ts'
 import { extractQueryTerms } from './context/retrieval.ts'
+import { getSubbot, isInternalBotInstance, resolveSubbotModel, subbotAdapterKey } from './subbots/index.ts'
 
 type Sharing = Pick<ModelConfig,'shareProject'|'sharePersonal'|'shareAttachments'> | undefined
 const readable = (state:string) => state==='active' || state==='archived'
@@ -15,7 +16,7 @@ const afterReset = `COALESCE((SELECT anchor.rowid FROM thread_context_resets res
   WHERE reset.threadId=m.threadId),0)`
 const historyRows = `FROM messages m JOIN threads t ON t.id=m.threadId
   LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=m.threadId
-  WHERE t.state IN ('active','archived') AND t.instanceId='main' AND ${visibleMessage}
+  WHERE t.state IN ('active','archived') AND t.instanceId=? AND ${visibleMessage}
   AND COALESCE(parent.kind,'')<>'deleted_message' AND m.rowid>${afterReset} AND COALESCE(parent.rowid,m.rowid)>${afterReset}`
 
 function integer(value:unknown, fallback:number, max:number, min=1){
@@ -45,8 +46,8 @@ export function listThreads(db:DatabaseSync,query:URLSearchParams){
     .all(state,instance,instance,Number(query.has('projectId')),project,title,state,limit,integer(query.get('offset'),0,Number.MAX_SAFE_INTEGER,0))
 }
 
-function historyScope(thread:any,model:Sharing){
-  if(!readable(thread.state)||thread.instanceId!=='main')fail('无法读取此会话历史',403)
+function historyScope(db:DatabaseSync,thread:any,model:Sharing){
+  if(!readable(thread.state)||!isInternalBotInstance(db,String(thread.instanceId)))fail('无法读取此会话历史',403)
   if(model && !(thread.projectId?model.shareProject:model.sharePersonal))fail('当前模型未获准读取此范围的历史',403)
 }
 
@@ -54,14 +55,14 @@ function historyScope(thread:any,model:Sharing){
 const modelHistoryFilter = `AND (? OR (m.role='user' AND COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
   AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))`
 export function historySearch(db:DatabaseSync,current:any,model:Sharing,args:any){
-  historyScope(current,model)
+  historyScope(db,current,model)
   const q=required(args.query,'搜索片段')
   if(q.length>512)fail('搜索片段过长')
   const limit=integer(args.limit,20,100)
   const exactItems=db.prepare(`SELECT m.id,m.threadId,t.title,m.createdAt,m.role,
     substr(m.text,max(1,instr(lower(m.text),lower(?))-100),600) AS text
     ${historyRows} AND t.projectId IS ? AND instr(lower(m.text),lower(?))>0 ${modelHistoryFilter}
-    ORDER BY m.rowid DESC LIMIT ?`).all(q,current.projectId,q,Number(model?.shareAttachments!==false),limit) as any[]
+    ORDER BY m.rowid DESC LIMIT ?`).all(q,current.instanceId,current.projectId,q,Number(model?.shareAttachments!==false),limit) as any[]
   if(exactItems.length>=limit)return {items:exactItems}
   const seen=new Set(exactItems.map(item=>String(item.id)))
   const terms=extractQueryTerms(q).slice(0,16)
@@ -70,15 +71,17 @@ export function historySearch(db:DatabaseSync,current:any,model:Sharing,args:any
     if(ftsTerms.length){
       try{
         const matchExpr=ftsTerms.map(t=>'"'+t.replaceAll('"','""')+'"').join(' OR ')
-        const candidates=db.prepare(`SELECT e.objectId FROM history_fts JOIN history_index_entries e ON e.key=history_fts.rowid
-          WHERE history_fts MATCH ? AND e.kind='message' AND e.projectId IS ?
-          ORDER BY bm25(history_fts) ASC, e.sourceRowid DESC LIMIT ?`).all(matchExpr,current.projectId,limit*2) as any[]
+        const candidates=db.prepare(`SELECT e.objectId FROM history_fts
+          JOIN history_index_entries e ON e.key=history_fts.rowid
+          JOIN threads t ON t.id=e.threadId
+          WHERE history_fts MATCH ? AND e.kind='message' AND t.instanceId=? AND e.projectId IS ?
+          ORDER BY bm25(history_fts) ASC, e.sourceRowid DESC LIMIT ?`).all(matchExpr,current.instanceId,current.projectId,limit*2) as any[]
         for(const cand of candidates){
           if(exactItems.length>=limit)break
           const mid=String(cand.objectId)
           if(seen.has(mid))continue
           const verified=one(db,`SELECT m.id,m.threadId,t.title,m.createdAt,m.role,substr(m.text,1,600) AS text
-            ${historyRows} AND t.projectId IS ? AND m.id=? ${modelHistoryFilter}`,current.projectId,mid,Number(model?.shareAttachments!==false))
+            ${historyRows} AND t.projectId IS ? AND m.id=? ${modelHistoryFilter}`,current.instanceId,current.projectId,mid,Number(model?.shareAttachments!==false))
           if(verified){seen.add(mid);exactItems.push(verified)}
         }
       }catch{}
@@ -87,9 +90,9 @@ export function historySearch(db:DatabaseSync,current:any,model:Sharing,args:any
   return {items:exactItems}
 }
 export function historyRead(db:DatabaseSync,current:any,model:Sharing,args:any){
-  historyScope(current,model)
+  historyScope(db,current,model)
   const target=getThread(db,required(args.threadId,'会话 ID'))
-  if(!readable(target.state)||target.projectId!==current.projectId||target.instanceId!=='main')fail('会话不在可读范围',403)
+  if(!readable(target.state)||target.projectId!==current.projectId||target.instanceId!==current.instanceId)fail('会话不在可读范围',403)
   if(args.summary){
     const reset=one(db,`SELECT m.rowid AS seq, r.version FROM thread_context_resets r JOIN messages m ON m.id=r.throughMessageId WHERE r.threadId=?`,target.id)??{seq:0,version:0}
     const summary=model?.shareAttachments===false?null:one(db,`SELECT s.body,s.throughMessageId,s.updatedAt FROM thread_summaries s
@@ -104,7 +107,7 @@ export function historyRead(db:DatabaseSync,current:any,model:Sharing,args:any){
   const cursor=args.before?must(db,'SELECT rowid AS n FROM messages WHERE id=? AND threadId=?',required(args.before,'游标'),target.id).n:Number.MAX_SAFE_INTEGER
   const limit=integer(args.limit,20,100)
   const rows=db.prepare(`SELECT m.id,m.createdAt,m.role,m.text ${historyRows} AND t.id=? AND m.rowid<? ${modelHistoryFilter}
-    ORDER BY m.rowid DESC LIMIT ?`).all(target.id,cursor,Number(model?.shareAttachments!==false),limit+1)
+    ORDER BY m.rowid DESC LIMIT ?`).all(current.instanceId,target.id,cursor,Number(model?.shareAttachments!==false),limit+1)
   const items=rows.slice(0,limit).reverse()
   return {threadId:target.id,items,nextBefore:rows.length>limit?items[0].id:null}
 }
@@ -117,6 +120,12 @@ function modelSharing(dir:string):Sharing{
 function targetSharing(db:DatabaseSync,dir:string,target:any):Sharing{
   if(target.instanceId==='main')return modelSharing(dir)
   const inst=must(db,'SELECT adapterKey,profileId FROM instances WHERE id=?',target.instanceId)
+  if(inst.adapterKey===subbotAdapterKey){
+    const sub=getSubbot(db,dir,String(target.instanceId))
+    const resolved=resolveSubbotModel(dir,sub)
+    if(resolved.protocol==='plugin')return {sharePersonal:false,shareProject:false,shareAttachments:false}
+    return resolved.config?.model
+  }
   return inst.adapterKey==='model-api'?selectedModel(dir,inst.profileId)?.model:undefined
 }
 
@@ -302,11 +311,11 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
     case 'restore':
       if(thread.nativeArchived)return nativeLifecycle(db,dir,thread,'unarchive')
       updateState('active')
-      if(thread.instanceId==='main')rebuildHistoryIndex(db,{threadId:key})
+      if(isInternalBotInstance(db,String(thread.instanceId)))rebuildHistoryIndex(db,{threadId:key})
       break
     case 'delete':
       updateState('deleted')
-      if(thread.instanceId==='main')invalidateThreadDerivedContext(db,key)
+      if(isInternalBotInstance(db,String(thread.instanceId)))invalidateThreadDerivedContext(db,key)
       break
     case 'purge': {
       if(thread.state!=='deleted'||b.confirm!==true)fail('请先移到最近删除，核对影响并明确确认清理',409)
@@ -326,7 +335,7 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
       break
     }
     case 'reset': {
-      if(!readable(thread.state)||thread.instanceId!=='main')fail('此会话不支持本地上下文重置',409)
+      if(!readable(thread.state)||!isInternalBotInstance(db,String(thread.instanceId)))fail('此会话不支持本地上下文重置',409)
       const last=one(db,'SELECT id FROM messages WHERE threadId=? ORDER BY rowid DESC LIMIT 1',key)
       if(last)db.prepare(`INSERT INTO thread_context_resets(threadId,throughMessageId) VALUES(?,?) ON CONFLICT(threadId)
         DO UPDATE SET throughMessageId=excluded.throughMessageId,version=version+1`).run(key,last.id)
@@ -336,7 +345,7 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
       break
     }
     case 'deleteMessage': {
-      if(!readable(thread.state)||thread.instanceId!=='main')fail('只支持清理小毛球会话中的消息',409)
+      if(!readable(thread.state)||!isInternalBotInstance(db,String(thread.instanceId)))fail('只支持清理毛球或小毛球会话中的消息',409)
       const mid=required(b.messageId,'消息 ID')
       must(db,"SELECT id FROM messages WHERE threadId=? AND id=? AND kind IN ('message','shared_context','task_update')",key,mid)
       if(one(db,"SELECT id FROM chat_jobs WHERE messageId=? AND status IN ('working','queued','awaiting_approval','budget_paused')",mid))fail('请先停止这条消息的生成',409)
@@ -353,7 +362,7 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
       break
     }
     case 'rewindMessage': {
-      if(thread.state!=='active'||thread.instanceId!=='main')fail('仅支持在活跃的小毛球会话中撤销编辑',409)
+      if(thread.state!=='active'||!isInternalBotInstance(db,String(thread.instanceId)))fail('仅支持在活跃的毛球或小毛球会话中撤销编辑',409)
       const mid=required(b.messageId,'消息 ID')
       const target=must(db,"SELECT rowid,id,text,refs,data FROM messages WHERE threadId=? AND id=? AND role='user' AND kind='message'",key,mid)
       const resetRow=one(db,'SELECT m.rowid AS r FROM thread_context_resets r JOIN messages m ON m.id=r.throughMessageId WHERE r.threadId=?',key)

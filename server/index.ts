@@ -29,6 +29,9 @@ import { contextSettings } from './context/settings.ts'
 import { automationWorker } from './automation/index.ts'
 import { goalWorker } from './goals/index.ts'
 import { systemTurnWorker } from './chat/system-turn.ts'
+import { subbotWorker } from './chat/subbot-runtime.ts'
+import { isInternalBotInstance } from './subbots/index.ts'
+import { getDeliverable } from './deliverables/index.ts'
 import { applyOptimizationProposal } from './self-improve/index.ts'
 
 const webRoot=fileURLToPath(new URL('../web-demo/',import.meta.url))
@@ -66,6 +69,8 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
   const goals=goalWorker(db,dataDir,{
     clock,
     notify:opts.desktop?.notify,
+    plugins,
+    providerOverride:opts.chatProvider,
     onSystemJobQueued:()=>{if(opts.chat!==false)void systemTurns?.tick()}
   })
   const automation=automationWorker(db,dataDir,{
@@ -133,16 +138,29 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       if(!config)fail('本机 Codex 不支持独立能力探测',409)
       return await probeCapability(config,capability,signal)
     }}
-  const chat=mainWorker(db,dataDir,opts.chatProvider,(threadId,messageId,text)=>{
+  const sendChatDelta=(threadId:string,messageId:string,text:string)=>{
     const data=JSON.stringify({kind:'chat_delta',threadId,messageId,text})
     for(const res of streams.keys())if(!res.writableNeedDrain&&!res.writableEnded)res.write('data: '+data+'\n\n')
-  },plugins,toolServices)
+  }
+  const subbots=subbotWorker(db,dataDir,{
+    providerOverride:opts.chatProvider,
+    preview:sendChatDelta,
+    plugins,
+    services:toolServices,
+    onActivity:()=>broadcast()
+  })
+  const onWakeSubbot=(subbotId:string,msg:any)=>{
+    subbots.wakeSubbotByMessage(subbotId,msg)
+    if(opts.chat!==false)void subbots.tick()
+  }
+  const chat=mainWorker(db,dataDir,opts.chatProvider,sendChatDelta,plugins,toolServices,onWakeSubbot)
   systemTurns=systemTurnWorker(db,dataDir,{
     providerOverride:opts.chatProvider,
     plugins,
     services:toolServices,
     clock,
     notify:opts.desktop?.notify,
+    onWakeSubbot,
     onGoalOutcome:(goalId,iterationId,expectedRevision,outcome)=>{
       goals.applyGoalTurnOutcome(goalId,iterationId,expectedRevision,outcome)
       broadcast()
@@ -212,9 +230,27 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
         const result=method==='GET'?plugins.list():await plugins.manage(b,ctrl.signal)
         chat.revalidate()
+        subbots.revalidate()
         coordination.revalidate()
         automation.revalidatePluginDependencies()
         return json(res,200,result)
+      }
+      const deliverableDownloadMatch=path.match(/^\/deliverables\/([\w-]{1,128})\/download$/)
+      if(method==='GET'&&deliverableDownloadMatch){
+        if(!principal.owner||!isLocal(req))fail('交付物下载限本机所有者',403)
+        const d=getDeliverable(db,deliverableDownloadMatch[1])
+        if(!d.attachmentId)fail('该交付物没有可下载的附件内容',404)
+        const att=homeRead(db,dataDir,'/attachments/'+encodeURIComponent(d.attachmentId),d.projectId)
+        if(!att||typeof att.data!=='string')fail('交付物附件读取失败',404)
+        const bytes=Buffer.from(att.data,'base64')
+        const filename=d.filename||(d.title+'.'+d.format)
+        res.writeHead(200,{
+          'Content-Type':att.contentType||'application/octet-stream',
+          'Content-Length':bytes.length,
+          'Cache-Control':'no-store',
+          'Content-Disposition':"attachment; filename*=UTF-8''"+encodeURIComponent(filename.toWellFormed()).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16))
+        })
+        res.end(bytes);return
       }
       const contextCompactMatch=path.match(/^\/threads\/([\w-]{1,128})\/context\/compact$/)
       const contextRebuildMatch=path.match(/^\/threads\/([\w-]{1,128})\/context\/rebuild$/)
@@ -245,7 +281,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         if(!principal.owner||!isLocal(req))fail('上下文历史检索限本机所有者',403)
         await plugins.ready
         const thread=getThread(db,contextRetrieveMatch[1])
-        if(thread.instanceId!=='main')fail('仅主聊及侧聊支持历史检索',409)
+        if(!isInternalBotInstance(db,String(thread.instanceId)))fail('仅毛球与小毛球会话支持历史检索',409)
         const ctrl=new AbortController()
         res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
         const out=await runRetrievalPipeline({
@@ -269,7 +305,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         }else if(applied.asyncAction?.kind==='dream_run'){
           asyncResult=await runDreamingPass({db,dir:dataDir,threadId:applied.asyncAction.threadId,providerOverride:opts.chatProvider,plugins,force:true,signal:ctrl.signal})
         }
-        systemTurns.revalidate();chat.revalidate();coordination.revalidate();broadcast()
+        systemTurns.revalidate();chat.revalidate();subbots.revalidate();coordination.revalidate();broadcast()
         return json(res,200,{...applied,...(asyncResult!==undefined?{result:asyncResult}:{})})
       }
       if(method==='POST'&&path==='/context/dreaming/run'){
@@ -301,7 +337,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       }
       if(method==='POST'&&threadMsgMatch&&typeof b.text==='string'&&/^\/compact(?:\s|$)/i.test(b.text.trim())){
         const targetThread=one(db,'SELECT * FROM threads WHERE id=?',threadMsgMatch[1])
-        if(targetThread&&targetThread.instanceId==='main'){
+        if(targetThread&&isInternalBotInstance(db,String(targetThread.instanceId))){
           if(!principal.owner||!isLocal(req))fail('上下文压缩命令限本机所有者',403)
           await plugins.ready
           const ctrl=new AbortController()
@@ -365,7 +401,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         }
         let desktopStatus:unknown=null
         if(path==='/workbench/config'&&opts.desktop){try{desktopStatus=opts.desktop.status()}catch{}}
-        const value=route(db,{method,path,query:url.searchParams,body:b,principal,dataDir,localRequest:isLocal(req),plugins,nowMs:clock(),desktopStatus})
+        const value=route(db,{method,path,query:url.searchParams,body:b,principal,dataDir,localRequest:isLocal(req),plugins,nowMs:clock(),desktopStatus,onWakeSubbot})
         if(signature){
           const cached=path==='/grants'&&method==='POST'?{_sensitiveResult:'grant-token'}:value
           db.prepare('INSERT INTO requests VALUES(?,?,?,?)').run(principal.id,b.requestId,signature,JSON.stringify(cached))
@@ -382,18 +418,24 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       }
       json(res,200,result)
       if(method!=='GET'){
-        if(path==='/chat/cancel')chat.abort(result.jobId)
+        if(path==='/chat/cancel'){chat.abort(result.jobId);subbots.abort(result.jobId)}
+        const subbotMutMatch=path.match(/^\/subbots\/([\w-]{1,128})(?:\/lifecycle)?$/)
+        if(subbotMutMatch){
+          subbots.abortSubbot(subbotMutMatch[1],'小毛球状态或权限已变更，已立即中止进行中的执行')
+          systemTurns.abortExecutor(subbotMutMatch[1],'小毛球状态或权限已变更，已立即中止后台轮次')
+        }
         if(Array.isArray(result?.cancelledJobs)){
           for(const jid of result.cancelledJobs)systemTurns.abort(Number(jid))
         }
         systemTurns.revalidate()
         chat.revalidate()
+        subbots.revalidate()
         coordination.revalidate()
         if(b.action==='inspect'&&/^\/runs\/[^/]+\/recovery$/.test(path))nodes.inspect(result.runId)
         else nodes.flush()
         apiBots.tick();broadcast()
         if(opts.chat!==false){
-          void chat.tick();goals.tick();void systemTurns.tick()
+          void chat.tick();void subbots.tick();goals.tick();void systemTurns.tick()
         }
       }
     }catch(e:any){
@@ -434,14 +476,15 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     if(opts.chat!==false){
       await compaction.tick()
       await systemTurns.tick()
+      await subbots.tick()
     }
     broadcast()
   }
   const interval=setInterval(()=>{
-    nodes.flush();apiBots.tick();chat.revalidate();coordination.revalidate();expireApprovals(db);dueReminders(db,opts.desktop?.notify);
+    nodes.flush();apiBots.tick();chat.revalidate();subbots.revalidate();coordination.revalidate();expireApprovals(db);dueReminders(db,opts.desktop?.notify);
     void automation.tick();goals.tick();broadcast()
     if(opts.chat!==false){
-      void chat.tick();void coordination.tick();void compaction.tick();void systemTurns.tick();void runPeriodicDreaming()
+      void chat.tick();void subbots.tick();void coordination.tick();void compaction.tick();void systemTurns.tick();void runPeriodicDreaming()
     }
   },500)
   const heartbeat=setInterval(()=>{for(const r of streams.keys())if(!r.writableNeedDrain)r.write(': heartbeat\n\n')},15000)
@@ -461,9 +504,10 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     clearInterval(interval);clearInterval(heartbeat);unsubscribeTaskEvents();compaction.abort();nodes.close();apiBots.close();chat.abort();coordination.abort()
     const closingAutomation=automation.close()
     const closingSystemTurns=systemTurns.close()
+    const closingSubbots=subbots.close()
     for(const r of streams.keys())r.end()
     await new Promise<void>((done)=>server.close(()=>done()))
-    await Promise.all([closingAutomation,closingSystemTurns])
+    await Promise.all([closingAutomation,closingSystemTurns,closingSubbots])
     db.close()
   }}
 }

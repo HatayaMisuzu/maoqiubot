@@ -1,8 +1,11 @@
 import type {DatabaseSync} from 'node:sqlite'
-import {fail, must, now} from '../db/index.ts'
+import {fail, must, now, one} from '../db/index.ts'
 import {selectedModel} from '../chat/model-settings.ts'
+import type {PluginHost} from '../plugins/host.ts'
+import {assertSubbotScopeAllowed, getSubbot, subbotAdapterKey} from '../subbots/index.ts'
 
 export type BotAction='direct'|'delegate'
+export type BotCategory='main'|'agent'|'api'|'subbot'
 
 export function initBotSchema(db:DatabaseSync){
   const instanceColumns=db.prepare('PRAGMA table_info(instances)').all()
@@ -52,11 +55,33 @@ export function botSettings(db:DatabaseSync,instanceId:string){
   return settings(db,instanceId)
 }
 
-export function listBots(db:DatabaseSync,dataDir?:string){
+export function botCategoryFor(adapterKey:unknown):BotCategory{
+  if(adapterKey===subbotAdapterKey)return 'subbot'
+  if(adapterKey==='model-api')return 'api'
+  return 'agent'
+}
+
+export function listBots(db:DatabaseSync,dataDir?:string,plugins?:PluginHost){
+  const hasSubbots=Boolean(one(db,"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='subbots'"))
   return db.prepare('SELECT id,name,adapterKey,workspaceRef,profileId,nodeId,online,lastSeen,availableActions,capabilities FROM instances ORDER BY name,id')
-    .all().map((row:any)=>{
+    .all().flatMap((row:any)=>{
+      const botCategory=botCategoryFor(row.adapterKey)
       let online=Boolean(row.online)
       const capabilities=JSON.parse(row.capabilities||'{}')
+      let subbot:any=undefined
+      if(botCategory==='subbot'&&hasSubbots){
+        const meta=one(db,'SELECT lifecycleState FROM subbots WHERE id=?',row.id)
+        if(!meta||meta.lifecycleState==='deleted')return []
+        if(dataDir){
+          subbot=getSubbot(db,dataDir,String(row.id),plugins)
+          online=subbot.lifecycleState==='active'&&Boolean(subbot.resolvedModel?.available)
+          if(subbot.lifecycleState==='active'&&subbot.resolvedModel&&!subbot.resolvedModel.available){
+            capabilities.error=subbot.resolvedModel.reason??'模型不可用'
+          }
+        }else{
+          online=meta.lifecycleState==='active'
+        }
+      }
       if(row.nodeId==='@model-api'&&dataDir){
         let ready=false
         try{ready=Boolean(selectedModel(dataDir,String(row.profileId)))}catch{ready=false}
@@ -65,13 +90,15 @@ export function listBots(db:DatabaseSync,dataDir?:string){
           capabilities.error='绑定的模型配置已失效或已停用'
         }
       }
-      return {
+      return [{
         ...row,
+        botCategory,
         online,
         availableActions:JSON.parse(row.availableActions||'[]'),
         capabilities,
-        settings:settings(db,String(row.id))
-      }
+        settings:settings(db,String(row.id)),
+        ...(subbot?{subbot}:{})
+      }]
     })
 }
 
@@ -108,15 +135,29 @@ export function saveBotSettings(db:DatabaseSync,instanceId:string,body:any){
 }
 
 export function assertBotAllowed(db:DatabaseSync,instanceId:string,action:BotAction,projectId:string|null){
+  const inst=one(db,'SELECT adapterKey FROM instances WHERE id=?',instanceId)
+  if(inst?.adapterKey===subbotAdapterKey){
+    assertSubbotScopeAllowed(db,instanceId,projectId,true)
+    const configured=settings(db,instanceId)
+    if(!configured.enabled)fail('此小毛球当前未启用',409)
+    if(action==='direct'&&!configured.allowDirect)fail('此小毛球当前不允许用户直聊',409)
+    if(action==='delegate'&&!configured.allowDelegate)fail('此小毛球当前不允许派发任务',409)
+    return configured
+  }
   const configured=settings(db,instanceId)
   if(!configured.enabled)fail('此 Bot 已停用',409)
   if(action==='direct'&&!configured.allowDirect)fail('此 Bot 当前不允许用户直聊',409)
-  if(action==='delegate'&&!configured.allowDelegate)fail('此 Bot 当前不允许小毛球委派任务',409)
+  if(action==='delegate'&&!configured.allowDelegate)fail('此 Bot 当前不允许毛球委派任务',409)
   assertBotProjectAllowed(db,instanceId,projectId)
   return configured
 }
 
 export function assertBotProjectAllowed(db:DatabaseSync,instanceId:string,projectId:string|null){
+  const inst=one(db,'SELECT adapterKey FROM instances WHERE id=?',instanceId)
+  if(inst?.adapterKey===subbotAdapterKey){
+    assertSubbotScopeAllowed(db,instanceId,projectId,false)
+    return settings(db,instanceId)
+  }
   const configured=settings(db,instanceId)
   if(configured.allowedProjects&&(!projectId||!configured.allowedProjects.includes(projectId)))
     fail('此 Bot 未获准用于该项目或个人范围',403)
@@ -128,17 +169,24 @@ export function tasksForThread(db:DatabaseSync,threadId:string){
     WHERE x.threadId=? ORDER BY t.createdAt DESC,t.id`).all(threadId)
 }
 
-export function routingBots(db:DatabaseSync,projectId:string|null,dataDir?:string){
+export function routingBots(db:DatabaseSync,projectId:string|null,dataDir?:string,plugins?:PluginHost){
   const mapped=projectId?new Set(db.prepare('SELECT instanceId FROM project_workspaces WHERE projectId=?')
     .all(projectId).map(row=>row.instanceId)):null
-  return listBots(db,dataDir).filter(bot=>{
+  return listBots(db,dataDir,plugins).filter(bot=>{
     const s=bot.settings
+    if(bot.botCategory==='subbot'){
+      if(!bot.subbot)return s.enabled&&s.allowDelegate
+      if(bot.subbot.lifecycleState!=='active'||!s.enabled||!s.allowDelegate)return false
+      return projectId?bot.subbot.projectIds.includes(projectId):bot.subbot.personalScope
+    }
     return s.enabled&&s.allowDelegate&&(!mapped||mapped.has(bot.id))&&(!s.allowedProjects||projectId&&s.allowedProjects.includes(projectId))
-  }).map(({id,adapterKey,name,nodeId,profileId,workspaceRef,online,availableActions,capabilities,settings})=>({
-    id,name:settings.name||name,description:settings.description,adapterKey,nodeId,profileId,workspaceRef,online,availableActions,
+  }).map(({id,adapterKey,botCategory,name,nodeId,profileId,workspaceRef,online,availableActions,capabilities,settings,subbot})=>({
+    id,name:settings.name||name,description:settings.description,adapterKey,botCategory,nodeId,profileId,workspaceRef,online,availableActions,
     capabilities:{resume:capabilities.resume,sessionList:capabilities.sessionList,nativeHistory:capabilities.nativeHistory,
-      nativeActions:capabilities.nativeActions??[],contextOwner:capabilities.contextOwner,modelCount:capabilities.models?.length??0},
+      nativeActions:capabilities.nativeActions??[],contextOwner:capabilities.contextOwner,internalRuntime:capabilities.internalRuntime===true,
+      tools:capabilities.tools===true,modelCount:capabilities.models?.length??0},
     activeRuns:db.prepare("SELECT count(*) n FROM runs WHERE instanceId=? AND status IN ('queued','running','waiting_input','cancelling','uncertain')").get(id)?.n,
-    allowedProjects:settings.allowedProjects,allowDelegate:settings.allowDelegate
+    allowedProjects:settings.allowedProjects,allowDelegate:settings.allowDelegate,
+    ...(subbot?{rolePrompt:subbot.rolePrompt.slice(0,500),modelMode:subbot.modelMode,resolvedModel:subbot.resolvedModel,lifecyclePolicy:subbot.lifecyclePolicy}:{})
   }))
 }

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, now, one, transaction } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
+import { isInternalBotInstance } from '../subbots/index.ts'
 import { modelSettings, selectedModel, type ModelConfig } from '../chat/model-settings.ts'
 import { compatibleProvider } from '../chat/compatible.ts'
 import { codexChat, type ChatProvider } from '../chat/provider.ts'
@@ -382,7 +383,7 @@ export function queueCompaction(
   trigger: 'soft_threshold' | 'hard_threshold' | 'manual' | 'overflow_retry'
 ): { jobId: number; status: string } | null {
   const thread = getThread(db, threadId)
-  if (thread.instanceId !== 'main' || !['active', 'archived'].includes(String(thread.state))) return null
+  if (!isInternalBotInstance(db, String(thread.instanceId)) || !['active', 'archived'].includes(String(thread.state))) return null
   const existing = one(db, "SELECT id, status FROM context_compaction_jobs WHERE threadId=? AND status IN ('queued','working') ORDER BY id DESC LIMIT 1", threadId)
   if (existing) return { jobId: Number(existing.id), status: String(existing.status) }
   const reset = getResetInfo(db, threadId)
@@ -423,7 +424,7 @@ export async function runCompactionOnce(params: {
 
   // Phase 1: Read snapshot outside any long write transaction
   const thread = getThread(db, threadId)
-  if (thread.instanceId !== 'main' || !['active', 'archived'].includes(String(thread.state))) {
+  if (!isInternalBotInstance(db, String(thread.instanceId)) || !['active', 'archived'].includes(String(thread.state))) {
     return { status: 'skipped', reason: '会话不可压缩' }
   }
   const startRevision = Number(thread.contextRevision ?? 0)
@@ -670,7 +671,7 @@ export function compactionWorker(db: DatabaseSync, dir: string, providerOverride
 
 export function contextStatus(db: DatabaseSync, dir: string, threadId: string, plugins?: PluginHost) {
   const thread = getThread(db, threadId)
-  if (thread.instanceId !== 'main') fail('仅主聊及侧聊支持上下文状态视图', 409)
+  if (!isInternalBotInstance(db, String(thread.instanceId))) fail('仅主聊、侧聊与小毛球会话支持上下文状态视图', 409)
   const settings = contextSettings(dir)
   const activeModelId = modelSettings(dir).activeId
   let model: ModelConfig | null = null

@@ -1,4 +1,4 @@
-import { $, el, getMainBot, getWorkBots, icon, iconBtn, isMac, notice, state, toggleTheme } from './lib.js';
+import { $, el, getMainBot, getSubbots, getWorkBots, icon, iconBtn, isMac, notice, state, toggleTheme } from './lib.js';
 import { hasDesktopSettings } from './desktop-settings.js';
 
 export function createCommandPalette(actions) {
@@ -15,23 +15,23 @@ export function createCommandPalette(actions) {
     const mainItems = [];
     if (state.mainThread) {
       mainItems.push({
-        label: '小毛球 · 主会话',
+        label: '毛球 · 主会话',
         meta: '固定主控',
         symbol: 'yarn',
-        keywords: '主会话 小毛球 main',
+        keywords: '主会话 毛球 main',
         run: () => actions.openThread(state.mainThread.id)
       });
     }
     mainItems.push({
       label: '新建侧边会话',
-      meta: '小毛球',
+      meta: '毛球',
       symbol: 'plus',
       keywords: '新建 侧聊 侧边会话 new side',
       run: () => actions.newThread('main')
     });
     mainItems.push({
-      label: '委派任务给工作 Bot',
-      meta: '小毛球',
+      label: '委派任务给小毛球或 Agent',
+      meta: '毛球',
       symbol: 'task',
       keywords: '委派 任务 delegate task',
       run: () => actions.delegateTask()
@@ -45,7 +45,34 @@ export function createCommandPalette(actions) {
         run: () => actions.openThread(t.id)
       });
     }
-    groups.push({ title: mainBot.name || '小毛球 · 主控', items: mainItems });
+    groups.push({ title: mainBot.name || '毛球 · 主控', items: mainItems });
+
+    const subbotItems = [
+      {
+        label: '新建小毛球（内部子 Bot）',
+        meta: '多 Bot',
+        symbol: 'plus',
+        keywords: '新建 小毛球 subbot bot create',
+        run: () => actions.openCreateSubbot?.()
+      },
+      {
+        label: '小毛球管理授权',
+        meta: '预授权边界',
+        symbol: 'shield',
+        keywords: '小毛球 授权 边界 subbot policy',
+        run: () => actions.openSubbotPolicy?.()
+      }
+    ];
+    for (const bot of getSubbots()) {
+      subbotItems.push({
+        label: '切换到小毛球 · ' + bot.name,
+        meta: bot.subbot?.resolvedModel?.modelName || '小毛球',
+        symbol: 'sparkles',
+        keywords: bot.name + ' ' + bot.id + ' 小毛球 subbot',
+        run: () => actions.selectBot(bot.id)
+      });
+    }
+    groups.push({ title: '小毛球（内部子 Bot）', items: subbotItems });
 
     const botItems = [];
     for (const bot of getWorkBots()) {

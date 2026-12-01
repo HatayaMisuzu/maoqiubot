@@ -39,11 +39,13 @@ export function sharedRecordSql(record='r',version='v'){
 
 export function resetChatContext(db:DB,projectId:string|null){
   if(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='thread_context_resets' AND type='table'").get())return
+  const hasSubbots=Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='subbots' AND type='table'").get())
+  const internalFilter=hasSubbots?"(t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots))":"t.instanceId='main'"
   db.prepare(`INSERT INTO thread_context_resets(threadId,throughMessageId)
     SELECT t.id,(SELECT id FROM messages WHERE threadId=t.id ORDER BY rowid DESC LIMIT 1) FROM threads t
-    WHERE t.instanceId='main' AND (? IS NULL OR t.projectId=?) AND EXISTS(SELECT 1 FROM messages WHERE threadId=t.id)
+    WHERE ${internalFilter} AND (? IS NULL OR t.projectId=?) AND EXISTS(SELECT 1 FROM messages WHERE threadId=t.id)
     ON CONFLICT(threadId) DO UPDATE SET throughMessageId=excluded.throughMessageId,version=version+1`).run(projectId,projectId)
   db.prepare(`DELETE FROM thread_summaries WHERE threadId IN
-    (SELECT id FROM threads WHERE instanceId='main' AND (? IS NULL OR projectId=?))`).run(projectId,projectId)
+    (SELECT t.id FROM threads t WHERE ${internalFilter} AND (? IS NULL OR t.projectId=?))`).run(projectId,projectId)
   invalidateProjectDerivedContext(db,projectId)
 }

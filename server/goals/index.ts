@@ -5,6 +5,9 @@ import { createSchedule, cancelSchedule, pauseSchedule, resumeSchedule } from '.
 import type { NormalizedUsage } from '../context/budget.ts'
 import { createGoalHandoff, latestValidGoalHandoff, listGoalHandoffs, type UnverifiedClaim, type VerifiedAchievement } from './handoff.ts'
 import { collectGoalRunEvidence, evaluateGoalAcceptance, parseGoalAcceptanceChecks, verifyGoalEvidence, type EvidenceCandidate } from './evidence.ts'
+import type { PluginHost } from '../plugins/host.ts'
+import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
+import { getTeam } from '../subbots/teams.ts'
 
 export type GoalMode = 'goal' | 'iteration' | 'watch'
 export type GoalStatus =
@@ -111,7 +114,25 @@ function cleanList(v: unknown, maxItems = 20, maxLen = 600): string[] {
   return v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim().slice(0, maxLen)).slice(0, maxItems)
 }
 
-export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?: number; actor?: 'user' | 'system' } = {}) {
+function validateGoalExecutor(db: DatabaseSync, dir: string | undefined, executorBotId: string, projectId: string | null, plugins?: PluginHost) {
+  if (executorBotId === 'main') return 'main'
+  const sub = assertSubbotScopeAllowed(db, executorBotId, projectId, true)
+  if (dir) {
+    const resolved = resolveSubbotModel(dir, sub, plugins)
+    if (!resolved.available) fail(`小毛球「${sub.displayName}」当前模型不可用：${resolved.reason ?? '模型配置无效'}`, 409)
+  }
+  return sub.id
+}
+
+function validateGoalTeam(db: DatabaseSync, teamId: string, projectId: string | null) {
+  if (!projectId) fail('协作小组仅支持绑定在项目内的持续目标', 403)
+  const team = getTeam(db, teamId)
+  if (team.projectId !== projectId) fail('协作小组不属于当前目标所在项目', 403)
+  if (team.status !== 'active') fail('协作小组已归档，无法绑定至目标', 409)
+  return { teamId: team.id, memberIds: team.members.map((m: any) => String(m.botId)) }
+}
+
+export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?: number; actor?: 'user' | 'system'; plugins?: PluginHost } = {}) {
   if (opts.actor === 'system') fail('持续目标须由真实用户发起授权创建', 403)
   const nowMs = opts.nowMs ?? Date.now()
   const nowIso = new Date(nowMs).toISOString()
@@ -121,15 +142,21 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
   if (!['goal', 'iteration', 'watch'].includes(mode)) fail('目标模式须为 goal、iteration 或 watch')
 
   const originThread = getThread(db, required(b.originThreadId, 'originThreadId'))
-  if (originThread.instanceId !== 'main') fail('目标来源会话须为小毛球会话')
+  if (!isInternalBotInstance(db, String(originThread.instanceId))) fail('目标来源会话须为毛球或小毛球会话')
   const projectId = b.projectId === undefined ? (originThread.projectId ?? null) : (b.projectId || null)
   if (projectId && !one(db, 'SELECT 1 FROM projects WHERE id=?', projectId)) fail('项目不存在', 404)
   if (originThread.projectId && projectId !== originThread.projectId) fail('目标所属项目与来源话题不匹配', 403)
 
+  const requestedExecutor = b.executorBotId === undefined || b.executorBotId === null || b.executorBotId === ''
+    ? String(originThread.instanceId || 'main')
+    : required(b.executorBotId, '执行 Bot ID')
+  const executorBotId = validateGoalExecutor(db, dir, requestedExecutor, projectId, opts.plugins)
+  const teamInfo = b.teamId ? validateGoalTeam(db, required(b.teamId, '协作小组 ID'), projectId) : { teamId: null as string | null, memberIds: [] as string[] }
+
   const acceptanceCriteria = cleanList(b.acceptanceCriteria ?? b.doneWhen)
   const acceptanceChecks = parseGoalAcceptanceChecks(b.acceptanceChecks === undefined ? [] : b.acceptanceChecks, acceptanceCriteria)
   const constraints = cleanList(b.constraints)
-  const allowedInstances = cleanList(b.allowedInstances, 20, 128)
+  const allowedInstances = b.allowedInstances !== undefined ? cleanList(b.allowedInstances, 20, 128) : teamInfo.memberIds.slice(0, 20)
   const allowedTools = Array.isArray(b.allowedTools) ? cleanList(b.allowedTools, 40, 80) : null
   const modelId = typeof b.modelId === 'string' && b.modelId.trim() ? b.modelId.trim() : null
   const maxNoProgress = Math.max(1, Math.min(20, Number(b.maxNoProgress ?? 3) || 3))
@@ -139,7 +166,7 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
 
   // Dedicated isolated execution thread for this Goal so main chat stays clean
   const workThread = createThread(db, dir, {
-    instanceId: 'main',
+    instanceId: executorBotId,
     projectId,
     title: `持续目标 · ${title.slice(0, 60)}`,
     source: 'local'
@@ -156,6 +183,7 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
       projectId,
       originThreadId: originThread.id,
       workThreadId: workThread.id,
+      executorBotId,
       actionKind: 'goal_wake',
       instruction: goalText,
       actionConfig: { goalId },
@@ -166,30 +194,30 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
       overlapPolicy: 'skip',
       notifyPolicy: 'silent',
       paused: initialStatus === 'draft'
-    }, { nowMs, internalGoalWake: true })
+    }, { nowMs, internalGoalWake: true, plugins: opts.plugins })
     scheduleId = sched.id
   }
 
   db.prepare(`
     INSERT INTO goals(
       id, revision, title, goalText, mode, status, projectId, originThreadId, workThreadId,
-      sourceMessageId, scheduleId, acceptanceCriteria, acceptanceChecks, constraints, allowedInstances,
+      sourceMessageId, scheduleId, executorBotId, teamId, acceptanceCriteria, acceptanceChecks, constraints, allowedInstances,
       allowedTools, modelId, currentPhase, iterationCount, noProgressStreak, maxNoProgress,
       waitingDependency, evidenceRefs, artifactRefs, budgetConfig, budgetUsed,
       nextWakeAt, notifyPolicy, lastProgress, pauseReason, lastError, userNotes, createdAt, updatedAt
-    ) VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'init',0,0,?,NULL,'[]','[]',?,?,?,?,'目标已创建',NULL,NULL,'[]',?,?)
+    ) VALUES(?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'init',0,0,?,NULL,'[]','[]',?,?,?,?,'目标已创建',NULL,NULL,'[]',?,?)
   `).run(
     goalId, title, goalText, mode, initialStatus, projectId, originThread.id, workThread.id,
-    b.sourceMessageId ?? null, scheduleId, JSON.stringify(acceptanceCriteria), JSON.stringify(acceptanceChecks), JSON.stringify(constraints),
+    b.sourceMessageId ?? null, scheduleId, executorBotId, teamInfo.teamId, JSON.stringify(acceptanceCriteria), JSON.stringify(acceptanceChecks), JSON.stringify(constraints),
     JSON.stringify(allowedInstances), allowedTools ? JSON.stringify(allowedTools) : null, modelId,
     maxNoProgress, JSON.stringify(budgetConfig), JSON.stringify(emptyGoalBudgetUsed()),
     initialStatus === 'ready' ? nowIso : null, notifyPolicy, nowIso, nowIso
   )
 
-  message(db, workThread.id, 'system', 'activity', `已启动持续目标「${title}」（模式：${mode}）。\n原目标：${goalText}`, {
-    goalId, mode, acceptanceCriteria, acceptanceChecks, constraints
+  message(db, workThread.id, 'system', 'activity', `已启动持续目标「${title}」（模式：${mode}，执行 Bot：${executorBotId}）。\n原目标：${goalText}`, {
+    goalId, mode, executorBotId, teamId: teamInfo.teamId, acceptanceCriteria, acceptanceChecks, constraints
   })
-  changed(db, 'goal', { goalId, action: 'created', status: initialStatus, projectId })
+  changed(db, 'goal', { goalId, action: 'created', status: initialStatus, projectId, executorBotId, teamId: teamInfo.teamId })
   return getGoal(db, goalId)
 }
 
@@ -266,6 +294,12 @@ export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { act
     if (b.expectedRevision !== undefined && Number(b.expectedRevision) !== Number(current.revision)) {
       fail('目标版本已变化，请刷新后再修改', 409)
     }
+    if (b.executorBotId !== undefined && String(b.executorBotId) !== String(current.executorBotId || 'main')) {
+      fail('不能直接切换已有目标的执行 Bot，请新建目标或由毛球重新委派', 409)
+    }
+    const teamId = b.teamId === undefined
+      ? (current.teamId ?? null)
+      : (b.teamId ? validateGoalTeam(db, required(b.teamId, '协作小组 ID'), current.projectId).teamId : null)
     const nowIso = new Date(opts.nowMs ?? Date.now()).toISOString()
     const title = b.title !== undefined ? required(b.title, '目标标题').slice(0, 120) : current.title
     const goalText = b.goalText !== undefined ? required(b.goalText, '目标内容').slice(0, 6000) : current.goalText
@@ -301,12 +335,12 @@ export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { act
 
     db.prepare(`
       UPDATE goals
-      SET revision=revision+1, title=?, goalText=?, acceptanceCriteria=?, acceptanceChecks=?, acceptanceResults=?, constraints=?,
+      SET revision=revision+1, title=?, goalText=?, teamId=?, acceptanceCriteria=?, acceptanceChecks=?, acceptanceResults=?, constraints=?,
           notifyPolicy=?, maxNoProgress=?, budgetConfig=?, userNotes=?,
           status=?, pauseReason=?, nextWakeAt=?, updatedAt=?
       WHERE id=?
     `).run(
-      title, goalText, JSON.stringify(acceptanceCriteria), JSON.stringify(acceptanceChecks), JSON.stringify(acceptanceResults), JSON.stringify(constraints),
+      title, goalText, teamId, JSON.stringify(acceptanceCriteria), JSON.stringify(acceptanceChecks), JSON.stringify(acceptanceResults), JSON.stringify(constraints),
       notifyPolicy, maxNoProgress, JSON.stringify(budgetConfig), JSON.stringify(userNotes.slice(-40)),
       status, pauseReason, nextWakeAt, nowIso, goalId
     )
@@ -333,11 +367,18 @@ export function pauseGoal(db: DatabaseSync, goalId: string, expectedRevision?: n
   })
 }
 
-export function resumeGoal(db: DatabaseSync, goalId: string, expectedRevision?: number, nowMs = Date.now()) {
+export function resumeGoal(db: DatabaseSync, goalId: string, expectedRevision?: number, nowMs = Date.now(), opts?: { dir?: string; plugins?: PluginHost }) {
   return inTransaction(db, () => {
     const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
     if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) fail('目标版本已变化，请刷新后重试', 409)
     if (!['draft', 'paused', 'budget_paused', 'blocked', 'failed'].includes(current.status)) fail('目标当前状态无需恢复', 409)
+    const executorBotId = String(current.executorBotId || 'main')
+    if (executorBotId !== 'main') {
+      validateGoalExecutor(db, opts?.dir, executorBotId, current.projectId ?? null, opts?.plugins)
+    }
+    if (current.teamId) {
+      validateGoalTeam(db, String(current.teamId), current.projectId ?? null)
+    }
     const exceeded = isGoalBudgetExceeded(current.budgetConfig, current.budgetUsed)
     if (exceeded) fail('无法恢复目标：' + exceeded + '，请先在允许范围内调整预算', 409)
     const at = new Date(nowMs).toISOString()
@@ -349,7 +390,7 @@ export function resumeGoal(db: DatabaseSync, goalId: string, expectedRevision?: 
       fail('关联计划已结束，无法继续监控', 409)
     }
     if (scheduleState && !['active', 'completed'].includes(scheduleState)) {
-      resumeSchedule(db, current.scheduleId, undefined, nowMs)
+      resumeSchedule(db, current.scheduleId, undefined, nowMs, opts)
     }
     const nextStatus: GoalStatus = dependency ? 'waiting_dependency' : current.mode === 'watch' && !dependencyRun ? 'waiting_schedule' : 'ready'
     db.prepare(`
@@ -491,6 +532,8 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
   clock?: () => number
   notify?: (body: string) => void
   onSystemJobQueued?: () => void
+  plugins?: PluginHost
+  providerOverride?: unknown
 } = {}) {
   const clock = opts.clock ?? (() => Date.now())
   repairCancelledGoalTurns(db, new Date(clock()).toISOString())
@@ -521,6 +564,24 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       if (waiting && triggerKind !== 'dependency_event' && !(waitingForEvent && ['manual', 'schedule'].includes(triggerKind))) return null
       if (!waiting && !['ready', 'waiting_schedule'].includes(goal.status) &&
           !(triggerKind === 'manual' && ['draft', 'blocked', 'failed'].includes(goal.status))) return null
+
+      const executorBotId = String(goal.executorBotId || 'main')
+      if (executorBotId !== 'main') {
+        try {
+          const sub = assertSubbotScopeAllowed(db, executorBotId, goal.projectId ?? null, true)
+          if (!opts.providerOverride) {
+            const resolved = resolveSubbotModel(dir, sub, opts.plugins)
+            if (!resolved.available) fail(`绑定小毛球「${sub.displayName}」模型不可用：${resolved.reason ?? '模型配置无效'}`, 409)
+          }
+        } catch (e) {
+          const reason = (e as Error).message || '绑定的小毛球不可用，目标已暂停'
+          db.prepare("UPDATE goals SET status='paused', pauseReason=?, nextWakeAt=NULL, updatedAt=? WHERE id=?")
+            .run(reason, nowIso, goal.id)
+          notifyGoalUpdate(db, { ...goal, status: 'paused' }, reason, 'paused', opts.notify)
+          changed(db, 'goal', { goalId: goal.id, status: 'paused', reason })
+          return null
+        }
+      }
 
       const exceeded = isGoalBudgetExceeded(goal.budgetConfig, goal.budgetUsed)
       if (exceeded) {
@@ -562,6 +623,8 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       const jobPayload = {
         goalId: goal.id,
         goalRevision: goal.revision,
+        executorBotId,
+        teamId: goal.teamId ?? null,
         iterationId: iterId,
         iterationNumber: nextIterNum,
         contextEpoch,

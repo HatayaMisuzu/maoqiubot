@@ -219,6 +219,7 @@ export function createInspector(actions) {
       el('div', 'settings-list',
         t ? btn('记忆候选', () => memories(t.id), 'settings-row', 'file') : null,
         t ? btn('事项与提醒', () => daily(t.id), 'settings-row', 'clock') : null,
+        btn('小毛球管理授权', () => actions.openSubbotPolicy?.(), 'settings-row', 'shield'),
         btn('自动化中心', () => actions.openAutomation?.(), 'settings-row', 'sparkles'),
         btn('主聊人格设定', () => actions.editPersona(), 'settings-row', 'edit'),
         btn('插件与 Skill', () => extensions(), 'settings-row', 'layers')
@@ -226,6 +227,38 @@ export function createInspector(actions) {
     );
 
     return [sessionCard, contextCard, tasksCard, toolsCard].filter(Boolean);
+  }
+
+  function renderSubbotInspector(ctx, snap) {
+    const t = snap?.thread || ctx.thread;
+    const agent = ctx.agent;
+    const meta = agent?.subbot || {};
+    const pid = t ? t.projectId : state.project;
+    const project = pid ? state.projects.find(p => p.id === pid) : null;
+    const resolved = meta.resolvedModel || {};
+    const modelOk = resolved.available !== false;
+
+    const infoCard = el('section', 'inspector-section',
+      el('div', 'inspector-section-title',
+        el('span', '', agent?.name || '小毛球'),
+        el('span', 'badge ' + (meta.lifecycleState === 'active' && modelOk ? 'online' : 'question'), phase(meta.lifecycleState || 'active'))
+      ),
+      meta.rolePrompt ? el('p', 'muted', meta.rolePrompt.slice(0, 180)) : null,
+      el('div', 'kv-list',
+        kvRow('所属范围', project
+          ? btn(project.name, () => actions.openHome(project.id), 'ghost btn-xs', 'folder')
+          : el('span', '', '个人范围')),
+        kvRow('当前模型', el('span', modelOk ? '' : 'form-err',
+          `${meta.modelMode === 'explicit' ? '指定' : '跟随主模型'} · ${resolved.modelName || '未解析'}${modelOk ? '' : '（不可用）'}`))
+      ),
+      el('div', 'actions',
+        agent ? btn('工作记忆', () => actions.openSubbotMemories?.(agent.id), 'secondary btn-xs', 'file') : null,
+        agent ? btn('小毛球设置', () => actions.openSubbotSettings?.(agent.id), 'secondary btn-xs', 'sliders') : null
+      )
+    );
+
+    const contextCard = t ? renderContextInspectorSection(t, actions, render) : null;
+    return [infoCard, contextCard].filter(Boolean);
   }
 
   function renderWorkBotInspector(ctx, snap) {
@@ -327,7 +360,7 @@ export function createInspector(actions) {
 
     const ctx = resolveActiveContext();
     const snap = state.snapshot?.thread?.id === ctx.threadId ? state.snapshot : null;
-    const body = ctx.isMain ? renderMainInspector(ctx, snap) : renderWorkBotInspector(ctx, snap);
+    const body = ctx.isMain ? renderMainInspector(ctx, snap) : ctx.isSubbot ? renderSubbotInspector(ctx, snap) : renderWorkBotInspector(ctx, snap);
 
     panel.replaceChildren(
       el('div', 'inspector-head',
