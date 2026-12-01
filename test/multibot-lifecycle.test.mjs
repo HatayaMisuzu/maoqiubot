@@ -51,7 +51,7 @@ async function createApp(t, opts = {}) {
   return { app, dir, base, api }
 }
 
-test('v14 老库平滑升级至 v15：保留主会话、历史、原生绑定、项目、计划目标，且备份恢复完整往返', async t => {
+test('v14 老库平滑升级至 v16：保留主会话、历史、原生绑定、项目、计划目标，且备份恢复完整往返', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'maoqiu-v14-mig-'))
   const tmpStage = mkdtempSync(join(tmpdir(), 'maoqiu-v15-stage-'))
   const backupDir = join(tmpStage, 'backup')
@@ -90,6 +90,7 @@ test('v14 老库平滑升级至 v15：保留主会话、历史、原生绑定、
 
   const raw = new DatabaseSync(join(dir, 'workbench.sqlite'))
   raw.exec(`
+    DROP TABLE IF EXISTS deliverable_versions;
     DROP TABLE IF EXISTS deliverables;
     DROP TABLE IF EXISTS bot_messages;
     DROP TABLE IF EXISTS task_dependencies;
@@ -104,10 +105,10 @@ test('v14 老库平滑升级至 v15：保留主会话、历史、原生绑定、
   `)
   raw.close()
 
-  // 2. Reopen twice to verify idempotent upgrade to v15
+  // Reopen twice to verify idempotent upgrade.
   for (let i = 0; i < 2; i++) {
     const db = openDatabase(dir)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 15)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 16)
     assert.equal(db.prepare("SELECT id FROM threads WHERE instanceId='main' AND kind='main'").get().id, mainThread.id)
     assert.equal(db.prepare("SELECT text FROM messages WHERE id='msg-v14'").get().text, '老版本历史消息')
     assert.equal(db.prepare("SELECT sessionId FROM threads WHERE id='native-old'").get().sessionId, 'sess-old')
@@ -119,11 +120,11 @@ test('v14 老库平滑升级至 v15：保留主会话、历史、原生绑定、
     db.close()
   }
 
-  // 3. Backup & restore roundtrip on v15 database
+  // Backup and restore the migrated database.
   transfer(dir, backupDir, false)
   transfer(backupDir, restoredDir, true, { withoutAccess: true })
   const restored = openDatabase(restoredDir)
-  assert.equal(restored.prepare('PRAGMA user_version').get().user_version, 15)
+  assert.equal(restored.prepare('PRAGMA user_version').get().user_version, 16)
   assert.equal(restored.prepare("SELECT text FROM messages WHERE id='msg-v14'").get().text, '老版本历史消息')
   assert.equal(restored.prepare("SELECT executorBotId FROM automation_schedules WHERE id='sched-v14'").get().executorBotId, 'main')
   restored.close()

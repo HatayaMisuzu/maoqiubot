@@ -1,6 +1,6 @@
 # 小毛球 Bot 工作台
 
-这是 Windows 个人桌面工作台。桌面壳（Electron）、本机服务端（HTTP/SSE/WebSocket）、原生连接器与内置外接 Agent 管理组件协同运行；后端、毛球之家与附件共用一份 SQLite 数据目录（主库 v15，连接器本地库 v2）。工作台区分三类角色：**毛球**（固定主 Bot，负责总控协调与统一交付）、**小毛球**（内置独立子 Bot，支持独立人设/职责/隔离记忆/共享项目规范/有界并行多步工具执行与绑定自动化）以及 **Agent 毛球**（Codex / DSH / Hermes 原生连接器工作 Bot 与外部 API 工作 Bot）。前端 `web-demo/` 通过本机 HTTP 和 SSE 接口与工作台交互（亦支持纯浏览器模式运行，桌面进程管理入口将降级为只读监控视图）。
+这是 Windows 个人桌面工作台。桌面壳（Electron）、本机服务端（HTTP/SSE/WebSocket）、原生连接器与内置外接 Agent 管理组件协同运行；后端、毛球之家与附件共用一份 SQLite 数据目录（主库 v16，连接器本地库 v2）。工作台区分三类角色：**毛球**（固定主 Bot，负责总控协调与统一交付）、**小毛球**（内置独立子 Bot，支持独立人设/职责/隔离记忆/共享项目规范/有界并行多步工具执行与绑定自动化）以及 **Agent 毛球**（Codex / DSH / Hermes 原生连接器工作 Bot 与外部 API 工作 Bot）。前端 `web-demo/` 通过本机 HTTP 和 SSE 接口与工作台交互（亦支持纯浏览器模式运行，桌面进程管理入口将降级为只读监控视图）。
 
 详细文档结构与架构拓扑见 [docs/README.md](docs/README.md)。
 
@@ -46,6 +46,7 @@ npm.cmd run package:desktop
 - `MAOQIU_PACKAGE_OUT`：指定 `dist/` 之外的独立输出目录。打包时只归档该目录内同名的旧发行包
 - `MAOQIU_PACKAGE_ARCHIVE`：指定旧包归档目录（默认 `backups/desktop-packages/`）
 - `MAOQIU_MODEL_KEY_*` / `MAOQIU_PLUGIN_KEY_*`：分别供主聊外部模型及扩展工具引用的密钥环境变量（自动从 Codex/连接器子进程隔离）
+- `MAOQIU_MCP_KEY_*` 为远程 MCP 提供凭据，扩展连接设置仅保存变量名
 
 替换旧包前，先从托盘退出旧版工作台并关闭 Agent 管理窗口。发布失败时打包脚本会尝试恢复旧包。若脚本报告无法恢复，先将目标目录现有内容移到其他位置，再将日志中提示的旧包归档恢复到原路径。数据库回退请使用升级前备份，详见[会话与升级](docs/sessions.md)。
 
@@ -84,6 +85,14 @@ npm.cmd run package:desktop
 4. 工具调用经由原生函数调用或结构化决策提交后由本地宿主逐一核验；未在「主聊工具权限」豁免的操作会弹出确认卡。
 5. 「插件与 Skill」支持内置网页搜索/读取插件（[plugins/web/README.md](plugins/web/README.md)）、导入 Agent Skills、声明式业务 API 与经静态检查和摘要授权的可信 JS 扩展（支持工具、模型提供方及可选摘要器、Embedding、检索器、条件检查器与事件适配器，详见 [插件 SDK](plugins/README.md)）。
 
+## MCP 与本机文档工具
+
+在主聊打开「设置 → 插件与 Skill」，为 Playwright MCP、GitHub MCP 或 Context7 MCP 设置连接，测试并发现工具，勾选所需授权后启用。Playwright 使用隔离的浏览器会话和授权站点，GitHub 读取授权仓库，Context7 查询软件库文档。具体配置与 Bot 权限见 [扩展使用说明](plugins/README.md#mcp-服务)。
+
+在同页打开「本机文档工具」检测和安装 MarkItDown、ripgrep、Pandoc。可在「项目交付物」预览、修改、恢复版本，或把授权的资料转换为独立交付物。Office 转 PDF 依赖 LibreOffice 和 MarkItDown，本轮只有缺依赖分支经过实测。见 [本机文档工具指南](plugins/document-tools/README.md)和 [多 Bot 收尾验收报告](docs/multibot-closeout-report.md)。
+
+在「小毛球管理授权」选择允许的项目，开启自主创建和按已确认项目事实协调后，可直接请毛球分工。小毛球遇到约定范围内的阻塞时，毛球可以核对已有事实并续派。超授权操作和需要用户判断的验收会留待确认。
+
 ## 原生接入说明
 
 - **Codex**：通过本机官方 CLI 与 stdio App Server 运行，支持目录按需读取、导入、原生文本历史、分支、归档、恢复与官方额度窗口查询。[Codex App Server](https://developers.openai.com/codex/app-server/)
@@ -105,6 +114,6 @@ $env:MAOQIU_DATA = 'restored-data'
 npm.cmd start
 ```
 
-备份默认包含 `workbench.sqlite`、`persona.md`、`chat-models.json`、`chat-policy.json`、`context-settings.json`、附件与插件包，并通过 `--without-access` 控制是否剔除 `access.local.json`。传入 `--connector-config` 时仅保留安全的启动参数、工作树与 `CODEX_HOME`/`DSH_HOME`/`HERMES_HOME`/`HERMES_DATA_DIR_SUFFIX` 环境变量，自动剥离密钥环境变量。切勿使用旧版程序打开 v15 数据库。
+备份默认包含 `workbench.sqlite`、`persona.md`、`chat-models.json`、`chat-policy.json`、`context-settings.json`、附件与插件包，并通过 `--without-access` 控制是否剔除 `access.local.json`。传入 `--connector-config` 时仅保留安全的启动参数、工作树与 `CODEX_HOME`/`DSH_HOME`/`HERMES_HOME`/`HERMES_DATA_DIR_SUFFIX` 环境变量，自动剥离密钥环境变量。回退到旧版工作台时使用升级前的数据库备份。
 
 第三方开源组件及许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

@@ -13,6 +13,7 @@ import { startServer } from '../server/index.ts'
 import { openDatabase, owner, transaction } from '../server/db/index.ts'
 import { initHome, homeApi, recallMemory } from '../server/home/index.ts'
 import { message } from '../server/tasks/index.ts'
+import { sendBotMessage } from '../server/subbots/teams.ts'
 import { Store } from '../connector/store.ts'
 import { transfer } from '../scripts/backup.ts'
 import { hash } from '../server/api/auth.ts'
@@ -48,13 +49,13 @@ async function server(t,options={}){
   }
   return {get app(){return app},dir,base,api,async reopen(){await app.close();app=null;return start()}}
 }
-async function node(fixture,receiptLookup=false,workspaceRef=fixture.dir){
+async function node(fixture,receiptLookup=false,workspaceRef=fixture.dir,availableActions=['run','cancel']){
   const frames=[]
   const ws=new WebSocket(fixture.base().replace('http:','ws:')+'/node',{headers:{Authorization:'Bearer '+fixture.app.auth.cfg.nodes.local}})
   ws.on('message',frame=>frames.push(JSON.parse(frame)))
   await once(ws,'open')
   const send=frame=>ws.send(JSON.stringify(frame))
-  send({type:'hello',nodeId:'local',receiptLookup,instances:[{id:'worker',name:'Worker',workspaceRef,adapterKey:'test',availableActions:['run','cancel']},
+  send({type:'hello',nodeId:'local',receiptLookup,instances:[{id:'worker',name:'Worker',workspaceRef,adapterKey:'test',availableActions},
     {id:'worker-b',name:'Worker B',workspaceRef,adapterKey:'test',availableActions:['run','cancel']}]})
   await eventually(async()=>(await fixture.api('/instances')).find(i=>i.id==='worker'&&i.online))
   return {frames,ws,send,command:runId=>eventually(()=>frames.find(f=>f.command?.runId===runId)?.command),
@@ -712,6 +713,62 @@ test('项目协调引用确认事实、限定交接目标并自动通知交付',
   assert.equal(sent.payload.communication.replyTo,question.id)
   await n.receipt(sent,'received')
   assert.equal((await api('/threads/'+work.task.workThreadId)).commands.find(c=>c.id===follow.id).status,'received')
+})
+
+test('内外部 Bot 同组双向通信取得真实节点回执，原生任务初次派发与续接都收到最新规范', async t => {
+  const requests=[]
+  const f=await server(t,{chat:true,chatProvider:{name:'fixture-native-peer',async generate(prompt){
+    requests.push(prompt)
+    return {action:'reply',text:'已读取协作请求。'}
+  }}})
+  const {api,app}=f,n=await node(f,true,f.dir,['run','steer','cancel'])
+  t.after(()=>n.ws.terminate())
+  const project=await api('/projects',{name:'混合协作项目'})
+  await api(`/projects/${project.id}/workspaces`,{instanceId:'worker',workspaceRef:f.dir,allowAgentAccess:true})
+  const origin=await api('/threads',{projectId:project.id})
+  const sub=await api('/subbots',{displayName:'组内小毛球',projectIds:[project.id]})
+  const team=await api('/teams',{name:'内外部协作组',projectId:project.id,members:[sub.id,'worker']})
+  const spec=await api(`/projects/${project.id}/specs`,{category:'requirement',title:'格式规范',body:'NATIVE_SPEC_STALE_1'})
+  app.pauseLocalDispatch(true)
+  const task=await api('/tasks',{originThreadId:origin.id,instanceId:'worker',teamId:team.id,goal:'同组协调测试'})
+  await api(`/specs/${spec.id}`,{expectedVersion:1,body:'NATIVE_SPEC_CURRENT_2'},{method:'PATCH'})
+  app.pauseLocalDispatch(false)
+
+  const original=await n.command(task.runId)
+  assert.match(original.payload.text,/NATIVE_SPEC_CURRENT_2/)
+  assert.doesNotMatch(original.payload.text,/NATIVE_SPEC_STALE_1/)
+  assert.equal(JSON.parse((await api(`/tasks/${task.taskId}`)).task.specSnapshot).versions[0].version,2)
+  await n.receipt(original,'received')
+  await n.event(original,'accepted',{sessionId:'native-peer-session',nativeRunId:'native-peer-run'})
+  const question=await api(`/runs/${task.runId}/communication`,{kind:'question',text:'NATIVE_PEER_QUESTION',
+    recipientInstanceId:sub.id,requestId:'native-peer-question'},{token:original.payload.communicationAccess.token})
+  assert.equal(question.recipient.id,sub.id)
+  assert.equal(question.delivery,'queued')
+  await eventually(()=>requests.some(request=>request.includes('NATIVE_PEER_QUESTION')))
+  const answer=sendBotMessage(app.db,{projectId:project.id,teamId:team.id,taskId:task.taskId,runId:task.runId,
+    kind:'reply',recipientBotId:'worker',body:'SUBBOT_PEER_ANSWER',replyTo:question.botMessageId,dedupKey:'peer-answer'},
+    {id:sub.id,kind:'subbot'})
+  assert.equal(answer.delivery,'queued')
+  const steer=await eventually(()=>n.frames.find(frame=>frame.command?.kind==='steer')?.command)
+  assert.equal(steer.runId,task.runId)
+  assert.equal(steer.payload.communication.sender.kind,'subbot')
+  assert.equal(steer.payload.communication.sender.id,sub.id)
+  assert.match(steer.payload.text,/SUBBOT_PEER_ANSWER/)
+  await n.receipt(steer,'received')
+  const log=await api(`/bot-messages?projectId=${project.id}`)
+  assert.equal(log.items.find(item=>item.id===answer.message.id).nativeDeliveryStatus,'received')
+  await n.event(original,'completed',{text:'本轮已完成。'})
+
+  await api(`/specs/${spec.id}`,{expectedVersion:2,body:'NATIVE_SPEC_LATEST_3'},{method:'PATCH'})
+  const continuation=await api('/tasks',{originThreadId:origin.id,instanceId:'worker',taskId:task.taskId,goal:'核对后续规范'})
+  const next=await n.command(continuation.runId)
+  assert.match(next.payload.text,/NATIVE_SPEC_LATEST_3/)
+  assert.doesNotMatch(next.payload.text,/NATIVE_SPEC_CURRENT_2/)
+  assert.equal(JSON.parse((await api(`/tasks/${task.taskId}`)).task.specSnapshot).versions[0].version,3)
+
+  await api(`/teams/${team.id}`,{status:'paused'},{method:'PATCH'})
+  assert.throws(()=>sendBotMessage(app.db,{projectId:project.id,teamId:team.id,taskId:task.taskId,kind:'question',
+    recipientBotId:'worker',body:'暂停组不能唤醒'}, {id:sub.id,kind:'subbot'}),/未处于活跃状态/)
 })
 
 test('记忆候选核对、跨范围隔离、事项到期补记与恢复保留草稿',async t=>{
@@ -1625,7 +1682,7 @@ test('旧版主库及连接器库迁移可重复打开，备份恢复前检查�
   legacyConnector.close()
   for(let i=0;i<2;i++){
     const migrated=openDatabase(old)
-    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,15)
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,16)
     const oldBinding=migrated.prepare('SELECT sessionId,nativeRuntimeScopeId FROM threads WHERE id=?').get('old-thread')
     assert.equal(oldBinding.sessionId,'old-session')
     assert.equal(oldBinding.nativeRuntimeScopeId,null)

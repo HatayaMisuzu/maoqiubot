@@ -1,11 +1,16 @@
 import { Ajv } from 'ajv'
 import type { ValidateFunction } from 'ajv'
+import { Ajv2020 } from 'ajv/dist/2020.js'
 import { fail } from '../db/index.ts'
 import type { ChatToolDefinition } from '../chat/provider.ts'
 
 const ajv=new Ajv({strict:false,ownProperties:true,validateSchema:true})
+const ajv2020=new Ajv2020({strict:false,ownProperties:true,validateSchema:true})
 export function validateSchema(schema:object):ValidateFunction{
-  try{return ajv.compile(schema)}catch{fail('JSON Schema 无效或包含无法解析的引用')}
+  const version=(schema as {$schema?:string}).$schema
+  const validator=version==='https://json-schema.org/draft/2020-12/schema'?ajv2020:ajv
+  try{return validator.compile(schema)}catch{fail('JSON Schema 无效或包含无法解析的引用')}
+  finally{validator.removeSchema(schema)}
 }
 export type ToolEntry<Context>=ChatToolDefinition&{
   allowed?(context:Context):boolean;

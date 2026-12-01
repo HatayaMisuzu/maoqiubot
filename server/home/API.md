@@ -110,7 +110,8 @@ $restored = Write-Maoqiu "/spaces/$($space.id)/restore" @{ expectedRevision = $a
 - `GET /projects/:id/specs`、`POST /projects/:id/specs`、`GET/PATCH /specs/:id`：管理项目权威共享规范（`goal` / `style` / `glossary` / `constraint` / `acceptance` / `reference` / `other`）与版本修订（默认附带修订历史，归档使用 `PATCH {status:'archived'}`）。项目简报 `GET /projects/:id/brief` 与派发给外部 Agent 的任务载荷同步包含当前规范版本摘要与权威文本；规范变更时自动使旧会话摘要失效并将进行中的旧版本任务标记为 `specOutdated`。
 - `GET/POST /subbots`、`GET/PATCH /subbots/:id`、`GET /subbots/:id/impact`、`POST /subbots/:id/lifecycle`、`GET/POST/PATCH/DELETE /subbots/:id/memories`：管理内部小毛球生命周期与严格隔离的工作记忆。
 - `GET/POST /teams`、`GET/PATCH /teams/:id`、`POST /teams/:id/members`、`DELETE /teams/:id/members/:botId`、`GET/POST /tasks/:id/dependencies`、`GET/POST /bot-messages`、`GET /supervision`：管理项目协作小组、有向无环任务依赖、结构化 Bot 内部通信与毛球监督总览。
-- `GET/POST /deliverables`、`GET/PATCH /deliverables/:id`、`POST /deliverables/:id/verify`、`GET /deliverables/:id/download`：创建、修订（带 `expectedVersion` 乐观锁）、回读核验与下载真实 Markdown / DOCX / PDF / XLSX 交付物（仅允许写入工作台托管目录或已授权目录）。
+- `GET/POST /deliverables`、`GET/PATCH /deliverables/:id`、`POST /deliverables/:id/verify`、`GET /deliverables/:id/download` 管理真实交付文件。`GET /deliverables/:id?content=1` 返回文本预览、编辑源及版本列表，预览和下载支持 `version`。PATCH 可用 `expectedVersion` 和 `patches` 局部修改，或用 `expectedVersion` 和 `restoreVersion` 存为新的当前版本。
+- `POST /documents/read` 与 `POST /deliverables/convert` 为本机所有者提供资料提取和格式转换。来源选 `attachmentId`、`deliverableId` 或 `root` 与相对 `path`。项目资料同时传入 `projectId`。本地路径使用已授权的只读目录。提取支持 `offset`、`limit`，转换通过 `format` 选择目标格式并返回已核验的文件和版本。
 
 ### 对话与事件
 

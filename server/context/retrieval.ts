@@ -4,7 +4,7 @@ import { hasHistoryFts } from '../db/nextgen.ts'
 import type { ModelConfig } from '../chat/model-settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { cosineSimilarity, indexMessage, resolveEmbeddingBackend } from './index-store.ts'
-import { shareScopeAllowed } from './segments.ts'
+import { readableSegmentScope, shareScopeAllowed } from './segments.ts'
 import { sharedRecordSql } from '../home/visibility.ts'
 
 export type Sharing = Pick<ModelConfig, 'shareProject' | 'sharePersonal' | 'shareAttachments'> | undefined
@@ -152,6 +152,8 @@ function liveAuthorizeMessage(
     JOIN threads t ON t.id=m.threadId
     LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'), json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=m.threadId
     WHERE m.id=?
+      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
+      AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
   `, messageId)
   if (!row) return { ok: false }
   if (String(row.instanceId) !== currentInstanceId || !['active', 'archived'].includes(String(row.threadState))) return { ok: false }
@@ -159,6 +161,7 @@ function liveAuthorizeMessage(
   if (row.parentKind === 'deleted_message') return { ok: false }
   const data = JSON.parse(String(row.data || '{}'))
   if ((data?.communication?.visibility ?? 'user_visible') !== 'user_visible') return { ok: false }
+  if (data?.communication?.type === 'automation_notice') return { ok: false }
   if (Number(row.sourceRowid) <= Number(row.resetRowid)) return { ok: false }
   if (row.parentRowid != null && Number(row.parentRowid) <= Number(row.resetRowid)) return { ok: false }
   const sameProject = row.projectId === currentProjectId
@@ -194,7 +197,7 @@ function liveAuthorizeSegment(
     FROM context_segments s
     JOIN threads t ON t.id=s.threadId
     LEFT JOIN thread_context_resets r ON r.threadId=s.threadId
-    WHERE s.segmentId=?
+    WHERE s.segmentId=? AND ${readableSegmentScope}
   `, segmentId)
   if (!row || row.status !== 'active' || String(row.instanceId) !== currentInstanceId || !['active', 'archived'].includes(String(row.threadState))) return { ok: false }
   if (Number(row.resetVersion) !== Number(row.liveResetVersion) || Number(row.fromRowid) <= Number(row.resetRowid)) return { ok: false }
@@ -260,6 +263,7 @@ export async function runRetrievalPipeline(params: {
   plugins?: PluginHost
   nowMs?: number
   force?: boolean
+  allowExternalQuery?: boolean
   signal?: AbortSignal
 }): Promise<RetrievalResult> {
   const { db, dir, thread, model, plugins } = params
@@ -273,7 +277,10 @@ export async function runRetrievalPipeline(params: {
   const ftsEnabled = hasHistoryFts(db)
   const timeFilter = extractTimeFilter(query, params.nowMs)
   const expandedTerms = extractQueryTerms(query + (params.topicHint ? ' ' + params.topicHint : ''))
-  const embeddingBackend = resolveEmbeddingBackend(dir, plugins)
+  const shareScope = thread.projectId ? model?.shareProject !== false : model?.sharePersonal !== false
+  const allowExternalQuery = params.allowExternalQuery !== false && shareScope && (isMainBot || Boolean(model))
+  const selectedBackend = allowExternalQuery ? resolveEmbeddingBackend(dir, plugins) : null
+  const embeddingBackend = selectedBackend?.plugin && !isMainBot ? null : selectedBackend
   const semanticEnabled = Boolean(embeddingBackend)
 
   if (demand === 'none' || !expandedTerms.length) {
@@ -485,7 +492,7 @@ export async function runRetrievalPipeline(params: {
   }
 
   // 4. Optional Plugin Retriever Extensions (read-only candidate IDs, still live-authorized below!)
-  if (plugins?.retrievers) {
+  if (allowExternalQuery && isMainBot && plugins?.retrievers) {
     // Project-scoped retrievers are selected by the host before any query is
     // delivered. A retriever registered for another project must never see
     // this thread's query, even though returned candidates are authorized

@@ -29,10 +29,10 @@ async function api(path:string,body?:any){
   if(!res.ok)throw Error(data.error)
   return data
 }
-async function wait<T>(label:string,fn:()=>Promise<T>){
+async function wait<T>(label:string,fn:()=>Promise<T>,describe?:()=>string){
   const end=Date.now()+200000
   while(Date.now()<end){const result=await fn();if(result)return result;await sleep(500)}
-  throw Error('等待超时 '+label)
+  throw Error('等待超时 '+label+(describe?'，最后观察：'+describe():''))
 }
 try{
   await wait('连接节点',async()=>{
@@ -78,11 +78,19 @@ try{
   assert.equal(second.thread.sessionId,first.thread.sessionId)
   assert.notEqual(second.run.nativeRunId,first.run.nativeRunId)
   assert.ok(second.messages.some((m:any)=>m.role==='assistant'&&m.kind==='message'&&m.text.includes('MAOQIU_FOLLOWUP_OK')&&m.text.includes('MAOQIU_WORKER_OK')))
+  console.log('已验证同一原生会话的第二个 turn 保留第一轮上下文')
   for(let i=0;i<3;i++)await api('/tasks/'+card.taskId)
   const follow=await api('/threads',{projectId:p.id,title:'在新话题查询旧任务'})
-  await api('/threads/'+follow.id+'/messages',{text:'请只读查询刚才派给 codex-local 的任务当前进度，在这个新话题回报已有结果。'})
+  const followRequest=await api('/threads/'+follow.id+'/messages',{text:
+    '请在这个新话题只读核对现有任务 '+card.taskId+'，报告该任务的实际最新结果，保留结果中的 MAOQIU 标记。优先用 progress 决策，或先用 task_progress 查询这个准确的 taskId 再回复。不要派发、续接、重试或变更任务。'})
+  let queryState='尚无轮询结果'
   const update=await wait('新话题查询旧任务',async()=>{
     const s=await api('/threads/'+follow.id)
+    const pending=s.mainChat.pending.find((item:any)=>item.messageId===followRequest.messageId)
+    const tools=s.messages.filter((m:any)=>m.kind==='tool').map((m:any)=>({name:m.data.tool,ok:m.data.ok}))
+    queryState=JSON.stringify({status:pending?.status??'无待执行轮次',tools})
+    if(pending?.proposal)throw Error('只读查询产生了需要确认的操作：'+pending.proposal.tool)
+    if(pending?.status==='budget_paused')throw Error('只读查询因预算暂停：'+queryState)
     const error=s.messages.find((m:any)=>m.kind==='error'||m.kind==='task_card')
     if(error)throw Error('主聊未返回已有任务状态：'+error.text)
     const update=s.messages.find((m:any)=>m.kind==='task_update')
@@ -91,7 +99,7 @@ try{
     const reply=s.messages.find((m:any)=>m.role==='assistant'&&m.kind==='message')
     if(reply&&!lookup)throw Error('主聊没有查询实际任务：'+reply.text)
     return lookup&&reply?{...reply,taskId:lookup.data.resultId}:null
-  })
+  },()=>queryState)
   assert.equal(update.taskId,card.taskId)
   assert.ok(update.text.includes('MAOQIU_FOLLOWUP_OK'))
   assert.equal(app.db.prepare('SELECT count(*) n FROM runs').get()?.n,2)

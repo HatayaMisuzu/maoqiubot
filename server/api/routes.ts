@@ -293,9 +293,11 @@ export function route(db:DatabaseSync,ctx:any){
       botId:b.botId||'main',projectId:b.projectId??null,taskId:b.taskId??null,authorizedWriteRoots:chatPolicy(dataDir).writeRoots
     })
     if(key){
-      if(!sub&&method==='GET')return query.get('content')==='1'?readDeliverableContent(db,dataDir,key):getDeliverable(db,key)
+      if(!sub&&method==='GET')return query.get('content')==='1'
+        ?readDeliverableContent(db,dataDir,key,query.has('version')?Number(query.get('version')):undefined)
+        :getDeliverable(db,key)
       if(!sub&&method==='PATCH')return updateDeliverable(db,dataDir,key,b,{
-        botId:b.botId||'main',projectId:b.projectId??null,authorizedWriteRoots:chatPolicy(dataDir).writeRoots
+        botId:b.botId||'main',projectId:b.projectId??null,ownerGlobal:true,authorizedWriteRoots:chatPolicy(dataDir).writeRoots
       })
       if(sub==='verify'&&method==='POST')return verifyDeliverableOnDisk(db,dataDir,key)
     }

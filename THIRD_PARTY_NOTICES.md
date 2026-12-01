@@ -17,16 +17,19 @@ All packaged releases include the desktop runtime and production dependencies li
 
 | Package | Version | License | Copyright / Source |
 | --- | --- | --- | --- |
+| `@modelcontextprotocol/client` | 2.4.0 | Apache-2.0 | https://github.com/modelcontextprotocol/typescript-sdk |
 | `@mozilla/readability` | 0.6.0 | Apache-2.0 | Copyright (c) 2010 Arc90 Inc — https://github.com/mozilla/readability |
+| `@playwright/mcp` | 0.0.86 | Apache-2.0 | Microsoft — https://github.com/microsoft/playwright-mcp |
 | `ajv` | 8.20.0 | MIT | Copyright (c) 2015-2021 Evgeny Poberezkin — https://ajv.js.org |
 | `fflate` | 0.8.3 | MIT | Copyright (c) 2026 Arjun Barrett — https://101arrowz.github.io/fflate |
 | `ipaddr.js` | 2.5.0 | MIT | Copyright (C) 2011-2017 whitequark — https://github.com/whitequark/ipaddr.js |
 | `linkedom` | 0.18.15 | ISC | Copyright (c) 2021, Andrea Giammarchi, @WebReflection — https://github.com/WebReflection/linkedom |
 | `markdown-it` | 15.0.3 | MIT | Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin — https://github.com/markdown-it/markdown-it/tree/15.0.3 |
-| `robots-parser` | 3.1.1 | MIT | Copyright (c) 2014 Sam Clarke — https://github.com/samclarke/robots-parser |
-| `ws` | 8.23.0 | MIT | Copyright (c) 2011 Einar Otto Stangvik; 2013 Arnout Kazemier & contributors; 2016 Luigi Pinca & contributors — https://github.com/websockets/ws |
+| `robots-parser` | 3.1.2 | MIT | Copyright (c) 2014 Sam Clarke — https://github.com/samclarke/robots-parser |
+| `undici` | 7.30.2 | MIT | Node.js contributors — https://github.com/nodejs/undici |
+| `ws` | 8.23.1 | MIT | Copyright (c) 2011 Einar Otto Stangvik; 2013 Arnout Kazemier & contributors; 2016 Luigi Pinca & contributors — https://github.com/websockets/ws |
 | `yaml` | 2.9.1 | ISC | Copyright Eemeli Aro — https://github.com/eemeli/yaml |
-| `electron` | 45.4.1 | MIT | Copyright (c) Electron contributors & GitHub Inc. — https://github.com/electron/electron |
+| `electron` | 45.5.0 | MIT | Copyright (c) Electron contributors & GitHub Inc. — https://github.com/electron/electron |
 
 ## markdown-it (Offline Browser Bundle)
 

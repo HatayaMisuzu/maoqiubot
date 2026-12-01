@@ -54,6 +54,8 @@ const subbotAssignableTools = [
   ['local_files_write', '新建授权本地文件'],
   ['local_files_edit', '精确编辑授权本地文件'],
   ['data_process', '结构化数据处理 (CSV/JSON)'],
+  ['document_read', '提取附件或授权文件的文档内容'],
+  ['document_convert', '转换、渲染并登记文档交付物'],
   ['deliverable_create', '生成交付物 (MD/DOCX/PDF/XLSX)'],
   ['deliverable_update', '更新交付物版本'],
   ['deliverable_verify', '核验交付物完整性'],
@@ -91,6 +93,14 @@ function checkboxGroup(legend, options, selectedSet) {
 
 function checkedValues(fieldset) {
   return Array.from(fieldset.querySelectorAll('input:checked'), i => i.value);
+}
+
+function allowedPluginOptions(pluginState, previous = []) {
+  const allowed = (pluginState.plugins || []).filter(p => p.id !== 'builtin-tools' && p.subbotAssignable !== false && (p.enabled || previous.includes(p.id)));
+  return {
+    plugins: allowed.map(p => [p.id, p.current?.manifest?.name || p.id]),
+    tools: allowed.filter(p => p.mcp).flatMap(p => p.tools.map(name => [name, name]))
+  };
 }
 
 function modelLabel(m) {
@@ -134,6 +144,7 @@ export async function openCreateSubbotDialog(actions, opts = {}) {
     { key: 'personalScope', label: '允许在个人范围运行', options: yesNo, value: opts.projectId ? 'off' : 'on' },
     { key: 'allowHomeRead', label: '允许读取项目资料（毛球之家）', options: yesNo, value: 'on', advanced: true },
     { key: 'allowHomeWrite', label: '允许写入普通笔记/交接/待办', options: yesNo, value: 'off', advanced: true },
+    { key: 'allowExternalShare', label: '允许按授权使用外部模型和网络工具', options: yesNo, value: 'on', advanced: true },
     { key: 'allowPersonalMemory', label: '允许读取个人长期记忆（默认严格隔离）', options: yesNo, value: 'off', advanced: true },
     { key: 'allowDelegate', label: '允许向指定工作 Bot 委派任务', options: yesNo, value: 'off', advanced: true }
   ], '创建小毛球', async values => {
@@ -161,6 +172,7 @@ export async function openCreateSubbotDialog(actions, opts = {}) {
         writeRoots,
         allowHomeRead: values.allowHomeRead === 'on',
         allowHomeWrite: values.allowHomeWrite === 'on',
+        allowExternalShare: values.allowExternalShare === 'on',
         allowPersonalMemory: values.allowPersonalMemory === 'on',
         allowDelegate: values.allowDelegate === 'on',
         allowedDelegateIds: values.allowDelegate === 'on' ? state.instances.filter(i => i.id !== 'main').map(i => i.id) : []
@@ -180,10 +192,10 @@ export async function openCreateSubbotDialog(actions, opts = {}) {
   const projectChecks = checkboxGroup('授权参与的项目', state.projects.map(p => [p.id, p.name]), selectedProjects);
   if (state.projects.length) ui.controls.personalScope.closest('label')?.after(projectChecks);
 
-  const toolChecks = checkboxGroup('允许使用的工具（最小权限）', subbotAssignableTools, defaultToolSet);
-  const enabledPlugins = (pluginsRes.plugins || []).filter(p => p.enabled && p.id !== 'builtin-tools');
-  const pluginChecks = enabledPlugins.length
-    ? checkboxGroup('允许使用的插件', enabledPlugins.map(p => [p.id, p.name || p.id]), new Set())
+  const availablePlugins = allowedPluginOptions(pluginsRes);
+  const toolChecks = checkboxGroup('允许使用的工具（最小权限）', [...subbotAssignableTools, ...availablePlugins.tools], defaultToolSet);
+  const pluginChecks = availablePlugins.plugins.length
+    ? checkboxGroup('允许使用的插件', availablePlugins.plugins, new Set())
     : null;
   const readRootChecks = (policy.readRoots || []).length
     ? checkboxGroup('允许读取的本机目录（所有者已授权目录的子集）', policy.readRoots.map(r => [r, r]), new Set())
@@ -357,6 +369,7 @@ export async function openSubbotSettingsDialog(subbotId, actions, back = null) {
     { key: 'personalScope', label: '允许在个人范围运行', options: yesNo, value: sub.personalScope ? 'on' : 'off' },
     { key: 'allowHomeRead', label: '允许读取项目资料（毛球之家）', options: yesNo, value: perms.allowHomeRead !== false ? 'on' : 'off', advanced: true },
     { key: 'allowHomeWrite', label: '允许写入普通笔记/交接/待办', options: yesNo, value: perms.allowHomeWrite ? 'on' : 'off', advanced: true },
+    { key: 'allowExternalShare', label: '允许按授权使用外部模型和网络工具', options: yesNo, value: perms.allowExternalShare !== false ? 'on' : 'off', advanced: true },
     { key: 'allowPersonalMemory', label: '允许读取个人长期记忆', options: yesNo, value: perms.allowPersonalMemory ? 'on' : 'off', advanced: true },
     { key: 'allowDelegate', label: '允许向其他 Bot 委派任务', options: yesNo, value: perms.allowDelegate ? 'on' : 'off', advanced: true }
   ], '保存修改', async values => {
@@ -374,12 +387,13 @@ export async function openSubbotSettingsDialog(subbotId, actions, back = null) {
       personalScope,
       permissions: {
         ...perms,
-        allowedTools: checkedValues(toolChecks),
+        allowedTools: [...checkedValues(toolChecks), ...(perms.allowedTools || []).filter(name => !visibleToolNames.has(name))],
         allowedPlugins: pluginChecks ? checkedValues(pluginChecks) : (perms.allowedPlugins || []),
         readRoots: readRootChecks ? checkedValues(readRootChecks) : (perms.readRoots || []),
         writeRoots: writeRootChecks ? checkedValues(writeRootChecks) : (perms.writeRoots || []),
         allowHomeRead: values.allowHomeRead === 'on',
         allowHomeWrite: values.allowHomeWrite === 'on',
+        allowExternalShare: values.allowExternalShare === 'on',
         allowPersonalMemory: values.allowPersonalMemory === 'on',
         allowDelegate: values.allowDelegate === 'on',
         allowedDelegateIds: values.allowDelegate === 'on'
@@ -397,10 +411,12 @@ export async function openSubbotSettingsDialog(subbotId, actions, back = null) {
   const projectChecks = checkboxGroup('授权参与的项目', state.projects.map(p => [p.id, p.name]), new Set(sub.projectIds || []));
   if (state.projects.length) ui.controls.personalScope.closest('label')?.after(projectChecks);
 
-  const toolChecks = checkboxGroup('允许使用的工具', subbotAssignableTools, new Set(perms.allowedTools || []));
-  const enabledPlugins = (pluginsRes.plugins || []).filter(p => p.enabled && p.id !== 'builtin-tools');
-  const pluginChecks = enabledPlugins.length
-    ? checkboxGroup('允许使用的插件', enabledPlugins.map(p => [p.id, p.name || p.id]), new Set(perms.allowedPlugins || []))
+  const availablePlugins = allowedPluginOptions(pluginsRes, perms.allowedPlugins || []);
+  const tools = [...subbotAssignableTools, ...availablePlugins.tools];
+  const visibleToolNames = new Set(tools.map(([name]) => name));
+  const toolChecks = checkboxGroup('允许使用的工具', tools, new Set(perms.allowedTools || []));
+  const pluginChecks = availablePlugins.plugins.length
+    ? checkboxGroup('允许使用的插件', availablePlugins.plugins, new Set(perms.allowedPlugins || []))
     : null;
   const readRootChecks = (policy.readRoots || []).length
     ? checkboxGroup('允许读取的本机目录', policy.readRoots.map(r => [r, r]), new Set(perms.readRoots || []))
@@ -492,6 +508,7 @@ export async function openSubbotManagementPolicyDialog(back = null) {
   const ui = form('毛球的小毛球管理授权', [
     { key: 'enabled', label: '总开关：允许毛球按以下边界自主管理小毛球', options: yesNo, value: mgmt.enabled ? 'on' : 'off' },
     { key: 'allowCreate', label: '允许毛球按需创建新小毛球', options: yesNo, value: mgmt.allowCreate ? 'on' : 'off' },
+    { key: 'allowFactCoordination', label: '允许毛球根据项目中已确认的事实答复小毛球并继续任务', options: yesNo, value: mgmt.allowFactCoordination ? 'on' : 'off' },
     { key: 'allowUpdateRole', label: '允许毛球调整小毛球名称与职责说明', options: yesNo, value: mgmt.allowUpdateRole ? 'on' : 'off' },
     { key: 'allowSelectModel', label: '允许毛球为小毛球选择/切换模型', options: yesNo, value: mgmt.allowSelectModel ? 'on' : 'off' },
     { key: 'allowAssignTools', label: '允许毛球为小毛球分配工具权限', options: yesNo, value: mgmt.allowAssignTools ? 'on' : 'off' },
@@ -507,6 +524,7 @@ export async function openSubbotManagementPolicyDialog(back = null) {
       subbotManagement: {
         enabled: values.enabled === 'on',
         allowCreate: values.allowCreate === 'on',
+        allowFactCoordination: values.allowFactCoordination === 'on',
         allowUpdateRole: values.allowUpdateRole === 'on',
         allowSelectModel: values.allowSelectModel === 'on',
         allowAssignTools: values.allowAssignTools === 'on',
@@ -620,6 +638,23 @@ export async function openProjectTeamsDialog(projectId, actions, back = null) {
   ]);
   const teams = items(teamsRes);
   const messages = items(msgsRes);
+  const deliveryNotice = {
+    queued: '协作消息已记录，等待接收 Bot 处理。',
+    recorded: '协作消息已记录。',
+    unavailable: '消息已记录，接收 Bot 当前没有可用的协作会话。',
+    rate_limited: '消息已记录，达到协作唤醒频率上限。',
+    duplicate: '已有相同协作消息。'
+  };
+  const deliveryLabel = m => {
+    if (['received', 'done'].includes(m.nativeDeliveryStatus)) return '节点已回执';
+    if (['sent', 'queued', 'waiting'].includes(m.nativeDeliveryStatus)) return '等待节点回执';
+    if (['failed', 'uncertain', 'held', 'withdrawn'].includes(m.nativeDeliveryStatus)) return '送达待核对';
+    if (m.status === 'rejected' || m.deliveryJobStatus === 'failed') return '未送达';
+    if (m.recipientJobStatus === 'done') return '已处理';
+    if (['failed', 'cancelled'].includes(m.recipientJobStatus)) return '处理未完成';
+    if (m.recipientJobStatus || m.deliveryJobStatus === 'queued') return '等待处理';
+    return '已记录';
+  };
 
   const openCreateTeam = () => {
     const eligibleBots = state.instances.filter(i => i.id !== 'main');
@@ -674,14 +709,14 @@ export async function openProjectTeamsDialog(projectId, actions, back = null) {
       { key: 'kind', label: '消息类型', options: [['assign', '任务派发'], ['question', '追问澄清'], ['review', '验收意见'], ['supervision', '监督提醒']].map(([id, name]) => ({ id, name })), value: 'supervision' },
       { key: 'body', label: '消息内容', type: 'textarea', required: true }
     ], '发送', async values => {
-      await api('/bot-messages', {
+      const receipt = await api('/bot-messages', {
         projectId,
         teamId: values.teamId || undefined,
         recipientBotId: values.recipientBotId,
         kind: values.kind,
         body: values.body
       });
-      notice('协作消息已发送。');
+      notice(deliveryNotice[receipt.delivery] ?? deliveryNotice.recorded);
       await openProjectTeamsDialog(projectId, actions, back);
     }, { back: () => openProjectTeamsDialog(projectId, actions, back) });
   };
@@ -735,7 +770,7 @@ export async function openProjectTeamsDialog(projectId, actions, back = null) {
     ? messages.slice(0, 12).map(m => el('article', 'record',
       el('div', 'record-head',
         el('strong', '', `${m.senderBotId} → ${m.recipientBotId}`),
-        el('span', 'badge', `${msgKindLabels[m.kind] || m.kind} · 深度 ${m.depth}`)
+        el('span', 'badge', `${msgKindLabels[m.kind] || m.kind} · ${deliveryLabel(m)}`)
       ),
       el('p', 'text', m.body),
       el('small', 'muted', at(m.createdAt))
@@ -791,24 +826,83 @@ export async function openProjectDeliverablesDialog(projectId, actions, back = n
     ui.controls.content.rows = 8;
   };
 
-  const previewDeliverable = async d => {
-    const detail = await api('/deliverables/' + url(d.id) + '?content=1');
-    displayDialog(`预览 · ${d.title} (${d.format.toUpperCase()} v${d.version})`, [
+  const previewDeliverable = async (d, version) => {
+    const path = '/deliverables/' + url(d.id);
+    const detail = await api(path + '?content=1' + (version ? '&version=' + url(version) : ''));
+    const latestVersion = detail.versions[0]?.version ?? detail.version;
+    const current = detail.version === latestVersion;
+    const refreshPreview = async item => {
+      await actions.refresh();
+      await previewDeliverable(item);
+    };
+    const saveEdit = async changes => {
+      const item = await api(path, { projectId, expectedVersion: latestVersion, ...changes }, 'PATCH');
+      notice('已保存并核验新版本。');
+      await refreshPreview(item);
+    };
+    const openEdit = () => {
+      if (detail.source?.sheets) {
+        form('修改数据单元格', [
+          { key: 'sheet', label: '工作表', options: detail.source.sheets.map(sheet => ({ id: sheet.name, name: sheet.name })) },
+          { key: 'row', label: '数据行（第一行数据为 1）', type: 'number', min: 1, value: 1, required: true },
+          { key: 'column', label: '列（第一列为 1）', type: 'number', min: 1, value: 1, required: true },
+          { key: 'cell', label: '新值', placeholder: '文本、数字、true / false 或 null' }
+        ], '保存新版本', async values => {
+          let value = values.cell;
+          try {
+            const parsed = JSON.parse(value);
+            if (parsed === null || ['string', 'number', 'boolean'].includes(typeof parsed)) value = parsed;
+          } catch {}
+          await saveEdit({ patches: [{ sheet: values.sheet, row: Number(values.row), column: Number(values.column), value }] });
+        }, { back: () => previewDeliverable(d) });
+      } else {
+        const editor = form('编辑正文', [
+          { key: 'content', label: '源正文', type: 'textarea', value: detail.source.content, required: true }
+        ], '保存新版本', values => saveEdit({ content: values.content }), { back: () => previewDeliverable(d), wide: true });
+        editor.controls.content.rows = 12;
+      }
+    };
+    const convertible = { md: ['docx', 'html', 'pptx'], docx: ['md', 'pdf'], xlsx: ['pdf'], pptx: ['pdf'] }[detail.format] || [];
+    const openConvert = () => {
+      form('转换交付物', [
+        { key: 'format', label: '目标格式', options: convertible.map(id => ({ id, name: id.toUpperCase() })) }
+      ], '转换并核验', async ({ format }) => {
+        const result = await api('/deliverables/convert', { projectId, deliverableId: d.id, format });
+        notice('已生成并核验转换文件。');
+        await refreshPreview(result);
+      }, { back: () => previewDeliverable(d) });
+    };
+    const restore = async () => {
+      if (!await confirmDialog({ title: '恢复历史版本', body: `将 v${detail.version} 保存为新的当前版本。`, confirmLabel: '恢复' })) return;
+      await saveEdit({ restoreVersion: detail.version });
+    };
+    const history = el('details', 'record',
+      el('summary', '', '版本历史'),
+      ...detail.versions.map(rev => el('div', 'record-head',
+        el('span', '', `v${rev.version} · ${rev.title} · ${at(rev.createdAt)}`),
+        rev.version === detail.version ? el('small', 'muted', '正在预览') :
+          btn('查看', () => previewDeliverable(d, rev.version), 'ghost btn-xs')
+      ))
+    );
+    displayDialog(`预览 · ${detail.title} (${detail.format.toUpperCase()} v${detail.version})`, [
       el('div', 'record',
-        el('small', 'muted', `文件名：${d.filename} · ${detail.bytes} 字节 · SHA-256 ${detail.verification?.sha256?.slice(0, 12) || ''}`),
-        detail.verification?.editableBoundary ? el('small', 'muted', '边界说明：' + detail.verification.editableBoundary) : null
+        el('small', 'muted', `${detail.filename} · ${detail.bytes} 字节 · SHA-256 ${detail.verification?.sha256?.slice(0, 12) || ''}`)
       ),
-      d.format === 'md'
+      detail.format === 'md'
         ? renderMarkdown(detail.textPreview || '')
-        : el('pre', 'text', detail.textPreview || '（无文本摘要）')
+        : el('pre', 'text', detail.textPreview || '（无可提取正文）'),
+      history
     ], [
-      btn('下载文件', () => downloadDeliverable(d.id), 'primary', 'file'),
+      btn('下载文件', () => downloadDeliverable(d.id, detail.version), 'primary', 'file'),
+      ...(current ? [
+        ...(detail.source ? [btn('编辑', openEdit, 'secondary')] : []),
+        ...(convertible.length ? [btn('转换', openConvert, 'secondary')] : [])
+      ] : [btn('恢复此版本', restore, 'secondary')]),
       btn('返回列表', () => openProjectDeliverablesDialog(projectId, actions, back), 'ghost')
     ], { wide: true });
   };
 
   displayDialog(`项目交付物 · ${project?.name || ''}`, [
-    el('p', 'muted', '每份交付物生成后均经宿主回读校验（MD/DOCX/PDF/XLSX），支持版本递增、预览、在线核验与原始文件下载。'),
     ...(list.length ? list.map(d => el('article', 'record deliverable-row',
       el('div', 'record-head',
         el('strong', '', d.title),

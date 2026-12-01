@@ -2,7 +2,22 @@ import type { DatabaseSync } from 'node:sqlite'
 import { fail, id, now, one } from '../db/index.ts'
 import { estimateValueTokens } from './budget.ts'
 
-export const segmentSchemaVersion = 1
+export const segmentSchemaVersion = 2
+
+/** Older summaries predate filtering task-affinity and scheduler notices. */
+export function historyRangeWithinScope(thread: string, project: string, from: string, through: string) {
+  return `NOT EXISTS(
+    SELECT 1 FROM messages source
+    LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(source.data,'$.replyTo'),json_extract(source.data,'$.communication.replyTo'))
+      AND parent.threadId=source.threadId
+    WHERE source.threadId=${thread} AND source.rowid BETWEEN ${from} AND ${through}
+      AND (COALESCE(json_extract(source.data,'$.communication.type'),'')='automation_notice'
+        OR (source.taskId IS NOT NULL AND NOT EXISTS(SELECT 1 FROM tasks task WHERE task.id=source.taskId AND task.projectId IS ${project}))
+        OR (parent.taskId IS NOT NULL AND NOT EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS ${project})))
+  )`
+}
+
+export const readableSegmentScope = `(s.schemaVersion>=2 OR ${historyRangeWithinScope('s.threadId','s.projectId','s.fromRowid','s.throughRowid')})`
 
 export type SegmentItemKind =
   | 'user_explicit'
@@ -184,8 +199,8 @@ export function latestActiveSegmentRowid(
   resetRowid: number
 ): number {
   const row = one(db, `
-    SELECT MAX(throughRowid) AS maxRowid FROM context_segments
-    WHERE threadId=? AND status='active' AND resetVersion=? AND fromRowid>?
+    SELECT MAX(throughRowid) AS maxRowid FROM context_segments s
+    WHERE threadId=? AND status='active' AND resetVersion=? AND fromRowid>? AND ${readableSegmentScope}
   `, threadId, resetVersion, resetRowid)
   return Number(row?.maxRowid ?? 0)
 }
@@ -200,8 +215,8 @@ export function listActiveSegments(
 ): ContextSegmentRecord[] {
   // Always read the newest active segments via throughRowid DESC (uses index) then restore chronological order.
   const rows = db.prepare(`
-    SELECT * FROM context_segments
-    WHERE threadId=? AND status='active' AND resetVersion=? AND fromRowid>?
+    SELECT * FROM context_segments s
+    WHERE threadId=? AND status='active' AND resetVersion=? AND fromRowid>? AND ${readableSegmentScope}
     ORDER BY throughRowid DESC LIMIT ?
   `).all(threadId, resetVersion, resetRowid, limit).reverse()
   const segments = deduplicateCoveredSegments(rows.map(hydrateSegment))

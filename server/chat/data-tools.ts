@@ -1,58 +1,111 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { extname, join, relative } from 'node:path'
 import { fail, id } from '../db/index.ts'
+import { documentExecutable, runDocumentProcess } from '../deliverables/dependencies.ts'
+import { authorizedFilePath, hasSecretPath, protectedFileName } from './files.ts'
 
-const secrets = /^(?:\.git|\.env(?:\..*)?|\.ssh|\.codex|\.dsh.*|node_modules|.*(?:secret|credential|token|auth|api[-_]?key|password|私钥|密钥).*|chat-model-keys\.json|project\.json)$/i
 const editableExtensions = new Set(['.txt', '.md', '.csv', '.tsv', '.json', '.log', '.rst', '.yaml', '.yml'])
-
-function inside(root: string, path: string): boolean {
-  const rel = relative(root, path)
-  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
+const maxSearchBytes = 128 * 1024
+const maxScanned = 400
+type SearchOptions = { mode?: string; regex?: boolean; context?: number; signal?: AbortSignal; dataDir?: string }
+type SearchMatch = {
+  path: string; bytes: number; matchType: 'filename' | 'content'; snippet?: string; line?: number;
+  context?: { line: number; text: string }[]
 }
 
-function hasSecretPath(p: string): boolean {
-  return p.split(/[\\/]+/).some(part => secrets.test(part))
-}
-
-function assertSafeRelPath(root: string, relInput: string, checkParentOnly = false): string {
-  const parts = relInput.split(/[\\/]+/).filter(Boolean)
-  if (
-    isAbsolute(relInput) ||
-    parts.some(p => p === '..' || p.endsWith('.') || p.endsWith(' ') || /[:*?<>|"\0]/.test(p) || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(p)) ||
-    hasSecretPath(relInput)
-  ) {
-    fail('文件路径越出授权范围', 403)
-  }
-  const dest = resolve(root, relInput)
-  const targetCheck = checkParentOnly ? dirname(dest) : dest
-  if (!inside(root, dest) || !inside(root, realpathSync(targetCheck))) {
-    fail('文件路径越出授权范围', 403)
-  }
-  let cursor = root
-  for (const part of relative(root, targetCheck).split(sep).filter(Boolean)) {
-    cursor = resolve(cursor, part)
-    if (lstatSync(cursor).isSymbolicLink()) fail('资料路径不能经过符号链接或 junction', 403)
-  }
-  return dest
-}
-
-export function localFilesSearch(root: string, subdir = '', query = '', maxResults = 30) {
-  const startDir = subdir ? assertSafeRelPath(root, subdir, false) : root
+export async function localFilesSearch(root: string, subdir = '', query = '', maxResults = 30, options: SearchOptions = {}) {
+  const startDir = authorizedFilePath(root, subdir)
   const st = statSync(startDir)
   if (!st.isDirectory()) fail('搜索起点必须是目录', 400)
   const needle = query.trim().toLowerCase()
+  if (needle.length > 500 || needle.includes('\0') || /[\r\n]/.test(needle)) fail('搜索模式须为不超过 500 字符的单行文本')
+  const mode = options.mode ?? 'both'
+  if (!['both', 'filename', 'content'].includes(mode) || mode === 'filename' && options.regex) fail('正则搜索只用于文件内容')
+  const context = options.context ?? 0
+  if (!Number.isSafeInteger(context) || context < 0 || context > 3) fail('搜索上下文须在 0 到 3 行以内')
   const limit = Math.max(1, Math.min(80, maxResults))
-  const matches: { path: string; bytes: number; matchType: 'filename' | 'content'; snippet?: string }[] = []
+  const matches: SearchMatch[] = []
   let scanned = 0
-  const maxScanned = 400
+  const executable = documentExecutable(options.dataDir ?? '', 'ripgrep')
+  const describe = (path: string, bytes: number) => ({ path: relative(root, path).replaceAll('\\', '/'), bytes })
+  if (executable) {
+    const signal = options.signal
+    const deadline = Date.now() + 6000
+    const rg = (args: string[]) => {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) fail('ripgrep 搜索超时，请缩小目录范围', 504)
+      return runDocumentProcess(executable, ['--no-config', ...args], {
+        cwd: startDir, signal, timeoutMs: remaining, maxOutputBytes: 1024 * 1024
+      })
+    }
+    const protectedGlobs = ['.git', '.env', '.env.*', '.ssh', '.codex', '.dsh*', 'node_modules',
+      '*secret*', '*credential*', '*token*', '*auth*', '*apikey*', '*api-key*', '*api_key*', '*password*', '*私钥*', '*密钥*',
+      'chat-model-keys.json', 'project.json']
+    const listed = await rg(['--files', '--null', '--no-require-git', '--max-depth', '8',
+      ...protectedGlobs.flatMap(glob => ['--iglob', '!' + glob])])
+    if (listed.code > 1) fail('ripgrep 无法列出授权目录内的文件', 422)
+    const files: { path: string; absolute: string; bytes: number }[] = []
+    let truncated = false
+    for (const path of listed.stdout.toString('utf8').split('\0')) {
+      if (!path || hasSecretPath(path) || !editableExtensions.has(extname(path).toLowerCase())) continue
+      if (scanned >= maxScanned) { truncated = true; break }
+      let absolute: string, bytes: number
+      try {
+        absolute = authorizedFilePath(startDir, path)
+        const file = lstatSync(absolute)
+        if (!file.isFile() || file.isSymbolicLink()) continue
+        bytes = file.size
+      } catch { continue }
+      scanned++
+      const nameHit = mode !== 'content' && (!needle || describe(absolute, bytes).path.toLowerCase().includes(needle))
+      if (nameHit) {
+        matches.push({ ...describe(absolute, bytes), matchType: 'filename' })
+        if (matches.length >= limit) { truncated = true; break }
+      } else if (mode !== 'filename' && needle && bytes <= maxSearchBytes) {
+        files.push({ path, absolute, bytes })
+      }
+    }
+    for (let i = 0; i < files.length && matches.length < limit; i += 12) {
+      const batch = files.slice(i, i + 12)
+      const params = ['--json', '--ignore-case', '--max-count', '1', '--max-columns', '500', '--max-columns-preview',
+        '--max-filesize', '128K', '--context', String(context), ...(options.regex ? [] : ['--fixed-strings']),
+        '-e', query.trim(), '--', ...batch.map(file => file.path)]
+      const res = await rg(params)
+      if (res.code > 1) fail('ripgrep 搜索失败，请检查正则表达式及授权目录', 422)
+      const paths = new Map(batch.map(file => [file.path.replaceAll('\\', '/'), file]))
+      const contextByPath = new Map<string, { line: number; text: string }[]>()
+      for (const rawLine of res.stdout.toString('utf8').split('\n')) {
+        if (!rawLine) continue
+        const event = JSON.parse(rawLine)
+        const value = event.data
+        const path = value?.path?.text?.replaceAll('\\', '/')
+        const file = paths.get(path)
+        if (!file || !Number.isSafeInteger(value.line_number)) continue
+        const line = { line: value.line_number as number, text: String(value.lines?.text ?? '').trimEnd().slice(0, 500) }
+        if (event.type === 'context') {
+          const lines = contextByPath.get(path) ?? []
+          lines.push(line)
+          contextByPath.set(path, lines)
+        }
+        if (event.type === 'match') {
+          const lines = contextByPath.get(path) ?? []
+          contextByPath.set(path, lines)
+          matches.push({ ...describe(file.absolute, file.bytes), matchType: 'content', line: line.line, snippet: line.text, context: lines })
+        }
+      }
+    }
+    return { root, subdir, query, scannedFiles: scanned, engine: 'ripgrep', truncated: truncated || matches.length >= limit, matches: matches.slice(0, limit) }
+  }
+  if (options.regex) fail('正则搜索需要安装 ripgrep', 503)
 
   function walk(dir: string, depth: number) {
+    options.signal?.throwIfAborted()
     if (depth > 5 || scanned >= maxScanned || matches.length >= limit) return
     let entries
     try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
     for (const entry of entries) {
       if (scanned >= maxScanned || matches.length >= limit) break
-      if (secrets.test(entry.name) || entry.isSymbolicLink()) continue
+      if (protectedFileName.test(entry.name) || entry.isSymbolicLink()) continue
       const full = join(dir, entry.name)
       const rel = relative(root, full).replaceAll('\\', '/')
       if (entry.isDirectory()) {
@@ -61,30 +114,34 @@ export function localFilesSearch(root: string, subdir = '', query = '', maxResul
       }
       if (!entry.isFile() || !editableExtensions.has(extname(entry.name).toLowerCase())) continue
       scanned++
-      const nameHit = !needle || rel.toLowerCase().includes(needle)
+      const nameHit = mode !== 'content' && (!needle || rel.toLowerCase().includes(needle))
       if (nameHit) {
         let size = 0
         try { size = statSync(full).size } catch {}
         matches.push({ path: rel, bytes: size, matchType: 'filename' })
         continue
       }
+      if (mode === 'filename' || !needle) continue
       try {
         const fstat = statSync(full)
-        if (fstat.size > 128 * 1024) continue
+        if (fstat.size > maxSearchBytes) continue
         const text = readFileSync(full, 'utf8')
         if (text.includes('\0')) continue
-        const idx = text.toLowerCase().indexOf(needle)
+        const lines = text.split(/\r?\n/)
+        const idx = lines.findIndex(line => line.toLowerCase().includes(needle))
         if (idx >= 0) {
-          const start = Math.max(0, idx - 60)
-          const snippet = text.slice(start, start + 220).replace(/\s+/g, ' ').trim()
-          matches.push({ path: rel, bytes: fstat.size, matchType: 'content', snippet })
+          const contextLines = lines.slice(Math.max(0, idx - context), idx + context + 1)
+            .map((text, n) => ({ line: Math.max(0, idx - context) + n + 1, text: text.slice(0, 500) }))
+            .filter(line => line.line !== idx + 1)
+          matches.push({ path: rel, bytes: fstat.size, matchType: 'content', snippet: lines[idx].trim().slice(0, 500),
+            line: idx + 1, context: contextLines })
         }
       } catch {}
     }
   }
 
   walk(startDir, 0)
-  return { root, subdir, query, scannedFiles: scanned, matches }
+  return { root, subdir, query, scannedFiles: scanned, engine: 'builtin', truncated: scanned >= maxScanned || matches.length >= limit, matches }
 }
 
 export function localFilesEdit(
@@ -92,7 +149,7 @@ export function localFilesEdit(
   relPath: string,
   opts: { mode: 'replace' | 'append' | 'overwrite'; find?: string; replace?: string; body?: string; replaceAll?: boolean }
 ) {
-  const dest = assertSafeRelPath(root, relPath, true)
+  const dest = authorizedFilePath(root, relPath, 'write')
   if (!editableExtensions.has(extname(dest).toLowerCase())) {
     fail('仅允许编辑授权目录内的文本/数据文件（txt/md/csv/tsv/json/yaml）', 403)
   }

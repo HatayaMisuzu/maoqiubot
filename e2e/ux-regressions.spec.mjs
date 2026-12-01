@@ -246,6 +246,38 @@ test('Home 渲染 Markdown 表格与代码，空间编辑支持返回上一步�
   expect(Date.parse(created.dueAt)).toBe(new Date(futureLocal).getTime());
 });
 
+test('扩展页配置 MCP、发现并授权实际工具，再停用和卸载', async ({ page, workbench }) => {
+  const { login, api } = workbench;
+  await login();
+  expect(await page.title()).toContain('小毛球');
+  await page.locator('#tools').getByRole('button', { name: '设置' }).click();
+  const dialog = page.locator('#dialog');
+  const confirmation = page.locator('#confirm-dialog');
+  await dialog.getByRole('button', { name: '插件与 Skill' }).click();
+  const card = () => dialog.locator('.record').filter({ hasText: 'Playwright MCP' });
+  await expect(card()).toContainText('待配置');
+  await card().getByRole('button', { name: '设置连接' }).click();
+  await dialog.getByLabel('允许的 HTTPS 站点').fill('https://example.org');
+  await dialog.getByRole('button', { name: '保存设置' }).click();
+  await confirmation.getByRole('button', { name: '授权连接' }).click();
+  await card().getByRole('button', { name: '测试并发现工具' }).click();
+  await dialog.getByLabel('browser_navigate', { exact: true }).check();
+  await dialog.getByRole('button', { name: '保存工具授权' }).click();
+  await card().getByRole('button', { name: '启用', exact: true }).click();
+  await expect(card()).toContainText('已启用');
+  const enabled = (await api('/chat/plugins')).mcpServers.find(item => item.id === 'mcp-browser');
+  expect(enabled.tools.filter(item => item.granted).map(item => item.name)).toEqual(['browser_navigate']);
+  await card().getByRole('button', { name: '停用', exact: true }).click();
+  await expect(card()).toContainText('已停用');
+  await card().getByRole('button', { name: '卸载配置' }).click();
+  await confirmation.getByRole('button', { name: '卸载配置' }).click();
+  await expect(card()).toContainText('待配置');
+  await dialog.getByRole('button', { name: '本机文档工具' }).click();
+  await expect(dialog.getByRole('heading', { name: '本机文档工具' })).toBeVisible();
+  await expect(dialog).toContainText('LibreOffice');
+  await expect(dialog).toContainText('MarkItDown');
+});
+
 test('图片草稿缩略图在重绘时复用 ObjectURL，并在切页、移除和发送后正确释放', async ({ page, workbench }) => {
   await page.addInitScript(() => {
     const create = URL.createObjectURL.bind(URL);

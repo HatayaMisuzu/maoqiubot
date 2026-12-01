@@ -168,7 +168,11 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
           copied.add(version.folder)
         }
       }
-      if(restore)state.revision++
+      if(restore){
+        state.revision++
+        // Restored endpoints and executable paths require review on the destination host.
+        for(const item of Object.values(state.mcp??{}) as Array<{enabled:boolean}>)item.enabled=false
+      }
       writeFileSync(join(stage,'plugins.json'),JSON.stringify(state,null,2),{mode:0o600})
     }
     const connectorSource=restore?join(src,'connector'):opts.connectorDir

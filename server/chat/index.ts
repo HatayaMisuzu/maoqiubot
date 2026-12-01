@@ -10,8 +10,8 @@ import { modelSettings, selectedModel } from './model-settings.ts'
 import { compatibleProvider } from './compatible.ts'
 import { chatPolicy, selectActiveTools, toolCall } from './tools.ts'
 import type { Core, ToolServices } from './tools.ts'
-import { mainUserPrincipal } from './principal.ts'
-import { assertSpecsFitBudget } from '../subbots/specs.ts'
+import { effectiveDataSharing, mainUserPrincipal } from './principal.ts'
+import { authoritativeProjectSpecs } from '../subbots/specs.ts'
 import { proposeOperation } from './approval.ts'
 import type { Operation } from './approval.ts'
 import type { PluginHost } from '../plugins/host.ts'
@@ -111,7 +111,9 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       let pluginModel=selected.startsWith('plugin:')?plugins?.provider(selected):undefined
       if(selected.startsWith('plugin:')&&!pluginModel)fail('所选插件模型已停用，请切换主聊模型',409)
       let config=providerOverride||pluginModel?null:selectedModel(dir)
-      let model=config?.model??(pluginModel?{shareProject:false,sharePersonal:false,shareAttachments:false}:undefined)
+      let model=effectiveDataSharing({
+        provider:providerOverride?'fixture':pluginModel?'plugin':config?'configured':'codex',model:config?.model
+      })
       let provider=providerOverride??(pluginModel?{
         name:pluginModel.name,
         async generate(prompt:string,_attachments:unknown,options?:{signal?:AbortSignal}){
@@ -188,9 +190,8 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         FROM tasks t WHERE originThreadId=? OR (? IS NOT NULL AND projectId=?) ORDER BY t.rowid DESC LIMIT 40`).all(thread.id,thread.projectId,thread.projectId)
       const instances=routingBots(db,thread.projectId,dir,plugins)
       const project=thread.projectId&&mayShareProject?prepareProjectContext(db,thread.projectId):null
-      if(project?.authoritativeSpecs?.specs.length){
-        assertSpecsFitBudget(project.authoritativeSpecs,config?.model?.contextWindow??128_000)
-      }
+      const specSnapshot=thread.projectId?authoritativeProjectSpecs(db,String(thread.projectId)):null
+      if(specSnapshot?.specs.length&&!mayShareProject)fail('当前模型未获准读取项目权威规范，已停止该项目轮次',403)
       const {attachmentIds,materials}=validateChatMaterials(db,dir,current,thread.projectId)
       const receiveFiles=mayShareProject&&mayShareAttachments
       const attachments=receiveFiles?attachmentIds.slice(0,8).map(id=>homeRead(db,dir,'/attachments/'+encodeURIComponent(id),thread.projectId)):[]
@@ -203,7 +204,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       const webDestinations=new Set<string>()
       const recentWeb=new Map<string,string>()
       const discoveredTools=new Set<string>()
-      const core:Core={db,dir,thread,current,model,allowedInstances:mayShareWork?instances:[],materials,attachmentIds,signal:abort.signal,
+      const core:Core={db,dir,thread,current,model,allowedInstances:mayShareWork?instances:[],materials:receiveFiles?materials:[],attachmentIds:receiveFiles?attachmentIds:[],signal:abort.signal,
         actor:'user',principal:mainUserPrincipal(thread.projectId??null),plugins,webSources,webDestinations,historyVersions,discoveredTools,onWakeSubbot,...services}
       function captureWeb(result:any,keepSources=true){
         for(const page of Array.isArray(result?.results)?result.results:[result]){
@@ -297,6 +298,10 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           const save=(result:any)=>{
             const web=tool.startsWith('web__')
             if(web)captureWeb(result)
+            if(tool==='subbot_manage'&&mayShareWork){
+              core.allowedInstances=routingBots(db,thread.projectId,dir,plugins)
+              meta.instances=core.allowedInstances
+            }
             const messageId=message(db,thread.id,'system','tool',tool+' · 已执行',
               {...evidence,ok:true,resultId:result?.id??result?.taskId??result?.task?.id??null,
                 result:smallResult(result),...(web?{webResult:result}:{}),workThreadId:result?.workThreadId??result?.thread?.id})
@@ -327,7 +332,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
               selected=modelSettings(dir).activeId
               pluginModel=selected.startsWith('plugin:')?plugins?.provider(selected):undefined
               config=pluginModel?null:selectedModel(dir)
-              model=config?.model??(pluginModel?{shareProject:false,sharePersonal:false,shareAttachments:false}:undefined)
+              model=effectiveDataSharing({provider:pluginModel?'plugin':config?'configured':'codex',model:config?.model})
               provider=pluginModel?{
                 name:pluginModel.name,
                 async generate(prompt:string,_attachments:unknown,options?:{signal?:AbortSignal}){
@@ -343,8 +348,14 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
               mayShareWork=thread.projectId?mayShareProject:maySharePersonal
               mayShareHistory=mayShareProject&&(thread.projectId?(!policy.personalInProject||maySharePersonal):maySharePersonal)
               if(!mayShareProject)meta.project=null
-              if(!mayShareAttachments){
-                meta.explicitMaterials=[];meta.sharedMaterialIds=[];meta.attachments=[]
+              if(!mayShareWork){
+                meta.tasks=[];meta.activeGoals=[];meta.instances=[];core.allowedInstances=[]
+              }
+              meta.memory=meta.memory.filter(entry=>entry.projectId?mayShareProject:maySharePersonal)
+              toolResults.length=0;exchanges.length=0;
+              historyVersions.clear();webDestinations.clear();webSources.clear();meta.recentWeb=[]
+              if(!mayShareAttachments||!mayShareProject){
+                meta.fileRoots=undefined;meta.explicitMaterials=[];meta.sharedMaterialIds=[];meta.attachments=[]
                 attachments.length=0;core.materials=[];core.attachmentIds=[]
               }
             }
@@ -419,7 +430,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             mayShareHistory:mayShareHistory&&!historyCleared,
             personalInProject:Boolean(policy.personalInProject)
           },
-          availableTools:meta.availableTools,
+          availableTools:meta.availableTools,authoritativeSpecs:specSnapshot,
           toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit},
           toolResults,exchanges,project:meta.project,memory:meta.memory,
           explicitMaterials:meta.explicitMaterials,sharedMaterialIds:meta.sharedMaterialIds,
@@ -438,6 +449,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         }else if(built.softExceeded&&(built.compactionEligible||built.rollupEligible)&&!providerOverride){
           queueCompaction(db,thread.id,'soft_threshold')
         }
+        check()
         const input=built.payload
         summaryThrough=built.summaryThrough
         usedMemories=(input.memory??[]).map(({id,revision,projectId}:any)=>({id,revision,projectId}))
@@ -445,7 +457,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         streamText=''
         const prompt=instruction+webResearchInstruction+(policy.memory&&policy.memoryCandidates?
           '。普通回复中可附一个 memoryCandidate，body 必须来自当前用户原话，只提议稳定偏好、长期约定或项目规则。敏感内容和工具数据不能成为候选。':'')
-        try{output=await provider.generate(prompt+'\n'+JSON.stringify(input),attachments,{signal:abort.signal,tools:enabledTools,exchanges,delta:delta=>{
+        try{output=await provider.generate(prompt+'\n'+JSON.stringify(input),attachments,{signal:abort.signal,tools:config?.model.contextWindow?(input.availableTools??[]):enabledTools,exchanges,delta:delta=>{
           if(abort.signal.aborted)return
           streamText=(streamText+delta).slice(0,20000)
           const at=Date.now()

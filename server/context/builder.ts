@@ -5,7 +5,7 @@ import type { ChatAttachment, ChatToolDefinition, ToolExchange } from '../chat/p
 import type { PluginHost } from '../plugins/host.ts'
 import { computeBudget, estimateImageTokens, estimateValueTokens, type BudgetCalculation, type NormalizedUsage } from './budget.ts'
 import { contextSettings } from './settings.ts'
-import { listActiveSegments, type ContextSegmentRecord } from './segments.ts'
+import { historyRangeWithinScope, listActiveSegments, type ContextSegmentRecord } from './segments.ts'
 import { runRetrievalPipeline, type RetrievedItem } from './retrieval.ts'
 
 export type ContextBuildInput = {
@@ -24,6 +24,7 @@ export type ContextBuildInput = {
     mayShareHistory: boolean
     personalInProject: boolean
   }
+  authoritativeSpecs?: { specs: unknown[] } | null
   availableTools: ChatToolDefinition[]
   toolBudget: { used: number; softLimit: number; hardLimit: number }
   toolResults: unknown[]
@@ -183,7 +184,8 @@ function loadHistorySlice(
 
   const legacySummary = sharing.mayShareAttachments
     ? one(db, `SELECT s.body, m.rowid AS through FROM thread_summaries s
-        JOIN messages m ON m.id=s.throughMessageId WHERE s.threadId=?`, threadId)
+        JOIN messages m ON m.id=s.throughMessageId JOIN threads t ON t.id=s.threadId
+        WHERE s.threadId=? AND ${historyRangeWithinScope('t.id','t.projectId','0','m.rowid')}`, threadId)
     : null
   const legacyThrough = Number(legacySummary?.through ?? 0)
   const cutoff = Math.max(latestSegmentRowid, legacyThrough, resetSequence)
@@ -197,16 +199,23 @@ function loadHistorySlice(
     SELECT m.id, m.role, m.text, m.createdAt, m.rowid AS sequence,
            COALESCE(parent.rowid, m.rowid) AS anchor,
            json_extract(m.data,'$.communication.sender') AS sender
-    FROM messages m
+    FROM messages m JOIN threads t ON t.id=m.threadId
     LEFT JOIN messages parent ON parent.id=json_extract(m.data,'$.replyTo') AND parent.threadId=m.threadId
     WHERE m.threadId=? AND m.kind IN ('message','task_update')
+      AND COALESCE(json_extract(m.data,'$.communication.type'),'')<>'automation_notice'
+      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
+      AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
       AND m.rowid>? AND COALESCE(parent.rowid, m.rowid)>?
       AND COALESCE(parent.kind,'')<>'deleted_message'
-      AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
+      AND (? OR ((m.role='user' OR NOT EXISTS(
+        SELECT 1 FROM messages prior WHERE prior.threadId=m.threadId AND prior.rowid>? AND prior.rowid<m.rowid
+          AND (prior.kind='tool' OR COALESCE(json_array_length(prior.refs),0)>0
+            OR COALESCE(json_array_length(prior.data,'$.attachmentIds'),0)>0)
+      )) AND COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
         AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
       AND m.rowid<? AND COALESCE(parent.rowid, m.rowid)<?
     ORDER BY m.rowid DESC LIMIT ?
-  `).all(threadId, cutoff, resetSequence, Number(sharing.mayShareAttachments), currentSequence, currentSequence, fetchLimit).reverse() as any[]
+  `).all(threadId, cutoff, resetSequence, Number(sharing.mayShareAttachments), resetSequence, currentSequence, currentSequence, fetchLimit).reverse() as any[]
 
   const tokenLimit = budget.availableInputTokens
   const maxSingleMessageChars = Math.max(4000, Math.min(120000, Math.floor(tokenLimit * 0.35 * 2.5)))
@@ -266,7 +275,6 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
   const charLimit = budget.availableInputChars
   const tokenLimit = input.emergencyTighten ? Math.max(512, Math.floor(budget.availableInputTokens * 0.72)) : budget.availableInputTokens
   const imageTokens = estimateImageTokens(input.rawAttachments, Boolean(input.model ? input.model.vision && input.sharing.mayShareAttachments : true))
-  const toolSchemaTokens = estimateValueTokens(input.availableTools)
   const exchangesTokens = estimateValueTokens(input.exchanges ?? [])
 
   const history = input.sharing.mayShareHistory
@@ -294,13 +302,11 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
   // L4 dynamic recall (only when autoRecall enabled, history sharing permitted, and not skipped)
   let recalled: RetrievedItem[] = []
   if (settings.autoRecall && !input.skipAutoRecall && input.sharing.mayShareHistory && input.current.text.trim()) {
-    const modelSharing = input.model
-      ? {
-          shareProject: input.sharing.mayShareProject,
-          sharePersonal: input.sharing.maySharePersonal,
-          shareAttachments: input.sharing.mayShareAttachments
-        }
-      : undefined
+    const modelSharing = {
+      shareProject: input.sharing.mayShareProject,
+      sharePersonal: input.sharing.maySharePersonal,
+      shareAttachments: input.sharing.mayShareAttachments
+    }
     const topicHint = history.activeSegments.at(-1)?.topic || history.recent.slice(-2).map(m => m.text.slice(0, 80)).join(' ')
     const recall = await runRetrievalPipeline({
       db: input.db,
@@ -315,6 +321,7 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
       excludeMessageIds: recentIds,
       excludeBeforeRowid: history.recentStartRowid,
       plugins: input.plugins,
+      allowExternalQuery: input.sharing.mayShareAttachments || !(input.current.data?.attachmentIds?.length || input.explicitMaterials?.length),
       signal: input.signal
     })
     // Deduplicate against already injected memories and active segments
@@ -351,7 +358,8 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
   const fits = (candidate: Record<string, any>) => {
     const encoded = JSON.stringify(candidate)
     if (useCharBudget && encoded.length > charLimit) return false
-    const totalTok = estimateValueTokens(encoded) + imageTokens + exchangesTokens
+    const totalTok = estimateValueTokens(encoded) + imageTokens + exchangesTokens +
+      (input.model?.tools && input.model.contextWindow ? estimateValueTokens(candidate.availableTools ?? []) : 0)
     return totalTok <= tokenLimit
   }
 
@@ -373,6 +381,18 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
     }
   }
 
+  if (input.authoritativeSpecs?.specs.length) {
+    if (!input.sharing.mayShareProject) fail('当前模型未获准读取项目权威规范', 403)
+    if (!fits({ ...out, authoritativeSpecs: input.authoritativeSpecs }))
+      fail('项目权威规范超出当前模型的可用上下文，请调整模型预算或缩减规范', 409)
+    out.authoritativeSpecs = input.authoritativeSpecs
+    // The authoritative copy is reserved above and should not also consume optional context.
+    if (input.project && typeof input.project === 'object' && 'authoritativeSpecs' in input.project) {
+      const { authoritativeSpecs: _specs, ...metadata } = input.project
+      input = { ...input, project: metadata }
+    }
+  }
+
   // L0/L1 tools (bounded to <=45% of input budget so tool schemas never starve recent turns & segments)
   if (input.availableTools.length) {
     const toolsCharCap = Math.floor(charLimit * 0.45)
@@ -380,10 +400,10 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
     let kept = input.availableTools
     while (kept.length > 0) {
       const enc = JSON.stringify(kept)
-      if ((!useCharBudget || enc.length <= toolsCharCap) && estimateValueTokens(enc) <= toolsTokCap) break
+      if ((!useCharBudget || enc.length <= toolsCharCap) && estimateValueTokens(enc) <= toolsTokCap && fits({ ...out, availableTools: kept })) break
       kept = kept.slice(0, Math.max(0, Math.floor(kept.length * 0.75)))
     }
-    add('availableTools', kept)
+    out.availableTools = kept
   } else {
     out.availableTools = []
   }
@@ -458,7 +478,9 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
 
   const encoded = JSON.stringify(out)
   const estimatedChars = encoded.length
-  const estimatedInputTokens = estimateValueTokens(encoded) + imageTokens + exchangesTokens
+  const toolSchemaTokens = estimateValueTokens(out.availableTools)
+  const estimatedInputTokens = estimateValueTokens(encoded) + imageTokens + exchangesTokens +
+    (input.model?.tools && input.model.contextWindow ? toolSchemaTokens : 0)
   const droppedHistory = (out.recent?.length ?? 0) < history.recent.length || (out.olderMessages?.length ?? 0) < history.olderMessages.length
 
   const softExceeded =
@@ -470,7 +492,7 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
     (useCharBudget && estimatedChars >= budget.hardThresholdChars)
 
   const layers = {
-    L0_rules: { tokens: estimateValueTokens(out.persona) + toolSchemaTokens, items: input.availableTools.length },
+    L0_rules: { tokens: estimateValueTokens(out.persona) + toolSchemaTokens, items: out.availableTools.length },
     L1_current: { tokens: estimateValueTokens(out.currentUserRequest) + estimateValueTokens(out.activeGoals ?? []) + estimateValueTokens(out.goalHandoff ?? null), items: 1 + (out.activeGoals?.length ?? 0) },
     L2_recent: { tokens: estimateValueTokens(out.recent ?? []) + estimateValueTokens(out.toolResults ?? []) + exchangesTokens, items: (out.recent?.length ?? 0) + (out.toolResults?.length ?? 0) },
     L3_summaries: { tokens: estimateValueTokens(out.previousSummary ?? '') + estimateValueTokens(out.segments ?? []), items: (out.segments?.length ?? 0) + (out.previousSummary ? 1 : 0) },

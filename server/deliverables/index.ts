@@ -1,18 +1,20 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, extname, join, resolve } from 'node:path'
+import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, extname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { unzipSync, zipSync } from 'fflate'
 import { changed, fail, id, inTransaction, must, now, required } from '../db/index.ts'
-import { allowedRoot } from '../chat/files.ts'
+import { allowedRoot, authorizedFilePath } from '../chat/files.ts'
 
-export type DeliverableFormat = 'md' | 'docx' | 'pdf' | 'xlsx'
+export type DeliverableFormat = 'md' | 'docx' | 'pdf' | 'xlsx' | 'html' | 'pptx'
 
 const formatMime: Record<DeliverableFormat, string> = {
   md: 'text/markdown',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   pdf: 'application/pdf',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  html: 'text/html',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 }
 
 export type SpreadsheetSheetInput = {
@@ -69,7 +71,7 @@ export function generateMarkdownBytes(input: { title: string; content: string; r
 
 export function verifyMarkdownBytes(bytes: Buffer): DeliverableVerification {
   const text = bytes.toString('utf8')
-  const valid = bytes.length > 0 && !text.includes('\0')
+  const valid = text.trim().length > 0 && !text.includes('\0')
   const lines = text.split(/\r?\n/)
   const headings = lines.filter(l => /^#{1,6}\s+/.test(l)).length
   return {
@@ -94,14 +96,17 @@ function markdownLinesToDocxXml(title: string, content: string, references?: { t
     blocks.push(`<w:p>${pPr}<w:r>${rPr}<w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r></w:p>`)
   }
   const pushTable = (rows: string[][]) => {
+    const columns = rows.reduce((count, row) => Math.max(count, row.length), 1)
+    const width = Math.max(1, Math.floor(9026 / columns))
+    const grid = Array.from({ length: columns }, () => `<w:gridCol w:w="${width}"/>`).join('')
     const trXml = rows.map((row, rowIdx) => {
       const cells = row.map(cell => {
         const rPr = rowIdx === 0 ? '<w:rPr><w:b/></w:rPr>' : ''
-        return `<w:tc><w:p><w:r>${rPr}<w:t xml:space="preserve">${xmlEscape(cell)}</w:t></w:r></w:p></w:tc>`
+        return `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/></w:tcPr><w:p><w:r>${rPr}<w:t xml:space="preserve">${xmlEscape(cell)}</w:t></w:r></w:p></w:tc>`
       }).join('')
-      return `<w:tr>${cells}</w:tr>`
+      return `<w:tr>${rowIdx === 0 ? '<w:trPr><w:tblHeader/></w:trPr>' : ''}${cells}</w:tr>`
     }).join('')
-    blocks.push(`<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="DDDDDD"/></w:tblBorders></w:tblPr>${trXml}</w:tbl>`)
+    blocks.push(`<w:tbl><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="CCCCCC"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="DDDDDD"/></w:tblBorders></w:tblPr><w:tblGrid>${grid}</w:tblGrid>${trXml}</w:tbl>`)
   }
 
   const lines = content.replace(/\r\n/g, '\n').split('\n')
@@ -177,6 +182,7 @@ export function generateDocxBytes(input: { title: string; content: string; refer
 </Relationships>`
   const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:eastAsia="Microsoft YaHei"/><w:lang w:eastAsia="zh-CN"/></w:rPr></w:rPrDefault></w:docDefaults>
   <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:sz w:val="22"/></w:rPr></w:style>
   <w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:b/><w:sz w:val="36"/></w:rPr></w:style>
   <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style>
@@ -194,7 +200,7 @@ export function generateDocxBytes(input: { title: string; content: string; refer
   return Buffer.from(zipped)
 }
 
-export function verifyDocxBytes(bytes: Buffer): DeliverableVerification {
+export function verifyDocxBytes(bytes: Buffer, previewLimit = 600): DeliverableVerification {
   try {
     const files = unzipSync(new Uint8Array(bytes))
     const hasTypes = Boolean(files['[Content_Types].xml'])
@@ -209,7 +215,7 @@ export function verifyDocxBytes(bytes: Buffer): DeliverableVerification {
       }
     }
     const xml = new TextDecoder('utf-8').decode(docRaw)
-    const texts = [...xml.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)].map(m => xmlUnescape(m[1]))
+    const texts = [...xml.matchAll(/<w:t(?=[\s>])[^>]*>([\s\S]*?)<\/w:t>/g)].map(m => xmlUnescape(m[1]))
     const paragraphs = (xml.match(/<w:p(?:\s|>)/g) ?? []).length
     const tables = (xml.match(/<w:tbl(?:\s|>)/g) ?? []).length
     const joined = texts.join('\n')
@@ -220,7 +226,7 @@ export function verifyDocxBytes(bytes: Buffer): DeliverableVerification {
       sha256: createHash('sha256').update(bytes).digest('hex'),
       verifiedAt: now(),
       details: { parts: Object.keys(files).length, paragraphs, tables, extractedChars: joined.length },
-      excerpt: joined.slice(0, 600),
+      excerpt: joined.slice(0, previewLimit),
       editableBoundary: '支持通过结构化正文/Markdown 源内容修订后重新生成 DOCX，并校验 OOXML 完整性'
     }
   } catch (e) {
@@ -350,7 +356,7 @@ export function generateXlsxBytes(input: { sheets: SpreadsheetSheetInput[] }): B
   return Buffer.from(zipSync(zipEntries, { level: 6 }))
 }
 
-export function verifyXlsxBytes(bytes: Buffer): DeliverableVerification {
+export function verifyXlsxBytes(bytes: Buffer, previewLimit = 600): DeliverableVerification {
   try {
     const files = unzipSync(new Uint8Array(bytes))
     const wbRaw = files['xl/workbook.xml']
@@ -366,9 +372,11 @@ export function verifyXlsxBytes(bytes: Buffer): DeliverableVerification {
     const wbXml = new TextDecoder('utf-8').decode(wbRaw)
     const sheetNames = [...wbXml.matchAll(/<sheet[^>]+name="([^"]+)"/g)].map(m => xmlUnescape(m[1]))
     const ssXml = ssRaw ? new TextDecoder('utf-8').decode(ssRaw) : ''
-    const sharedStrings = [...ssXml.matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(m => xmlUnescape(m[1]))
+    const sharedStrings = [...ssXml.matchAll(/<t(?=[\s>])[^>]*>([\s\S]*?)<\/t>/g)].map(m => xmlUnescape(m[1]))
     let totalRows = 0
     const previewLines: string[] = []
+    let previewLength = 0
+    let totalCells = 0
     sheetNames.forEach((name, idx) => {
       const wsRaw = files[`xl/worksheets/sheet${idx + 1}.xml`]
       if (!wsRaw) return
@@ -376,7 +384,9 @@ export function verifyXlsxBytes(bytes: Buffer): DeliverableVerification {
       const rowMatches = [...wsXml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)]
       totalRows += rowMatches.length
       previewLines.push(`[${name}] ${rowMatches.length} 行`)
-      for (const rm of rowMatches.slice(0, 4)) {
+      for (const rm of rowMatches) {
+        if (/<c(?=[\s>])/.test(rm[1])) totalCells++
+        if (previewLength >= previewLimit) continue
         const vals = [...rm[1].matchAll(/<c([^>]*)><v>([\s\S]*?)<\/v><\/c>/g)].map(cm => {
           const attrs = cm[1]
           const t = attrs.match(/\bt="([^"]+)"/)?.[1]
@@ -385,17 +395,21 @@ export function verifyXlsxBytes(bytes: Buffer): DeliverableVerification {
           if (t === 'b') return v === '1' ? 'TRUE' : 'FALSE'
           return v
         })
-        if (vals.length) previewLines.push('  ' + vals.join(' | '))
+        if (vals.length) {
+          const line = '  ' + vals.join(' | ')
+          previewLines.push(line)
+          previewLength += line.length
+        }
       }
     })
     return {
-      valid: sheetNames.length > 0 && totalRows > 0,
+      valid: sheetNames.length > 0 && totalCells > 0,
       format: 'xlsx',
       bytes: bytes.length,
       sha256: createHash('sha256').update(bytes).digest('hex'),
       verifiedAt: now(),
       details: { sheetCount: sheetNames.length, sheetNames, totalRows, sharedStringCount: sharedStrings.length },
-      excerpt: previewLines.join('\n').slice(0, 600),
+      excerpt: previewLines.join('\n').slice(0, previewLimit),
       editableBoundary: '支持通过结构化工作表（sheets/headers/rows）修改并重新生成 XLSX，并校验工作簿与单元格可读性'
     }
   } catch (e) {
@@ -427,22 +441,20 @@ function decodeUtf16BeHex(hex: string): string {
   return out
 }
 
-function wrapTextLines(text: string, maxUnits = 64): string[] {
+function wrapTextLines(text: string, maxChars: number): string[] {
   const result: string[] = []
   for (const rawLine of text.replace(/\r\n/g, '\n').split('\n')) {
     if (!rawLine.trim()) { result.push(''); continue }
     let line = ''
-    let units = 0
+    let chars = 0
     for (const ch of rawLine) {
-      const w = ch.charCodeAt(0) > 127 ? 2 : 1
-      if (units + w > maxUnits && line.length > 0) {
+      if (chars >= maxChars) {
         result.push(line)
-        line = ch
-        units = w
-      } else {
-        line += ch
-        units += w
+        line = ''
+        chars = 0
       }
+      line += ch
+      chars++
     }
     if (line) result.push(line)
   }
@@ -451,15 +463,20 @@ function wrapTextLines(text: string, maxUnits = 64): string[] {
 
 export function generatePdfBytes(input: { title: string; content: string; references?: { title?: string; url?: string; id?: string }[] }): Buffer {
   const allLines: { text: string; size: number }[] = []
-  allLines.push({ text: input.title, size: 16 })
-  allLines.push({ text: '', size: 10 })
-  for (const raw of input.content.replace(/\r\n/g, '\n').split('\n')) {
+  const append = (text: string, size: number) => {
+    for (const line of wrapTextLines(text, Math.floor(487 / size))) allLines.push({ text: line, size })
+  }
+  append(input.title, 16)
+  append('', 10)
+  const lines = input.content.trim().split(/\r?\n/)
+  if (lines[0]?.match(/^#\s+(.+)$/)?.[1] === input.title) lines.shift()
+  for (const raw of lines) {
     const h = /^(#{1,3})\s+(.+)$/.exec(raw.trim())
     if (h) {
       const size = h[1].length === 1 ? 14 : h[1].length === 2 ? 12.5 : 11.5
-      for (const w of wrapTextLines(h[2], 56)) allLines.push({ text: w, size })
+      append(h[2], size)
     } else {
-      for (const w of wrapTextLines(raw, 68)) allLines.push({ text: w, size: 10.5 })
+      append(raw, 10.5)
     }
   }
   if (input.references?.length) {
@@ -467,17 +484,21 @@ export function generatePdfBytes(input: { title: string; content: string; refere
     allLines.push({ text: '来源引用', size: 12 })
     for (const ref of input.references) {
       const label = [ref.title, ref.url, ref.id].filter(Boolean).join(' · ')
-      if (label) for (const w of wrapTextLines('- ' + label, 68)) allLines.push({ text: w, size: 9.5 })
+      if (label) append('- ' + label, 9.5)
     }
   }
 
   // Paginate onto A4 (595 x 842 pt)
-  const pages: { text: string; size: number }[][] = []
-  const maxLinesPerPage = 42
-  for (let i = 0; i < allLines.length; i += maxLinesPerPage) {
-    pages.push(allLines.slice(i, i + maxLinesPerPage))
+  const pages: { text: string; size: number }[][] = [[]]
+  let position = 790
+  for (const line of allLines) {
+    if (position < 54) {
+      pages.push([])
+      position = 790
+    }
+    pages.at(-1)!.push(line)
+    position -= Math.round(line.size * 1.55)
   }
-  if (!pages.length) pages.push([{ text: input.title, size: 14 }])
 
   // Build PDF objects:
   // 1: Catalog, 2: Pages, 3: Type0 CJK Font, 4: Descendant CIDFont, 5: FontDescriptor
@@ -508,7 +529,6 @@ export function generatePdfBytes(input: { title: string; content: string; refere
         streamLines.push(`${toUtf16BeHex(item.text)} Tj`)
       }
       y -= Math.round(item.size * 1.55)
-      if (y < 54) break
     }
     // Footer page number
     streamLines.push('/F1 9 Tf')
@@ -545,7 +565,7 @@ export function generatePdfBytes(input: { title: string; content: string; refere
   return Buffer.concat(chunks)
 }
 
-export function verifyPdfBytes(bytes: Buffer): DeliverableVerification {
+export function verifyPdfBytes(bytes: Buffer, previewLimit = 600): DeliverableVerification {
   const raw = bytes.toString('latin1')
   const hasHeader = raw.startsWith('%PDF-1.')
   const hasXref = raw.includes('\nxref\n')
@@ -560,16 +580,38 @@ export function verifyPdfBytes(bytes: Buffer): DeliverableVerification {
     sha256: createHash('sha256').update(bytes).digest('hex'),
     verifiedAt: now(),
     details: { hasHeader, hasXref, hasEof, pageCount: pages, extractedLines: hexRuns.length },
-    excerpt: joined.slice(0, 600),
+    excerpt: joined.slice(0, previewLimit),
     editableBoundary: 'PDF 不支持任意版式原位编辑；修改需通过更新源正文后重新生成新版本 PDF'
   }
 }
 
-export function verifyDeliverableBytes(format: DeliverableFormat, bytes: Buffer): DeliverableVerification {
-  if (format === 'md') return verifyMarkdownBytes(bytes)
-  if (format === 'docx') return verifyDocxBytes(bytes)
-  if (format === 'xlsx') return verifyXlsxBytes(bytes)
-  return verifyPdfBytes(bytes)
+export function verifyDeliverableBytes(format: DeliverableFormat, bytes: Buffer, previewLimit = 600): DeliverableVerification {
+  if (format === 'md') return { ...verifyMarkdownBytes(bytes), excerpt: bytes.toString('utf8').slice(0, previewLimit) }
+  if (format === 'docx') return verifyDocxBytes(bytes, previewLimit)
+  if (format === 'xlsx') return verifyXlsxBytes(bytes, previewLimit)
+  if (format === 'pdf') return verifyPdfBytes(bytes, previewLimit)
+  let text = ''
+  let valid = false
+  let details: Record<string, unknown> = {}
+  if (format === 'html') {
+    const html = bytes.toString('utf8')
+    text = xmlUnescape((html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i)?.[1] ?? '').replace(/<[^>]+>/g, ' ')).trim()
+    valid = html.trimStart().toLowerCase().startsWith('<!doctype html>') && Boolean(text)
+  } else {
+    try {
+      const parts = unzipSync(bytes, { filter: f => /^\[Content_Types\]\.xml$|^ppt\/(?:presentation\.xml|slides\/slide\d+\.xml)$/.test(f.name) })
+      const slides = Object.keys(parts).filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+        .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+      text = slides.flatMap(name => [...Buffer.from(parts[name]).toString('utf8').matchAll(/<a:t\b[^>]*>([^<]*)<\/a:t>/g)]
+        .map(match => xmlUnescape(match[1]))).join('\n')
+      valid = Boolean(parts['[Content_Types].xml'] && parts['ppt/presentation.xml'] && text.trim())
+      details = { slideCount: slides.length }
+    } catch { details = { error: 'PPTX 缺少可读取的演示文稿结构' } }
+  }
+  return {
+    valid, format, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), verifiedAt: now(),
+    details, excerpt: text.slice(0, previewLimit), editableBoundary: '可预览和下载。更新内容时从原始资料重新转换。'
+  }
 }
 
 // ─── Deliverable Persistence & Service ───────────────────────────────────────
@@ -610,26 +652,23 @@ function writeAuthorizedLocalDeliverable(
   authorizedWriteRoots: string[],
   rootIndex: number,
   relPath: string,
-  bytes: Buffer
+  bytes: Buffer,
+  format: DeliverableFormat
 ): string {
   const rootRaw = authorizedWriteRoots[rootIndex]
   if (!rootRaw) fail('目标写入目录不在授权 writeRoots 范围内', 403)
   const root = allowedRoot(rootRaw, dir)
-  const parts = relPath.split(/[\\/]+/)
-  if (!relPath.trim() || parts.some(p => !p || p === '..' || p === '.' || /[:*?<>|"\0]/.test(p))) {
-    fail('本地交付路径无效或越界', 403)
-  }
-  const dest = resolve(root, relPath)
-  if (!dest.startsWith(root + (root.endsWith('\\') || root.endsWith('/') ? '' : process.platform === 'win32' ? '\\' : '/'))) {
-    fail('本地交付路径越出授权目录', 403)
-  }
-  const ext = extname(dest).toLowerCase()
-  if (!['.md', '.docx', '.pdf', '.xlsx'].includes(ext)) fail('本地交付文件扩展名须为 .md/.docx/.pdf/.xlsx', 400)
+  const dest = authorizedFilePath(root, relPath, 'create-parents')
+  if (extname(dest).toLowerCase() !== '.' + format) fail('本地文件扩展名必须与交付格式一致')
   mkdirSync(dirname(dest), { recursive: true, mode: 0o700 })
+  authorizedFilePath(root, relPath, 'write')
   const temp = dest + '.tmp-' + id().slice(0, 8)
   try {
-    writeFileSync(temp, bytes, { mode: 0o600 })
-    renameSync(temp, dest)
+    writeFileSync(temp, bytes, { flag: 'wx', mode: 0o600 })
+    linkSync(temp, dest)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') fail('目标文件已经存在，请使用新的导出文件名', 409)
+    throw error
   } finally {
     rmSync(temp, { force: true })
   }
@@ -658,181 +697,259 @@ function saveAttachmentBlob(
   return attachmentId
 }
 
-export function createDeliverable(
-  db: DatabaseSync,
-  dir: string,
-  b: any,
-  opts: {
-    botId: string
-    projectId: string | null
-    taskId?: string | null
-    runId?: string | null
-    authorizedWriteRoots?: string[]
-  }
-) {
-  if (!b || typeof b !== 'object' || Array.isArray(b)) fail('交付参数须为对象')
-  const format = required(b.format, 'format').toLowerCase() as DeliverableFormat
-  if (!['md', 'docx', 'pdf', 'xlsx'].includes(format)) fail('交付格式须为 md、docx、pdf 或 xlsx')
-  const title = required(b.title, 'title').slice(0, 160)
-  const filename = safeFilename(typeof b.filename === 'string' && b.filename.trim() ? b.filename : title, format)
-  const references = Array.isArray(b.sourceRefs) ? b.sourceRefs.slice(0, 30) : []
+type DeliverableReference = { title?: string; url?: string; id?: string }
+type RevisionSource = { content: string } | { sheets: SpreadsheetSheetInput[] }
+type DeliveryScope = {
+  botId: string
+  projectId: string | null
+  taskId?: string | null
+  runId?: string | null
+  authorizedWriteRoots?: string[]
+}
+type Deliverable = ReturnType<typeof hydrateDeliverable>
 
-  let bytes: Buffer
-  if (format === 'xlsx') {
-    const sheets = Array.isArray(b.sheets)
-      ? b.sheets
-      : typeof b.content === 'string'
-        ? [{ name: 'Sheet1', rows: b.content.split(/\r?\n/).filter(Boolean).map((line: string) => line.split(',').map(c => c.trim())) }]
-        : fail('XLSX 交付须提供 sheets 数组或 CSV 文本 content')
-    bytes = generateXlsxBytes({ sheets })
-  } else {
-    const content = required(b.content, 'content')
-    if (format === 'md') bytes = generateMarkdownBytes({ title, content, references })
-    else if (format === 'docx') bytes = generateDocxBytes({ title, content, references })
-    else bytes = generatePdfBytes({ title, content, references })
-  }
-
-  const verification = verifyDeliverableBytes(format, bytes)
-  if (!verification.valid) {
-    fail(`交付文件（${format}）生成后校验失败：${JSON.stringify(verification.details)}`, 500)
-  }
-
-  let localPath: string | null = null
-  if (b.localPath != null && String(b.localPath).trim()) {
-    const rootIdx = Number(b.writeRootIndex ?? b.root ?? 0)
-    if (!Number.isSafeInteger(rootIdx) || rootIdx < 0) fail('writeRootIndex 无效')
-    localPath = writeAuthorizedLocalDeliverable(dir, opts.authorizedWriteRoots ?? [], rootIdx, String(b.localPath), bytes)
-    // Verify file on disk matches generated bytes
-    const onDisk = readFileSync(localPath)
-    if (createHash('sha256').update(onDisk).digest('hex') !== verification.sha256) {
-      fail('磁盘写入校验失败：写入文件哈希不一致', 500)
-    }
-  }
-
-  return inTransaction(db, () => {
-    const attachmentId = saveAttachmentBlob(db, dir, {
-      name: filename,
-      contentType: formatMime[format],
-      bytes,
-      projectId: opts.projectId
-    })
-    const delivId = 'dlv-' + id().replaceAll('-', '').slice(0, 16)
-    const ts = now()
-    db.prepare(`
-      INSERT INTO deliverables(
-        id, projectId, taskId, runId, botId, format, title, filename, version,
-        attachmentId, localPath, sourceRefsJson, verificationJson, status, createdAt, updatedAt
-      ) VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?,'verified',?,?)
-    `).run(
-      delivId,
-      opts.projectId,
-      opts.taskId ?? b.taskId ?? null,
-      opts.runId ?? b.runId ?? null,
-      opts.botId,
-      format,
-      title,
-      filename,
-      attachmentId,
-      localPath,
-      JSON.stringify(references),
-      JSON.stringify(verification),
-      ts,
-      ts
-    )
-    changed(db, 'deliverable', { deliverableId: delivId, projectId: opts.projectId, taskId: opts.taskId ?? null, format, version: 1 })
-    return hydrateDeliverable(must(db, 'SELECT * FROM deliverables WHERE id=?', delivId))
+function referencesFor(b: any, defaultRefs: readonly unknown[] = []): DeliverableReference[] {
+  const refs = b.sourceRefs ?? defaultRefs
+  if (!Array.isArray(refs) || refs.length > 30) fail('来源引用须是最多 30 条的数组')
+  return refs.map((ref) => {
+    if (!ref || typeof ref !== 'object') fail('来源引用须为对象')
+    return Object.fromEntries(['title', 'url', 'id'].flatMap(key => {
+      const value = ref[key]
+      if (value === undefined) return []
+      if (typeof value !== 'string' || value.length > 2000) fail('引用字段无效')
+      return [[key, value]]
+    }))
   })
 }
 
-export function updateDeliverable(
-  db: DatabaseSync,
-  dir: string,
-  deliverableId: string,
-  b: any,
-  opts: { botId: string; projectId: string | null; authorizedWriteRoots?: string[] }
-) {
-  const existing = hydrateDeliverable(must(db, 'SELECT * FROM deliverables WHERE id=?', deliverableId))
-  if (opts.projectId !== null && existing.projectId !== opts.projectId) {
-    fail('无权修改其他项目的交付物', 403)
+function revisionSource(input: any, format: DeliverableFormat): RevisionSource {
+  if (format !== 'xlsx') return { content: required(input.content, 'content') }
+  if (Array.isArray(input.sheets)) {
+    if (input.sheets.some((sheet: SpreadsheetSheetInput) => !sheet || typeof sheet.name !== 'string' ||
+      !Array.isArray(sheet.rows) || sheet.rows.some(row => !Array.isArray(row) || row.some(v => v !== null &&
+        typeof v !== 'string' && typeof v !== 'boolean' && !(typeof v === 'number' && Number.isFinite(v)))) ||
+      sheet.headers !== undefined && (!Array.isArray(sheet.headers) || sheet.headers.some(v => typeof v !== 'string')))) {
+      fail('工作表需包含名称、行数组和可选的列标题')
+    }
+    return { sheets: input.sheets }
   }
-  if (b.expectedVersion !== undefined && Number(b.expectedVersion) !== existing.version) {
-    throw Object.assign(new Error('交付物版本已变化（可能已被其他 Bot 更新），请刷新核对后再编辑'), { status: 409, current: existing })
+  const csv = required(input.content, 'sheets 或 CSV content')
+  return { sheets: [{ name: 'Sheet1', rows: csv.split(/\r?\n/).filter(Boolean).map(line => line.split(',').map(c => c.trim())) }] }
+}
+
+function generateRevision(format: DeliverableFormat, title: string, source: RevisionSource, references: DeliverableReference[]) {
+  const serialized = JSON.stringify({ title, source, references })
+  if (Buffer.byteLength(serialized) > 768 * 1024) fail('交付物编辑源超过 768 KiB', 413)
+  if (/(?:^|[^\\])(?:\\\\)*\\u00(?:0[0-8bcef]|1[\da-f])/i.test(serialized)) fail('交付物内容含无效控制字符')
+  if (format === 'xlsx' && 'sheets' in source) return generateXlsxBytes(source)
+  if (!('content' in source)) fail('该交付格式需要文本源')
+  const input = { title, ...source, references }
+  if (format === 'md') return generateMarkdownBytes(input)
+  if (format === 'docx') return generateDocxBytes(input)
+  if (format === 'pdf') return generatePdfBytes(input)
+  return fail('此格式使用 document_convert 从已有资料生成')
+}
+
+function patchedSource(source: RevisionSource, patches: any) {
+  if (!Array.isArray(patches) || !patches.length || patches.length > 50) fail('局部修改须提供 1 到 50 个补丁')
+  const result = structuredClone(source)
+  for (const patch of patches) {
+    if (!patch || typeof patch !== 'object') fail('局部修改须为对象')
+    if ('content' in result) {
+      const { find, replace } = patch
+      if (typeof find !== 'string' || !find.length || typeof replace !== 'string') fail('正文修改需要 find 与 replace')
+      const start = result.content.indexOf(find)
+      if (start === -1 || result.content.indexOf(find, start + 1) !== -1) fail('原文片段缺失或匹配多处，请提供唯一原文', 409)
+      result.content = result.content.slice(0, start) + replace + result.content.slice(start + find.length)
+    } else {
+      const { sheet, row, column, value } = patch
+      const table = typeof sheet === 'string' && result.sheets.filter(item => item.name === sheet)
+      if (!table || table.length !== 1 || !Number.isSafeInteger(row) || !Number.isSafeInteger(column) ||
+        row < 1 || column < 1 || !table[0].rows[row - 1] || column > table[0].rows[row - 1].length) {
+        fail('表格修改须指定唯一工作表及已有的数据单元格（行、列从 1 起）')
+      }
+      if (value !== null && typeof value !== 'string' && typeof value !== 'boolean' &&
+        !(typeof value === 'number' && Number.isFinite(value))) fail('单元格值须为文本、数字、布尔或 null')
+      table[0].rows[row - 1][column - 1] = value
+    }
   }
-  const title = b.title !== undefined ? required(b.title, 'title').slice(0, 160) : existing.title
-  const format = existing.format
-  const filename = b.filename !== undefined ? safeFilename(String(b.filename), format) : existing.filename
-  const references = Array.isArray(b.sourceRefs) ? b.sourceRefs.slice(0, 30) : (existing.sourceRefs as any[])
+  return result
+}
 
-  let bytes: Buffer
-  if (format === 'xlsx') {
-    if (!Array.isArray(b.sheets)) fail('更新 XLSX 须提供新的 sheets 数据')
-    bytes = generateXlsxBytes({ sheets: b.sheets })
-  } else {
-    const content = required(b.content, 'content')
-    if (format === 'md') bytes = generateMarkdownBytes({ title, content, references })
-    else if (format === 'docx') bytes = generateDocxBytes({ title, content, references })
-    else bytes = generatePdfBytes({ title, content, references })
-  }
+function versionRow(db: DatabaseSync, deliverableId: string, version: number) {
+  if (!Number.isSafeInteger(version) || version < 1) fail('交付物版本无效')
+  return must(db, 'SELECT * FROM deliverable_versions WHERE deliverableId=? AND version=?', deliverableId, version)
+}
 
-  const verification = verifyDeliverableBytes(format, bytes)
-  if (!verification.valid) fail(`更新后的交付文件校验失败`, 500)
+function saveRevision(db: DatabaseSync, item: Deliverable, source: RevisionSource | null) {
+  db.prepare(`
+    INSERT INTO deliverable_versions(deliverableId,version,botId,title,filename,attachmentId,sourceRefsJson,verificationJson,sourceJson,createdAt)
+    VALUES(?,?,?,?,?,?,?,?,?,?)
+  `).run(item.id, item.version, item.botId, item.title, item.filename, item.attachmentId,
+    JSON.stringify(item.sourceRefs), JSON.stringify(item.verification), source ? JSON.stringify(source) : null, item.updatedAt)
+}
 
-  let localPath = existing.localPath
-  if (b.localPath != null && String(b.localPath).trim()) {
-    const rootIdx = Number(b.writeRootIndex ?? b.root ?? 0)
-    localPath = writeAuthorizedLocalDeliverable(dir, opts.authorizedWriteRoots ?? [], rootIdx, String(b.localPath), bytes)
-  }
-
-  return inTransaction(db, () => {
-    const attachmentId = saveAttachmentBlob(db, dir, {
-      name: filename,
-      contentType: formatMime[format],
-      bytes,
-      projectId: existing.projectId
+function commitFile<T>(db: DatabaseSync, dir: string, b: any, opts: DeliveryScope, format: DeliverableFormat,
+  bytes: Buffer, callback: (attachmentExport: (filename: string) => string, localPath: string | null) => T) {
+  if (bytes.length > 16 * 1024 * 1024) fail('交付文件超过 16 MiB 上限', 413)
+  let localPath: string | null = null
+  let createdAttachment: string | null = null
+  try {
+    return inTransaction(db, () => {
+      if (b.localPath !== undefined && b.localPath !== null) {
+        const rootIndex = Number(b.writeRootIndex ?? b.root ?? 0)
+        if (!Number.isSafeInteger(rootIndex) || rootIndex < 0) fail('writeRootIndex 无效')
+        localPath = writeAuthorizedLocalDeliverable(dir, opts.authorizedWriteRoots ?? [], rootIndex, required(b.localPath, 'localPath'), bytes, format)
+      }
+      const attachmentExport = (filename: string) => {
+        createdAttachment = saveAttachmentBlob(db, dir, {
+          name: filename, contentType: formatMime[format], bytes, projectId: opts.projectId
+        })
+        return createdAttachment
+      }
+      return callback(attachmentExport, localPath)
     })
-    const nextVersion = existing.version + 1
+  } catch (error) {
+    if (createdAttachment) rmSync(join(dir, 'attachments', createdAttachment), { force: true })
+    if (localPath) rmSync(localPath, { force: true })
+    throw error
+  }
+}
+
+function recordDeliverable(db: DatabaseSync, dir: string, b: any, opts: DeliveryScope, format: DeliverableFormat,
+  title: string, bytes: Buffer, verification: DeliverableVerification, source: RevisionSource | null) {
+  if (!verification.valid) fail('交付文件内容或格式未通过回读校验', 422)
+  const taskId = opts.taskId ?? null
+  const runId = opts.runId ?? null
+  if (taskId && must(db, 'SELECT projectId FROM tasks WHERE id=?', taskId).projectId !== opts.projectId) fail('任务不在当前交付范围', 403)
+  if (runId && (!taskId || must(db, 'SELECT taskId FROM runs WHERE id=?', runId).taskId !== taskId)) fail('运行与交付任务不一致', 403)
+  const filename = safeFilename(typeof b.filename === 'string' && b.filename.trim() ? b.filename : title, format)
+  const references = referencesFor(b)
+  return commitFile(db, dir, b, opts, format, bytes, (save, localPath) => {
+    const deliverableId = 'dlv-' + id().replaceAll('-', '').slice(0, 16)
     const ts = now()
     db.prepare(`
-      UPDATE deliverables
-      SET title=?, filename=?, version=?, botId=?, attachmentId=?, localPath=?,
-          sourceRefsJson=?, verificationJson=?, status='verified', updatedAt=?
-      WHERE id=?
-    `).run(
-      title, filename, nextVersion, opts.botId, attachmentId, localPath,
-      JSON.stringify(references), JSON.stringify(verification), ts, deliverableId
-    )
-    changed(db, 'deliverable', { deliverableId, projectId: existing.projectId, format, version: nextVersion })
-    return hydrateDeliverable(must(db, 'SELECT * FROM deliverables WHERE id=?', deliverableId))
+      INSERT INTO deliverables(id,projectId,taskId,runId,botId,format,title,filename,version,
+        attachmentId,localPath,sourceRefsJson,verificationJson,status,createdAt,updatedAt)
+      VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?,'verified',?,?)
+    `).run(deliverableId, opts.projectId, taskId, runId, opts.botId, format, title, filename,
+      save(filename), localPath, JSON.stringify(references), JSON.stringify(verification), ts, ts)
+    const item = getDeliverable(db, deliverableId)
+    saveRevision(db, item, source)
+    changed(db, 'deliverable', { deliverableId, projectId: opts.projectId, taskId, format, version: 1 })
+    return item
   })
+}
+
+export function createDeliverable(db: DatabaseSync, dir: string, b: any, opts: DeliveryScope) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) fail('交付参数须为对象')
+  const format = required(b.format, 'format').toLowerCase() as DeliverableFormat
+  if (!['md', 'docx', 'pdf', 'xlsx'].includes(format)) fail('交付格式须为 md、docx、pdf 或 xlsx，其他格式请使用文档转换')
+  const title = required(b.title, 'title').slice(0, 160)
+  const source = revisionSource(b, format)
+  const bytes = generateRevision(format, title, source, referencesFor(b))
+  return recordDeliverable(db, dir, b, opts, format, title, bytes, verifyDeliverableBytes(format, bytes), source)
+}
+
+export function saveConvertedDeliverable(db: DatabaseSync, dir: string,
+  input: { title: string; sourceRefs: DeliverableReference[] }, opts: DeliveryScope,
+  format: DeliverableFormat, bytes: Buffer, verification: DeliverableVerification) {
+  return recordDeliverable(db, dir, input, opts, format, input.title, bytes, verification, null)
+}
+
+export function updateDeliverable(db: DatabaseSync, dir: string, deliverableId: string, b: any,
+  opts: DeliveryScope & { ownerGlobal?: boolean }) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) fail('交付参数须为对象')
+  const existing = getDeliverable(db, deliverableId)
+  if ((!opts.ownerGlobal || opts.projectId !== null) && existing.projectId !== opts.projectId) fail('无权修改其他范围的交付物', 403)
+  if ((b.patches !== undefined || b.restoreVersion !== undefined) && b.expectedVersion === undefined) {
+    fail('局部修改或恢复前须读取并提供 expectedVersion', 409)
+  }
+  if (b.expectedVersion !== undefined && Number(b.expectedVersion) !== existing.version) {
+    throw Object.assign(new Error('交付物版本已变化，请刷新核对后再编辑'), { status: 409, current: existing })
+  }
+  if (b.patches !== undefined && (b.content !== undefined || b.sheets !== undefined)) fail('局部修改须单独提交')
+  const format = existing.format
+  const title = b.title !== undefined ? required(b.title, 'title').slice(0, 160) : existing.title
+  const filename = b.filename !== undefined ? safeFilename(String(b.filename), format) : existing.filename
+  const references = referencesFor(b, existing.sourceRefs)
+
+  function publish(next: { title: string; filename: string; sourceRefs: unknown[]; attachmentId: string | null },
+    verification: DeliverableVerification, source: RevisionSource | null,
+    localPath: string | null) {
+    const result = db.prepare(`
+      UPDATE deliverables SET title=?, filename=?, version=version+1, botId=?, attachmentId=?, localPath=?,
+          sourceRefsJson=?, verificationJson=?, status='verified', updatedAt=? WHERE id=? AND version=?
+    `).run(next.title, next.filename, opts.botId, next.attachmentId, localPath, JSON.stringify(next.sourceRefs),
+      JSON.stringify(verification), now(), deliverableId, existing.version)
+    if (!result.changes) fail('交付物版本已变化，请刷新核对后再编辑', 409)
+    const item = getDeliverable(db, deliverableId)
+    saveRevision(db, item, source)
+    changed(db, 'deliverable', { deliverableId, projectId: item.projectId, format, version: item.version })
+    return item
+  }
+
+  if (b.restoreVersion !== undefined) {
+    if (['localPath', 'patches', 'content', 'sheets', 'title', 'filename', 'sourceRefs'].some(key => b[key] !== undefined)) {
+      fail('恢复历史版本须单独提交')
+    }
+    const row = versionRow(db, deliverableId, Number(b.restoreVersion))
+    const next = hydrateDeliverable({ ...row, id: deliverableId, format })
+    const bytes = storedBytes(dir, next.attachmentId)
+    const verification = checkStored(next, bytes)
+    if (!verification.valid || verification.sha256 !== next.verification?.sha256) fail('历史附件已损坏，无法恢复', 409)
+    return inTransaction(db, () => publish(next, verification, row.sourceJson ? JSON.parse(String(row.sourceJson)) : null, null))
+  }
+  let source: RevisionSource
+  if (b.patches !== undefined) {
+    const version = versionRow(db, deliverableId, existing.version)
+    if (!version.sourceJson) fail('此版本没有可编辑的结构化源，请从原始资料重新生成或提交完整正文', 409)
+    source = patchedSource(JSON.parse(String(version.sourceJson)), b.patches)
+  } else {
+    source = revisionSource(b, format)
+  }
+  const bytes = generateRevision(format, title, source, references)
+  const verification = verifyDeliverableBytes(format, bytes)
+  if (!verification.valid) fail('更新后的交付文件内容或格式未通过校验', 422)
+  return commitFile(db, dir, b, { ...opts, projectId: existing.projectId }, format, bytes,
+    (save, localPath) => publish({ title, filename, sourceRefs: references, attachmentId: save(filename) }, verification, source, localPath))
+}
+
+function storedBytes(dir: string, attachmentId: string | null) {
+  if (!attachmentId || !/^[\w-]{1,128}$/.test(attachmentId)) fail('该交付物没有有效的关联附件', 404)
+  const path = join(dir, 'attachments', attachmentId)
+  const st = lstatSync(path, { throwIfNoEntry: false })
+  if (!st?.isFile() || st.isSymbolicLink() || st.size > 16 * 1024 * 1024) fail('交付附件缺失或无法读取', 404)
+  return readFileSync(path)
+}
+
+function checkStored(item: Deliverable, bytes: Buffer, previewLimit = 600) {
+  if (item.verification?.details?.engine === 'libreoffice') {
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    return { ...item.verification, valid: item.verification.valid && sha256 === item.verification.sha256,
+      sha256, bytes: bytes.length, verifiedAt: now(), excerpt: item.verification.excerpt.slice(0, previewLimit) }
+  }
+  return verifyDeliverableBytes(item.format, bytes, previewLimit)
 }
 
 export function verifyDeliverableOnDisk(db: DatabaseSync, dir: string, deliverableId: string) {
-  const item = hydrateDeliverable(must(db, 'SELECT * FROM deliverables WHERE id=?', deliverableId))
-  if (!item.attachmentId) fail('该交付物没有关联附件文件', 409)
-  const filePath = join(dir, 'attachments', item.attachmentId)
-  const bytes = readFileSync(filePath)
-  const check = verifyDeliverableBytes(item.format, bytes)
-  let localDiskOk: boolean | null = null
+  const item = getDeliverable(db, deliverableId)
+  const bytes = storedBytes(dir, item.attachmentId)
+  const check = checkStored(item, bytes)
+  let localDiskMatches: boolean | null = null
   if (item.localPath) {
     try {
-      const st = statSync(item.localPath)
-      if (st.isFile()) {
-        const localHash = createHash('sha256').update(readFileSync(item.localPath)).digest('hex')
-        localDiskOk = localHash === check.sha256
-      } else {
-        localDiskOk = false
-      }
-    } catch {
-      localDiskOk = false
-    }
+      const path = realpathSync(item.localPath)
+      const samePath = process.platform === 'win32' ? path.toLowerCase() === item.localPath.toLowerCase() : path === item.localPath
+      const st = samePath && statSync(path)
+      localDiskMatches = Boolean(st && st.isFile() && st.size === bytes.length &&
+        createHash('sha256').update(readFileSync(path)).digest('hex') === check.sha256)
+    } catch { localDiskMatches = false }
   }
-  return {
-    ...item,
-    liveVerification: check,
-    localDiskMatches: localDiskOk,
-    ok: check.valid && (localDiskOk === null || localDiskOk === true)
-  }
+  return { ...item, liveVerification: check, localDiskMatches,
+    ok: check.valid && check.sha256 === item.verification?.sha256 && localDiskMatches !== false }
 }
+
 
 export function listDeliverables(
   db: DatabaseSync,
@@ -857,16 +974,25 @@ export function getDeliverable(db: DatabaseSync, deliverableId: string) {
   return hydrateDeliverable(must(db, 'SELECT * FROM deliverables WHERE id=?', deliverableId))
 }
 
-export function readDeliverableContent(db: DatabaseSync, dir: string, deliverableId: string) {
-  const item = getDeliverable(db, deliverableId)
-  if (!item.attachmentId) fail('该交付物无附件内容', 404)
-  const bytes = readFileSync(join(dir, 'attachments', item.attachmentId))
-  const check = verifyDeliverableBytes(item.format, bytes)
+export function readDeliverableBinary(db: DatabaseSync, dir: string, deliverableId: string, requestedVersion?: number) {
+  const current = getDeliverable(db, deliverableId)
+  const version = versionRow(db, deliverableId, requestedVersion ?? current.version)
+  const item = (requestedVersion === undefined || requestedVersion === current.version) ? current :
+    hydrateDeliverable({ ...current, ...version, id: deliverableId, updatedAt: version.createdAt, localPath: null })
+  const bytes = storedBytes(dir, item.attachmentId)
+  if (createHash('sha256').update(bytes).digest('hex') !== item.verification?.sha256) {
+    fail('交付附件与保存版本的内容不一致', 409)
+  }
+  return { item, bytes, mime: formatMime[item.format], source: version.sourceJson ? JSON.parse(String(version.sourceJson)) as RevisionSource : null }
+}
+
+export function readDeliverableContent(db: DatabaseSync, dir: string, deliverableId: string, requestedVersion?: number) {
+  const { item, bytes, mime, source } = readDeliverableBinary(db, dir, deliverableId, requestedVersion)
+  const check = checkStored(item, bytes, 32000)
+  const versions = db.prepare('SELECT version,title,filename,botId,createdAt FROM deliverable_versions WHERE deliverableId=? ORDER BY version DESC LIMIT 100')
+    .all(deliverableId)
   return {
-    ...item,
-    bytes: bytes.length,
-    mime: formatMime[item.format],
-    textPreview: item.format === 'md' ? bytes.toString('utf8').slice(0, 32000) : check.excerpt,
-    verification: check
+    ...item, bytes: bytes.length, mime, textPreview: check.excerpt, versions, source,
+    verification: { ...check, excerpt: check.excerpt.slice(0, 600) }
   }
 }

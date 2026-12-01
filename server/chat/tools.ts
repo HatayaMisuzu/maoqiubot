@@ -38,7 +38,7 @@ import {
 } from '../self-improve/index.ts'
 import type { ExecutionPrincipal } from './principal.ts'
 import {
-  checkMainBotSubbotAuthorization, createSubbot, forbiddenSubbotTools, getSubbot, listSubbots,
+  canPreauthorizeFactCoordination, checkMainBotSubbotAuthorization, createSubbot, forbiddenSubbotTools, getSubbot, listSubbots,
   normalizeSubbotManagementPolicy, subbotImpact, subbotLifecycle, subbotManagementPolicy, updateSubbot,
   type SubbotManagementPolicy
 } from '../subbots/index.ts'
@@ -51,6 +51,7 @@ import {
 import {
   createDeliverable, getDeliverable, listDeliverables, updateDeliverable, verifyDeliverableOnDisk
 } from '../deliverables/index.ts'
+import { convertDocument, readDocument } from '../deliverables/documents.ts'
 import { localFilesEdit, localFilesSearch, processStructuredData } from './data-tools.ts'
 
 export type DesktopBridge={
@@ -106,7 +107,7 @@ export function saveChatPolicy(dir:string,b:any){
 export type Core={db:DatabaseSync;dir:string;thread:any;current:any;model?:Pick<ModelConfig,'shareProject'|'sharePersonal'|'shareAttachments'>;
   allowedInstances:any[];materials:any[];attachmentIds:string[];signal:AbortSignal;actor:'user'|'work_bot'|'system'|'subbot';
   principal?:ExecutionPrincipal;
-  onWakeSubbot?:(subbotId:string,msg:any)=>void;
+  onWakeSubbot?:(subbotId:string,msg:any)=>boolean|void;
   discoveredTools?:Set<string>;
   /** Immutable scope retained by system turns while tool routing changes the working view. */
   backgroundProjectId?:string|null; backgroundAllowedInstanceIds?:ReadonlySet<string>;
@@ -131,11 +132,24 @@ function define(name:string,description:string,shape:Record<string,Shape>,requir
 }
 function home(c:Core,method:string,path:string,body:object={},query:Record<string,string>={},asOwner=false){
   const project=c.thread.projectId
-  const principal:Principal=asOwner||!project?owner:{id:'main',owner:false,projects:[project]}
+  const principal:Principal=asOwner||!project?owner:{id:c.principal?.executorId??'main',owner:false,projects:[project]}
   const result=homeApi(c.db,{method,path,body,dataDir:c.dir,principal,query:new URLSearchParams(query)})
   if(result===undefined)fail('资料工具接口不存在',404)
   if(method!=='GET'&&(!('mode' in body)||body.mode!=='preview'))changed(c.db,'home',{path,projectId:project})
   return result
+}
+const isSubbot=(c:Core)=>c.principal?.executorKind==='subbot'||c.actor==='subbot'
+const scopeId=(c:Core):string|null=>c.thread.projectId??null
+const canShareScope=(c:Core)=>!c.model||(scopeId(c)?c.model.shareProject:c.model.sharePersonal)
+const canShareDocuments=(c:Core)=>canShareScope(c)&&c.model?.shareAttachments!==false
+const executorId=(c:Core)=>c.principal?.executorId??(c.actor==='user'?'main':c.actor)
+const directOwner=(c:Core)=>c.backgroundProjectId===undefined && c.actor==='user' &&
+  (!c.principal || (c.principal.initiator==='owner' && c.principal.executorKind==='main_bot' && c.principal.instructionOrigin==='user_direct'))
+function scopedDelivery(c:Core,id:string){
+  const item=getDeliverable(c.db,id)
+  if(item.projectId!==scopeId(c)||(!item.projectId&&isSubbot(c)&&item.botId!==c.principal?.executorId))
+    fail('交付物不属于当前获准的范围',403)
+  return item
 }
 const trail=(c:Core)=>({threadId:c.thread.id,messageId:c.current.id})
 function scopedTask(c:Core,id:string){
@@ -355,7 +369,7 @@ const tools:Tool[]=[
     {taskId:'string',includeExcerpt:'boolean'},['taskId'],{execute:(c,a)=>{
       const task=scopedTask(c,a.taskId)
       const mayRead=!c.model||c.model.shareAttachments
-      return checkDelivery(c.db,c.dir,task,c.coordination?.runId,mayRead?chatPolicy(c.dir).readRoots:[],mayRead&&a.includeExcerpt===true)
+      return checkDelivery(c.db,c.dir,task,c.coordination?.runId,mayRead?effectiveRoots(c,'read'):[],mayRead&&a.includeExcerpt===true)
     }}),
   define('task_coordination_status','检查任务协调方式、暂停状态、获准转交对象和近期协调结果。',{taskId:'string'},['taskId'],{execute:(c,a)=>{
     const task=scopedTask(c,a.taskId)
@@ -379,7 +393,7 @@ const tools:Tool[]=[
         .map(({id,enabled,loaded,error})=>({id,enabled,loaded,hasError:!!error}))??[]
       return {offlineBots:c.allowedInstances.filter(i=>!i.online).map(({id,name})=>({id,name})),tasks,coordination,extensions}
     }}),
-  define('task_delegate','创建工作任务。可指定 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；仅用户明确要求时选择 assist 或 handoff。',
+  define('task_delegate','创建工作任务。可指定 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；同项目小毛球获预授权后可用 assist 自动答复已确认事实，其它 assist 或 handoff 须用户确认。',
     {instanceId:'string',goal:'string',workThreadId:'string',taskId:'string',routeReason:'string',constraints:'array',doneWhen:'array',refs:'array',coordination:'string',handoffTargets:'array',dependsOnTaskIds:'array',teamId:'string',priority:'integer'},['instanceId','goal'],
     {group:'task',confirm:true,execute:(c,a)=>{
       if(c.actor==='subbot'||c.principal?.executorKind==='subbot'){
@@ -398,7 +412,8 @@ const tools:Tool[]=[
       }
       const refs=(a.refs??[]).map((v:any)=>({type:v?.type,id:v?.id}))
       return delegate(c.db,c.dir,{...a,originThreadId:c.thread.id,projectId:c.thread.projectId,attachmentIds:c.attachmentIds,
-        refs:[...c.materials,...refs]},c.current.id)
+        refs:[...c.materials,...refs]},c.current.id,undefined,
+        {preauthorizedFactCoordination:a.coordination==='assist'&&routineWrite(c,'task_delegate',a)})
     }}),
   define('task_control','补充、转达、停止或检查任务。原生权限确认由用户亲自作出',{taskId:'string',action:'string',text:'string',commandId:'string',replyTo:'string'},['taskId','action'],
     {group:'task',confirm:a=>a.action!=='inspect',execute:(c,a)=>{
@@ -439,6 +454,8 @@ const tools:Tool[]=[
         return home(c,'GET','/spaces/'+idPath(p.spaceId))
       }
       if(['source','attachment'].includes(a.kind)){
+        if(!project&&isSubbot(c)&&!(a.kind==='attachment'&&c.attachmentIds.includes(a.id)))
+          fail('个人资料必须由用户在本轮显式分享',403)
         if(c.model&&!c.model.shareAttachments)fail('此模型未获授权读取原件资料',403)
         const original=home(c,'GET','/'+a.kind+'s/'+idPath(a.id),{},project?{projectId:project,meta:'1'}:{meta:'1'})
         if(!project&&(original.projectIds?.length||original.endpointIds?.length))fail('资料不在个人范围内',403)
@@ -465,7 +482,9 @@ const tools:Tool[]=[
     }}),
   define('home_record_update','修订当前项目的一条普通记录，保留原版本',{id:'string',expectedRevision:'integer',body:'string'},['id','expectedRevision','body'],
     {group:'homeContent',confirm:true,project:true,execute:(c,a)=>{
-      recordForScope(c,a.id)
+      const item=recordForScope(c,a.id)
+      if(isSubbot(c)&&(!c.principal?.subbotPermissions?.allowHomeWrite||!['note','handoff','todo'].includes(item.type)))
+        fail('此小毛球未获准修改该记录',403)
       return home(c,'PATCH','/records/'+idPath(a.id),{expectedRevision:a.expectedRevision,body:a.body})
     }}),
   define('home_collection_entries','查看当前项目集合条目，或按本轮指令新增、更新条目',{id:'string',action:'string',entryId:'string',
@@ -475,10 +494,11 @@ const tools:Tool[]=[
         fail('集合不在当前项目默认空间',403)
       const path='/collections/'+idPath(a.id)+'/entries'
       if(a.action==='list'){
+        if(isSubbot(c)&&!c.principal?.subbotPermissions?.allowHomeRead)fail('此小毛球未获准读取项目集合',403)
         const result=home(c,'GET',path)
         return {...result,items:result.items.slice(0,25)}
       }
-      if(!chatPolicy(c.dir).homeContent)fail('当前未授权修改集合内容',403)
+      if(!chatPolicy(c.dir).homeContent||isSubbot(c)&&!c.principal?.subbotPermissions?.allowHomeWrite)fail('当前未授权修改集合内容',403)
       if(a.action==='create')return home(c,'POST',path,{values:a.values})
       if(a.action==='update')return home(c,'PATCH',path+'/'+idPath(a.entryId),{expectedRevision:a.expectedRevision,values:a.values})
       fail('集合操作无效')
@@ -593,6 +613,8 @@ const tools:Tool[]=[
       execute:(c,a)=>{
         const action=String(a.action)
         if(action==='list')return {items:listGoals(c.db,{projectId:c.thread.projectId??null,hasProjectFilter:true})}
+        if(!['list','create'].includes(action)&&getGoal(c.db,required(a.id,'目标 ID')).projectId!==scopeId(c))
+          fail('持续目标不在当前范围内',403)
         if(action==='get')return getGoal(c.db,required(a.id,'目标 ID'))
         if(action==='create')return createGoal(c.db,c.dir,{...a,originThreadId:c.thread.id,projectId:c.thread.projectId??null,sourceMessageId:c.current.id},{actor:c.actor==='user'?'user':'system'})
         if(action==='update')return updateGoal(c.db,required(a.id,'目标 ID'),a,{actor:c.actor==='user'?'user':'system'})
@@ -616,7 +638,7 @@ const tools:Tool[]=[
         .slice(0,30).map(({skill})=>{const {root,projectId,...meta}=skill;return meta})
     }}),
   define('skill_read','按 ID 读取 Skill 正文或 references/、assets/ 中的文本',{id:'string',path:'string'},['id'],{
-    allowed:c=>(c.actor==='user'||c.actor==='subbot')&&(!c.model||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)),execute:(c,a)=>{
+    allowed:c=>(c.actor==='user'||isSubbot(c))&&canShareScope(c),execute:(c,a)=>{
       const skill=c.plugins?.skills(c.thread.projectId).find(s=>s.id===a.id)
       if(!skill)fail('当前范围内没有该 Skill',404)
       const path=a.path??'SKILL.md'
@@ -984,7 +1006,7 @@ const tools:Tool[]=[
       }}),
   define('project_spec_manage','读取或维护当前项目的唯一权威共享规范（requirement/constraint/decision/acceptance）。小毛球仅可读，不可写入权威规范。',
     {action:'string',id:'string',category:'string',title:'string',body:'string',status:'string',expectedVersion:'integer',includeArchived:'boolean'},['action'],{
-      project:true,allowed:c=>c.actor==='user'||(c.actor==='subbot'&&c.principal?.subbotPermissions?.allowHomeRead!==false)||c.actor==='system',
+      project:true,allowed:c=>(c.actor==='user'||isSubbot(c)||c.actor==='system')&&canShareScope(c),
       confirm:a=>['create','update','archive'].includes(String(a.action)),
       execute:(c,a)=>{
         const action=String(a.action)
@@ -1006,7 +1028,7 @@ const tools:Tool[]=[
       }}),
   define('bot_memory_manage','读写小毛球自己的隔离工作记忆（按 Bot 与项目范围严格隔离）。不污染个人长期记忆或项目权威规范。',
     {action:'string',botId:'string',id:'string',kind:'string',factKey:'string',body:'string',query:'string',expectedRevision:'integer'},['action'],{
-      public:true,allowed:c=>c.actor==='subbot'||c.actor==='user'||(c.actor==='system'&&c.principal?.executorKind==='subbot'),
+      public:true,allowed:c=>(isSubbot(c)||c.actor==='user')&&canShareScope(c),
       execute:(c,a)=>{
         const action=String(a.action)
         const isSub=c.actor==='subbot'||c.principal?.executorKind==='subbot'
@@ -1026,34 +1048,51 @@ const tools:Tool[]=[
     {recipientBotId:'string',kind:'string',body:'string',teamId:'string',taskId:'string',replyTo:'string',dedupKey:'string',refs:'array',wakeRecipient:'boolean'},['recipientBotId','kind','body'],{
       allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
       execute:(c,a)=>{
-        const sender=c.actor==='subbot'
+        const sender=isSubbot(c)
           ? {id:required(c.principal?.executorId,'executorId'),kind:'subbot' as const}
-          : c.actor==='system'
-            ? {id:c.principal?.executorId??'system',kind:(c.principal?.executorKind==='subbot'?'subbot':'system') as 'subbot'|'system'}
-            : {id:'main',kind:'main_bot' as const}
+          : {id:'main',kind:'main_bot' as const}
         return sendBotMessage(c.db,{
           ...a,
           projectId:c.thread.projectId??null,
           taskId:a.taskId??c.principal?.taskId??c.thread.taskId??null,
           runId:c.principal?.runId??null,
           teamId:a.teamId??c.principal?.teamId??null
-        },sender,{onWakeSubbot:c.onWakeSubbot})
+        },sender,{onWakeSubbot:c.onWakeSubbot,causedBy:c.current.data?.botMessageId})
       }}),
   define('bot_messages_list','查询当前项目、小组或任务的 Bot 间协作通信与监督记录。',{teamId:'string',taskId:'string',limit:'integer'},[],{
-    allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+    allowed:canShareScope,
     execute:(c,a)=>{
-      const botId=c.actor==='subbot'?c.principal?.executorId:undefined
-      return {items:listBotMessages(c.db,{projectId:c.thread.projectId??null,teamId:a.teamId,taskId:a.taskId,botId,limit:a.limit})}
+      if(a.teamId!==undefined){
+        const team=getTeam(c.db,required(a.teamId,'小组 ID'))
+        if(team.projectId!==scopeId(c)||(isSubbot(c)&&!team.members.some(m=>m.botId===c.principal?.executorId)))
+          fail('小组不属于当前获准的范围',403)
+      }
+      if(a.taskId!==undefined)scopedTask(c,required(a.taskId,'任务 ID'))
+      return {items:listBotMessages(c.db,{projectId:scopeId(c),teamId:a.teamId,taskId:a.taskId,botId:isSubbot(c)?c.principal?.executorId:undefined,limit:a.limit})}
     }}),
-  define('supervision_overview','读取当前范围（或指定项目）所有任务、依赖、小组、过期规范标记与异常阻塞的真实监督总览。',{projectId:'string'},[],{
-    public:true,allowed:c=>c.actor==='user'||c.actor==='system',
-    execute:(c,a)=>supervisionOverview(c.db,a.projectId??c.thread.projectId??null)}),
-  define('local_files_search','在授权可读目录中按文件名或正文片段搜索文本和数据文件。',{root:'integer',path:'string',query:'string',limit:'integer'},['root'],{
-    file:'read',execute:(c,a)=>{
+  define('supervision_overview','读取当前范围的监督总览。主聊在获准范围内可指定项目，所有者可明确请求全局。',{projectId:'string',global:'boolean'},[],{
+    public:true,allowed:canShareScope,
+    execute:(c,a)=>{
+      const ownScope=scopeId(c)
+      const projectId=a.projectId===undefined?ownScope:required(a.projectId,'项目 ID')
+      if(a.global===true){
+        if(a.projectId!==undefined||!directOwner(c)||c.model&&(!c.model.shareProject||!c.model.sharePersonal))
+          fail('全局监督须由所有者在已授权的主聊执行',403)
+        return supervisionOverview(c.db)
+      }
+      if(projectId!==ownScope&&(!directOwner(c)||ownScope!==null||c.model?.shareProject===false))
+        fail('指定项目不属于当前获准的范围',403)
+      if(projectId&&!one(c.db,'SELECT 1 FROM projects WHERE id=?',projectId))fail('项目不存在',404)
+      return supervisionOverview(c.db,projectId,isSubbot(c)?c.principal?.executorId:undefined)
+    }}),
+  define('local_files_search','在授权可读目录中按文件名或正文检索文件。可选固定字符串或正则、行号和有限上下文。',{root:'integer',path:'string',query:'string',limit:'integer',mode:'string',regex:'boolean',context:'integer'},['root'],{
+    file:'read',async:true,execute:(c,a)=>{
       const roots=effectiveRoots(c,'read')
       const root=roots[a.root]
       if(!root)fail('没有授权该资料目录',403)
-      return localFilesSearch(allowedRoot(root,c.dir),a.path??'',a.query??'',a.limit??30)
+      return localFilesSearch(allowedRoot(root,c.dir),a.path??'',a.query??'',a.limit??30,{
+        mode:a.mode,regex:a.regex,context:a.context,signal:c.signal,dataDir:c.dir
+      })
     }}),
   define('local_files_edit','在授权可写目录内对文本/数据文件进行原子局部替换（replace）、追加（append）或覆盖（overwrite）。',
     {root:'integer',path:'string',mode:'string',find:'string',replace:'string',body:'string',replaceAll:'boolean'},['root','path','mode'],{
@@ -1076,7 +1115,7 @@ const tools:Tool[]=[
           const root=roots[a.root??0]
           if(!root)fail('没有授权该资料目录',403)
           const loaded=localFiles(allowedRoot(root,c.dir),required(a.path,'path'),'read') as any
-          raw=String(loaded?.body??'')
+          raw=String(loaded?.text??'')
           if(!fmt){
             const lower=String(a.path).toLowerCase()
             fmt=lower.endsWith('.json')?'json':lower.endsWith('.tsv')?'tsv':'csv'
@@ -1084,36 +1123,61 @@ const tools:Tool[]=[
         }
         return processStructuredData({...a,format:fmt??'csv',data:raw} as any)
       }}),
+  define('document_read','读取获准的文档。可指定附件、交付物，或授权目录编号和相对路径。通过 offset 和 limit 分页。',
+    {attachmentId:'string',deliverableId:'string',root:'integer',path:'string',offset:'integer',limit:'integer'},[],{
+      allowed:canShareDocuments,async:true,
+      execute:(c,a)=>readDocument(c.db,c.dir,a,{
+        projectId:scopeId(c),botId:executorId(c),attachmentIds:c.attachmentIds,
+        readRoots:effectiveRoots(c,'read'),signal:c.signal
+      })}),
+  define('document_convert','将获准的文档转换为指定格式的受控附件并校验产物。可指定附件、交付物，或授权目录编号和相对路径。',
+    {attachmentId:'string',deliverableId:'string',root:'integer',path:'string',format:'string',title:'string'},['format'],{
+      allowed:canShareDocuments,async:true,
+      execute:(c,a)=>convertDocument(c.db,c.dir,a,{
+        projectId:scopeId(c),botId:executorId(c),attachmentIds:c.attachmentIds,
+        readRoots:effectiveRoots(c,'read'),taskId:c.principal?.taskId??c.thread.taskId??null,
+        runId:c.principal?.runId??null,signal:c.signal
+      })}),
   define('deliverable_create','生成真实并经过结构校验的交付文件（md/docx/pdf/xlsx），归档为受控附件并可选写入授权目录。',
     {format:'string',title:'string',filename:'string',content:'string',sheets:'array',sourceRefs:'array',taskId:'string',localPath:'string',writeRootIndex:'integer'},['format','title'],{
       allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
       confirm:a=>Boolean(a.localPath),
-      execute:(c,a)=>createDeliverable(c.db,c.dir,a,{
-        botId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
+      execute:(c,a)=>{
+        if(a.taskId!==undefined){
+          const task=scopedTask(c,required(a.taskId,'任务 ID'))
+          if(c.principal?.runId&&task.id!==c.principal?.taskId)fail('交付物只能关联当前运行对应的任务',403)
+        }
+        return createDeliverable(c.db,c.dir,a,{
+        botId:executorId(c),
         projectId:c.thread.projectId??null,
         taskId:a.taskId??c.principal?.taskId??c.thread.taskId??null,
         runId:c.principal?.runId??null,
         authorizedWriteRoots:effectiveRoots(c,'write')
-      })}),
+      })}}),
   define('deliverable_update','基于版本校验更新已有交付物（支持 expectedVersion 乐观锁防止多 Bot 互相覆盖）。',
-    {id:'string',expectedVersion:'integer',title:'string',filename:'string',content:'string',sheets:'array',sourceRefs:'array',localPath:'string',writeRootIndex:'integer'},['id'],{
-      allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+    {id:'string',expectedVersion:'integer',title:'string',filename:'string',content:'string',sheets:'array',sourceRefs:'array',localPath:'string',writeRootIndex:'integer',patches:'array',restoreVersion:'integer'},['id'],{
+      allowed:canShareDocuments,
       confirm:a=>Boolean(a.localPath),
-      execute:(c,a)=>updateDeliverable(c.db,c.dir,required(a.id,'交付物 ID'),a,{
-        botId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
+      execute:(c,a)=>{
+        const item=scopedDelivery(c,required(a.id,'交付物 ID'))
+        return updateDeliverable(c.db,c.dir,item.id,a,{
+        botId:executorId(c),
         projectId:c.thread.projectId??null,
         authorizedWriteRoots:effectiveRoots(c,'write')
-      })}),
+      })}}),
   define('deliverable_verify','重新从磁盘和附件读取交付物，校验哈希、格式结构及可读内容。',{id:'string'},['id'],{
-    public:true,allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
+    public:true,allowed:c=>canShareScope(c)&&c.model?.shareAttachments!==false,
     execute:(c,a)=>{
-      const item=getDeliverable(c.db,required(a.id,'交付物 ID'))
-      if(c.thread.projectId&&item.projectId!==c.thread.projectId)fail('交付物不属于当前项目',403)
+      const item=scopedDelivery(c,required(a.id,'交付物 ID'))
       return verifyDeliverableOnDisk(c.db,c.dir,item.id)
     }}),
   define('deliverable_list','列出当前范围或任务已生成的交付物及校验状态。',{taskId:'string',limit:'integer'},[],{
-    public:true,allowed:c=>c.actor==='user'||c.actor==='subbot'||c.actor==='system',
-    execute:(c,a)=>({items:listDeliverables(c.db,{projectId:c.thread.projectId??null,hasProjectFilter:true,taskId:a.taskId,limit:a.limit})})}),
+    public:true,allowed:c=>canShareScope(c)&&c.model?.shareAttachments!==false,
+    execute:(c,a)=>{
+      if(a.taskId!==undefined)scopedTask(c,required(a.taskId,'任务 ID'))
+      return {items:listDeliverables(c.db,{projectId:scopeId(c),hasProjectFilter:true,taskId:a.taskId,
+        botId:scopeId(c)===null&&isSubbot(c)?c.principal?.executorId:undefined,limit:a.limit})}
+    }}),
 ]
 function desktop(c:Core){
   if(!c.desktop)fail('此工作台没有桌面宿主',409)
@@ -1164,7 +1228,11 @@ function subbotLiveAuthorized(c:Core,strict=false):boolean{
     if(strict)fail('小毛球权限或配置已在途中变化，已立即拦截后续工具访问',409)
     return false
   }
-  const projectId=c.thread.projectId??null
+  const projectId=scopeId(c)
+  if(c.principal.projectId!==projectId||c.thread.instanceId!==undefined&&c.thread.instanceId!==c.principal.executorId){
+    if(strict)fail('小毛球执行主体与话题范围不一致',403)
+    return false
+  }
   if(projectId===null){
     if(!row.personalScope){
       if(strict)fail('小毛球未获准在个人范围访问',403)
@@ -1198,13 +1266,8 @@ function enabled(c:Core,t:Tool,policy:Policy){
 const builtin=new Map<string,RegisteredTool<Core>>(tools.map(tool=>[tool.name,toolEntry({...tool,allowed:(c:Core)=>enabled(c,tool,chatPolicy(c.dir))})]))
 const coordinationTools=new Set(['task_progress','task_communications','task_check_delivery','task_coordination_status','utility_calculate','utility_clock'])
 const available=(c:Core,entry:RegisteredTool<Core>):boolean=>{
-  if(c.actor==='subbot'){
-    if(!subbotLiveAuthorized(c,false)||!subbotEntryAuthorized(c,entry))return false
-    return entry.allowed?.(c)!==false
-  }
-  if(c.actor==='system'&&c.principal?.executorKind==='subbot'){
-    if(!subbotLiveAuthorized(c,false)||!subbotEntryAuthorized(c,entry))return false
-    return entry.allowed?.(c)!==false
+  if(isSubbot(c)){
+    return subbotLiveAuthorized(c,false)&&subbotEntryAuthorized(c,entry)&&entry.allowed?.(c)!==false
   }
   return (c.actor==='user'||!!c.coordination&&coordinationTools.has(entry.name))&&entry.allowed?.(c)!==false
 }
@@ -1216,7 +1279,7 @@ const coreDiscoveryToolNames=new Set([
   'tool_catalog_search','tool_schema_read','utility_clock','utility_calculate',
   'bot_memory_manage','project_spec_manage','bot_message_send','bot_messages_list',
   'task_list','task_progress','task_delegate','task_control','subbot_manage','team_manage',
-  'supervision_overview','home_search','home_get','deliverable_create','deliverable_verify'
+  'supervision_overview','home_search','home_get','deliverable_create','deliverable_verify','document_read'
 ])
 export function selectActiveTools(c:Core,maxDirect=28):ChatToolDefinition[]{
   const all=toolsFor(c)
@@ -1244,7 +1307,8 @@ export function toolCall(c:Core,name:string,raw:string,pluginAuthorization?:{dig
     // existing routing behaviour.
     if(c.backgroundProjectId!==undefined&&projectId!==c.backgroundProjectId)
       fail('后台任务不能切换项目范围',403)
-    if(c.actor!=='user'||c.model&&!c.model.shareProject||c.thread.projectId&&c.thread.projectId!==projectId)fail('当前模型或会话未获准路由到该项目',403)
+    // Repeating the current project keeps the existing execution principal and scope.
+    if(c.actor!=='user'&&projectId!==scopeId(c)||c.model&&!c.model.shareProject||c.thread.projectId&&c.thread.projectId!==projectId)fail('当前模型或会话未获准路由到该项目',403)
     if(!one(c.db,'SELECT 1 FROM projects WHERE id=?',projectId))fail('路由项目不存在',404)
     if(!c.thread.projectId){
       let routed=routingBots(c.db,projectId,c.dir,c.plugins)
@@ -1279,13 +1343,21 @@ export function toolCall(c:Core,name:string,raw:string,pluginAuthorization?:{dig
   const authorizedPluginAction=name==='plugin_activate'||name==='plugin_switch'&&args.action==='rollback'
   if(pluginAuthorization&&(!authorizedPluginAction||pluginAuthorization.digest!==args.digest))
     fail('插件授权与待执行版本不匹配',409)
-  return {confirm,async:entry.async===true,retrySafe,execute:()=>entry.execute(c,pluginAuthorization
-    ?{...args,trustCode:pluginAuthorization.trustCode,allowNetwork:pluginAuthorization.allowNetwork,
-      expectedPluginRevision:pluginAuthorization.pluginRevision}:args)}
+  return {confirm,async:entry.async===true,retrySafe,execute:()=>{
+    c.signal?.throwIfAborted()
+    if(isSubbot(c))subbotLiveAuthorized(c,true)
+    if(!available(c,entry))fail('当前未授权该工具或资料范围',403)
+    return entry.execute(c,pluginAuthorization
+      ?{...args,trustCode:pluginAuthorization.trustCode,allowNetwork:pluginAuthorization.allowNetwork,
+        expectedPluginRevision:pluginAuthorization.pluginRevision}:args)
+  }}
 }
 function routineWrite(c:Core,name:string,args:Record<string,unknown>){
   if(c.actor!=='user')return false
   const policy=chatPolicy(c.dir)
+  if(name==='task_delegate'&&policy.task&&args.coordination==='assist'&&!args.taskId&&!args.workThreadId&&
+    (!args.handoffTargets||Array.isArray(args.handoffTargets)&&args.handoffTargets.length===0)&&
+    canPreauthorizeFactCoordination(c.db,c.dir,c.thread.projectId??null,String(args.instanceId)))return true
   if(policy.routineRouting&&policy.task){
     if(name==='task_delegate'&&[undefined,'off','notify'].includes(args.coordination as any)&&!args.handoffTargets)return true
     if(name==='task_control'&&['message','steer'].includes(String(args.action)))return true

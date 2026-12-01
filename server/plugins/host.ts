@@ -13,13 +13,14 @@ import { fail,id,required } from '../db/index.ts'
 import { declarativeTool } from './api-tool.ts'
 import { fingerprint,packagePath,readText,relativePath,skillMetadata,tree,writeTree,zipTree } from './files.ts'
 import { pluginManifest } from './manifest.ts'
+import { mcpHost, type McpProfiles } from './mcp.ts'
 import { toolEntry,validateSchema } from './registry.ts'
 import type { RegisteredTool } from './registry.ts'
 import { zipSync } from 'fflate'
 
 type Package={folder:string;digest:string;manifest:PluginManifest;source:string;projectId?:string}
 type Entry={current?:Package;pending?:Package;previous?:Package;enabled:boolean;trusted?:string;config:Record<string,unknown>}
-type State={revision:number;entries:Record<string,Entry>}
+type State={revision:number;entries:Record<string,Entry>;mcp?:McpProfiles}
 type Skill=ReturnType<typeof skillMetadata>&{id:string;root:string;projectId?:string;source:string;version:string}
 type Handler=(event:PluginEvent)=>void|Promise<void>
 type Live={manifest:PluginManifest;tools:Map<string,RegisteredTool<Core>>;skills:Map<string,Skill>;
@@ -54,13 +55,14 @@ function explain(error:unknown){
 }
 const object=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)
 
-export function pluginHost(dir:string){
+export function pluginHost(dir:string,options?:{testOrigin?:string}){
   const root=join(dir,'plugins','packages'),safe=process.env.MAOQIU_SAFE_PLUGINS==='1'
   mkdirSync(root,{recursive:true,mode:0o700})
   let state:State, configurationError:string|undefined
   try{
     state=readLocal<State>(dir,stateFile,{revision:0,entries:{}})
-    if(!object(state.entries)||!Number.isSafeInteger(state.revision)||Object.values(state.entries).some(item=>!object(item)||!object(item.config)))
+    if(!object(state.entries)||!Number.isSafeInteger(state.revision)||Object.values(state.entries).some(item=>!object(item)||!object(item.config))||
+      state.mcp!==undefined&&(!object(state.mcp)||Object.values(state.mcp).some(item=>!object(item)||!Array.isArray(item.tools))))
       throw Error('invalid state')
   }
   catch{state={revision:0,entries:{}};configurationError='插件安装配置无法读取，已跳过加载'}
@@ -82,12 +84,19 @@ export function pluginHost(dir:string){
   function snapshot(){
     registeredTools.clear()
     for(const item of active.values())for(const [name,tool] of item.tools)registeredTools.set(name,tool)
+    for(const [name,tool] of mcp.tools)registeredTools.set(name,tool)
   }
+  const mcp=mcpHost(()=>state.mcp??{},mcp=>{
+    if(configurationError)fail(configurationError,409)
+    const next={...state,mcp,revision:state.revision+1}
+    writeLocal(dir,stateFile,next)
+    state=next
+  },snapshot,safe,options)
   function save(name:string,value:Entry|undefined,changed=false){
     if(configurationError)fail(configurationError,409)
     const entries={...state.entries}
     if(value)entries[name]=value;else delete entries[name]
-    const next={entries,revision:state.revision+(changed?1:0)}
+    const next={...state,entries,revision:state.revision+(changed?1:0)}
     writeLocal(dir,stateFile,next)
     state=next
   }
@@ -147,7 +156,9 @@ export function pluginHost(dir:string){
         return add(live.tools,name,Object.assign(toolEntry<Core>({name,description:tool.description,parameters:tool.parameters,async:true,
           confirm:tool.risk==='confirm',allowed:c=>{
             if(c.actor==='subbot'){
-              if(!c.principal?.subbotPermissions?.allowedPlugins.includes(manifest.id))return false
+              const grants=c.principal?.subbotPermissions
+              if(!grants?.allowedPlugins.includes(manifest.id))return false
+              if(tool.network&&(!grants.allowExternalShare||!c.model||!(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)))return false
             }else if(c.actor!=='user')return false
             return (!pkg.projectId||pkg.projectId===c.thread.projectId)&&
               (!c.model||tool.network==='network.public'||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal))
@@ -312,6 +323,7 @@ export function pluginHost(dir:string){
       try{active.set(name,await prepare(pkg,item));snapshot()}
       catch(e){errors.set(name,explain(e))}
     }
+    mcp.start()
   })()
   let tail:Promise<unknown>=ready
   function exclusive<T>(fn:()=>Promise<T>|T){
@@ -325,7 +337,8 @@ export function pluginHost(dir:string){
       writeTree(path,files)
       const manifest=pluginManifest(path)
       if(expectedId&&manifest.id!==expectedId)fail('修订不能更换插件 ID',409)
-      if(builtin.has(manifest.id))fail('此插件 ID 由随应用安装的插件保留')
+      if(builtin.has(manifest.id)||manifest.id.startsWith('mcp-')&&!Object.hasOwn(state.entries,manifest.id))
+        fail('此插件 ID 由随应用安装的插件保留')
       if(!Object.hasOwn(state.entries,manifest.id)&&Object.keys(state.entries).length>=60)fail('最多管理 60 个外部插件')
       const pkg={folder,digest:fingerprint(tree(path)),manifest,source,projectId}
       const previous=entry(manifest.id)
@@ -344,7 +357,8 @@ export function pluginHost(dir:string){
   }
   function list(){
     const ids=new Set([...builtin.keys(),...Object.keys(state.entries),...errors.keys()])
-    return {safe,configurationError,plugins:[...ids].map(name=>{
+    const mcpServers=mcp.list().filter(item=>!ids.has(item.id))
+    const plugins=[...ids].map(name=>{
       const item=entry(name),live=active.get(name)
       const summarize=(pkg?:Package)=>pkg&&({manifest:pkg.manifest,source:pkg.source,digest:pkg.digest,projectId:pkg.projectId})
       return {id:name,enabled:item.enabled,loaded:Boolean(live),error:errors.get(name),restartRequired:restart.has(name),
@@ -353,12 +367,26 @@ export function pluginHost(dir:string){
         summarizers:[...(live?.summarizers.keys()??[])],embeddings:[...(live?.embeddingProviders.keys()??[])],
         retrievers:[...(live?.retrievers.keys()??[])],conditionCheckers:[...(live?.conditionCheckers.keys()??[])],
         eventAdapters:[...(live?.eventAdapters.keys()??[])],
-        events:[...(live?.handlers.keys()??[])],testAvailable:typeof live?.test==='function'}
-    })}
+        events:[...(live?.handlers.keys()??[])],testAvailable:typeof live?.test==='function',mcp:false,subbotAssignable:true}
+    })
+    for(const server of mcpServers)if(server.config){
+      const manifest:PluginManifest={id:server.id,name:server.name,version:server.version??'未知',hostApi:1,description:'通过 MCP 协议调用已授权工具。',
+        capabilities:['mcp.bridge','tools',...(server.network?['network.api' as const]:[])]}
+      plugins.push({id:server.id,enabled:server.enabled,loaded:server.loaded,error:server.error,restartRequired:false,config:{},
+        current:{manifest,source:server.source,digest:'',projectId:server.config.projectId},pending:undefined,previous:undefined,
+        tools:server.loaded?server.tools.filter(tool=>tool.granted).map(tool=>tool.id):[],skills:[],providers:[],summarizers:[],embeddings:[],
+        retrievers:[],conditionCheckers:[],eventAdapters:[],events:[],testAvailable:true,mcp:true,subbotAssignable:!server.ownerOnly})
+    }
+    return {safe,configurationError,plugins,mcpServers}
   }
-  async function manage(body:any,signal:AbortSignal){
+  async function manage(body:any,signal:AbortSignal,ownerMcp=false){
     return exclusive(async()=>{
       signal.throwIfAborted()
+      if(typeof body.action==='string'&&body.action.startsWith('mcp_')){
+        if(!ownerMcp)fail('只有本机所有者才能管理 MCP 配置',403)
+        if(typeof body.id==='string'&&Object.hasOwn(state.entries,body.id))fail('该插件 ID 已由普通扩展使用',409)
+        return mcp.manage(body,signal)
+      }
       if(['activate','rollback'].includes(body.action)&&body.expectedRevision!==undefined&&
         (!Number.isSafeInteger(body.expectedRevision)||body.expectedRevision!==state.revision))
         fail('插件授权发生变化，请重新审查并确认',409)
@@ -558,7 +586,7 @@ export function pluginHost(dir:string){
     for(const skill of manifest.skills??[])skillMetadata(readText(packagePath(path,skill),'SKILL.md',128000),skill)
     return {id:manifest.id,digest:pkg.digest,files,checks:['plugin.json','JSON Schema','JavaScript / TypeScript 语法','SKILL.md'],executed:false}
   }
-  return {ready,manage,list,tools:registeredTools,
+  return {ready,manage,list,tools:registeredTools,closeMcp:mcp.close,
     stageDraft(files:Map<string,Buffer>,signal:AbortSignal,projectId?:string){
       return exclusive(()=>{signal.throwIfAborted();return stage(files,'creator',projectId)})
     },

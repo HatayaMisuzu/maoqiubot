@@ -1,7 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, now, one, transaction } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
-import { isInternalBotInstance } from '../subbots/index.ts'
+import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
+import { effectiveDataSharing } from '../chat/principal.ts'
+import { agedSubbotWork, claimSubbotExecution } from '../chat/subbot-execution.ts'
+import { subbotManagementPolicy } from '../subbots/index.ts'
 import { modelSettings, selectedModel, type ModelConfig } from '../chat/model-settings.ts'
 import { compatibleProvider } from '../chat/compatible.ts'
 import { codexChat, type ChatProvider } from '../chat/provider.ts'
@@ -26,82 +29,91 @@ function getResetInfo(db: DatabaseSync, threadId: string) {
   `, threadId) ?? { sequence: 0, version: 0 }
 }
 
+function activeChatModel(db: DatabaseSync, dir: string, thread: any, plugins?: PluginHost) {
+  const subbot = thread.instanceId === 'main' ? null
+    : assertSubbotScopeAllowed(db, String(thread.instanceId), thread.projectId ?? null, false)
+  const botModel = subbot ? resolveSubbotModel(dir, subbot, plugins) : null
+  const activeId = botModel?.effectiveModelId ?? modelSettings(dir).activeId
+  const config = botModel ? botModel.config : activeId.startsWith('plugin:') ? null : selectedModel(dir, activeId)
+  return { activeId, config, subbot, available: botModel?.available ?? true }
+}
+
 function resolveCompactionProvider(
+  db: DatabaseSync,
   dir: string,
   thread: any,
   providerOverride?: ChatProvider,
   plugins?: PluginHost
-): { provider: ChatProvider; modelId: string; model: ModelConfig | null; mayShareAttachments: boolean; maySharePersonal: boolean; mayShareProject: boolean } {
+) {
   const settings = contextSettings(dir)
-  if (providerOverride) {
-    return {
-      provider: providerOverride,
-      modelId: 'override',
-      model: null,
-      mayShareAttachments: true,
-      maySharePersonal: true,
-      mayShareProject: true
-    }
-  }
-  const activeId = modelSettings(dir).activeId
-  const chosenId = settings.compactionModelId || activeId
-  if (chosenId.startsWith('plugin:')) {
-    const pm = plugins?.provider(chosenId)
-    if (!pm) fail('所选压缩模型插件未启用', 409)
-    return {
-      provider: {
-        name: pm.name,
-        async generate(prompt, _att, options) {
-          const text = await pm.generate({ instruction: compactionPrompt, context: prompt, signal: options?.signal })
-          return { action: 'reply', text }
-        }
-      },
-      modelId: chosenId,
-      model: null,
-      mayShareAttachments: false,
-      maySharePersonal: false,
-      mayShareProject: false
-    }
-  }
-  const config = selectedModel(dir, chosenId)
-  if (!config) {
-    return {
-      provider: codexChat,
-      modelId: 'codex',
-      model: null,
-      mayShareAttachments: true,
-      maySharePersonal: true,
-      mayShareProject: true
-    }
-  }
-  const policy = chatPolicy(dir)
-  const mayShareProject = !thread.projectId || config.model.shareProject
-  const maySharePersonal = config.model.sharePersonal
-  const mayShareAttachments = config.model.shareAttachments
-  const mayShareHistory = mayShareProject && (thread.projectId ? (!policy.personalInProject || maySharePersonal) : maySharePersonal)
-  if (!mayShareHistory) {
+  const chat = activeChatModel(db, dir, thread, plugins)
+  const chosenId = settings.compactionModelId || chat.activeId
+  if (!providerOverride && (!chat.available || chosenId.startsWith('plugin:') || chat.activeId.startsWith('plugin:')))
+    fail('当前小毛球模型或压缩模型未具备已确认的历史共享能力', 403)
+  const config = providerOverride ? null : selectedModel(dir, chosenId)
+  const sharing = effectiveDataSharing({
+    provider: providerOverride ? 'fixture' : config ? 'configured' : 'codex',
+    model: config?.model,
+    permissions: chat.subbot?.permissions,
+    round: providerOverride ? null : effectiveDataSharing({
+      provider: chat.config ? 'configured' : 'codex',
+      model: chat.config?.model,
+      permissions: chat.subbot?.permissions
+    })
+  })
+  if (!(thread.projectId ? sharing.shareProject : sharing.sharePersonal) ||
+      (thread.instanceId === 'main' && thread.projectId && chatPolicy(dir).personalInProject && !sharing.sharePersonal))
     fail('所选压缩模型未获准访问当前会话范围的历史，已拒绝压缩', 403)
-  }
+
+  const snapshot = JSON.stringify([chat, chosenId, config, sharing, settings.summarizerId, plugins?.revision])
+  const mayUsePluginSummarizer = Boolean(!chat.subbot && settings.summarizerId && sharing.shareAttachments)
   return {
-    provider: compatibleProvider(config),
-    modelId: config.model.id,
-    model: config.model,
-    mayShareAttachments,
-    maySharePersonal,
-    mayShareProject
+    provider: providerOverride ?? (config ? compatibleProvider(config) : codexChat),
+    modelId: providerOverride ? 'override' : chosenId,
+    model: config?.model ?? null,
+    chatModel: chat.config?.model ?? null,
+    mayShareAttachments: sharing.shareAttachments,
+    maySharePersonal: sharing.sharePersonal,
+    mayShareProject: sharing.shareProject,
+    mayUsePluginSummarizer,
+    snapshot
   }
 }
 
-function activeChatModel(dir: string): ModelConfig | null {
-  const activeId = modelSettings(dir).activeId
-  if (activeId.startsWith('plugin:')) return null
-  try { return selectedModel(dir)?.model ?? null } catch { return null }
+async function withLiveCompaction<T>(input: {
+  db: DatabaseSync; dir: string; thread: any; providerOverride?: ChatProvider; plugins?: PluginHost; signal?: AbortSignal
+}, snapshot: string, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const { db, dir, thread, providerOverride, plugins, signal } = input
+  const abort = new AbortController()
+  const current = () => {
+    if (!db.isOpen) fail('工作台已关闭', 409)
+    if (resolveCompactionProvider(db, dir, thread, providerOverride, plugins).snapshot !== snapshot)
+      fail('压缩期间模型或资料授权已变化', 409)
+    const live = one(db, 'SELECT projectId,state,contextRevision FROM threads WHERE id=?', thread.id)
+    if (!live || live.projectId !== thread.projectId || !['active','archived'].includes(String(live.state)) ||
+        Number(live.contextRevision ?? 0) !== Number(thread.contextRevision ?? 0))
+      throw Object.assign(new Error('会话在压缩期间已变化，候选已丢弃'), { code: 'STALE_CONTEXT' })
+  }
+  const merged = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal
+  merged.throwIfAborted()
+  current()
+  const timer = setInterval(() => {
+    try { current() } catch (error) { abort.abort(error) }
+  }, 150)
+  try {
+    const result = await run(merged)
+    merged.throwIfAborted()
+    current()
+    return result
+  } finally {
+    clearInterval(timer)
+  }
 }
 
 function selectCompactableBatch(
   db: DatabaseSync,
-  dir: string,
   threadId: string,
+  chatModel: ModelConfig | null,
   resetSequence: number,
   resetVersion: number,
   settings: ReturnType<typeof contextSettings>,
@@ -115,12 +127,15 @@ function selectCompactableBatch(
   const rows = db.prepare(`
     SELECT m.id, m.rowid AS sequence, m.role, m.kind, m.text, m.createdAt, m.refs, m.data,
            parent.kind AS parentKind, parent.rowid AS parentRowid, parent.refs AS parentRefs, parent.data AS parentData
-    FROM messages m
+    FROM messages m JOIN threads t ON t.id=m.threadId
     LEFT JOIN messages parent ON parent.id=json_extract(m.data,'$.replyTo') AND parent.threadId=m.threadId
     WHERE m.threadId=? AND m.kind IN ('message','task_update','tool')
+      AND COALESCE(json_extract(m.data,'$.communication.type'),'')<>'automation_notice'
+      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
+      AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
       AND m.rowid>? AND COALESCE(parent.rowid, m.rowid)>?
       AND COALESCE(parent.kind,'')<>'deleted_message'
-      AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
+      AND (? OR (m.role='user' AND COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
         AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
     ORDER BY m.rowid ASC LIMIT 1200
   `).all(threadId, cutoff, resetSequence, Number(includeAttachments)) as any[]
@@ -129,7 +144,6 @@ function selectCompactableBatch(
   const turns = groupMessagesIntoTurns(conversational)
   if (turns.length <= 2) return { batch: [], hasMore: false, maxMessageChars: 8000 }
 
-  const chatModel = activeChatModel(dir)
   const chatBudget = computeBudget(chatModel, settings)
   const compBudget = computeBudget(compactionModel ?? chatModel, settings)
   const batchTokenBudget = Math.max(1200, Math.min(48000, Math.floor(compBudget.availableInputTokens * 0.45)))
@@ -229,13 +243,16 @@ async function rollupSegmentsOnce(params: {
   settings: ReturnType<typeof contextSettings>
   force: boolean
   plugins?: PluginHost
+  providerOverride?: ChatProvider
   signal?: AbortSignal
 }): Promise<{ status: 'done' | 'skipped' | 'stale' | 'failed'; segment?: ContextSegmentRecord; error?: string }> {
   const { db, dir, thread, startRevision, startResetVersion, startResetSeq, resolved, settings, force, plugins, signal } = params
   const threadId = String(thread.id)
-  const activeSegments = listActiveSegments(db, threadId, startResetVersion, startResetSeq, undefined, 200)
-  const chatBudget = computeBudget(activeChatModel(dir), settings)
-  const compBudget = computeBudget(resolved.model ?? activeChatModel(dir), settings)
+  const activeSegments = listActiveSegments(db, threadId, startResetVersion, startResetSeq, {
+    includeAttachments: resolved.mayShareAttachments, includePersonal: resolved.maySharePersonal, includeProject: resolved.mayShareProject
+  }, 200)
+  const chatBudget = computeBudget(resolved.chatModel, settings)
+  const compBudget = computeBudget(resolved.model ?? resolved.chatModel, settings)
   const batchTokenBudget = Math.max(1500, Math.min(48000, Math.floor(compBudget.availableInputTokens * 0.45)))
   const candidates = selectRollupCandidates(activeSegments, chatBudget.availableInputTokens, batchTokenBudget, force)
   if (!candidates.length) return { status: 'skipped' }
@@ -287,15 +304,15 @@ async function rollupSegmentsOnce(params: {
 
   try {
     signal?.throwIfAborted()
-    const pluginSummarizer = settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
+    const pluginSummarizer = resolved.mayUsePluginSummarizer && settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
     let rawOutput: unknown
     if (pluginSummarizer) {
-      rawOutput = await pluginSummarizer.summarize({
+      rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal }, resolved.snapshot, liveSignal => pluginSummarizer.summarize({
         threadId,
         projectId: thread.projectId ?? null,
         messages: compatMessages,
-        signal
-      })
+        signal: liveSignal
+      }))
     } else {
       const payload = JSON.stringify({
         mode: 'hierarchical_rollup',
@@ -306,12 +323,12 @@ async function rollupSegmentsOnce(params: {
         segments: serializedForPrompt,
         messages: compatMessages
       })
-      rawOutput = await resolved.provider.generate(rollupPrompt + '\n' + payload, [], {
+      rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal }, resolved.snapshot, liveSignal => resolved.provider.generate(rollupPrompt + '\n' + payload, [], {
         plain: true,
         systemOverride: rollupPrompt,
         tools: [],
-        signal
-      })
+        signal: liveSignal
+      }))
     }
     signal?.throwIfAborted()
     const parsed = parseCompactionOutput(rawOutput)
@@ -345,7 +362,11 @@ async function rollupSegmentsOnce(params: {
         contextRevision: startRevision,
         resetVersion: startResetVersion,
         modelId: resolved.modelId,
-        shareScope: first.shareScope,
+        shareScope: shareScopeFor({
+          includeAttachments: resolved.mayShareAttachments,
+          includePersonal: resolved.maySharePersonal,
+          includeProject: resolved.mayShareProject
+        }),
         payload: validated
       })
       indexSegment(db, segment)
@@ -353,6 +374,7 @@ async function rollupSegmentsOnce(params: {
       return { status: 'done', segment }
     })
   } catch (e) {
+    if ((e as { code?: string }).code === 'STALE_CONTEXT') return { status: 'stale' }
     return { status: 'failed', error: (e as Error).message || '历史摘要分层合并失败' }
   }
 }
@@ -434,7 +456,7 @@ export async function runCompactionOnce(params: {
 
   let resolved: ReturnType<typeof resolveCompactionProvider>
   try {
-    resolved = resolveCompactionProvider(dir, thread, providerOverride, plugins)
+    resolved = resolveCompactionProvider(db, dir, thread, providerOverride, plugins)
   } catch (e) {
     const err = (e as Error).message
     if (params.jobId) {
@@ -450,7 +472,7 @@ export async function runCompactionOnce(params: {
 
   for (let pass = 0; pass < maxBatches; pass++) {
     const { batch, hasMore, maxMessageChars } = selectCompactableBatch(
-      db, dir, threadId, startResetSeq, startResetVersion,
+      db, threadId, resolved.chatModel, startResetSeq, startResetVersion,
       settings, resolved.model, resolved.mayShareAttachments, trigger
     )
     if (!batch.length) break
@@ -478,14 +500,14 @@ export async function runCompactionOnce(params: {
     let rawOutput: unknown
     try {
       signal?.throwIfAborted()
-      const pluginSummarizer = settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
+      const pluginSummarizer = resolved.mayUsePluginSummarizer && settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
       if (pluginSummarizer) {
-        rawOutput = await pluginSummarizer.summarize({
+        rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal }, resolved.snapshot, liveSignal => pluginSummarizer.summarize({
           threadId,
           projectId: thread.projectId ?? null,
           messages: serializedMessages,
-          signal
-        })
+          signal: liveSignal
+        }))
       } else {
         const payload = JSON.stringify({
           threadId,
@@ -494,12 +516,12 @@ export async function runCompactionOnce(params: {
           messageCount: serializedMessages.length,
           messages: serializedMessages
         })
-        rawOutput = await resolved.provider.generate(compactionPrompt + '\n' + payload, [], {
+        rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride, plugins, signal }, resolved.snapshot, liveSignal => resolved.provider.generate(compactionPrompt + '\n' + payload, [], {
           plain: true,
           systemOverride: compactionPrompt,
           tools: [],
-          signal
-        })
+          signal: liveSignal
+        }))
       }
       signal?.throwIfAborted()
       const parsed = parseCompactionOutput(rawOutput)
@@ -567,6 +589,11 @@ export async function runCompactionOnce(params: {
       batchesCompleted++
       if (!hasMore) break
     } catch (e) {
+      if ((e as { code?: string }).code === 'STALE_CONTEXT') {
+        if (params.jobId) db.prepare("UPDATE context_compaction_jobs SET status='stale', error=?, updatedAt=? WHERE id=?").run((e as Error).message, now(), params.jobId)
+        updateContextRunCompaction(db, threadId, 'stale', (e as Error).message)
+        return { status: 'stale' }
+      }
       if (batchesCompleted > 0 && lastSegment) break
       const err = signal?.aborted ? '压缩任务已取消' : ((e as Error).message || '上下文压缩失败')
       if (db.isOpen) {
@@ -584,7 +611,7 @@ export async function runCompactionOnce(params: {
   const forceRollup = batchesCompleted === 0 && (trigger === 'manual' || trigger === 'overflow_retry')
   const rollup = await rollupSegmentsOnce({
     db, dir, thread, startRevision, startResetVersion, startResetSeq,
-    resolved, settings, force: forceRollup, plugins, signal
+    resolved, settings, force: forceRollup, plugins, providerOverride, signal
   })
 
   if (batchesCompleted > 0 && lastSegment) {
@@ -638,8 +665,17 @@ export function compactionWorker(db: DatabaseSync, dir: string, providerOverride
 
   async function tick() {
     if (busy || !db.isOpen) return
-    const job = one(db, "SELECT * FROM context_compaction_jobs WHERE status='queued' ORDER BY id ASC LIMIT 1")
+    const jobs = db.prepare(`SELECT j.*,t.instanceId FROM context_compaction_jobs j
+      JOIN threads t ON t.id=j.threadId WHERE j.status='queued' ORDER BY j.id`).all()
+    let release: (() => void) | null = null
+    const job = jobs.find(row => {
+      if (row.instanceId === 'main') return true
+      if (agedSubbotWork(db).size) return
+      release = claimSubbotExecution(db, String(row.instanceId), String(row.threadId), subbotManagementPolicy(dir).maxConcurrentSubbots)
+      return release !== null
+    })
     if (!job) return
+    const releaseClaim = release as (() => void) | null
     busy = true
     const abort = new AbortController()
     activeAbort = abort
@@ -649,13 +685,14 @@ export function compactionWorker(db: DatabaseSync, dir: string, providerOverride
         db,
         dir,
         threadId: String(job.threadId),
-        trigger: job.trigger,
+        trigger: job.trigger as Parameters<typeof runCompactionOnce>[0]['trigger'],
         jobId: Number(job.id),
         providerOverride,
         plugins,
         signal: abort.signal
       })
     } finally {
+      releaseClaim?.()
       busy = false
       activeAbort = null
     }
@@ -673,11 +710,8 @@ export function contextStatus(db: DatabaseSync, dir: string, threadId: string, p
   const thread = getThread(db, threadId)
   if (!isInternalBotInstance(db, String(thread.instanceId))) fail('仅主聊、侧聊与小毛球会话支持上下文状态视图', 409)
   const settings = contextSettings(dir)
-  const activeModelId = modelSettings(dir).activeId
   let model: ModelConfig | null = null
-  if (!activeModelId.startsWith('plugin:')) {
-    try { model = selectedModel(dir)?.model ?? null } catch {}
-  }
+  try { model = activeChatModel(db, dir, thread, plugins).config?.model ?? null } catch {}
   const fallbackBudget = computeBudget(model, settings)
   const reset = getResetInfo(db, threadId)
   const segments = listActiveSegments(db, threadId, Number(reset.version ?? 0), Number(reset.sequence ?? 0), undefined, 200)

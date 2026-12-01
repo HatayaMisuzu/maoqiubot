@@ -32,7 +32,9 @@ function stageRelease(path) {
     'scripts/backup.ts', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs', 'desktop/agent-manager.cjs',
     'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs', 'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs',
     'server/index.ts', 'server/db/index.ts', 'connector/index.ts', 'connector/store.ts', 'contracts/agent-runtime.ts',
-    'web-demo/index.html', 'web-demo/app.js', 'web-demo/connector-connection.js', 'plugins/web/plugin.json', 'plugins/web/index.ts', 'node_modules/ws/package.json'
+    'web-demo/index.html', 'web-demo/app.js', 'web-demo/connector-connection.js', 'plugins/web/plugin.json', 'plugins/web/index.ts',
+    'server/deliverables/markitdown-reader.py', 'plugins/document-tools/install.ps1',
+    'plugins/document-tools/requirements-windows.txt', 'plugins/document-tools/README.md', 'node_modules/ws/package.json'
   ]) write(join(path, 'resources/app', file))
   write(join(path, 'resources/app/package.json'), JSON.stringify({ name: 'xiaomaoqiu-workbench', main: 'desktop/main.cjs', dependencies: { ws: 'test' } }))
   write(join(path, 'Xiaomaoqiu.exe'), executableFixture)
@@ -101,7 +103,9 @@ test('构建路径相互重叠或经过联接时不移动旧包', t => {
 
 test('运行资源、依赖及组件许可缺失时保留原有包', t => {
   const paths = setup(t)
-  for (const missing of ['resources/app/web-demo/index.html', 'resources/app/node_modules/ws/package.json', 'resources/agent-manager/LICENSE-CC-Switch.txt']) {
+  for (const missing of ['resources/app/web-demo/index.html', 'resources/app/node_modules/ws/package.json',
+    'resources/app/plugins/document-tools/install.ps1', 'resources/app/server/deliverables/markitdown-reader.py',
+    'resources/agent-manager/LICENSE-CC-Switch.txt']) {
     stageRelease(paths.stagedRelease)
     rmSync(join(paths.stagedRelease, missing))
     assert.throws(() => publishDesktopPackage(paths), /缺少有效资源/)

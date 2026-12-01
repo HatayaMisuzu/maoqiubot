@@ -200,7 +200,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
       (c.runStatus!=='queued'||c.nativeRunId||c.sessionId!==previous.sessionId))
       fail('工作台已有原生会话或运行回执，停止重发并核对节点记录',409)
     if(previous && previous.binding!==binding)fail('实例资料授权已变化，停止重发',409)
-    const fullText=binding?addProjectContext(db,c,text??'',!previous):text
+    const fullText=projectRun?addProjectContext(db,c,text??'',!previous,Boolean(binding)):text
     if(previous && previous.text!==fullText)fail('已发送的项目上下文发生变化，停止重发',409)
     const dispatch=previous??{sessionId:c.sessionId,nativeRunId:c.nativeRunId,text:fullText,binding,
       ...(scopedCommands&&c.runtimeScopeId?{runtimeScopeId:c.runtimeScopeId}:{})}

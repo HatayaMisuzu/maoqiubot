@@ -39,6 +39,27 @@ export type ExecutionPrincipal = {
   allowedInstanceIds?: ReadonlySet<string> | null
 }
 
+export type DataSharing = { shareProject: boolean; sharePersonal: boolean; shareAttachments: boolean }
+
+export function effectiveDataSharing(input: {
+  provider: 'fixture' | 'codex' | 'configured' | 'plugin' | 'unknown'
+  model?: DataSharing | null
+  permissions?: Pick<SubbotPermissions, 'allowExternalShare'> | null
+  round?: Partial<DataSharing> | null
+}): DataSharing {
+  const approved = input.provider === 'fixture' ||
+    (input.permissions?.allowExternalShare !== false &&
+      (input.provider === 'configured' || input.provider === 'codex'))
+  // A local Codex client can send prompts to the user's configured remote provider.
+  // Its native model selection is explicit, while plugin model data flow is unknown.
+  const native = input.provider === 'codex' || input.provider === 'fixture'
+  return {
+    shareProject: approved && (native || input.model?.shareProject === true) && input.round?.shareProject !== false,
+    sharePersonal: approved && (native || input.model?.sharePersonal === true) && input.round?.sharePersonal !== false,
+    shareAttachments: approved && (native || input.model?.shareAttachments === true) && input.round?.shareAttachments !== false
+  }
+}
+
 export function mainUserPrincipal(projectId: string | null): ExecutionPrincipal {
   return {
     initiator: 'owner',

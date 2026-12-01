@@ -3,13 +3,13 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { fail } from '../db/index.ts'
 
-const secrets=/^(?:\.git|\.env(?:\..*)?|\.ssh|\.codex|\.dsh.*|node_modules|.*(?:secret|credential|token|auth|api[-_]?key|password|私钥|密钥).*|chat-model-keys\.json|project\.json)$/i
+export const protectedFileName=/^(?:\.git|\.env(?:\..*)?|\.ssh|\.codex|\.dsh.*|node_modules|.*(?:secret|credential|token|auth|api[-_]?key|password|私钥|密钥).*|chat-model-keys\.json|project\.json)$/i
 const textExtensions=new Set(['.txt','.md','.csv','.tsv','.log','.rst'])
 const inside=(root:string,path:string)=>{
   const rel=relative(root,path)
   return !isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('..'+sep)
 }
-const hasSecretPath=(p:string)=>p.split(/[\\/]+/).some(part=>secrets.test(part))
+export const hasSecretPath=(p:string)=>p.split(/[\\/]+/).some(part=>protectedFileName.test(part))
 export function allowedRoot(raw:string,dataDir:string){
   if(!isAbsolute(raw)||/^\\\\/.test(raw)||hasSecretPath(raw))fail('资料目录须为本机普通目录')
   const actual=realpathSync(raw)
@@ -31,19 +31,26 @@ export function workspaceDirectory(root:string,name:string,create:boolean){
   }
   return {path:realpathSync(path),created:!existing}
 }
-export function localFiles(root:string,input:string,action:'list'|'read'|'write'|'open'|'archive',text?:string,includeDigest=false){
-  const parts=input.split(/[\\/]+/)
+export function authorizedFilePath(root:string,input:string,mode:'existing'|'write'|'create-parents'='existing'){
+  const parts=input.split(/[\\/]+/).filter(Boolean)
   if(isAbsolute(input)||parts.some(p=>p==='..'||p.endsWith('.')||p.endsWith(' ')||/[:*?<>|"\0]/.test(p)||
     /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(p))||hasSecretPath(input))fail('文件路径越出授权范围',403)
-  const dest=resolve(root,input),base=action==='write'?dirname(dest):dest
-  if(!inside(root,dest)||!inside(root,realpathSync(base)))fail('文件路径越出授权范围',403)
+  const dest=resolve(root,...parts),base=mode==='existing'?dest:dirname(dest)
+  if(!inside(root,dest)||!inside(root,base))fail('文件路径越出授权范围',403)
   let cursor=root
   for(const part of relative(root,base).split(sep).filter(Boolean)){
     cursor=resolve(cursor,part)
-    if(lstatSync(cursor).isSymbolicLink())fail('资料路径不能经过符号链接或 junction',403)
+    const entry=lstatSync(cursor,{throwIfNoEntry:false})
+    if (!entry&&mode==='create-parents') break
+    if (!entry) fail('授权资料路径不存在',404)
+    if(entry.isSymbolicLink()||!inside(root,realpathSync(cursor)))fail('资料路径不能经过符号链接或 junction',403)
   }
+  return dest
+}
+export function localFiles(root:string,input:string,action:'list'|'read'|'write'|'open'|'archive',text?:string,includeDigest=false){
+  const dest=authorizedFilePath(root,input,action==='write'?'write':'existing')
   if(action==='list'){
-    return {root,path:input,items:readdirSync(dest,{withFileTypes:true}).filter(f=>!secrets.test(f.name)&&!f.isSymbolicLink()&&
+    return {root,path:input,items:readdirSync(dest,{withFileTypes:true}).filter(f=>!protectedFileName.test(f.name)&&!f.isSymbolicLink()&&
       (f.isDirectory()||f.isFile()&&textExtensions.has(extname(f.name).toLowerCase()))).slice(0,100).map(f=>({name:f.name,directory:f.isDirectory()}))}
   }
   if(action==='open'){

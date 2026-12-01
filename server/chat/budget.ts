@@ -3,6 +3,8 @@ import { fail,must,transaction } from '../db/index.ts'
 import { readLocal } from './model-settings.ts'
 import { message } from '../tasks/index.ts'
 import type { ToolExchange } from './provider.ts'
+import { assertSubbotScopeAllowed } from '../subbots/index.ts'
+import { effectiveSubbotBudget } from './subbot-execution.ts'
 
 export type HistorySource={contextRevision:number;resetVersion:number;state:string;read?:boolean}
 export type ChatCheckpoint={
@@ -37,10 +39,14 @@ export function emptyCheckpoint(softStepLimit:number,hardStepLimit:number):ChatC
 
 export function continueBudget(db:DatabaseSync,dir:string,messageId:string,hardLimit?:number){
   const work=()=>{
-    const job=must(db,"SELECT * FROM chat_jobs WHERE messageId=? AND kind='user_turn' AND status='budget_paused'",messageId)
+    const job=must(db,`SELECT j.*,t.instanceId,t.projectId FROM chat_jobs j JOIN threads t ON t.id=j.threadId
+      WHERE j.messageId=? AND j.status='budget_paused' AND t.state='active'
+        AND (j.kind='user_turn' OR (j.kind='subbot_turn' AND json_extract(j.payload,'$.instructionOrigin')='user_direct'))`,messageId)
     if(typeof job.checkpoint!=='string')fail('本轮没有可续行的工具记录',409)
     const checkpoint=JSON.parse(job.checkpoint) as ChatCheckpoint
-    const ceiling=toolPolicy(dir).toolHardLimit??100
+    const policy=toolPolicy(dir)
+    const permissions=job.kind==='subbot_turn' ? assertSubbotScopeAllowed(db,String(job.instanceId),job.projectId??null,false).permissions : null
+    const ceiling=effectiveSubbotBudget({toolSteps:100,modelCalls:Infinity,durationMs:Infinity},policy,permissions).toolSteps
     const nextHard=hardLimit??Math.min(ceiling,checkpoint.hardStepLimit+10)
     if(!Number.isSafeInteger(nextHard)||nextHard<=checkpoint.steps||nextHard>ceiling||nextHard>100)
       fail('继续预算须高于已用次数且不超过当前工作台硬上限',409)

@@ -1,4 +1,5 @@
 import { $, api, btn, confirmDialog, displayDialog, el, form, notice } from './lib.js';
+import { addMcp, mcpCard } from './mcp-extensions.js';
 
 const plug = body => api('/chat/plugins', body);
 
@@ -7,7 +8,8 @@ export async function extensions(back) {
   const body = [
     state.safe ? el('p', 'muted', '安全模式已暂停外部扩展。') : null,
     state.configurationError ? el('p', 'form-err', state.configurationError) : null,
-    ...state.plugins.map(p => {
+    ...(state.mcpServers || []).map(server => mcpCard(server, () => extensions(back), state.safe)),
+    ...state.plugins.filter(p => !p.mcp).map(p => {
       const current = p.current;
       const pending = p.pending;
       const manifest = current?.manifest || pending?.manifest;
@@ -59,8 +61,41 @@ export async function extensions(back) {
     btn('导入目录或 ZIP', () => importLocal(back), 'primary'),
     btn('导入固定 Git 提交', () => importGit(back), 'secondary'),
     btn('添加声明式 API', () => apiTool(back), 'secondary'),
+    !state.safe ? btn('添加 MCP 服务', () => addMcp(() => extensions(back)), 'secondary') : null,
+    btn('本机文档工具', () => documentTools(() => extensions(back)), 'secondary'),
     btn('关闭', () => $('dialog').close(), 'ghost')
   ], { back, wide: true });
+}
+
+async function documentTools(back) {
+  const dependency = body => api('/chat/plugins/dependencies', body);
+  const state = await dependency();
+  const labels = { markitdown: 'MarkItDown', ripgrep: 'ripgrep', pandoc: 'Pandoc', libreoffice: 'LibreOffice' };
+  const descriptions = { markitdown: '提取 Office、PDF 和 HTML 正文', ripgrep: '本机文件名和正文检索',
+    pandoc: 'Markdown、DOCX、HTML 和 PPTX 转换', libreoffice: '将 Office 文档渲染为 PDF' };
+  const cards = state.tools.map(tool => {
+    const label = labels[tool.id];
+    const install = async () => {
+      if (!await confirmDialog({ title: '安装 ' + label, body: '从官方上游下载固定版本并安装到工作台数据目录？', confirmLabel: '下载并安装' })) return;
+      await dependency({ tool: tool.id, action: 'install', confirmed: true });
+      await documentTools(back);
+    };
+    const uninstall = async () => {
+      if (!await confirmDialog({ title: '卸载 ' + label, body: '停用这个工作台安装的副本，并将它归档到同级目录？', confirmLabel: '归档并卸载', destructive: true })) return;
+      await dependency({ tool: tool.id, action: 'uninstall', confirmed: true });
+      await documentTools(back);
+    };
+    return el('article', 'record',
+      el('div', 'record-head', el('strong', '', label), el('span', 'badge ' + (tool.available ? 'online' : ''), tool.available ? '依赖可用' : '待安装')),
+      el('p', 'muted', descriptions[tool.id]),
+      el('small', 'muted', [tool.version || tool.pinnedVersion, tool.license, '本机处理'].filter(Boolean).join(' · ')),
+      el('small', 'muted', tool.path || tool.reason || ''),
+      el('small', 'muted', tool.source),
+      el('div', 'actions', tool.canInstall && !tool.managed ? btn('安装', install, 'secondary btn-xs') : null,
+        tool.canInstall && tool.managed ? btn('卸载本机副本', uninstall, 'destructive-ghost btn-xs') : null)
+    );
+  });
+  displayDialog('本机文档工具', cards, [btn('重新检测', () => documentTools(back), 'secondary')], { back, wide: true });
 }
 
 function importLocal(back) {

@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { changed, id, normalizeFactKey, now, one, transaction } from '../db/index.ts'
 import { memoryFact } from '../home/index.ts'
 import { modelSettings, selectedModel } from '../chat/model-settings.ts'
+import { effectiveDataSharing } from '../chat/principal.ts'
 import { compatibleProvider } from '../chat/compatible.ts'
 import { codexChat, type ChatProvider } from '../chat/provider.ts'
 import { chatPolicy } from '../chat/tools.ts'
@@ -43,30 +44,26 @@ function parseDreamingCandidates(raw: unknown): any[] {
   return []
 }
 
-function resolveDreamingProvider(dir: string, projectId: string | null, providerOverride?: ChatProvider, plugins?: PluginHost, modelId?: string) {
-  if (providerOverride) return { provider: providerOverride, allowed: true }
+function resolveDreamingProvider(dir: string, projectId: string | null, providerOverride?: ChatProvider, modelId?: string) {
   const settings = contextSettings(dir)
   const activeId = modelSettings(dir).activeId
   const targetId = modelId || settings.compactionModelId || activeId
-  if (targetId.startsWith('plugin:')) {
-    const pm = plugins?.provider(targetId)
-    if (!pm) return { provider: null, allowed: false, reason: '所选插件模型未启用' }
-    return {
-      provider: {
-        name: pm.name,
-        async generate(prompt: string, _att: any, options?: any) {
-          const text = await pm.generate({ instruction: dreamingPrompt, context: prompt, signal: options?.signal })
-          return { action: 'reply', text }
-        }
-      } as ChatProvider,
-      allowed: true
-    }
+  let config: ReturnType<typeof selectedModel> = null
+  try {
+    if (!providerOverride && !targetId.startsWith('plugin:')) config = selectedModel(dir, targetId)
+  } catch {
+    return { provider: null, shareAttachments: false, snapshot: '' }
   }
-  const cfg = selectedModel(dir, targetId)
-  if (!cfg) return { provider: codexChat, allowed: true }
-  const permitted = projectId ? cfg.model.shareProject : cfg.model.sharePersonal
-  if (!permitted) return { provider: null, allowed: false, reason: '当前模型未获准访问该范围历史' }
-  return { provider: compatibleProvider(cfg), allowed: true }
+  const sharing = effectiveDataSharing({
+    provider: providerOverride ? 'fixture' : targetId.startsWith('plugin:') ? 'plugin' : config ? 'configured' : 'codex',
+    model: config?.model
+  })
+  const allowed = projectId ? sharing.shareProject && (!chatPolicy(dir).personalInProject || sharing.sharePersonal) : sharing.sharePersonal
+  return {
+    provider: allowed ? providerOverride ?? (config ? compatibleProvider(config) : codexChat) : null,
+    shareAttachments: sharing.shareAttachments,
+    snapshot: JSON.stringify([targetId, config, sharing, allowed])
+  }
 }
 
 export async function runDreamingPass(params: {
@@ -83,10 +80,11 @@ export async function runDreamingPass(params: {
   isCurrent?: () => boolean
   onModelCall?: () => void
 }): Promise<DreamingRunResult> {
-  const { db, dir, providerOverride, plugins, signal } = params
+  const { db, dir, providerOverride, signal } = params
   const settings = contextSettings(dir)
   const policy = chatPolicy(dir)
-  const projectId = params.projectId ?? null
+  const thread = params.threadId ? one(db, 'SELECT instanceId,projectId FROM threads WHERE id=?', params.threadId) : null
+  const projectId = thread ? thread.projectId ?? null : params.projectId ?? null
   const scopeKey = params.threadId ? `thread:${params.threadId}` : projectId ? `project:${projectId}` : 'personal'
 
   if (!params.force && (!settings.dreamingEnabled || !policy.memory || !policy.memoryCandidates)) {
@@ -96,6 +94,12 @@ export async function runDreamingPass(params: {
     return { scopeKey, scannedMessages: 0, proposedCount: 0, skippedDuplicate: 0, skippedSensitive: 0, status: 'failed', error: '当前未开启记忆权限', candidateIds: [] }
   }
 
+  if (params.threadId && (!thread || thread.instanceId !== 'main' ||
+      (params.projectId != null && params.projectId !== projectId))) {
+    return { scopeKey, scannedMessages: 0, proposedCount: 0, skippedDuplicate: 0, skippedSensitive: 0,
+      status: 'failed', error: '记忆整理仅可读取指定范围中毛球的真实用户留言', candidateIds: [] }
+  }
+  const resolved = resolveDreamingProvider(dir, projectId, providerOverride, params.modelId)
   const cursorRow = one(db, 'SELECT * FROM dreaming_state WHERE scopeKey=?', scopeKey)
   const lastRowid = Number(cursorRow?.lastMessageRowid ?? 0)
   const limit = Math.max(4, Math.min(80, params.limit ?? 30))
@@ -111,19 +115,20 @@ export async function runDreamingPass(params: {
       AND m.role='user' AND m.kind='message'
       AND COALESCE(json_extract(m.data,'$.communication.sender.kind'),'user')='user'
       AND COALESCE(json_extract(m.data,'$.communication.visibility'),'user_visible')='user_visible'
+      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
       AND m.rowid>? AND m.rowid>COALESCE(anchor.rowid, 0)
       AND (? IS NULL OR m.threadId=?)
-      AND (? IS NOT NULL OR t.projectId IS ?)
+      AND t.projectId IS ?
+      AND (? OR (COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0))
     ORDER BY m.rowid ASC LIMIT ?
-  `).all(lastRowid, params.threadId ?? null, params.threadId ?? null, params.threadId ?? null, projectId, limit) as any[]
+  `).all(lastRowid, params.threadId ?? null, params.threadId ?? null, projectId, Number(resolved.shareAttachments), limit) as any[]
 
   if (!messages.length) {
     return { scopeKey, scannedMessages: 0, proposedCount: 0, skippedDuplicate: 0, skippedSensitive: 0, status: 'skipped', candidateIds: [] }
   }
 
-  const resolved = resolveDreamingProvider(dir, projectId, providerOverride, plugins, params.modelId)
-  if (!resolved.allowed || !resolved.provider) {
-    const err = resolved.reason ?? '缺少已授权的模型提供方'
+  if (!resolved.provider) {
+    const err = '当前整理模型未获准访问该范围历史'
     db.prepare(`
       INSERT INTO dreaming_state(scopeKey, lastMessageRowid, lastRunAt, lastStatus, lastError, extractedCount)
       VALUES(?,?,?,'failed',?,0)
@@ -160,6 +165,8 @@ export async function runDreamingPass(params: {
     })
     signal?.throwIfAborted()
     if (params.isCurrent && !params.isCurrent()) throw new Error('计划已修改，原记忆整理轮次已中止')
+    if (resolveDreamingProvider(dir, projectId, providerOverride, params.modelId).snapshot !== resolved.snapshot || !chatPolicy(dir).memory)
+      throw new Error('记忆整理期间模型或资料授权已变化')
 
     const rawCandidates = parseDreamingCandidates(output).slice(0, 12)
     const msgById = new Map<string, any>(safeMessages.map(m => [String(m.id), m]))

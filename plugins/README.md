@@ -1,5 +1,26 @@
 # 插件与 Skill
 
+## MCP 服务
+
+所有者在主聊「设置 → 插件与 Skill」打开连接卡片，选择「设置连接」，按需填写项目 ID。保存后点「测试并发现工具」，勾选所需工具并保存，再点「启用」。已授权工具可在卡片中测试调用，浏览器的管理页测试入口仅提供导航。停用或卸载配置会撤回工具；恢复备份后须重新启用连接。
+
+| 连接 | 配置与可用范围 |
+| --- | --- |
+| Playwright MCP | 使用工作台锁定的 `@playwright/mcp` 0.0.86。填写允许访问的公网 HTTPS 站点来源，如 `https://example.org`。可用导航、页面快照、滚动、标签和 PNG 截图。点击和填写需确认，表单提交须另外配置允许提交的站点。依赖匹配的 Chromium 或 Windows 系统 Edge。 [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp) |
+| GitHub MCP | 在工作台启动环境中配置 `MAOQIU_MCP_KEY_GITHUB`，连接界面只填变量名。使用只读 PAT，并逐行列出可访问的 `owner/repo`。工具可读取这些仓库的文件、提交、Issue 和 PR。 [GitHub 官方 MCP](https://github.com/github/github-mcp-server) |
+| Context7 MCP | 查询库标识和文档。工具入参限库名或标识、简短技术问题及可选语言。用启动环境的 `MAOQIU_MCP_KEY_CONTEXT7` 提供服务凭据，界面只填变量名。 [Context7 配置文档](https://context7.com/docs/resources/all-clients) |
+| 自配 MCP | 「添加 MCP 服务」支持公网 HTTPS Streamable HTTP 或受信本机 stdio。Windows 的 stdio 需要本机 `.exe` 绝对路径，程序沿用工作台的本机权限。自配服务限所有者调用且逐次确认。 |
+
+源码环境如需下载匹配的 Chromium，在 `npm.cmd ci` 后运行 `node .\node_modules\@playwright\mcp\node_modules\playwright\cli.js install chromium`。浏览器按 Bot、项目和话题隔离会话，沿授权站点的受控代理联网。本机文件、私网、任意脚本、上传和下载均在此适配范围之外。
+
+MCP 工具仅用于前台对话。小毛球调用预设服务还须获得对应扩展、具体工具及外发授权，外部模型也须持有对应数据范围权限。授权范围变化会影响已发现的工具；网页、仓库和服务结果均按外部资料处理。启动时设置 `MAOQIU_SAFE_PLUGINS=1` 可暂停 MCP。
+
+## 本机文档工具
+
+打开「插件与 Skill → 本机文档工具」查看检测版本和路径。Windows x64 可安装、归档卸载本工作台管理的 MarkItDown、ripgrep、Pandoc 副本，安装位置为 `<data>/document-tools`。MarkItDown 安装需要 Python 3.13 x64。读取只使用授权附件、交付物或资料目录，Pandoc 转换会登记新文件及来源。LibreOffice 由所有者安装，Office 转 PDF 适配尚未在本机实际渲染。安装命令、工具参数和回退方式见 [本机文档工具指南](document-tools/README.md)。
+
+## 插件 SDK
+
 插件目录根部放置 `plugin.json`。SDK v1 的类型见 [插件契约](../contracts/plugin.ts)。已有完整示例可导入 [Pi 纯计算工具包装](examples/pi-unit-conversion/)。
 
 | 项目 | 行为 |

@@ -16,6 +16,10 @@ const runtimeFiles = new Set([
   'connector/config.example.json',
   'server/chat/decision.json',
   'server/chat/goal-decision.json',
+  'server/deliverables/markitdown-reader.py',
+  'plugins/document-tools/install.ps1',
+  'plugins/document-tools/requirements-windows.txt',
+  'plugins/document-tools/README.md',
   'scripts/project-api.ts',
   'scripts/backup.ts'
 ])
@@ -319,7 +323,8 @@ function createExclude(runtimePackages, privateLocations) {
       return !packages.has(ownerPath) || file.endsWith('/node_modules')
     }
     if (!runtimeDirectories.has(parts[0]) || privatePaths.test(file) || file === 'connector/native-smoke.ts') return true
-    if (parts[0] === 'plugins' && file !== 'plugins' && file !== 'plugins/README.md' && !/^plugins\/(?:web|examples)(?:\/|$)/.test(file)) return true
+  if (parts[0] === 'plugins' && file !== 'plugins' && file !== 'plugins/README.md' &&
+      file !== 'plugins/document-tools' && !/^plugins\/(?:web|examples)(?:\/|$)/.test(file)) return true
     return !(stat.isDirectory() || /\.(?:cjs|mjs|js|ts|html|css|ico|png|svg|webp|woff2)$/.test(file) ||
       parts[0] === 'plugins' && /\.(?:json|md)$/.test(file))
   }

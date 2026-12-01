@@ -14,6 +14,7 @@ import { discoverModels, probeCapability, probeModel } from './chat/compatible.t
 import { checkQueuedInput, getThread, homeRead, nativeSessionCatalogTarget, onTaskLifecycleEvent } from './tasks/index.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
+import { documentSetup } from './plugins/document-setup.ts'
 import { coordinationWorker } from './chat/coordination.ts'
 import { apiBotWorker } from './tasks/api-bots.ts'
 import { agentMonitor } from './tasks/agent-monitor.ts'
@@ -21,6 +22,7 @@ import type { DshMonitorDatabase } from './tasks/dsh-monitor.ts'
 import { dueReminders } from './chat/daily.ts'
 import { expireApprovals } from './chat/approval.ts'
 import type { DesktopBridge } from './chat/tools.ts'
+import { chatPolicy } from './chat/tools.ts'
 import { compactionWorker, handleCompactCommand } from './context/compaction.ts'
 import { indexMissingEmbeddings, rebuildHistoryIndex } from './context/index-store.ts'
 import { runRetrievalPipeline } from './context/retrieval.ts'
@@ -30,8 +32,10 @@ import { automationWorker } from './automation/index.ts'
 import { goalWorker } from './goals/index.ts'
 import { systemTurnWorker } from './chat/system-turn.ts'
 import { subbotWorker } from './chat/subbot-runtime.ts'
-import { isInternalBotInstance } from './subbots/index.ts'
-import { getDeliverable } from './deliverables/index.ts'
+import { archiveCompletedEphemeralSubbots, isInternalBotInstance } from './subbots/index.ts'
+import { dispatchPendingBotMessages } from './subbots/teams.ts'
+import { readDeliverableBinary } from './deliverables/index.ts'
+import { convertDocument, readDocument } from './deliverables/documents.ts'
 import { applyOptimizationProposal } from './self-improve/index.ts'
 
 const webRoot=fileURLToPath(new URL('../web-demo/',import.meta.url))
@@ -150,8 +154,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     onActivity:()=>broadcast()
   })
   const onWakeSubbot=(subbotId:string,msg:any)=>{
-    subbots.wakeSubbotByMessage(subbotId,msg)
-    if(opts.chat!==false)void subbots.tick()
+    return opts.chat!==false&&subbots.wakeSubbotByMessage(subbotId,msg)
   }
   const chat=mainWorker(db,dataDir,opts.chatProvider,sendChatDelta,plugins,toolServices,onWakeSubbot)
   systemTurns=systemTurnWorker(db,dataDir,{
@@ -222,30 +225,50 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         res.write(': connected\n\n');streams.set(res,cursor);res.on('close',()=>streams.delete(res));broadcast();return
       }
       const b=method==='GET'?{}:await body(req)
+      if(path==='/chat/plugins/dependencies'&&['GET','POST'].includes(method)){
+        if(!principal.owner||!isLocal(req))fail('本机依赖管理限本机所有者',403)
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        return json(res,200,await documentSetup(dataDir,method==='POST'?b:undefined,ctrl.signal))
+      }
       if(path==='/chat/plugins'&&['GET','POST'].includes(method)){
         if(!principal.owner||!isLocal(req))fail('插件管理限本机所有者',403)
         if(b.projectId)mustProject(b.projectId)
         await plugins.ready
         const ctrl=new AbortController()
         res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
-        const result=method==='GET'?plugins.list():await plugins.manage(b,ctrl.signal)
+        const result=method==='GET'?plugins.list():await plugins.manage(b,ctrl.signal,true)
         chat.revalidate()
         subbots.revalidate()
         coordination.revalidate()
         automation.revalidatePluginDependencies()
         return json(res,200,result)
       }
+      if(method==='POST'&&(path==='/deliverables/convert'||path==='/documents/read')){
+        if(!principal.owner||!isLocal(req))fail('文档操作限本机所有者',403)
+        if(b.requestId!=null&&(typeof b.requestId!=='string'||!b.requestId.length||b.requestId.length>256))fail('requestId 无效')
+        const projectId=b.projectId??null
+        if(projectId!==null)mustProject(projectId)
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        const access={
+          projectId,botId:'main',readRoots:chatPolicy(dataDir).readRoots,attachmentIds:b.attachmentId?[b.attachmentId]:[],
+          signal:ctrl.signal,
+          request:b.requestId?{principalId:principal.id,requestId:b.requestId,signature:hash(JSON.stringify([method,path,stable(b)]))}:undefined
+        }
+        const result=await (path==='/documents/read'?readDocument(db,dataDir,b,access):convertDocument(db,dataDir,b,access))
+        if(path==='/deliverables/convert')broadcast()
+        return json(res,200,result)
+      }
       const deliverableDownloadMatch=path.match(/^\/deliverables\/([\w-]{1,128})\/download$/)
       if(method==='GET'&&deliverableDownloadMatch){
         if(!principal.owner||!isLocal(req))fail('交付物下载限本机所有者',403)
-        const d=getDeliverable(db,deliverableDownloadMatch[1])
-        if(!d.attachmentId)fail('该交付物没有可下载的附件内容',404)
-        const att=homeRead(db,dataDir,'/attachments/'+encodeURIComponent(d.attachmentId),d.projectId)
-        if(!att||typeof att.data!=='string')fail('交付物附件读取失败',404)
-        const bytes=Buffer.from(att.data,'base64')
+        const {item:d,bytes,mime:contentType}=readDeliverableBinary(db,dataDir,deliverableDownloadMatch[1],
+          url.searchParams.has('version')?Number(url.searchParams.get('version')):undefined)
         const filename=d.filename||(d.title+'.'+d.format)
         res.writeHead(200,{
-          'Content-Type':att.contentType||'application/octet-stream',
+          'Content-Type':contentType,
+          'X-Content-Type-Options':'nosniff',
           'Content-Length':bytes.length,
           'Cache-Control':'no-store',
           'Content-Disposition':"attachment; filename*=UTF-8''"+encodeURIComponent(filename.toWellFormed()).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16))
@@ -473,17 +496,21 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     dueReminders(db,opts.desktop?.notify)
     await automation.tick()
     goals.tick()
+    dispatchPendingBotMessages(db,dataDir,onWakeSubbot,opts.chat!==false)
     if(opts.chat!==false){
       await compaction.tick()
       await systemTurns.tick()
       await subbots.tick()
+      await coordination.tick()
+      archiveCompletedEphemeralSubbots(db,dataDir,plugins)
     }
     broadcast()
   }
   const interval=setInterval(()=>{
     nodes.flush();apiBots.tick();chat.revalidate();subbots.revalidate();coordination.revalidate();expireApprovals(db);dueReminders(db,opts.desktop?.notify);
-    void automation.tick();goals.tick();broadcast()
+    void automation.tick();goals.tick();dispatchPendingBotMessages(db,dataDir,onWakeSubbot,opts.chat!==false);broadcast()
     if(opts.chat!==false){
+      archiveCompletedEphemeralSubbots(db,dataDir,plugins)
       void chat.tick();void subbots.tick();void coordination.tick();void compaction.tick();void systemTurns.tick();void runPeriodicDreaming()
     }
   },500)
@@ -505,9 +532,10 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     const closingAutomation=automation.close()
     const closingSystemTurns=systemTurns.close()
     const closingSubbots=subbots.close()
+    const closingMcp=plugins.closeMcp()
     for(const r of streams.keys())r.end()
     await new Promise<void>((done)=>server.close(()=>done()))
-    await Promise.all([closingAutomation,closingSystemTurns,closingSubbots])
+    await Promise.all([closingAutomation,closingSystemTurns,closingSubbots,closingMcp])
     db.close()
   }}
 }

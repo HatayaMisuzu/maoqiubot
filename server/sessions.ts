@@ -8,15 +8,19 @@ import { deleteIndexEntry, rebuildHistoryIndex } from './context/index-store.ts'
 import { hasHistoryFts } from './db/nextgen.ts'
 import { extractQueryTerms } from './context/retrieval.ts'
 import { getSubbot, isInternalBotInstance, resolveSubbotModel, subbotAdapterKey } from './subbots/index.ts'
+import { effectiveDataSharing } from './chat/principal.ts'
 
 type Sharing = Pick<ModelConfig,'shareProject'|'sharePersonal'|'shareAttachments'> | undefined
 const readable = (state:string) => state==='active' || state==='archived'
 const visibleMessage = `m.kind IN ('message','task_update') AND COALESCE(json_extract(m.data,'$.communication.visibility'),'user_visible')='user_visible'`
+const messageInThreadScope = `(m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId
+  AND task.projectId IS (SELECT projectId FROM threads WHERE id=m.threadId)))`
 const afterReset = `COALESCE((SELECT anchor.rowid FROM thread_context_resets reset JOIN messages anchor ON anchor.id=reset.throughMessageId
   WHERE reset.threadId=m.threadId),0)`
 const historyRows = `FROM messages m JOIN threads t ON t.id=m.threadId
   LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=m.threadId
-  WHERE t.state IN ('active','archived') AND t.instanceId=? AND ${visibleMessage}
+  WHERE t.state IN ('active','archived') AND t.instanceId=? AND ${visibleMessage} AND ${messageInThreadScope}
+  AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
   AND COALESCE(parent.kind,'')<>'deleted_message' AND m.rowid>${afterReset} AND COALESCE(parent.rowid,m.rowid)>${afterReset}`
 
 function integer(value:unknown, fallback:number, max:number, min=1){
@@ -123,8 +127,10 @@ function targetSharing(db:DatabaseSync,dir:string,target:any):Sharing{
   if(inst.adapterKey===subbotAdapterKey){
     const sub=getSubbot(db,dir,String(target.instanceId))
     const resolved=resolveSubbotModel(dir,sub)
-    if(resolved.protocol==='plugin')return {sharePersonal:false,shareProject:false,shareAttachments:false}
-    return resolved.config?.model
+    return effectiveDataSharing({
+      provider:!resolved.available?'unknown':resolved.protocol==='codex_cli'?'codex':resolved.protocol==='plugin'?'plugin':'configured',
+      model:resolved.config?.model,permissions:sub.permissions
+    })
   }
   return inst.adapterKey==='model-api'?selectedModel(dir,inst.profileId)?.model:undefined
 }
@@ -157,10 +163,11 @@ export function shareThread(db:DatabaseSync,dir:string,sourceId:string,args:any,
   const selected=args.messageIds
   if(selected!==undefined&&(!Array.isArray(selected)||!selected.length||selected.some(id=>typeof id!=='string')||new Set(selected).size!==selected.length))
     fail('请选择有效且不重复的消息')
-  const rows=db.prepare(`SELECT m.* FROM messages m WHERE m.threadId=? AND ${visibleMessage}
+  const rows=db.prepare(`SELECT m.* FROM messages m WHERE m.threadId=? AND ${visibleMessage} AND ${messageInThreadScope}
     AND m.rowid>${afterReset} AND NOT EXISTS(SELECT 1 FROM messages parent WHERE parent.threadId=m.threadId
       AND parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo'))
-      AND (parent.rowid<=${afterReset} OR parent.kind='deleted_message'))
+      AND (parent.rowid<=${afterReset} OR parent.kind='deleted_message' OR (parent.taskId IS NOT NULL AND NOT EXISTS(
+        SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS (SELECT projectId FROM threads WHERE id=m.threadId)))))
     AND (? IS NULL OR m.id IN(SELECT value FROM json_each(?))) ORDER BY m.rowid`).iterate(sourceId,selected?1:null,JSON.stringify(selected??[]))
   const items:SharedItem[]=[]
   const model=targetSharing(db,dir,target)

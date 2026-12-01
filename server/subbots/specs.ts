@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required } from '../db/index.ts'
 import { resetChatContext } from '../home/visibility.ts'
+import { recordBotTaskEvent } from './teams.ts'
 
 export type SpecCategory = 'requirement' | 'constraint' | 'decision' | 'acceptance'
 export type SpecStatus = 'active' | 'superseded' | 'archived'
@@ -133,6 +134,15 @@ export function assertSpecsFitBudget(snapshot: ProjectSpecSnapshot, maxChars: nu
   }
 }
 
+export function recordAppliedProjectSpecs(db: DatabaseSync, taskId: string, snapshot: ProjectSpecSnapshot) {
+  const latest = authoritativeProjectSpecs(db, snapshot.projectId)
+  const fresh = snapshot.versionDigest === latest.versionDigest
+  db.prepare(`UPDATE tasks SET specSnapshot=?,supervisionState=CASE WHEN ? THEN
+    json_remove(COALESCE(supervisionState,'{}'),'$.specOutdated','$.specOutdatedAt','$.specOutdatedReason','$.taskSpecDigest','$.latestSpecDigest')
+    ELSE supervisionState END WHERE id=? AND projectId=?`)
+    .run(JSON.stringify({versionDigest:snapshot.versionDigest,versions:snapshot.versions}),Number(fresh),taskId,snapshot.projectId)
+}
+
 function flagTasksWithOutdatedSpecs(db: DatabaseSync, projectId: string, latestDigest: string, reason: string) {
   const activeTasks = db.prepare(`
     SELECT id, instanceId, workThreadId, specSnapshot, supervisionState
@@ -152,6 +162,9 @@ function flagTasksWithOutdatedSpecs(db: DatabaseSync, projectId: string, latestD
       sup.taskSpecDigest = snap.versionDigest
       sup.latestSpecDigest = latestDigest
       db.prepare('UPDATE tasks SET supervisionState=? WHERE id=?').run(JSON.stringify(sup), task.id)
+      const run = one(db, 'SELECT id FROM runs WHERE taskId=? AND instanceId=? ORDER BY rowid DESC LIMIT 1', task.id, task.instanceId)
+      if (run) recordBotTaskEvent(db, { taskId: task.id, runId: run.id, kind: 'supervision',
+        body: `${reason}。当前任务使用的版本 ${snap.versionDigest} 已过期，需要按最新规范核对。` })
       outdatedTaskIds.push(String(task.id))
     }
   }
@@ -268,7 +281,7 @@ export function updateProjectSpec(
     // Keep linked Home record synced
     if (current.homeRecordId) {
       const rec = one(db, 'SELECT id, revision, forgotten FROM records WHERE id=?', current.homeRecordId)
-      if (rec && !rec.forgotten) {
+      if (rec && (!rec.forgotten || current.status !== 'active' && status === 'active')) {
         if (status !== 'active') {
           db.prepare('UPDATE records SET forgotten=1, updated_at=? WHERE id=?').run(ts, rec.id)
         } else {
@@ -285,7 +298,7 @@ export function updateProjectSpec(
             shareDerived: true,
             independentKnowledge: false
           }
-          db.prepare('UPDATE records SET revision=?, updated_at=? WHERE id=?').run(nextRev, ts, rec.id)
+          db.prepare('UPDATE records SET revision=?, forgotten=0, updated_at=? WHERE id=?').run(nextRev, ts, rec.id)
           db.prepare('INSERT INTO record_revisions VALUES(?,?,?,?)').run(rec.id, nextRev, JSON.stringify(snapshot), ts)
         }
       }

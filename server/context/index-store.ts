@@ -1,12 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { now, one } from '../db/index.ts'
 import { hasHistoryFts } from '../db/nextgen.ts'
+import { effectiveDataSharing } from '../chat/principal.ts'
 import { selectedModel } from '../chat/model-settings.ts'
 import { requestEmbeddings } from '../chat/compatible.ts'
 import { contextSettings } from './settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
-import type { ContextSegmentRecord } from './segments.ts'
-import { isInternalBotInstance } from '../subbots/index.ts'
+import { readableSegmentScope, shareScopeAllowed, type ContextSegmentRecord } from './segments.ts'
+import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
 
 const secretPattern = /(?:password|api[-_ ]?key|access token|private key|密码|密钥|令牌|私钥|\b(?:sk|ghp|xoxb|AIza)[-_][a-z0-9_-]{12,})/i
 
@@ -20,6 +21,7 @@ export function isIndexableMessage(row: any, db?: DatabaseSync): boolean {
   let data: any = {}
   try { data = typeof row.data === 'string' ? JSON.parse(row.data) : (row.data ?? {}) } catch {}
   if ((data?.communication?.visibility ?? 'user_visible') !== 'user_visible') return false
+  if (data?.communication?.type === 'automation_notice') return false
   return true
 }
 
@@ -99,6 +101,7 @@ export function indexMessage(db: DatabaseSync, messageId: string): number | null
     JOIN threads t ON t.id=m.threadId
     LEFT JOIN thread_context_resets r ON r.threadId=m.threadId
     WHERE m.id=?
+      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
   `, messageId)
   if (!row || !isIndexableMessage(row, db) || Number(row.sourceRowid) <= Number(row.resetRowid)) {
     deleteIndexEntry(db, 'message', messageId)
@@ -250,6 +253,7 @@ export type EmbeddingBackend = {
   providerId: string
   model: string
   version: string
+  plugin: boolean
   sharePersonal: boolean
   shareProject: boolean
   shareAttachments: boolean
@@ -266,6 +270,7 @@ export function resolveEmbeddingBackend(dir: string, plugins?: PluginHost): Embe
       providerId: pluginEmb.id,
       model: pluginEmb.model,
       version: pluginEmb.version ?? '1',
+      plugin: true,
       sharePersonal: true,
       shareProject: true,
       shareAttachments: false,
@@ -283,11 +288,23 @@ export function resolveEmbeddingBackend(dir: string, plugins?: PluginHost): Embe
       providerId: config.model.id,
       model: modelName,
       version: settings.embeddingPath,
+      plugin: false,
       sharePersonal: config.model.sharePersonal,
       shareProject: config.model.shareProject,
       shareAttachments: config.model.shareAttachments,
       async embed(texts, signal) {
+        const snapshot = JSON.stringify(config)
+        const ensureCurrent = () => {
+          const liveSettings = contextSettings(dir)
+          if (liveSettings.embeddingModelId !== settings.embeddingModelId ||
+              liveSettings.embeddingModelName !== settings.embeddingModelName || liveSettings.embeddingPath !== settings.embeddingPath ||
+              JSON.stringify(selectedModel(dir, config.model.id)) !== snapshot)
+            throw new Error('向量模型配置或共享授权已变化')
+        }
+        ensureCurrent()
         const res = await requestEmbeddings(config, texts, { model: modelName, path: settings.embeddingPath, signal })
+        signal?.throwIfAborted()
+        ensureCurrent()
         return { vectors: res.vectors, dimensions: res.dimensions }
       }
     }
@@ -305,25 +322,60 @@ export async function indexMissingEmbeddings(
   if (!backend) return { enabled: false, indexed: 0, skippedSensitive: 0 }
   const limit = Math.max(1, Math.min(64, options.limit ?? 24))
   const candidates = db.prepare(`
-    SELECT e.key, e.projectId, e.hasAttachments, e.body
+    SELECT e.key, e.projectId, e.hasAttachments, e.body, e.role, e.kind, t.instanceId, s.shareScope,
+      COALESCE(json_array_length(parent.refs),0)+COALESCE(json_array_length(parent.data,'$.attachmentIds'),0) AS parentAttachments
     FROM history_index_entries e
     JOIN threads t ON t.id=e.threadId
+    LEFT JOIN context_segments s ON e.kind='segment' AND s.segmentId=e.objectId
+    LEFT JOIN messages m ON e.kind='message' AND m.id=e.objectId
+    LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=t.id
+    LEFT JOIN thread_context_resets r ON r.threadId=t.id
+    LEFT JOIN messages anchor ON anchor.id=r.throughMessageId
     WHERE t.state IN ('active','archived') AND (t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots))
-      AND (? IS NULL OR e.threadId=?)
+      AND e.projectId IS t.projectId AND e.contextRevision=COALESCE(t.contextRevision,0)
+      AND e.resetVersion=COALESCE(r.version,0) AND e.sourceRowid>COALESCE(anchor.rowid,0)
+      AND ((e.kind='segment' AND s.status='active' AND ${readableSegmentScope}) OR (e.kind='message' AND m.kind IN ('message','task_update')
+        AND COALESCE(parent.kind,'')<>'deleted_message' AND COALESCE(parent.rowid,m.rowid)>COALESCE(anchor.rowid,0)
+        AND COALESCE(json_extract(m.data,'$.communication.type'),'')<>'automation_notice'
+        AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
+        AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
+        AND COALESCE(json_extract(m.data,'$.communication.visibility'),'user_visible')='user_visible'))
+      AND (? OR e.projectId IS ?) AND (? IS NULL OR e.threadId=?)
       AND NOT EXISTS(
         SELECT 1 FROM history_embeddings v
         WHERE v.entryKey=e.key AND v.providerId=? AND v.model=? AND v.version=?
       )
     ORDER BY e.sourceRowid DESC LIMIT ?
-  `).all(options.threadId ?? null, options.threadId ?? null, backend.providerId, backend.model, backend.version, limit) as any[]
+  `).all(Number(options.projectId === undefined), options.projectId ?? null, options.threadId ?? null, options.threadId ?? null, backend.providerId, backend.model, backend.version, limit) as any[]
 
+  const botGrants = new Map<string, ReturnType<typeof effectiveDataSharing> | null>()
+  const getBotSharing = (row: any) => {
+    const key = JSON.stringify([row.instanceId, row.projectId])
+    if (!botGrants.has(key)) {
+      try {
+        const bot = assertSubbotScopeAllowed(db, row.instanceId, row.projectId ?? null, false)
+        const model = resolveSubbotModel(dir, bot, options.plugins)
+        botGrants.set(key, !model.available || backend.plugin ? null : effectiveDataSharing({
+          provider: model.pluginModel ? 'plugin' : model.config ? 'configured' : 'codex',
+          model: model.config?.model, permissions: bot.permissions
+        }))
+      } catch { botGrants.set(key, null) }
+    }
+    return botGrants.get(key)
+  }
   const eligible: any[] = []
   let skippedSensitive = 0
   for (const row of candidates) {
     const isProject = row.projectId != null
     if (isProject && !backend.shareProject) continue
     if (!isProject && !backend.sharePersonal) continue
-    if (row.hasAttachments && !backend.shareAttachments) continue
+    const botSharing = row.instanceId === 'main' ? null : getBotSharing(row)
+    if (row.instanceId !== 'main' && !(isProject ? botSharing?.shareProject : botSharing?.sharePersonal)) continue
+    const includeAttachments = backend.shareAttachments && botSharing?.shareAttachments !== false
+    const includePersonal = backend.sharePersonal && botSharing?.sharePersonal !== false
+    const includeProject = backend.shareProject && botSharing?.shareProject !== false
+    if (row.kind === 'message' && !includeAttachments && (row.hasAttachments || row.parentAttachments || row.role !== 'user')) continue
+    if (row.kind === 'segment' && !shareScopeAllowed(String(row.shareScope), { includeAttachments, includePersonal, includeProject })) continue
     if (secretPattern.test(String(row.body))) {
       skippedSensitive++
       continue
@@ -331,8 +383,27 @@ export async function indexMissingEmbeddings(
     eligible.push(row)
   }
   if (!eligible.length) return { enabled: true, indexed: 0, skippedSensitive }
+  const abort = new AbortController()
+  const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal
+  const compareGrants = () => {
+    if (!db.isOpen) throw new Error('工作台已经关闭')
+    for (const [key, before] of liveGrants) {
+      const [instanceId, projectId] = JSON.parse(key)
+      botGrants.delete(key)
+      if (JSON.stringify(getBotSharing({ instanceId, projectId })) !== JSON.stringify(before))
+        throw new Error('小毛球向量索引共享授权已变化')
+    }
+  }
+  const liveGrants = new Map(botGrants)
+  const verify = setInterval(() => {
+    try { compareGrants() } catch (error) { abort.abort(error) }
+  }, 250)
+  verify.unref()
   try {
-    const res = await backend.embed(eligible.map(r => String(r.body).slice(0, 4000)), options.signal)
+    signal.throwIfAborted()
+    const res = await backend.embed(eligible.map(r => String(r.body).slice(0, 4000)), signal)
+    signal.throwIfAborted()
+    compareGrants()
     const stmt = db.prepare(`
       INSERT OR REPLACE INTO history_embeddings(entryKey, providerId, model, dimensions, version, vector, updatedAt)
       VALUES(?,?,?,?,?,?,?)
@@ -344,6 +415,8 @@ export async function indexMissingEmbeddings(
     return { enabled: true, indexed: eligible.length, skippedSensitive }
   } catch (e) {
     return { enabled: true, indexed: 0, skippedSensitive, error: (e as Error).message }
+  } finally {
+    clearInterval(verify)
   }
 }
 

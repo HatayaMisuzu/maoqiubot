@@ -1,13 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { startServer } from '../server/index.ts'
 import { assertSpecsFitBudget, authoritativeProjectSpecs } from '../server/subbots/specs.ts'
-import { sendBotMessage } from '../server/subbots/teams.ts'
+import { listBotMessages, sendBotMessage, supervisionOverview } from '../server/subbots/teams.ts'
 
 async function eventually(fn, timeoutMs = 6000) {
   const deadline = Date.now() + timeoutMs
@@ -300,6 +300,18 @@ test('项目协作小组、无环任务依赖、Bot 间结构化通信与唤醒�
   }, { id: sub1.id, kind: 'subbot' })
   assert.equal(msgDup.message.id, msgPeer.message.id)
   assert.equal(msgDup.deduplicated, true)
+  const anotherScope=sendBotMessage(app.db,{
+    projectId:proj.id,teamId:team.id,recipientBotId:sub1.id,kind:'progress',body:'另一个 Bot 使用相同去重键',dedupKey:'dedup-peer-1'
+  },{id:sub2.id,kind:'subbot'})
+  assert.notEqual(anotherScope.message.id,msgPeer.message.id)
+  assert.throws(()=>sendBotMessage(app.db,{taskId:t1.taskId,recipientBotId:'main',kind:'progress',body:'尝试关联项目任务'},
+    {id:'owner',kind:'owner'}), /任务与项目或小组范围不匹配/)
+  assert.throws(()=>sendBotMessage(app.db,{projectId:proj.id,teamId:team.id,taskId:t1.taskId,runId:t2.runId,
+    recipientBotId:'main',kind:'progress',body:'尝试关联另一任务的运行'}, {id:sub1.id,kind:'subbot'}), /运行与任务/)
+  const personalMessage=sendBotMessage(app.db,{recipientBotId:'main',kind:'progress',body:'个人范围消息'}, {id:'owner',kind:'owner'})
+  assert.deepEqual(listBotMessages(app.db,{projectId:null}).map(item=>item.id),[personalMessage.message.id])
+  assert.equal(supervisionOverview(app.db,null).tasks.length,0)
+  assert.ok(supervisionOverview(app.db).tasks.some(task=>task.id===t1.taskId))
 
   // Loop depth guard (> 6 rejected)
   let prevId = msgPeer.message.id
@@ -319,9 +331,24 @@ test('项目协作小组、无环任务依赖、Bot 间结构化通信与唤醒�
     teamId: team.id,
     recipientBotId: sub2.id,
     kind: 'reply',
+    body: '原发件人不能冒充回复者',
+    replyTo: prevId
+  }, { id: sub1.id, kind: 'subbot' }), /收发双方不匹配/)
+  assert.throws(() => sendBotMessage(app.db, {
+    projectId: proj.id,
+    teamId: team.id,
+    recipientBotId: sub1.id,
+    kind: 'reply',
     body: '第 7 跳应被熔断',
     replyTo: prevId
-  }, { id: sub1.id, kind: 'subbot' }), /通信深度超过上限/)
+  }, { id: sub2.id, kind: 'subbot' }), /通信深度超过上限/)
+  assert.throws(() => sendBotMessage(app.db, {
+    projectId: proj.id,
+    teamId: team.id,
+    recipientBotId: sub1.id,
+    kind: 'question',
+    body: '省略回复 ID 仍然不能绕过因果链深度'
+  }, { id: sub2.id, kind: 'subbot' }, { causedBy: prevId }), /通信深度超过上限/)
 
   // 4. User direct instruction overrides active task -> records user_override notice to Maoqiu!
   const workTh2 = await api(`/threads/${t2.workThreadId}`)
@@ -335,4 +362,179 @@ test('项目协作小组、无环任务依赖、Bot 间结构化通信与唤醒�
   const superv = await api(`/supervision?projectId=${proj.id}`)
   assert.ok(superv.teams.some(x => x.id === team.id))
   assert.ok(superv.tasks.some(x => x.id === t1.taskId))
+})
+
+test('自动协调模型超时会标记失败且只保存安全的超时原因，受阻任务不重复运行', async t => {
+  let coordinatorCalls = 0, project
+  const goal = '创建一只小毛球，查阅权威规范后向主 Bot 提问并等待项目事实。'
+  const secretDiagnostic = 'fixture-private-credential-must-not-be-persisted'
+  const { api, app } = await createApp(t, { chatProvider: {
+    name: 'fixture-coordination-timeout',
+    async generate(prompt) {
+      const body = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1))
+      if (body.type === 'question') {
+        coordinatorCalls++
+        throw new DOMException(secretDiagnostic, 'TimeoutError')
+      }
+      if (body.currentUserRequest === goal) {
+        const bots = body.toolResults.filter(receipt => receipt.tool === 'subbot_manage' && receipt.ok).map(receipt => receipt.result)
+        if (!bots.length) return { action: 'tool', tool: 'subbot_manage', arguments: JSON.stringify({
+          action: 'create', displayName: '等待项目事实小毛球', projectIds: [project.id], personalScope: false
+        }) }
+        const tasks = body.toolResults.filter(receipt => receipt.tool === 'task_delegate' && receipt.ok)
+        if (!tasks.length) return { action: 'tool', tool: 'task_delegate', arguments: JSON.stringify({
+          instanceId: bots[0].id, goal: '先查阅项目规范，再向主 Bot 提问等待已确认事实。', coordination: 'assist'
+        }) }
+        return { action: 'reply', text: '小毛球已派发。' }
+      }
+      if (prompt.includes('等待项目事实小毛球')) {
+        if (!body.toolResults.some(receipt => receipt.tool === 'project_spec_manage')) return {
+          action: 'tool', tool: 'project_spec_manage', arguments: JSON.stringify({ action: 'list' })
+        }
+        if (!body.toolResults.some(receipt => receipt.tool === 'bot_message_send')) return {
+          action: 'tool', tool: 'bot_message_send', arguments: JSON.stringify({
+            recipientBotId: 'main', kind: 'question', body: '请提供项目中已确认的验收值。'
+          })
+        }
+        return { action: 'reply', text: '已提交问题。' }
+      }
+      return { action: 'reply', text: '工作已结束。' }
+    }
+  } })
+  project = await api('/projects', { name: '协调超时回执' })
+  await api('/records', { projectId: project.id, type: 'requirement', confirmation: 'user', body: '验收值 42' })
+  await api('/chat/policy', { subbotManagement: { enabled: true, allowCreate: true, allowFactCoordination: true,
+    maxSubbots: 1, allowedProjectIds: [project.id] } })
+  const origin = await api('/threads', { projectId: project.id })
+  const request = await api(`/threads/${origin.id}/messages`, { text: goal })
+  const bot = await eventually(async () => (await api('/subbots')).items.find(item => item.displayName === '等待项目事实小毛球'))
+  const assigned = await eventually(() => app.db.prepare('SELECT id AS taskId FROM tasks WHERE instanceId=?').get(bot.id))
+  const failed = await eventually(() => app.db.prepare(`SELECT j.* FROM chat_jobs j JOIN messages m ON m.id=j.messageId
+    WHERE j.kind='coordination' AND j.status='failed' AND m.taskId=?`).get(assigned.taskId))
+  const notification = await eventually(async () => {
+    const owner = await api(`/threads/${origin.id}`)
+    return owner.messages.find(item => item.data.communicationId === failed.messageId && item.data.coordinationError === 'timeout')
+  })
+  assert.match(notification.text, /等待模型答复超时/)
+  assert.equal(coordinatorCalls, 1)
+  assert.equal((await api(`/tasks/${assigned.taskId}`)).task.status, 'blocked')
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE taskId=?').get(assigned.taskId).n, 1)
+  assert.equal(app.db.prepare('SELECT 1 FROM messages WHERE text LIKE ? OR data LIKE ?').get(`%${secretDiagnostic}%`, `%${secretDiagnostic}%`), undefined)
+  assert.ok(request.messageId)
+})
+
+test('毛球自动回复项目事实并继续受阻任务，核对真实文档后推进下游与归档临时小毛球', async t => {
+  let fact, project, coordinatorCalls = 0, subbotCalls = 0
+  const goal = '请新建写作和核对小毛球，生成 DOCX 文件并接续核对。按已确认的项目事实自动协调。'
+  const { api, app, dir } = await createApp(t, { chatProvider: {
+    name: 'fixture-supervision-closeout',
+    async generate(prompt) {
+      const body = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1))
+      if (body.currentUserRequest === goal) {
+        const created = body.toolResults.filter(receipt => receipt.tool === 'subbot_manage' && receipt.ok).map(receipt => receipt.result)
+        const writer=created.find(bot=>bot.displayName==='自动归档写作小毛球')
+        const reviewer=created.find(bot=>bot.displayName==='接续小毛球')
+        if (!writer || !reviewer) return { action: 'tool', tool: 'subbot_manage', arguments: JSON.stringify({
+          action: 'create', displayName: writer ? '接续小毛球' : '自动归档写作小毛球', projectIds: [project.id],
+          personalScope: false, lifecyclePolicy: writer ? 'persistent' : 'ephemeral'
+        }) }
+        const assigned = body.toolResults.filter(receipt => receipt.tool === 'task_delegate' && receipt.ok).map(receipt => receipt.result)
+        if (assigned.length < 2) return { action: 'tool', tool: 'task_delegate', arguments: JSON.stringify({
+          instanceId: assigned.length ? reviewer.id : writer.id, goal: assigned.length ? '核对上下游分工' : '生成 DOCX 文件', coordination: 'assist',
+          ...(assigned.length ? { dependsOnTaskIds: [assigned[0].taskId] } : {})
+        }) }
+        return { action: 'reply', text: '写作任务已派发，交付后更新。' }
+      }
+      if (body.type === 'question') {
+        coordinatorCalls++
+        assert.ok(body.facts.some(entry => entry.id === fact.id))
+        return { action: 'tool', tool: 'reply_fact', arguments: JSON.stringify({ recordIds: [fact.id] }) }
+      }
+      if (prompt.includes('文件写入遇阻小毛球')) {
+        if (!body.toolResults.some(receipt => receipt.tool === 'local_files_write')) return {
+          action: 'tool', tool: 'local_files_write', arguments: JSON.stringify({
+            root: 999, path: 'results.txt', body: '未经授权的目标目录'
+          })
+        }
+        return { action: 'reply', text: '结果已更新。' }
+      }
+      if (prompt.includes('自动归档写作小毛球')) {
+        subbotCalls++
+        if (body.currentEvent.instructionOrigin === 'coordination') {
+          assert.match(body.currentUserRequest, /confirmedProjectFacts/)
+          assert.match(prompt, /之前的提问步骤已执行/)
+          assert.match(prompt, /协调事实校验值 42/)
+          if (!prompt.includes('协作回执报告')) return {
+            action: 'tool', tool: 'deliverable_create', arguments: JSON.stringify({
+              format: 'docx', title: '协作回执报告', content: '# 项目事实\n\n协调事实校验值 42。'
+            })
+          }
+          return { action: 'reply', text: '已按已确认的项目事实创建报告。' }
+        }
+        assert.ok(!prompt.includes('需要毛球确认校验值'), '发出待协作的问题后，应释放小毛球运行而不是继续轮询')
+        if (!body.toolResults.some(receipt => receipt.tool === 'project_spec_manage')) return {
+          action: 'tool', tool: 'project_spec_manage', arguments: JSON.stringify({ action: 'list' })
+        }
+        return {
+          action: 'tool', tool: 'bot_message_send', arguments: JSON.stringify({
+            recipientBotId: 'main', kind: 'question', body: '需要毛球确认校验值。', dedupKey: 'one-question'
+          })
+        }
+      }
+      return { action: 'reply', text: '工作已结束。' }
+    }
+  } })
+  project = await api('/projects', { name: '自动闭环验证' })
+  fact = await api('/records', { projectId: project.id, type: 'requirement', confirmation: 'user', body: '协调事实校验值 42' })
+  const origin = await api('/threads', { projectId: project.id })
+  await api('/chat/policy', { subbotManagement: {
+    enabled: true, allowCreate: true, allowFactCoordination: true, allowedProjectIds: [project.id]
+  } })
+  const request = await api(`/threads/${origin.id}/messages`, { text: goal })
+  const writer = await eventually(async () => (await api('/subbots')).items.find(item => item.displayName === '自动归档写作小毛球'))
+  const downstream = await eventually(async () => (await api('/subbots')).items.find(item => item.displayName === '接续小毛球'))
+  assert.equal(writer.createdBy, 'main_bot')
+  assert.equal(downstream.createdBy, 'main_bot')
+  const first = await eventually(() => app.db.prepare(`SELECT t.id AS taskId,r.id AS runId,t.brief FROM tasks t
+    JOIN runs r ON r.taskId=t.id WHERE t.instanceId=? ORDER BY r.rowid LIMIT 1`).get(writer.id))
+  assert.equal(JSON.parse(first.brief).coordination.preauthorizedFactCoordination, true)
+  const second = await eventually(() => app.db.prepare('SELECT id AS taskId FROM tasks WHERE instanceId=?').get(downstream.id))
+  assert.ok(app.db.prepare('SELECT 1 FROM task_dependencies WHERE taskId=? AND dependsOnTaskId=?').get(second.taskId,first.taskId),
+    JSON.stringify({first,second,dependencies:app.db.prepare('SELECT * FROM task_dependencies').all()}))
+
+  await eventually(async () => (await api(`/tasks/${first.taskId}`)).task.status === 'completed' &&
+    (await api(`/tasks/${second.taskId}`)).task.status === 'completed')
+  const task = await api(`/tasks/${first.taskId}`)
+  assert.notEqual(task.run.id, first.runId)
+  assert.equal(coordinatorCalls, 1)
+  assert.equal(subbotCalls, 4)
+  const doc = app.db.prepare('SELECT * FROM deliverables WHERE taskId=? AND runId=?').get(first.taskId, task.run.id)
+  assert.equal(doc.status, 'verified')
+  assert.equal(readFileSync(join(dir, 'attachments', doc.attachmentId)).subarray(0, 2).toString(), 'PK')
+  const ownerThread = await eventually(async () => {
+    const value = await api(`/threads/${origin.id}`)
+    return value.messages.some(item => item.data.deliveryCheck?.deliverables?.some(result => result.id === doc.id && result.status === 'verified')) && value
+  })
+  assert.ok(ownerThread.messages.some(item => item.data.coordinationAction === 'reply'))
+  assert.ok(ownerThread.messages.some(item => item.data.replyTo === request.messageId && item.text.includes('写作任务已派发')))
+  assert.ok(!ownerThread.messages.some(item => item.data.replyTo === request.messageId && item.kind === 'proposal'))
+  await eventually(async () => (await api(`/subbots/${writer.id}`)).lifecycleState === 'archived')
+  assert.equal((await api(`/subbots/${downstream.id}`)).lifecycleState, 'active')
+  await api(`/subbots/${writer.id}/lifecycle`, { action: 'restore' })
+  await sleep(550)
+  assert.equal((await api(`/subbots/${writer.id}`)).lifecycleState, 'active')
+
+  const unverified = await api('/subbots', { displayName: '空结果小毛球', projectIds: [project.id], lifecyclePolicy: 'ephemeral' })
+  const missing = await api('/tasks', { originThreadId: origin.id, instanceId: unverified.id, projectId: project.id,
+    goal: '生成 PDF 文件' })
+  await eventually(async () => (await api(`/tasks/${missing.taskId}`)).task.status === 'awaiting_review')
+  assert.equal((await api(`/subbots/${unverified.id}`)).lifecycleState, 'active')
+
+  const blockedWriter = await api('/subbots', { displayName: '文件写入遇阻小毛球', projectIds: [project.id], lifecyclePolicy: 'ephemeral' })
+  const failedWrite = await api('/tasks', { originThreadId: origin.id, instanceId: blockedWriter.id, projectId: project.id,
+    goal: '更新本地结果' })
+  await eventually(async () => (await api(`/tasks/${failedWrite.taskId}`)).task.status === 'partial')
+  assert.ok(app.db.prepare(`SELECT 1 FROM messages WHERE taskId=? AND kind='tool'
+    AND json_extract(data,'$.tool')='local_files_write' AND json_extract(data,'$.ok')=0`).get(failedWrite.taskId))
+  assert.equal((await api(`/subbots/${blockedWriter.id}`)).lifecycleState, 'active')
 })

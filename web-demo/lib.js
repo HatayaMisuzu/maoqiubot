@@ -439,8 +439,8 @@ export async function download(id) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-export async function downloadDeliverable(id) {
-  const response = await fetch('/api/v1/deliverables/' + url(id) + '/download', { headers: headers() });
+export async function downloadDeliverable(id, version) {
+  const response = await fetch('/api/v1/deliverables/' + url(id) + '/download' + (version ? '?version=' + url(version) : ''), { headers: headers() });
   if (!response.ok) throw Error('无法下载交付物（' + response.status + '）');
   const encoded = response.headers.get('Content-Disposition')?.split("filename*=UTF-8''")[1];
   const a = el('a');

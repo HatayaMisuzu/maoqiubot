@@ -15,6 +15,7 @@ export type SubbotModelMode = 'inherit' | 'explicit'
 export type SubbotManagementPolicy = {
   enabled: boolean
   allowCreate: boolean
+  allowFactCoordination: boolean
   allowUpdateRole: boolean
   allowAssignTools: boolean
   allowSelectModel: boolean
@@ -108,6 +109,7 @@ export function defaultSubbotManagementPolicy(): SubbotManagementPolicy {
   return {
     enabled: false,
     allowCreate: false,
+    allowFactCoordination: false,
     allowUpdateRole: false,
     allowAssignTools: false,
     allowSelectModel: false,
@@ -143,6 +145,7 @@ export function subbotManagementPolicy(dir: string): SubbotManagementPolicy {
     ...def,
     enabled: raw.enabled === true,
     allowCreate: raw.allowCreate === true,
+    allowFactCoordination: raw.allowFactCoordination === true,
     allowUpdateRole: raw.allowUpdateRole === true,
     allowAssignTools: raw.allowAssignTools === true,
     allowSelectModel: raw.allowSelectModel === true,
@@ -163,7 +166,7 @@ export function normalizeSubbotManagementPolicy(input: any, current: SubbotManag
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('小毛球管理授权配置须为对象')
   const next: SubbotManagementPolicy = { ...current }
   for (const key of [
-    'enabled', 'allowCreate', 'allowUpdateRole', 'allowAssignTools',
+    'enabled', 'allowCreate', 'allowFactCoordination', 'allowUpdateRole', 'allowAssignTools',
     'allowSelectModel', 'allowManageTeams', 'allowPauseArchive', 'allowDeleteArchived'
   ] as const) {
     if (input[key] === undefined) continue
@@ -261,7 +264,7 @@ export function resolveSubbotModel(
       modelName: '本机 Codex',
       protocol: 'codex',
       available: true,
-      supportsTools: false,
+      supportsTools: true,
       supportsStructured: true,
       config: null,
       pluginModel: null
@@ -509,6 +512,16 @@ function normalizeProjectIds(db: DatabaseSync, raw: unknown, fallback: string[])
     if (!one(db, 'SELECT 1 FROM projects WHERE id=?', pid)) fail(`项目 ${pid} 不存在`, 404)
   }
   return unique
+}
+
+export function canPreauthorizeFactCoordination(db: DatabaseSync, dir: string, projectId: string | null, subbotId: string) {
+  const policy = subbotManagementPolicy(dir)
+  if (!projectId || readChatPolicyRaw(dir).task === false || !policy.enabled || !policy.allowFactCoordination ||
+      policy.allowedProjectIds && !policy.allowedProjectIds.includes(projectId) || !isSubbotId(db, subbotId)) return false
+  try {
+    const { permissions } = assertSubbotScopeAllowed(db, subbotId, projectId, true)
+    return permissions.allowHomeRead && permissions.allowExternalShare
+  } catch { return false }
 }
 
 export function checkMainBotSubbotAuthorization(
@@ -975,6 +988,32 @@ export function subbotImpact(db: DatabaseSync, subbotId: string) {
     canPurgeData: ['archived', 'deleted'].includes(subbot.lifecycleState) && !hasBlockingRuns,
     note: '归档会阻止新任务并暂停关联自动计划与目标；删除实例前须先归档，且默认保留独立交付物、项目资料、任务来源与审计引用。清除私有记忆或归档会话是独立操作。'
   }
+}
+
+export function archiveCompletedEphemeralSubbots(db: DatabaseSync, dir: string, plugins?: PluginHost) {
+  return inTransaction(db, () => {
+    const ready = db.prepare(`SELECT s.id FROM subbots s
+      WHERE s.lifecyclePolicy='ephemeral' AND s.lifecycleState='active'
+      AND EXISTS(SELECT 1 FROM tasks t JOIN messages m ON m.taskId=t.id AND m.threadId=t.workThreadId
+        WHERE t.instanceId=s.id AND t.status IN ('completed','verified') AND m.createdAt>=s.updatedAt
+        AND ((m.role='assistant' AND m.kind='message') OR m.kind='review'))
+      AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.instanceId=s.id AND t.status NOT IN ('completed','verified','cancelled'))
+      AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.instanceId=s.id AND r.status NOT IN ('completed','failed','blocked','cancelled'))
+      AND NOT EXISTS(SELECT 1 FROM commands c WHERE c.instanceId=s.id AND c.status IN ('queued','sent','received','waiting','held','uncertain','waiting_dep'))
+      AND NOT EXISTS(SELECT 1 FROM chat_jobs j JOIN threads t ON t.id=j.threadId WHERE t.instanceId=s.id
+        AND j.status IN ('queued','working','awaiting_approval','budget_paused'))
+      AND NOT EXISTS(SELECT 1 FROM chat_jobs j JOIN messages m ON m.id=j.messageId JOIN tasks t ON t.id=m.taskId
+        WHERE t.instanceId=s.id AND j.kind='coordination' AND j.status IN ('queued','working'))
+      AND NOT EXISTS(SELECT 1 FROM chat_jobs j JOIN bot_messages m ON m.id=j.messageId WHERE j.kind='bot_delivery' AND j.status='queued'
+        AND m.recipientBotId=s.id)
+      AND NOT EXISTS(SELECT 1 FROM bot_messages b WHERE b.senderBotId=s.id AND b.kind IN ('question','blocked')
+        AND (b.dedupKey IS NULL OR b.dedupKey NOT LIKE 'task-event:%') AND b.createdAt>=s.updatedAt
+        AND NOT EXISTS(SELECT 1 FROM bot_messages answer WHERE answer.replyTo=b.id AND answer.kind='reply'))
+      AND NOT EXISTS(SELECT 1 FROM automation_schedules a WHERE a.executorBotId=s.id AND a.state NOT IN ('completed','cancelled'))
+      AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.executorBotId=s.id AND g.status NOT IN ('completed','cancelled','failed'))`).all()
+    for (const row of ready) subbotLifecycle(db, dir, String(row.id), { action: 'archive' }, { plugins })
+    return ready.map(row => String(row.id))
+  })
 }
 
 export function subbotLifecycle(
