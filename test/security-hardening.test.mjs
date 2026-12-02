@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
@@ -156,7 +156,7 @@ test('Windows .cmd 启动器优先直接解析为底层可执行文件绕过 cmd
   const resolvedNpm = resolveWindowsBatchLaunch(npmCmd, ['--profile', 'acp']);
   assert.equal(resolvedNpm.viaCmd, false);
   assert.match(resolvedNpm.executable, /node\.exe$/i);
-  assert.deepEqual(resolvedNpm.args, [cliJs, '--profile', 'acp']);
+  assert.deepEqual(resolvedNpm.args, [realpathSync.native(cliJs), '--profile', 'acp']);
 
   // Opaque fallback .cmd enforces strict allowlist (including paths with Windows 8.3 '~' segment)
   const tildeDir = join(dir, 'RUNNER~1');
