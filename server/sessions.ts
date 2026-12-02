@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, must, now, one, required, unpack } from './db/index.ts'
 import { assertBotAllowed } from './tasks/bots.ts'
@@ -8,6 +9,8 @@ import { deleteIndexEntry, rebuildHistoryIndex } from './context/index-store.ts'
 import { hasHistoryFts } from './db/nextgen.ts'
 import { extractQueryTerms } from './context/retrieval.ts'
 import { getSubbot, isInternalBotInstance, resolveSubbotModel, subbotAdapterKey } from './subbots/index.ts'
+import { authoritativeProjectSpecs } from './subbots/specs.ts'
+import { getDeliverable } from './deliverables/index.ts'
 import { effectiveDataSharing } from './chat/principal.ts'
 
 type Sharing = Pick<ModelConfig,'shareProject'|'sharePersonal'|'shareAttachments'> | undefined
@@ -128,7 +131,7 @@ function targetSharing(db:DatabaseSync,dir:string,target:any):Sharing{
     const sub=getSubbot(db,dir,String(target.instanceId))
     const resolved=resolveSubbotModel(dir,sub)
     return effectiveDataSharing({
-      provider:!resolved.available?'unknown':resolved.protocol==='codex_cli'?'codex':resolved.protocol==='plugin'?'plugin':'configured',
+      provider:!resolved.available?'unknown':(resolved.protocol==='codex'||resolved.protocol==='codex_cli')?'codex':resolved.protocol==='plugin'?'plugin':'configured',
       model:resolved.config?.model,permissions:sub.permissions
     })
   }
@@ -186,12 +189,153 @@ export function shareThread(db:DatabaseSync,dir:string,sourceId:string,args:any,
   }
   if(!items.length||selected&&items.length!==selected.length)fail('所选消息包含无法分享或已重置的内容',403)
   checkSnapshot(db,dir,target,items,source.projectId)
-  const result={sourceThreadId:source.id,sourceProjectId:source.projectId,sourceTitle:source.title,targetThreadId:target.id??null,crossProject,items}
+  const sourceResetVersion=Number(one(db,'SELECT version FROM thread_context_resets WHERE threadId=?',source.id)?.version??0)
+  const result={sourceThreadId:source.id,sourceProjectId:source.projectId,sourceTitle:source.title,
+    sourceResetVersion,sourceContextRevision:Number(source.contextRevision??0),
+    targetThreadId:target.id??null,crossProject,items}
   if(args.preview===true)return result
   if(draft)result.targetThreadId=createThread(db,dir,{instanceId:target.instanceId,projectId:target.projectId,title:draft.title??source.title}).id
   const shareId=message(db,result.targetThreadId,'system','shared_context','来自「'+source.title+'」的 '+items.length+' 条分享资料',result)
   db.prepare('INSERT INTO thread_shares(messageId,targetThreadId) VALUES(?,?)').run(shareId,result.targetThreadId)
   return {...result,shareId}
+}
+
+export type HandoffEvidenceRef = { type: 'record' | 'attachment' | 'source' | 'deliverable'; id: string }
+
+function sanitizeHandoffLines(raw: unknown, maxItems = 15, maxLen = 600): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map(v => v.trim().slice(0, maxLen))
+    .slice(0, maxItems)
+}
+
+function assertHandoffNoSecrets(text: string) {
+  if (/(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{24,})/i.test(text)) {
+    fail('交接内容疑似包含密钥或凭据，已阻止发送', 403)
+  }
+}
+
+export function createExplicitHandoff(db: DatabaseSync, dir: string, sourceId: string, args: any, ownerTransfer = false) {
+  const source = getThread(db, sourceId)
+  if (!readable(source.state)) fail('来源会话已删除', 410)
+  if (Boolean(args.targetThreadId) === Boolean(args.newThread)) fail('请选择一个交接目标会话或新建目标会话')
+  const draft = args.newThread
+  const target = draft
+    ? {
+        id: null as string | null,
+        instanceId: required(draft.instanceId ?? 'main', 'Bot ID'),
+        projectId: Object.hasOwn(draft, 'projectId') ? draft.projectId : source.projectId,
+        state: 'active'
+      }
+    : getThread(db, required(args.targetThreadId, '目标会话 ID'))
+  if (target.state !== 'active' || target.id === source.id) fail('请选择其他活跃会话', 409)
+  const crossProject = target.projectId !== source.projectId
+  if (crossProject && (!ownerTransfer || args.confirmCrossProject !== true)) {
+    fail('跨项目交接须由本机所有者明确确认，禁止自动跨项目传递', 403)
+  }
+  const progress = required(args.progress ?? args.summary, '当前进度').slice(0, 2000)
+  const completed = sanitizeHandoffLines(args.completed)
+  const unresolved = sanitizeHandoffLines(args.unresolved)
+  const acceptanceCriteria = sanitizeHandoffLines(args.acceptanceCriteria ?? args.doneWhen)
+  const constraints = sanitizeHandoffLines(args.constraints)
+  assertHandoffNoSecrets([progress, ...completed, ...unresolved, ...acceptanceCriteria, ...constraints].join('\n'))
+
+  const targetModel = targetSharing(db, dir, target)
+  if (targetModel && !(target.projectId ? targetModel.shareProject : targetModel.sharePersonal)) {
+    fail('目标模型或小毛球未获准读取此范围的交接资料', 403)
+  }
+  if (targetModel && !(source.projectId ? targetModel.shareProject : targetModel.sharePersonal)) {
+    fail('目标模型或小毛球未获准读取来源范围的交接资料', 403)
+  }
+
+  const evidenceRefs: HandoffEvidenceRef[] = []
+  const attachmentIds: string[] = []
+  if (Array.isArray(args.evidenceRefs)) {
+    for (const rawRef of args.evidenceRefs.slice(0, 15)) {
+      if (!rawRef || typeof rawRef !== 'object' || !['record', 'attachment', 'source', 'deliverable'].includes(String(rawRef.type))) {
+        fail('交接证据引用类型无效')
+      }
+      const refId = required(rawRef.id, '证据引用 ID')
+      if (rawRef.type === 'deliverable') {
+        const deliv = getDeliverable(db, refId)
+        if (deliv.projectId !== target.projectId) fail('交付物不属于目标项目范围', 403)
+        if (targetModel?.shareAttachments === false) fail('目标模型未获准读取附件与交付物引用', 403)
+        evidenceRefs.push({ type: 'deliverable', id: refId })
+      } else {
+        if (rawRef.type === 'attachment' && targetModel?.shareAttachments === false) {
+          fail('目标模型未获准读取附件引用', 403)
+        }
+        const asset = homeRead(db, dir, '/' + rawRef.type + 's/' + encodeURIComponent(refId), target.projectId, 'meta=1')
+        const inScope = rawRef.type === 'record'
+          ? asset.projectId === target.projectId
+          : target.projectId
+            ? asset.projectIds?.includes(target.projectId)
+            : !asset.projectIds?.length && !asset.endpointIds?.length
+        if (!inScope) fail('交接证据引用不属于目标授权范围', 403)
+        if (rawRef.type === 'attachment') attachmentIds.push(refId)
+        evidenceRefs.push({ type: rawRef.type, id: refId })
+      }
+    }
+  }
+
+  const specSnap = target.projectId ? authoritativeProjectSpecs(db, String(target.projectId)) : null
+  const sourceResetVersion = Number(one(db, 'SELECT version FROM thread_context_resets WHERE threadId=?', source.id)?.version ?? 0)
+  const dedupKey = typeof args.dedupKey === 'string' && args.dedupKey.trim()
+    ? args.dedupKey.trim().slice(0, 160)
+    : createHash('sha256').update(JSON.stringify([
+        source.id, target.id ?? draft?.title ?? '', target.instanceId, progress, completed, unresolved, evidenceRefs
+      ])).digest('hex')
+
+  const resolvedTargetId = draft
+    ? createThread(db, dir, {
+        instanceId: target.instanceId,
+        projectId: target.projectId,
+        title: draft.title ?? `交接 · ${source.title}`.slice(0, 80)
+      }).id
+    : String(target.id)
+
+  const existing = one(db, `
+    SELECT s.messageId, m.data FROM thread_shares s JOIN messages m ON m.id=s.messageId
+    WHERE s.targetThreadId=? AND m.kind='shared_context'
+      AND json_extract(m.data,'$.kind')='explicit_handoff'
+      AND json_extract(m.data,'$.dedupKey')=?
+    ORDER BY m.rowid DESC LIMIT 1
+  `, resolvedTargetId, dedupKey)
+  if (existing) {
+    const prev = JSON.parse(String(existing.data))
+    return { ...prev, handoffId: String(existing.messageId), shareId: String(existing.messageId), deduplicated: true, ack: 'duplicate' }
+  }
+
+  const packet = {
+    kind: 'explicit_handoff' as const,
+    dedupKey,
+    sourceThreadId: source.id,
+    sourceProjectId: source.projectId,
+    sourceTitle: source.title,
+    sourceBotId: String(source.instanceId ?? 'main'),
+    targetThreadId: resolvedTargetId,
+    targetBotId: String(target.instanceId),
+    projectId: target.projectId ?? null,
+    taskId: typeof args.taskId === 'string' ? args.taskId : (source.taskId ?? null),
+    goalId: typeof args.goalId === 'string' ? args.goalId : null,
+    progress,
+    completed,
+    unresolved,
+    acceptanceCriteria,
+    evidenceRefs,
+    attachmentIds,
+    specVersionDigest: specSnap?.versionDigest ?? null,
+    constraints,
+    crossProject,
+    sourceContextRevision: Number(source.contextRevision ?? 0),
+    sourceResetVersion,
+    createdAt: now()
+  }
+  const summaryText = `来自「${source.title}」的结构化交接：${progress.slice(0, 200)}`
+  const shareId = message(db, resolvedTargetId, 'system', 'shared_context', summaryText, packet)
+  db.prepare('INSERT INTO thread_shares(messageId,targetThreadId) VALUES(?,?)').run(shareId, resolvedTargetId)
+  return { ...packet, handoffId: shareId, shareId, deduplicated: false, ack: 'received' }
 }
 
 export function pendingShareRefs(db:DatabaseSync,threadId:string){
@@ -202,6 +346,60 @@ export function readShareMaterial(db:DatabaseSync,dir:string,threadId:string,sha
   const row=must(db,`SELECT m.data FROM thread_shares s JOIN messages m ON m.id=s.messageId
     WHERE s.targetThreadId=? AND s.messageId=? AND m.kind='shared_context'`,threadId,shareId)
   const snapshot=JSON.parse(row.data),target=getThread(db,threadId)
+  if(snapshot.kind==='explicit_handoff'){
+    if(snapshot.sourceThreadId){
+      const src=one(db,'SELECT state FROM threads WHERE id=?',snapshot.sourceThreadId)
+      if(!src||['deleted','purged'].includes(String(src.state)))fail('来源会话已删除，该交接引用已失效',410)
+      if(snapshot.sourceResetVersion!==undefined){
+        const liveReset=Number(one(db,'SELECT version FROM thread_context_resets WHERE threadId=?',snapshot.sourceThreadId)?.version??0)
+        if(liveReset!==Number(snapshot.sourceResetVersion))fail('来源会话已重置上下文，该交接引用已失效',410)
+      }
+    }
+    const targetModel=targetSharing(db,dir,target)
+    if(targetModel&&!(target.projectId?targetModel.shareProject:targetModel.sharePersonal))fail('目标模型未获准读取此交接资料',403)
+    if(targetModel&&!(snapshot.sourceProjectId?targetModel.shareProject:targetModel.sharePersonal))fail('目标模型未获准读取来源范围的交接资料',403)
+    const liveEvidence:HandoffEvidenceRef[]=[]
+    const revokedRefs:{type:string;id:string;reason:string}[]=[]
+    const validAttachmentIds:string[]=[]
+    for(const ref of (snapshot.evidenceRefs??[]) as HandoffEvidenceRef[]){
+      try{
+        if(ref.type==='deliverable'){
+          if(targetModel?.shareAttachments===false){revokedRefs.push({...ref,reason:'目标模型未获准读取交付物'});continue}
+          const deliv=getDeliverable(db,ref.id)
+          if(deliv.projectId!==target.projectId){revokedRefs.push({...ref,reason:'交付物范围已变更'});continue}
+          liveEvidence.push(ref)
+        }else{
+          if(ref.type==='attachment'&&targetModel?.shareAttachments===false){revokedRefs.push({...ref,reason:'目标模型未获准读取附件'});continue}
+          const asset=homeRead(db,dir,'/'+ref.type+'s/'+encodeURIComponent(ref.id),target.projectId,'meta=1')
+          const inScope=ref.type==='record'
+            ? asset.projectId===target.projectId && !asset.forgotten
+            : target.projectId ? asset.projectIds?.includes(target.projectId) : !asset.projectIds?.length&&!asset.endpointIds?.length
+          if(!inScope){revokedRefs.push({...ref,reason:'引用授权已撤回或超出范围'});continue}
+          liveEvidence.push(ref)
+          if(ref.type==='attachment')validAttachmentIds.push(ref.id)
+        }
+      }catch{
+        revokedRefs.push({...ref,reason:'引用对象已删除、遗忘或不可访问'})
+      }
+    }
+    const warnings:string[]=[]
+    if(snapshot.specVersionDigest&&target.projectId){
+      const liveDigest=authoritativeProjectSpecs(db,String(target.projectId)).versionDigest
+      if(liveDigest!==snapshot.specVersionDigest)warnings.push(`项目权威规范已从 ${snapshot.specVersionDigest} 更新为 ${liveDigest}，请以最新规范为准。`)
+    }
+    if(revokedRefs.length)warnings.push(`有 ${revokedRefs.length} 条原交接证据引用已失效或被撤回，未向本次会话提供。`)
+    return {
+      type:'share',id:shareId,
+      text:JSON.stringify({
+        kind:'explicit_handoff',sourceThreadId:snapshot.sourceThreadId,sourceTitle:snapshot.sourceTitle,
+        sourceBotId:snapshot.sourceBotId,progress:snapshot.progress,completed:snapshot.completed,
+        unresolved:snapshot.unresolved,acceptanceCriteria:snapshot.acceptanceCriteria,
+        constraints:snapshot.constraints,specVersionDigest:snapshot.specVersionDigest,
+        evidenceRefs:liveEvidence,revokedRefs,warnings
+      }),
+      attachmentIds:validAttachmentIds
+    }
+  }
   checkSnapshot(db,dir,target,snapshot.items,snapshot.sourceProjectId??null)
   return {type:'share',id:shareId,text:JSON.stringify({sourceThreadId:snapshot.sourceThreadId,sourceTitle:snapshot.sourceTitle,items:snapshot.items}),
     attachmentIds:[...new Set<string>(snapshot.items.flatMap((item:SharedItem)=>item.attachments.map(a=>a.id)))]}

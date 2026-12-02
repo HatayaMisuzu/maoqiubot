@@ -13,6 +13,8 @@ import type { NormalizedUsage } from '../context/budget.ts'
 import { advanceScheduleTimes, assertValidTimeZone, computeInitialNextRun } from './schedule-time.ts'
 import { runConditionChecker } from './checkers.ts'
 import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
+import { BUDGET_PRESETS } from '../chat/subbot-execution.ts'
+import type { BudgetPresetId } from '../chat/principal.ts'
 
 export type ScheduleBudgetConfig = {
   maxStepsPerRun: number
@@ -22,6 +24,7 @@ export type ScheduleBudgetConfig = {
   maxRunsTotal: number | null
   maxModelCallsTotal: number | null
   maxTokensTotal: number | null
+  maxModelCallsPerDay?: number | null
 }
 
 export type ScheduleBudgetUsed = {
@@ -47,14 +50,20 @@ export type HostAutomationEvent = {
 }
 
 export const defaultScheduleBudget: ScheduleBudgetConfig = {
-  maxStepsPerRun: 8,
-  maxModelCallsPerRun: 6,
-  maxDurationMs: 120_000,
+  maxStepsPerRun: 35,
+  maxModelCallsPerRun: 30,
+  maxDurationMs: 900_000,
   maxRetries: 1,
   maxRunsTotal: null,
-  maxModelCallsTotal: 200,
-  maxTokensTotal: null
+  maxModelCallsTotal: 500,
+  maxTokensTotal: null,
+  maxModelCallsPerDay: null
 }
+
+const allowedScheduleBudgetKeys = new Set([
+  'maxStepsPerRun', 'maxModelCallsPerRun', 'maxDurationMs', 'maxRetries',
+  'maxRunsTotal', 'maxModelCallsTotal', 'maxTokensTotal', 'maxModelCallsPerDay'
+])
 
 export const emptyBudgetUsed = (): ScheduleBudgetUsed => ({
   runs: 0,
@@ -68,12 +77,22 @@ export const emptyBudgetUsed = (): ScheduleBudgetUsed => ({
 
 export function hydrateSchedule(row: any) {
   if (!row) return null
-  return unpack(row, ['actionConfig', 'triggerConfig', 'budgetConfig', 'budgetUsed', 'conditionState', 'authScope'])
+  const hydrated = unpack(row, ['actionConfig', 'triggerConfig', 'budgetConfig', 'budgetUsed', 'conditionState', 'authScope'])
+  if (hydrated.authScope && typeof hydrated.authScope === 'object' && !hydrated.authScope.approvalOrigin) {
+    hydrated.authScope = { ...hydrated.authScope, approvalOrigin: 'legacy' }
+  }
+  return hydrated
 }
 
-function parseBudgetConfig(raw: any): ScheduleBudgetConfig {
+function parseBudgetConfig(raw: any, actionKind?: string, presetId?: BudgetPresetId): ScheduleBudgetConfig {
   const b = configObject(raw, '预算配置')
-  if (Object.keys(b).some(key => !Object.hasOwn(defaultScheduleBudget, key))) fail('不支持的预算参数')
+  if (Object.keys(b).some(key => !allowedScheduleBudgetKeys.has(key))) fail('不支持的预算参数')
+  const preset = presetId ? BUDGET_PRESETS[presetId] : null
+  const nonModelAction = actionKind === 'reminder' || actionKind === 'deterministic' || actionKind === 'goal_wake'
+  const defSteps = preset ? preset.maxSteps : defaultScheduleBudget.maxStepsPerRun
+  const defModelCalls = preset ? Math.min(100, preset.maxModelCalls) : defaultScheduleBudget.maxModelCallsPerRun
+  const defDuration = preset ? preset.maxDurationMs : defaultScheduleBudget.maxDurationMs
+  const defTotalModelCalls = nonModelAction ? null : (preset ? preset.maxTotalModelCalls : defaultScheduleBudget.maxModelCallsTotal)
   const int = (v: unknown, def: number, min: number, max: number) => {
     if (v === undefined || v === null || v === '') return def
     return boundedInteger(v, '预算参数', min, max)
@@ -84,13 +103,14 @@ function parseBudgetConfig(raw: any): ScheduleBudgetConfig {
     return boundedInteger(v, '累计预算上限', min, max)
   }
   return {
-    maxStepsPerRun: int(b.maxStepsPerRun, defaultScheduleBudget.maxStepsPerRun, 1, 50),
-    maxModelCallsPerRun: int(b.maxModelCallsPerRun, defaultScheduleBudget.maxModelCallsPerRun, 1, 30),
-    maxDurationMs: int(b.maxDurationMs, defaultScheduleBudget.maxDurationMs, 5000, 1800_000),
+    maxStepsPerRun: int(b.maxStepsPerRun, defSteps, 1, 150),
+    maxModelCallsPerRun: int(b.maxModelCallsPerRun, defModelCalls, 1, 100),
+    maxDurationMs: int(b.maxDurationMs, defDuration, 5000, 3_600_000),
     maxRetries: int(b.maxRetries, defaultScheduleBudget.maxRetries, 0, 5),
     maxRunsTotal: optInt(b.maxRunsTotal, defaultScheduleBudget.maxRunsTotal, 1, 100_000),
-    maxModelCallsTotal: optInt(b.maxModelCallsTotal, defaultScheduleBudget.maxModelCallsTotal, 1, 100_000),
-    maxTokensTotal: optInt(b.maxTokensTotal, defaultScheduleBudget.maxTokensTotal, 100, 100_000_000)
+    maxModelCallsTotal: optInt(b.maxModelCallsTotal, defTotalModelCalls, 1, 100_000),
+    maxTokensTotal: optInt(b.maxTokensTotal, defaultScheduleBudget.maxTokensTotal, 100, 100_000_000),
+    maxModelCallsPerDay: optInt(b.maxModelCallsPerDay, null, 1, 50_000)
   }
 }
 
@@ -213,6 +233,7 @@ function scheduleSettings(b: any, projectId: string | null) {
   const actionFields = actionKind === 'goal_wake' ? ['goalId'] : actionKind === 'deterministic' ? ['message'] : []
   if (Object.keys(actionConfig).some(key => !actionFields.includes(key))) fail('执行配置字段与执行类型不匹配')
   const triggerKind = enumValue<TriggerKind>(b.triggerKind, ['once', 'cron', 'interval', 'condition', 'event'], '不支持的触发类型')
+  const presetId = b.budgetPreset !== undefined ? enumValue<BudgetPresetId>(b.budgetPreset, ['quick', 'standard', 'complex'], '预算预设无效') : undefined
   return {
     actionKind, actionConfig, triggerKind,
     triggerConfig: validateTriggerConfig(triggerKind, b.triggerConfig, projectId),
@@ -222,7 +243,7 @@ function scheduleSettings(b: any, projectId: string | null) {
     overlapPolicy: enumValue(b.overlapPolicy, ['skip', 'coalesce', 'queue'], '并发重叠策略无效'),
     maxQueued: boundedInteger(b.maxQueued, '排队上限', 1, 5),
     notifyPolicy: enumValue(b.notifyPolicy, ['always', 'on_complete', 'on_change', 'on_error', 'silent'], '通知策略无效'),
-    budgetConfig: parseBudgetConfig(b.budgetConfig)
+    budgetConfig: parseBudgetConfig(b.budgetConfig, actionKind, presetId)
   }
 }
 
@@ -253,19 +274,84 @@ function validatedWorkThread(db: DatabaseSync, value: unknown, projectId: string
 }
 
 function scheduleAuthorization(b: any) {
-  const scope: { allowDelegate?: boolean; allowedTools?: string[]; modelId?: string } = {}
+  const scope: { allowDelegate?: boolean; allowedTools?: string[]; modelId?: string; expiresAt?: string | null } = {}
   if (b.allowDelegate !== undefined) {
     if (typeof b.allowDelegate !== 'boolean') fail('允许委派选项须为布尔值')
     scope.allowDelegate = b.allowDelegate
   }
   if (b.allowedTools !== undefined) {
-    if (!Array.isArray(b.allowedTools) || b.allowedTools.length > 40 || !b.allowedTools.every((tool: unknown) => typeof tool === 'string' && tool.trim())) {
-      fail('允许工具须为至多 40 个工具名称')
+    if (b.allowedTools === null) {
+      scope.allowedTools = undefined
+    } else {
+      if (!Array.isArray(b.allowedTools) || b.allowedTools.length > 40 || !b.allowedTools.every((tool: unknown) => typeof tool === 'string' && tool.trim())) {
+        fail('允许工具须为至多 40 个工具名称')
+      }
+      scope.allowedTools = b.allowedTools.map((tool: string) => tool.trim())
     }
-    scope.allowedTools = b.allowedTools.map((tool: string) => tool.trim())
   }
-  if (b.modelId !== undefined) scope.modelId = required(b.modelId, '授权模型 ID')
+  if (b.modelId !== undefined) {
+    scope.modelId = b.modelId == null || b.modelId === '' ? undefined : required(b.modelId, '授权模型 ID')
+  }
+  if (b.expiresAt !== undefined) {
+    if (b.expiresAt == null || b.expiresAt === '') {
+      scope.expiresAt = null
+    } else {
+      const parsed = Date.parse(String(b.expiresAt))
+      if (!Number.isFinite(parsed)) fail('计划授权有效期 expiresAt 须为合法时间戳')
+      scope.expiresAt = new Date(parsed).toISOString()
+    }
+  }
   return scope
+}
+
+export function classifyScheduleChange(current: any, next: {
+  actionKind: string
+  triggerKind: string
+  triggerConfig: any
+  executorBotId: string
+  budgetConfig: ScheduleBudgetConfig
+  authScope: any
+}): { expanded: boolean; reasons: string[] } {
+  const reasons: string[] = []
+  const prevAuth = current.authScope ?? {}
+  const nextAuth = next.authScope ?? {}
+  if (nextAuth.allowDelegate === true && prevAuth.allowDelegate !== true) reasons.push('开启自动委派权限')
+  if (current.actionKind !== 'agent_turn' && next.actionKind === 'agent_turn') reasons.push('升级为模型自主执行')
+  if (String(current.executorBotId || 'main') !== String(next.executorBotId || 'main')) reasons.push('变更执行主体 Bot')
+  if ((nextAuth.modelId ?? null) !== (prevAuth.modelId ?? null) && nextAuth.modelId) reasons.push('变更授权模型')
+  const prevTools = Array.isArray(prevAuth.allowedTools) ? new Set<string>(prevAuth.allowedTools) : null
+  const nextTools = Array.isArray(nextAuth.allowedTools) ? nextAuth.allowedTools : null
+  if (prevTools && !nextTools) reasons.push('放宽工具白名单限制')
+  else if (prevTools && nextTools && nextTools.some((t: string) => !prevTools.has(t))) reasons.push('新增允许工具')
+
+  const curB = current.budgetConfig ?? {}
+  const nxtB = next.budgetConfig ?? {}
+  const raised = (a: number | null | undefined, b: number | null | undefined) => {
+    if (a == null && b == null) return false
+    if (a != null && b == null) return true // removing an explicit cap is expansion
+    if (a == null && b != null) return false // adding a cap is narrowing
+    return Number(b) > Number(a)
+  }
+  if (raised(curB.maxRunsTotal, nxtB.maxRunsTotal)) reasons.push('提高总运行次数上限')
+  if (raised(curB.maxModelCallsTotal, nxtB.maxModelCallsTotal)) reasons.push('提高累计模型调用上限')
+  if (raised(curB.maxTokensTotal, nxtB.maxTokensTotal)) reasons.push('提高累计令牌上限')
+  if (raised(curB.maxModelCallsPerDay, nxtB.maxModelCallsPerDay)) reasons.push('提高日模型调用上限')
+  if (Number(nxtB.maxStepsPerRun ?? 0) > Number(curB.maxStepsPerRun ?? 0)) reasons.push('提高单次工具步数上限')
+  if (Number(nxtB.maxModelCallsPerRun ?? 0) > Number(curB.maxModelCallsPerRun ?? 0)) reasons.push('提高单次模型调用上限')
+  if (Number(nxtB.maxDurationMs ?? 0) > Number(curB.maxDurationMs ?? 0)) reasons.push('提高单次执行时长上限')
+
+  if (current.triggerKind === 'once' && ['interval', 'cron', 'condition', 'event'].includes(next.triggerKind)) {
+    reasons.push('由单次任务升级为周期/监听计划')
+  } else if (current.triggerKind === 'interval' && next.triggerKind === 'interval') {
+    const prevInt = Number(current.triggerConfig?.intervalMs ?? 0)
+    const nextInt = Number(next.triggerConfig?.intervalMs ?? 0)
+    if (prevInt > 0 && nextInt > 0 && nextInt < prevInt * 0.8) reasons.push('显著提高触发频率')
+  }
+
+  if (prevAuth.expiresAt && (!nextAuth.expiresAt || Date.parse(nextAuth.expiresAt) > Date.parse(prevAuth.expiresAt))) {
+    reasons.push('延长计划授权有效期')
+  }
+  return { expanded: reasons.length > 0, reasons }
 }
 
 export function ensureAutomationWorkThread(db: DatabaseSync, dir: string, schedule: any): string {
@@ -309,14 +395,28 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
   const nextRunAt = computeInitialNextRun(triggerKind, triggerConfig, timezone, nowMs, b.allowPastOnce === true)
   const authorization = scheduleAuthorization(b)
   const sourceMessageId = b.sourceMessageId == null ? null : required(b.sourceMessageId, '来源消息 ID')
+  if (sourceMessageId) {
+    const srcMsg = one(db, "SELECT id FROM messages WHERE id=? AND threadId=? AND role='user'", sourceMessageId, originThread.id)
+    if (!srcMsg) fail('来源消息不存在或非本会话用户消息，不能冒充用户批准记录', 403)
+  }
+  const approvalOrigin = opts.internalGoalWake
+    ? 'internal_goal_wake'
+    : sourceMessageId
+      ? 'approved_chat_tool'
+      : 'user_direct'
   const scheduleId = id()
   const created = new Date(nowMs).toISOString()
   const authScope = {
     actor: 'user',
+    approvalOrigin,
+    authVersion: 1,
     grantedAt: created,
     projectId,
     executorBotId,
+    actionKind,
+    triggerKind,
     allowDelegate: false,
+    expiresAt: null as string | null,
     ...authorization,
     hardLimits: budgetConfig
   }
@@ -411,7 +511,30 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
     : currentExecutor
   const editsExecutor = executorBotId !== currentExecutor
   if (editsExecutor && actionKind === 'goal_wake') fail('不能更改目标唤醒计划的执行 Bot', 403)
-  const authScope = { ...current.authScope, ...scheduleAuthorization(b), executorBotId, hardLimits: budgetConfig }
+  const baseAuthScope = {
+    ...current.authScope,
+    ...scheduleAuthorization(b),
+    executorBotId,
+    actionKind,
+    triggerKind,
+    hardLimits: budgetConfig
+  }
+  const changeClass = classifyScheduleChange(current, {
+    actionKind, triggerKind, triggerConfig, executorBotId, budgetConfig, authScope: baseAuthScope
+  })
+  const authScope = changeClass.expanded
+    ? {
+        ...baseAuthScope,
+        authVersion: Number(current.authScope?.authVersion ?? 1) + 1,
+        grantedAt: new Date(nowMs).toISOString(),
+        lastChangeKind: 'expanded',
+        lastChangeReasons: changeClass.reasons
+      }
+    : {
+        ...baseAuthScope,
+        lastChangeKind: 'narrowed_or_cosmetic',
+        lastChangeReasons: []
+      }
 
   let workThreadId = editsActionKind || editsExecutor ? null : current.workThreadId
   if (b.workThreadId !== undefined) {
@@ -708,12 +831,35 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
         return null
       }
     }
+    if (schedule.authScope?.expiresAt && Date.parse(String(schedule.authScope.expiresAt)) <= clock()) {
+      const reason = '计划授权已到期，已自动暂停。请核对范围后延长有效期或恢复。'
+      db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active'")
+        .run(reason, nowIso, schedule.id)
+      changed(db, 'automation', { scheduleId: schedule.id, action: 'paused', reason })
+      return null
+    }
     const budgetExceeded = isScheduleBudgetExceeded(schedule.budgetConfig, schedule.budgetUsed)
     if (budgetExceeded) {
       db.prepare("UPDATE automation_schedules SET state='budget_paused', lastError=?, updatedAt=? WHERE id=?")
         .run(budgetExceeded, nowIso, schedule.id)
       changed(db, 'automation', { scheduleId: schedule.id, action: 'budget_paused', reason: budgetExceeded })
       return null
+    }
+    if (schedule.budgetConfig?.maxModelCallsPerDay != null && schedule.actionKind === 'agent_turn') {
+      const sinceIso = new Date(clock() - 24 * 3_600_000).toISOString()
+      const rollingCalls = Number(one(db, `
+        SELECT COALESCE(SUM(modelCallsUsed), 0) AS n FROM automation_occurrences
+        WHERE scheduleId=? AND createdAt>=? AND status NOT IN ('skipped','cancelled')
+      `, schedule.id, sinceIso)?.n ?? 0)
+      if (rollingCalls >= schedule.budgetConfig.maxModelCallsPerDay) {
+        const reason = `已达到 24 小时滚动模型调用上限（${rollingCalls}/${schedule.budgetConfig.maxModelCallsPerDay}）`
+        const occId = id()
+        const ins = db.prepare(`
+          INSERT OR IGNORE INTO automation_occurrences(id, scheduleId, triggerKey, plannedAt, finishedAt, status, eventPayload, resultSummary, createdAt)
+          VALUES(?,?,?,?,?,'skipped',?,?,?)
+        `).run(occId, schedule.id, triggerKey, plannedAt, nowIso, eventPayload ? JSON.stringify(eventPayload) : null, reason, nowIso)
+        return ins.changes ? { occurrenceId: occId, status: 'skipped', schedule } : null
+      }
     }
 
     // Check overlap policy
@@ -852,7 +998,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     const controller = new AbortController()
     const signal = AbortSignal.any([controller.signal, abortController.signal])
     const timer = setTimeout(() => controller.abort(new Error('自动记忆整理超出单次执行时长上限')),
-      Math.min(600_000, schedule.budgetConfig?.maxDurationMs ?? 120_000))
+      schedule.budgetConfig?.maxDurationMs ?? defaultScheduleBudget.maxDurationMs)
     dreamingRuns.set(occId, { schedule, controller })
     let modelCalls = 0
     let res: Awaited<ReturnType<typeof runDreamingPass>> | undefined
@@ -960,15 +1106,26 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
             const prevState = live.conditionState ?? {}
             const edgeTriggered = live.triggerConfig.edgeTriggered !== false
             const wasMatched = prevState.lastMatched === true
-            const shouldFire = checkRes.matched && (!edgeTriggered || !wasMatched || prevState.lastDigest !== checkRes.digest)
-            const intervalMs = Math.max(10_000, Number(live.triggerConfig.intervalMs) || 60_000)
-            const nextRunAt = new Date(nowMs + intervalMs).toISOString()
+            const hasCheckError = Boolean(checkRes.error)
+            const consecutiveErrors = hasCheckError ? Number(prevState.consecutiveErrors ?? 0) + 1 : 0
+            if (consecutiveErrors >= 5) {
+              const reason = `条件检查连续失败 ${consecutiveErrors} 次（${checkRes.error}），计划已自动暂停`
+              db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, conditionState=?, updatedAt=? WHERE id=?")
+                .run(reason, JSON.stringify({ ...prevState, consecutiveErrors, lastCheckedAt: nowIso, lastError: checkRes.error }), nowIso, live.id)
+              changed(db, 'automation', { scheduleId: live.id, action: 'paused', reason })
+              return
+            }
+            const shouldFire = !hasCheckError && checkRes.matched && (!edgeTriggered || !wasMatched || prevState.lastDigest !== checkRes.digest)
+            const baseIntervalMs = Math.max(10_000, Number(live.triggerConfig.intervalMs) || 60_000)
+            const backoffFactor = hasCheckError ? Math.min(8, 2 ** consecutiveErrors) : 1
+            const nextRunAt = new Date(nowMs + baseIntervalMs * backoffFactor).toISOString()
             const nextCondState = {
-              lastMatched: checkRes.matched,
-              lastDigest: checkRes.digest,
+              lastMatched: hasCheckError ? prevState.lastMatched === true : checkRes.matched,
+              lastDigest: hasCheckError ? (prevState.lastDigest ?? null) : checkRes.digest,
               lastCheckedAt: nowIso,
               lastEvidence: checkRes.evidence ?? null,
-              lastSummary: checkRes.summary
+              lastSummary: checkRes.summary,
+              consecutiveErrors
             }
             db.prepare('UPDATE automation_schedules SET nextRunAt=?, conditionState=?, updatedAt=? WHERE id=?')
               .run(nextRunAt, JSON.stringify(nextCondState), nowIso, live.id)

@@ -203,8 +203,12 @@ export function automationView(actions) {
         advanced: true
       },
       { key: 'maxQueued', label: '最多排队轮数（仅限排队策略）', type: 'number', min: 1, max: 5, value: existing?.maxQueued ?? 1, required: true, advanced: true },
+      { key: 'maxStepsPerRun', label: '单次最大工具步数（1-150）', type: 'number', min: 1, max: 150, value: existing?.budgetConfig?.maxStepsPerRun ?? 35, advanced: true },
+      { key: 'maxModelCallsPerRun', label: '单次最大模型调用（1-100）', type: 'number', min: 1, max: 100, value: existing?.budgetConfig?.maxModelCallsPerRun ?? 30, advanced: true },
+      { key: 'maxDurationMs', label: '单次最大时长（毫秒，5000-3600000）', type: 'number', min: 5000, max: 3600000, value: existing?.budgetConfig?.maxDurationMs ?? 900000, advanced: true },
       { key: 'maxRunsTotal', label: '总运行次数硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing?.budgetConfig?.maxRunsTotal ?? '', advanced: true },
-      { key: 'maxModelCallsTotal', label: '累计模型调用硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing ? (existing.budgetConfig?.maxModelCallsTotal ?? '') : 200, advanced: true }
+      { key: 'maxModelCallsTotal', label: '累计模型调用硬上限（留空不限）', type: 'number', min: 1, max: 100000, value: existing ? (existing.budgetConfig?.maxModelCallsTotal ?? '') : 500, advanced: true },
+      { key: 'maxModelCallsPerDay', label: '24 小时滚动模型调用上限（留空不限）', type: 'number', min: 1, max: 50000, value: existing?.budgetConfig?.maxModelCallsPerDay ?? '', advanced: true }
     ];
 
     const ui = form(existing ? '编辑自动任务计划' : '新建自动任务计划', fields, existing ? '保存修改' : '创建计划', async values => {
@@ -230,8 +234,12 @@ export function automationView(actions) {
         triggerConfig = { ...originalConfig, eventTypes: values.eventTypes.split(',').map(s => s.trim()).filter(Boolean) };
       }
       const budgetConfig = {
+        maxStepsPerRun: values.maxStepsPerRun === '' ? undefined : Number(values.maxStepsPerRun),
+        maxModelCallsPerRun: values.maxModelCallsPerRun === '' ? undefined : Number(values.maxModelCallsPerRun),
+        maxDurationMs: values.maxDurationMs === '' ? undefined : Number(values.maxDurationMs),
         maxRunsTotal: values.maxRunsTotal === '' ? null : Number(values.maxRunsTotal),
-        maxModelCallsTotal: values.maxModelCallsTotal === '' ? null : Number(values.maxModelCallsTotal)
+        maxModelCallsTotal: values.maxModelCallsTotal === '' ? null : Number(values.maxModelCallsTotal),
+        maxModelCallsPerDay: values.maxModelCallsPerDay === '' ? null : Number(values.maxModelCallsPerDay)
       };
       const settings = {
         name: values.name,

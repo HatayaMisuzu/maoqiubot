@@ -327,7 +327,8 @@ async function rollupSegmentsOnce(params: {
         plain: true,
         systemOverride: rollupPrompt,
         tools: [],
-        signal: liveSignal
+        signal: liveSignal,
+        maxRetries: 0
       }))
     }
     signal?.throwIfAborted()
@@ -520,7 +521,8 @@ export async function runCompactionOnce(params: {
           plain: true,
           systemOverride: compactionPrompt,
           tools: [],
-          signal: liveSignal
+          signal: liveSignal,
+          maxRetries: 0
         }))
       }
       signal?.throwIfAborted()

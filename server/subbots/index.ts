@@ -3,7 +3,8 @@ import { changed, fail, id, inTransaction, must, now, one, required } from '../d
 import { modelSettings, readLocal, selectedModel, type ModelConfig } from '../chat/model-settings.ts'
 import { allowedRoot } from '../chat/files.ts'
 import type { PluginHost } from '../plugins/host.ts'
-import type { SubbotPermissions } from '../chat/principal.ts'
+import type { BudgetPresetId, ExplicitSubbotLimitKey, SubbotPermissions } from '../chat/principal.ts'
+import { BUDGET_PRESETS } from '../chat/subbot-execution.ts'
 
 export const subbotNode = '@subbot'
 export const subbotAdapterKey = 'subbot'
@@ -99,9 +100,11 @@ export function defaultSubbotPermissions(): SubbotPermissions {
     allowDelegate: false,
     allowedDelegateIds: [],
     allowExternalShare: true,
-    maxSteps: 12,
-    maxToolCalls: 12,
-    maxDurationMs: 120_000
+    maxSteps: BUDGET_PRESETS.standard.maxSteps,
+    maxToolCalls: BUDGET_PRESETS.standard.maxToolCalls,
+    maxDurationMs: BUDGET_PRESETS.standard.maxDurationMs,
+    budgetPreset: 'standard',
+    explicitLimits: []
   }
 }
 
@@ -487,18 +490,45 @@ function normalizePermissions(
     }
     next.allowedDelegateIds = ids
   }
+  const explicitSet = new Set<ExplicitSubbotLimitKey>(
+    Array.isArray(next.explicitLimits) ? next.explicitLimits : []
+  )
+  if (raw.budgetPreset !== undefined) {
+    if (!['quick', 'standard', 'complex'].includes(String(raw.budgetPreset))) {
+      fail('budgetPreset 须为 quick、standard 或 complex')
+    }
+    const presetId = raw.budgetPreset as BudgetPresetId
+    const preset = BUDGET_PRESETS[presetId]
+    next.budgetPreset = presetId
+    if (raw.maxSteps === undefined) {
+      next.maxSteps = preset.maxSteps
+      explicitSet.delete('maxSteps')
+    }
+    if (raw.maxToolCalls === undefined) {
+      next.maxToolCalls = preset.maxToolCalls
+      explicitSet.delete('maxToolCalls')
+    }
+    if (raw.maxDurationMs === undefined) {
+      next.maxDurationMs = preset.maxDurationMs
+      explicitSet.delete('maxDurationMs')
+    }
+  }
   if (raw.maxSteps !== undefined) {
-    if (!Number.isSafeInteger(raw.maxSteps) || raw.maxSteps < 1 || raw.maxSteps > 50) fail('maxSteps 须为 1 到 50 的整数')
+    if (!Number.isSafeInteger(raw.maxSteps) || raw.maxSteps < 1 || raw.maxSteps > 200) fail('maxSteps 须为 1 到 200 的整数')
     next.maxSteps = raw.maxSteps
+    explicitSet.add('maxSteps')
   }
   if (raw.maxToolCalls !== undefined) {
-    if (!Number.isSafeInteger(raw.maxToolCalls) || raw.maxToolCalls < 1 || raw.maxToolCalls > 50) fail('maxToolCalls 须为 1 到 50 的整数')
+    if (!Number.isSafeInteger(raw.maxToolCalls) || raw.maxToolCalls < 1 || raw.maxToolCalls > 200) fail('maxToolCalls 须为 1 到 200 的整数')
     next.maxToolCalls = raw.maxToolCalls
+    explicitSet.add('maxToolCalls')
   }
   if (raw.maxDurationMs !== undefined) {
-    if (!Number.isSafeInteger(raw.maxDurationMs) || raw.maxDurationMs < 5000 || raw.maxDurationMs > 600_000) fail('maxDurationMs 须为 5000 到 600000 毫秒')
+    if (!Number.isSafeInteger(raw.maxDurationMs) || raw.maxDurationMs < 5000 || raw.maxDurationMs > 3_600_000) fail('maxDurationMs 须为 5000 到 3600000 毫秒')
     next.maxDurationMs = raw.maxDurationMs
+    explicitSet.add('maxDurationMs')
   }
+  next.explicitLimits = [...explicitSet]
   return next
 }
 

@@ -8,6 +8,9 @@ export type InstructionOrigin =
   | 'goal'
   | 'coordination'
 
+export type BudgetPresetId = 'quick' | 'standard' | 'complex'
+export type ExplicitSubbotLimitKey = 'maxSteps' | 'maxToolCalls' | 'maxDurationMs'
+
 export type SubbotPermissions = {
   allowedTools: string[]
   allowedPlugins: string[]
@@ -22,6 +25,8 @@ export type SubbotPermissions = {
   maxSteps: number
   maxToolCalls: number
   maxDurationMs: number
+  budgetPreset?: BudgetPresetId
+  explicitLimits?: ExplicitSubbotLimitKey[]
 }
 
 export type ExecutionPrincipal = {

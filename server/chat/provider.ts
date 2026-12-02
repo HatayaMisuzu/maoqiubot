@@ -11,7 +11,7 @@ export type ToolCall={id:string;name:string;arguments:string;assistant?:unknown}
 export type ToolExchange={call:ToolCall;result:unknown}
 export type Generation={
   signal?:AbortSignal;tools?:ChatToolDefinition[];delta?:(text:string)=>void;plain?:boolean;
-  exchanges?:ToolExchange[];systemOverride?:string;decisionMode?:'goal';
+  exchanges?:ToolExchange[];systemOverride?:string;decisionMode?:'goal';timeoutMs?:number;maxRetries?:number;
 }
 export type ChatProvider={
   name:string
@@ -42,7 +42,8 @@ export const codexChat:ChatProvider={
       }
       const args=codexChatArgs(schemaPath,join(dir,'result.json'),imageFiles)
       await new Promise<void>((resolve,reject)=>{
-        const child=spawn(process.env.MAOQIU_CHAT_CODEX||'codex',args,{cwd:dir,env:codexNativeEnvironment(process.env),stdio:['pipe','ignore','pipe'],windowsHide:true,timeout:180000,signal:options?.signal})
+        const effectiveTimeout=Math.max(5000,Math.min(1_800_000,options?.timeoutMs??300_000))
+        const child=spawn(process.env.MAOQIU_CHAT_CODEX||'codex',args,{cwd:dir,env:codexNativeEnvironment(process.env),stdio:['pipe','ignore','pipe'],windowsHide:true,timeout:effectiveTimeout,signal:options?.signal})
         let diagnostic=''
         child.stderr.setEncoding('utf8').on('data',x=>{diagnostic=(diagnostic+x).slice(-1500)})
         child.once('error',()=>{

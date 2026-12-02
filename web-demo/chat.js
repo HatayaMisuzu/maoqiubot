@@ -1783,11 +1783,11 @@ export const chat = actions => {
 
     for (const job of snap.mainChat?.pending || []) {
       if (job.proposal) {
-        const resolve = async approved => {
-          await api('/chat/approve', { messageId: job.messageId, approvalId: job.proposal.id, approved });
+        const resolve = async (approved, extra = {}) => {
+          await api('/chat/approve', { messageId: job.messageId, approvalId: job.proposal.id, approved, ...extra });
           await actions.refresh();
         };
-        const { tool, arguments: args, expires } = job.proposal;
+        const { tool, arguments: args, expires, expired, reason, allowTurnScope, riskLevel } = job.proposal;
         const pluginAuthorizationRequired = tool === 'plugin_activate' ||
           tool === 'plugin_switch' && args.action === 'rollback';
         const approvePlugin = async () => {
@@ -1837,7 +1837,7 @@ export const chat = actions => {
               el('p', 'muted', 'SHA-256 · ' + review.digest),
               el('p', 'muted', '声明能力 · ' + manifest.capabilities.join('、')),
               review.addedCapabilities.length ? el('p', 'muted', '相对当前版本新增 · ' + review.addedCapabilities.join('、')) : null,
-              hasCode ? el('p', 'form-err', '可执行 JavaScript 会继承工作台宿主进程的本机权限。静态检查不能证明代码安全。') : null,
+              hasCode ? el('p', 'form-err', '可执行 JavaScript 运行在独立裁剪环境工作子进程中（不等同于 OS 沙箱），仍共享当前用户的本机文件与网络权限。静态检查不能证明代码安全。') : null,
               hasNetwork ? el('p', 'muted', '网络能力允许插件向其实现或配置的网络服务发送请求。') : null,
               ...permissions,
               ...changedFiles
@@ -1847,6 +1847,7 @@ export const chat = actions => {
           if (!authorize) return;
           await api('/chat/approve', {
             messageId: job.messageId, approvalId: job.proposal.id, approved: true,
+            ...(expired ? { refresh: true } : {}),
             pluginAuthorization: authorize
           });
           await actions.refresh();
@@ -1855,9 +1856,12 @@ export const chat = actions => {
         const execBadge = job.proposal.executorId && job.proposal.executorId !== 'main'
           ? el('small', 'muted', '发起执行者：' + (instance(job.proposal.executorId)?.name || job.proposal.executorId))
           : null;
+        const primaryLabel = expired ? '重新核对并确认' : '确认执行';
+        const approveExtra = expired ? { refresh: true } : {};
         stream.append(el('article', 'pending-card tone-question',
-          el('div', 'status-card-title', '请确认 · ' + humanToolName(tool)),
+          el('div', 'status-card-title', (expired ? '已过期待重新确认 · ' : '请确认 · ') + humanToolName(tool)),
           execBadge,
+          reason ? el('p', 'muted', (riskLevel === 'high' ? '高风险 · ' : '') + reason) : null,
           summaryRows.length ? el('div', 'approval-summary', ...summaryRows.map(([k, v]) =>
             el('div', 'approval-row', el('span', 'approval-row-key', k), el('span', 'approval-row-val', v))
           )) : null,
@@ -1865,8 +1869,14 @@ export const chat = actions => {
             el('summary', '', '查看技术参数 (' + tool + ')'),
             el('pre', 'text', JSON.stringify(args, null, 2))
           ),
-          el('small', 'muted', '有效至 ' + at(expires)),
-          el('div', 'actions', btn('确认执行', () => pluginAuthorizationRequired ? approvePlugin() : resolve(true), 'primary btn-sm'), btn('拒绝', () => resolve(false), 'ghost btn-sm'))
+          el('small', 'muted', expired ? '原确认已过期，本轮进度已保留' : '有效至 ' + at(expires)),
+          el('div', 'actions',
+            btn(primaryLabel, () => pluginAuthorizationRequired ? approvePlugin() : resolve(true, approveExtra), 'primary btn-sm'),
+            !pluginAuthorizationRequired && allowTurnScope
+              ? btn('本轮同类操作免再确认', () => resolve(true, { ...approveExtra, scope: 'turn_tool_scope' }), 'secondary btn-sm')
+              : null,
+            btn('拒绝', () => resolve(false), 'ghost btn-sm')
+          )
         ));
         continue;
       }
@@ -1878,16 +1888,17 @@ export const chat = actions => {
         };
         const increase = async () => {
           const policy = await api('/chat/policy');
-          if (budget.hardLimit >= policy.toolHardLimit) {
+          const globalHardLimit = policy.toolHardLimit ?? 100;
+          if (budget.hardLimit >= globalHardLimit) {
             await mainPermissions();
             notice('全局硬上限尚未高于本轮上限，请调整后继续。');
             return;
           }
           const ui = form('提高本轮工具上限', [
-            { key: 'hardLimit', label: '新的本轮硬上限', type: 'number', value: Math.min(policy.toolHardLimit, budget.hardLimit + 10), required: true }
+            { key: 'hardLimit', label: '新的本轮硬上限', type: 'number', value: Math.min(globalHardLimit, budget.hardLimit + 10), required: true }
           ], '继续', async ({ hardLimit }) => continueJob(Number(hardLimit)));
           ui.controls.hardLimit.min = String(budget.hardLimit + 1);
-          ui.controls.hardLimit.max = String(policy.toolHardLimit);
+          ui.controls.hardLimit.max = String(globalHardLimit);
         };
         stream.append(el('div', 'pending-card tone-question',
           el('div', 'status-card-title', '本轮已暂停'),

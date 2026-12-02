@@ -19,6 +19,7 @@ import {
   type SubbotManagementPolicy
 } from '../../subbots/index.ts'
 import { getDeliverable } from '../../deliverables/index.ts'
+import { classifyScheduleChange, hydrateSchedule } from '../../automation/index.ts'
 
 export type DesktopBridge = {
   status(): unknown
@@ -59,6 +60,8 @@ export type Policy = {
   projectDirectories?: boolean
   toolBudget?: number
   toolHardLimit?: number
+  approvalTtlMs?: number
+  authorizationPreset?: 'conservative' | 'project_autonomous'
   subbotManagement?: SubbotManagementPolicy
 }
 
@@ -101,16 +104,62 @@ export function saveChatPolicy(dir: string, b: any) {
     if (!Array.isArray(b[key]) || b[key].length > 10) fail('每组最多配置十个资料目录')
     p[key] = [...new Set<string>(b[key].map((v: unknown) => allowedRoot(required(v, '资料目录'), dir)))]
   }
+  if (b.authorizationPreset !== undefined) {
+    if (!['conservative', 'project_autonomous'].includes(String(b.authorizationPreset))) {
+      fail('authorizationPreset 须为 conservative 或 project_autonomous')
+    }
+    p.authorizationPreset = b.authorizationPreset
+    if (b.authorizationPreset === 'project_autonomous') {
+      p.task = true
+      p.memory = true
+      p.homeContent = true
+      p.routineRouting = true
+      p.routineWrites = true
+      p.subbotManagement = normalizeSubbotManagementPolicy(
+        {
+          ...(p.subbotManagement ?? {}),
+          enabled: true,
+          allowCreate: true,
+          allowFactCoordination: true,
+          allowUpdateRole: true,
+          allowAssignTools: true,
+          allowSelectModel: true,
+          allowManageTeams: true,
+          allowPauseArchive: true,
+          allowDeleteArchived: false,
+          ...(b.subbotManagement && typeof b.subbotManagement === 'object' ? b.subbotManagement : {})
+        },
+        p.subbotManagement
+      )
+    } else if (b.authorizationPreset === 'conservative') {
+      p.routineRouting = false
+      p.routineWrites = false
+      p.subbotManagement = normalizeSubbotManagementPolicy(
+        {
+          ...(p.subbotManagement ?? {}),
+          enabled: false,
+          ...(b.subbotManagement && typeof b.subbotManagement === 'object' ? b.subbotManagement : {})
+        },
+        p.subbotManagement
+      )
+    }
+  }
+  if (b.approvalTtlMs !== undefined) {
+    if (!Number.isSafeInteger(b.approvalTtlMs) || b.approvalTtlMs < 60_000 || b.approvalTtlMs > 86_400_000) {
+      fail('approvalTtlMs 须为 60000 到 86400000 毫秒的整数')
+    }
+    p.approvalTtlMs = b.approvalTtlMs
+  }
   for (const [key, min, max] of [
-    ['toolBudget', 5, 100],
-    ['toolHardLimit', 10, 100]
+    ['toolBudget', 5, 500],
+    ['toolHardLimit', 10, 500]
   ] as const) {
     if (b[key] === undefined) continue
     if (!Number.isSafeInteger(b[key]) || b[key] < min || b[key] > max) fail(key + ' 须为 ' + min + ' 到 ' + max + ' 的整数')
     p[key] = b[key]
   }
   if ((p.toolBudget ?? 10) > (p.toolHardLimit ?? 100)) fail('软工具预算不能高于硬上限')
-  if (b.subbotManagement !== undefined) {
+  if (b.subbotManagement !== undefined && b.authorizationPreset === undefined) {
     p.subbotManagement = normalizeSubbotManagementPolicy(b.subbotManagement, p.subbotManagement)
   }
   writeLocal(dir, policyFile, p)
@@ -335,19 +384,74 @@ export function routineWrite(c: Core, name: string, args: Record<string, unknown
     return true
   if (policy.routineRouting && policy.task) {
     if (name === 'task_delegate' && [undefined, 'off', 'notify'].includes(args.coordination as any) && !args.handoffTargets) return true
-    if (name === 'task_control' && ['message', 'steer'].includes(String(args.action))) return true
+    if (name === 'task_control' && ['message', 'steer', 'cancel'].includes(String(args.action))) return true
     if (name === 'bot_native_import') return true
+    // Safety downgrade actions (pause/stop/cancel) should never be harder than routine orchestration.
+    if (name === 'automation_manage' && ['pause', 'cancel'].includes(String(args.action))) return true
+    if (name === 'automation_manage' && args.action === 'update' && typeof args.id === 'string') {
+      const row = one(c.db, 'SELECT * FROM automation_schedules WHERE id=? AND projectId IS ?', args.id, c.thread.projectId ?? null)
+      if (row) {
+        const current = hydrateSchedule(row)
+        const nextBudget = {
+          ...current.budgetConfig,
+          ...(args.budgetConfig && typeof args.budgetConfig === 'object' ? args.budgetConfig : {})
+        }
+        const nextAuth = {
+          ...current.authScope,
+          ...(args.allowDelegate !== undefined ? { allowDelegate: args.allowDelegate } : {}),
+          ...(args.allowedTools !== undefined ? { allowedTools: args.allowedTools } : {}),
+          ...(args.modelId !== undefined ? { modelId: args.modelId } : {}),
+          ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {})
+        }
+        const change = classifyScheduleChange(current, {
+          actionKind: String(args.actionKind ?? current.actionKind),
+          triggerKind: String(args.triggerKind ?? current.triggerKind),
+          triggerConfig: args.triggerConfig ?? current.triggerConfig,
+          executorBotId: String(args.executorBotId ?? current.executorBotId ?? 'main'),
+          budgetConfig: nextBudget,
+          authScope: nextAuth
+        })
+        if (!change.expanded) return true
+      }
+    }
+    if (name === 'goal_manage' && ['pause', 'stop'].includes(String(args.action))) return true
   }
   if (!policy.routineWrites) return false
-  if (name === 'home_record_save') return ['note', 'todo'].includes(String(args.type)) && !args.sourceId && !args.refs
+  if (name === 'automation_manage' && args.action === 'create' && args.actionKind === 'reminder') return true
+  if (name === 'home_record_save') {
+    if (['note', 'todo'].includes(String(args.type)) && !args.sourceId && !args.refs) return true
+    if (args.type === 'handoff' && c.thread.projectId != null) return true
+    return false
+  }
+  if (name === 'home_record_update') {
+    if (typeof args.id !== 'string' || !c.thread.projectId) return false
+    return !!one(
+      c.db,
+      "SELECT 1 FROM records WHERE id=? AND project_id=? AND kind IN ('note','todo','handoff') AND archived=0",
+      args.id,
+      c.thread.projectId
+    )
+  }
   if (name === 'home_collection_entries') return args.action === 'create'
+  if (name === 'thread_share' || name === 'thread_handoff') return c.thread.projectId != null
+  if (name === 'project_spec_manage') {
+    const mgmt = policy.subbotManagement
+    if (!c.thread.projectId || !mgmt?.enabled) return false
+    if (mgmt.allowedProjectIds && !mgmt.allowedProjectIds.includes(c.thread.projectId)) return false
+    return ['create', 'update'].includes(String(args.action))
+  }
   if (name !== 'utility_daily') return false
-  if (args.action === 'create') return args.kind === 'todo'
+  if (args.action === 'create') return ['todo', 'reminder'].includes(String(args.kind))
   return (
-    args.action === 'complete' &&
+    ['complete', 'cancel'].includes(String(args.action)) &&
     typeof args.id === 'string' &&
     args.body === undefined &&
     args.dueAt === undefined &&
-    !!one(c.db, "SELECT 1 FROM daily_items WHERE id=? AND projectId IS ? AND kind='todo' AND state='open'", args.id, c.thread.projectId)
+    !!one(
+      c.db,
+      "SELECT 1 FROM daily_items WHERE id=? AND projectId IS ? AND kind IN ('todo','reminder') AND state='open'",
+      args.id,
+      c.thread.projectId
+    )
   )
 }

@@ -4,13 +4,14 @@ import { readLocal } from './model-settings.ts'
 import { message } from '../tasks/index.ts'
 import type { ToolExchange } from './provider.ts'
 import { assertSubbotScopeAllowed } from '../subbots/index.ts'
-import { effectiveSubbotBudget } from './subbot-execution.ts'
+import { DEFAULT_TOOL_HARD_LIMIT, describeBudgetSource, MAX_TOOL_HARD_LIMIT, resolveEffectiveBudget } from './subbot-execution.ts'
 
 export type HistorySource={contextRevision:number;resetVersion:number;state:string;read?:boolean}
 export type ChatCheckpoint={
   steps:number;seen:string[];toolResults:unknown[];exchanges:ToolExchange[];
   softStepLimit:number;hardStepLimit:number;consecutiveFailures:number;authStamp?:string;
-  historySources?:Record<string,HistorySource>
+  historySources?:Record<string,HistorySource>;
+  turnApprovedScopes?:string[]
 }
 
 function toolPolicy(dir:string){
@@ -18,7 +19,7 @@ function toolPolicy(dir:string){
 }
 export function budgetOverride(dir:string,value:any){
   if(value==null)return null
-  const {toolHardLimit=100}=toolPolicy(dir)
+  const {toolHardLimit=DEFAULT_TOOL_HARD_LIMIT}=toolPolicy(dir)
   if(typeof value!=='object'||Array.isArray(value)||!Object.keys(value).length||Object.keys(value).some(key=>!['softLimit','hardLimit'].includes(key)))
     fail('工具预算须包含 softLimit 或 hardLimit')
   for(const limit of Object.values(value))
@@ -27,7 +28,7 @@ export function budgetOverride(dir:string,value:any){
   return {softLimit:value.softLimit,hardLimit:value.hardLimit}
 }
 export function initialBudget(dir:string,threadValue:string|null,turnValue:any){
-  const {toolBudget=10,toolHardLimit=100}=toolPolicy(dir)
+  const {toolBudget=10,toolHardLimit=DEFAULT_TOOL_HARD_LIMIT}=toolPolicy(dir)
   const thread=threadValue?JSON.parse(threadValue):null
   const hard=Math.min(toolHardLimit,turnValue?.hardLimit??thread?.hardLimit??toolHardLimit)
   return emptyCheckpoint(Math.min(hard,turnValue?.softLimit??thread?.softLimit??toolBudget),hard)
@@ -46,17 +47,19 @@ export function continueBudget(db:DatabaseSync,dir:string,messageId:string,hardL
     const checkpoint=JSON.parse(job.checkpoint) as ChatCheckpoint
     const policy=toolPolicy(dir)
     const permissions=job.kind==='subbot_turn' ? assertSubbotScopeAllowed(db,String(job.instanceId),job.projectId??null,false).permissions : null
-    const ceiling=effectiveSubbotBudget({toolSteps:100,modelCalls:Infinity,durationMs:Infinity},policy,permissions).toolSteps
+    const resolved=resolveEffectiveBudget({toolSteps:MAX_TOOL_HARD_LIMIT,modelCalls:Infinity,durationMs:Infinity},policy,permissions)
+    const ceiling=resolved.toolSteps
     const nextHard=hardLimit??Math.min(ceiling,checkpoint.hardStepLimit+10)
-    if(!Number.isSafeInteger(nextHard)||nextHard<=checkpoint.steps||nextHard>ceiling||nextHard>100)
-      fail('继续预算须高于已用次数且不超过当前工作台硬上限',409)
+    if(!Number.isSafeInteger(nextHard)||nextHard<=checkpoint.steps||nextHard>ceiling||nextHard>MAX_TOOL_HARD_LIMIT)
+      fail(`继续预算须高于已用次数且不超过当前工作台硬上限（上限 ${ceiling}，来源：${describeBudgetSource(resolved.sources.toolSteps)}）`,409)
     checkpoint.hardStepLimit=nextHard
     checkpoint.softStepLimit=Math.min(nextHard,Math.max(checkpoint.softStepLimit,Math.min(nextHard,checkpoint.steps+10)))
     db.prepare("UPDATE chat_jobs SET status='queued',checkpoint=?,inFlight=NULL WHERE id=?")
       .run(JSON.stringify(checkpoint),job.id)
     message(db,String(job.threadId),'system','activity','已继续同一轮工具任务。已完成操作与回执保持记录。',
-      {replyTo:messageId,used:checkpoint.steps,hardLimit:nextHard})
-    return {jobId:job.id,messageId,used:checkpoint.steps,softLimit:checkpoint.softStepLimit,hardLimit:nextHard,status:'queued'}
+      {replyTo:messageId,used:checkpoint.steps,hardLimit:nextHard,ceiling,effectiveSource:resolved.sources.toolSteps})
+    return {jobId:job.id,messageId,used:checkpoint.steps,softLimit:checkpoint.softStepLimit,hardLimit:nextHard,ceiling,
+      effectiveSource:resolved.sources.toolSteps,status:'queued'}
   }
   return db.isTransaction?work():transaction(db,work)
 }

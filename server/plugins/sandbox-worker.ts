@@ -257,7 +257,12 @@ async function handleStartAdapters(msg: Extract<HostMessage, { type: 'startAdapt
   replyOk(msg.callId, { started: true })
 }
 
+let deactivating = false
+
 async function handleInvoke(msg: Extract<HostMessage, { type: 'invoke' }>) {
+  if (deactivating) {
+    throw Object.assign(new Error('插件正在停用，拒绝新调用'), { status: 409, code: 'PLUGIN_DEACTIVATING' })
+  }
   const ctrl = new AbortController()
   controllers.set(msg.callId, ctrl)
   try {
@@ -305,13 +310,16 @@ async function handleInvoke(msg: Extract<HostMessage, { type: 'invoke' }>) {
         break
       }
     }
-    replyOk(msg.callId, result)
+    if (!ctrl.signal.aborted && !deactivating) replyOk(msg.callId, result)
   } finally {
+    const wasAborted = ctrl.signal.aborted
     controllers.delete(msg.callId)
+    if (wasAborted && !deactivating) send({ type: 'abortedAck', callId: msg.callId })
   }
 }
 
 async function handleDeactivate(msg: Extract<HostMessage, { type: 'deactivate' }>) {
+  deactivating = true
   for (const ctrl of controllers.values()) ctrl.abort()
   controllers.clear()
   for (const adapter of adapters.values()) {
@@ -340,6 +348,7 @@ process.on('message', (raw: unknown) => {
     return
   }
   if (msg.type === 'event') {
+    if (deactivating) return
     const handler = eventHandlers.get(msg.key)
     if (handler) {
       void Promise.resolve()
@@ -357,6 +366,15 @@ process.on('message', (raw: unknown) => {
   void run().catch(error => {
     if ('callId' in msg && typeof msg.callId === 'number') replyErr(msg.callId, error)
   })
+})
+
+process.on('uncaughtException', err => {
+  send({ type: 'workerError', message: `插件未捕获异常：${err instanceof Error ? err.message : String(err)}` })
+  process.exit(1)
+})
+
+process.on('unhandledRejection', err => {
+  send({ type: 'workerError', message: `插件未处理拒绝：${err instanceof Error ? err.message : String(err)}` })
 })
 
 process.on('disconnect', () => {

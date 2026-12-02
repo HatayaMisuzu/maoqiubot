@@ -81,6 +81,7 @@ const allowedActionKinds = new Set<OptimizationActionKind>([
 
 const safeModelParamKeys = new Set([
   'name', 'model', 'inputChars', 'contextWindow', 'outputTokens', 'timeoutMs',
+  'connectTimeoutMs', 'streamIdleTimeoutMs',
   'outputLimitField', 'temperature', 'structured', 'tools', 'vision', 'stream',
   'shareProject', 'sharePersonal', 'shareAttachments', 'allowLanHttp', 'chatPath', 'modelsPath'
 ])

@@ -362,9 +362,25 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
             }
             if(dispose)disposers.set(`${reg.kind}:${reg.key}`,dispose)
           }
-          sandbox.onAdapterEvent((key,event)=>{adapterEmitters.get(key)?.(event)})
-          sandbox.onDispose((kind,key)=>{disposers.get(`${kind}:${key}`)?.()})
-          sandbox.onError(message=>{errors.set(manifest.id,message)})
+          sandbox.onAdapterEvent((key,event)=>{
+            if(active.get(manifest.id)!==live)return
+            adapterEmitters.get(key)?.(event)
+          })
+          sandbox.onDispose((kind,key)=>{
+            if(active.get(manifest.id)!==live)return
+            disposers.get(`${kind}:${key}`)?.()
+          })
+          sandbox.onError(message=>{
+            if(active.get(manifest.id)!==live)return
+            errors.set(manifest.id,message)
+          })
+          sandbox.onExit(info=>{
+            if(info.expected||active.get(manifest.id)!==live)return
+            live.acceptingCalls=false
+            active.delete(manifest.id)
+            errors.set(manifest.id,info.reason)
+            snapshot()
+          })
           if(hasStartableAdapters){
             // Wait one microtask so registerEventAdapter's async start() populates adapterEmitters.
             await Promise.resolve()
@@ -392,9 +408,12 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     const old=active.get(name)
     if(old){
       old.acceptingCalls=false
-      const deadline=Date.now()+5000
+      const deadline=Date.now()+2000
       while(old.calls>0&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20))
-      if(old.calls){
+      if(old.calls&&!prepareNext){
+        // Force-stop hung worker when disabling/uninstalling so a stuck call cannot lock plugin management forever.
+        try{await lifecycle(()=>old.stop?.())}catch{restart.add(name)}
+      }else if(old.calls){
         old.acceptingCalls=true
         fail('插件仍有在途调用，请稍后重试',409)
       }

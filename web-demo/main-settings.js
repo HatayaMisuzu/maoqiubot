@@ -139,9 +139,11 @@ function edit(model, refresh, load, back, opts = {}) {
       .map(([key, label]) => ({ ...toggle(key, label, model[key]), advanced: true })),
     { key: 'contextWindow', label: '模型上下文窗口（Token，1024-2000000，默认 256000）', type: 'number', min: 1024, max: 2000000, value: model.contextWindow ?? (model.id ? '' : 256000), advanced: true },
     { key: 'inputChars', label: '旧版兼容字符预算（仅未设置上下文窗口时生效）', type: 'number', value: model.inputChars ?? 24000, required: true, advanced: true },
-    { key: 'outputTokens', label: '输出令牌预算', type: 'number', value: model.outputTokens ?? 1600, required: true, advanced: true },
+    { key: 'outputTokens', label: '输出令牌预算（64-32768，默认 4096）', type: 'number', min: 64, max: 32768, value: model.outputTokens ?? 4096, required: true, advanced: true },
     { key: 'outputLimitField', label: '输出预算接口字段', options: ['max_completion_tokens', 'max_tokens'].map(id => ({ id, name: id })), value: model.outputLimitField ?? 'max_completion_tokens', advanced: true },
-    { key: 'timeoutMs', label: '模型响应超时（毫秒）', type: 'number', value: model.timeoutMs ?? 60000, required: true, advanced: true },
+    { key: 'timeoutMs', label: '模型响应超时（毫秒，250-1800000，默认 300000）', type: 'number', min: 250, max: 1800000, value: model.timeoutMs ?? 300000, required: true, advanced: true },
+    { key: 'streamIdleTimeoutMs', label: '流式空闲超时（毫秒，留空自动按总超时折算）', type: 'number', min: 250, max: 600000, value: model.streamIdleTimeoutMs ?? '', advanced: true },
+    { key: 'connectTimeoutMs', label: '连接与探测超时（毫秒，留空默认 30000）', type: 'number', min: 250, max: 60000, value: model.connectTimeoutMs ?? '', advanced: true },
     { key: 'chatPath', label: '对话接口路径（留空使用所选协议默认值）', value: model.chatPath, advanced: true },
     { key: 'modelsPath', label: '模型列表路径', value: model.modelsPath, placeholder: '/models', advanced: true },
     { key: 'temperature', label: '可选温度（0 到 1，模型须支持）', value: model.temperature, placeholder: '使用模型默认值', advanced: true },
@@ -166,6 +168,8 @@ function edit(model, refresh, load, back, opts = {}) {
       contextWindow: values.contextWindow === '' || values.contextWindow == null ? undefined : Number(values.contextWindow),
       outputTokens: Number(values.outputTokens),
       timeoutMs: Number(values.timeoutMs),
+      streamIdleTimeoutMs: values.streamIdleTimeoutMs === '' || values.streamIdleTimeoutMs == null ? undefined : Number(values.streamIdleTimeoutMs),
+      connectTimeoutMs: values.connectTimeoutMs === '' || values.connectTimeoutMs == null ? undefined : Number(values.connectTimeoutMs),
       outputLimitField: values.outputLimitField,
       chatPath: values.chatPath || undefined,
       modelsPath: values.modelsPath || undefined,
@@ -304,14 +308,16 @@ export async function mainPermissions(back, opts = {}) {
     ...Object.entries(permissions)
       .filter(([key]) => !coreKeys.has(key))
       .map(([key, label]) => ({ ...toggle(key, label, policy[key]), advanced: true })),
-    { key: 'toolBudget', label: '本轮起始工具预算', type: 'number', value: policy.toolBudget ?? 10, required: true, advanced: true },
-    { key: 'toolHardLimit', label: '本轮工具硬上限', type: 'number', value: policy.toolHardLimit ?? 100, required: true, advanced: true }
+    { key: 'toolBudget', label: '本轮起始工具预算（5-500）', type: 'number', min: 5, max: 500, value: policy.toolBudget ?? 10, required: true, advanced: true },
+    { key: 'toolHardLimit', label: '本轮工具硬上限（10-500）', type: 'number', min: 10, max: 500, value: policy.toolHardLimit ?? 100, required: true, advanced: true },
+    { key: 'approvalTtlHours', label: '常规审批有效期（小时，1-24，高风险操作固定 10 分钟）', type: 'number', min: 1, max: 24, value: Math.max(1, Math.min(24, Math.round((policy.approvalTtlMs ?? 86400000) / 3600000))), required: true, advanced: true }
   ], '保存', async values => {
     const roots = key => values[key].split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     await api('/chat/policy', {
       ...flags(permissions, values),
       toolBudget: Number(values.toolBudget),
       toolHardLimit: Number(values.toolHardLimit),
+      approvalTtlMs: Math.round(Number(values.approvalTtlHours) * 3600000),
       readRoots: roots('readRoots'),
       writeRoots: roots('writeRoots')
     });

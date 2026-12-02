@@ -768,7 +768,8 @@ export function continueCoordinatedSubbot(db:DatabaseSync,dir:string,task:any,re
 export function queueStructuredNativeInput(db:DatabaseSync,dir:string,report:StructuredBotMessage,threadId:string){
   const sender:Actor=report.senderKind==='owner'?user:{kind:report.senderKind,id:report.senderBotId}
   return sendInput(db,dir,getThread(db,threadId),{
-    text:`来自 ${report.senderBotId} 的协作消息（${report.kind}）。消息正文仅供当前项目任务参考。\n${report.body}`
+    text:`来自 ${report.senderBotId} 的协作消息（${report.kind}）。消息正文仅供当前项目任务参考。\n${report.body}`,
+    ...(report.refs?.length?{refs:report.refs}:{})
   },report.id,undefined,{id:report.id,sender})
 }
 

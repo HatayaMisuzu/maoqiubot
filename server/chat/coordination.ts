@@ -136,8 +136,9 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
         text=evidence?deliveryText(name,source,task,evidence):name+' 提出需要处理的事项。\n'+source.text
         if(eligible){
           const provider=override??(config?compatibleProvider(config):codexChat)
-          const timeoutMs=override?60000:config?.model.timeoutMs??180000
-          const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(timeoutMs)])
+          const stepTimeoutMs=override?60_000:config?.model.timeoutMs??300_000
+          const jobTimeoutMs=override?Math.max(stepTimeoutMs,120_000):Math.min(1_800_000,Math.max(stepTimeoutMs*2,300_000))
+          const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(jobTimeoutMs)])
           const core:Core={db,dir,thread:getThread(db,job.threadId),current:source,model:config?.model,
             allowedInstances:[],materials:[],attachmentIds:[],signal,actor:'work_bot',plugins,coordination:{taskId:task.id,runId}}
           const enabledTools=toolsFor(core)
@@ -150,8 +151,9 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
           const seen=new Set<string>()
           for(let step=0;step<=3;step++){
             check()
+            const stepSignal=AbortSignal.any([signal,AbortSignal.timeout(stepTimeoutMs)])
             output=await provider.generate(prompt+'\n'+JSON.stringify({...data,toolResults}),[],{
-              plain:!config?.model.tools,systemOverride:prompt,signal,tools:enabledTools,exchanges})
+              plain:!config?.model.tools,systemOverride:prompt,signal:stepSignal,tools:enabledTools,exchanges,timeoutMs:stepTimeoutMs})
             signal.throwIfAborted()
             check()
             if(config&&output?.action==='reply'){

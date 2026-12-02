@@ -739,6 +739,17 @@ export function sendBotMessage(
   }
   const check = canBotsCommunicate(db, sender, recipientBotId, projectId, teamId)
   if (!check.allowed) fail(check.reason || '无权向该 Bot 发送通信消息', 403)
+  if (recipientBotId !== 'main' && refs.length > 0) {
+    const subRow = one(db, 'SELECT permissionsJson FROM subbots WHERE id=?', recipientBotId) as { permissionsJson?: string } | undefined
+    if (subRow?.permissionsJson) {
+      let perms: any = {}
+      try { perms = JSON.parse(subRow.permissionsJson) } catch {}
+      if (perms.allowHomeRead === false) fail('目标小毛球未获准读取项目资料引用', 403)
+      if (refs.some((r: { type: string }) => r.type === 'attachment') && perms.allowExternalShare === false) {
+        fail('目标小毛球未获准接收附件引用', 403)
+      }
+    }
+  }
   const resolvedTeamId = check.resolvedTeamId ?? null
   let task: any = null
   if (taskId) {

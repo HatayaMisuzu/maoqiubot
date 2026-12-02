@@ -130,7 +130,9 @@ const coreDiscoveryToolNames = new Set([
 export function selectActiveTools(c: Core, maxDirect = 28): ChatToolDefinition[] {
   const all = toolsFor(c)
   if (all.length <= maxDirect) return all
-  const selected = all.filter(t => coreDiscoveryToolNames.has(t.name) || c.discoveredTools?.has(t.name))
+  const selected = all.filter(
+    t => coreDiscoveryToolNames.has(t.name) || c.discoveredTools?.has(t.name) || c.plugins?.tools.has(t.name)
+  )
   for (const t of all) {
     if (selected.length >= maxDirect) break
     if (!selected.some(x => x.name === t.name)) selected.push(t)
@@ -174,7 +176,14 @@ export function toolCall(c: Core, name: string, raw: string, pluginAuthorization
   if (c.actor === 'user' && needsConfirmation && (name === 'subbot_manage' || name === 'team_manage')) {
     const act = name === 'team_manage' ? 'team' : String(args.action)
     if (['create', 'update', 'pause', 'resume', 'archive', 'restore', 'delete', 'team'].includes(act)) {
-      const auth = checkMainBotSubbotAuthorization(c.db, c.dir, act as any, { ...args, projectId: args.projectId ?? c.thread.projectId })
+      const effectiveProjectIds = name === 'subbot_manage' && act === 'create' && args.projectIds === undefined && c.thread.projectId
+        ? [c.thread.projectId]
+        : args.projectIds
+      const auth = checkMainBotSubbotAuthorization(c.db, c.dir, act as any, {
+        ...args,
+        projectId: args.projectId ?? c.thread.projectId,
+        ...(effectiveProjectIds !== undefined ? { projectIds: effectiveProjectIds } : {})
+      })
       if (auth.preAuthorized) needsConfirmation = false
     }
   }

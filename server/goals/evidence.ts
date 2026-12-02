@@ -124,6 +124,7 @@ export function collectGoalRunEvidence(db: DatabaseSync, goal: any, taskId: stri
   const hasDelivery = one(db, `SELECT id FROM messages WHERE taskId=? AND threadId=? AND json_extract(data,'$.runId')=?
     AND (kind IN ('artifact','review') OR json_type(data,'$.paths')='array' OR json_type(data,'$.delivery.paths')='array'
       OR json_type(data,'$.attachmentIds')='array' OR json_array_length(refs)>0) LIMIT 1`, task.id, run.threadId, run.id)
+    || one(db, "SELECT id FROM deliverables WHERE taskId=? AND runId=? AND status='verified' LIMIT 1", task.id, run.id)
   if (hasDelivery) evidence.push({ evidenceKind: 'delivery_check', refId: String(run.id) })
   return evidence
 }
@@ -193,13 +194,17 @@ function taskEvidence(db: DatabaseSync, dir: string, goal: any, candidate: Evide
     return [{ absolutePath, relativePath: relative(workspace, absolutePath), digest: file.digest }]
   })
   const materials = delivery.materials.filter(item => item.status === 'available')
-  if (!files.length && !materials.length && !ownerReview) return null
+  const deliverables = delivery.deliverables.filter(item => item.status === 'verified')
+  if (!files.length && !materials.length && !deliverables.length && !ownerReview) return null
   const snapshot = { files: files.map(file => [file.absolutePath, file.digest]).sort(),
     materials: materials.map(item => `${item.type}:${item.id}`).sort(),
+    deliverables: deliverables.map(item => [String(item.id), String(item.verification?.sha256 ?? '')]).sort(),
     ownerReview: ownerReview?.checks.map(({ criterion, met }) => [criterion, met]) }
   const names = { files: snapshot.files.map(([path]) => path), materials: snapshot.materials,
+    deliverables: deliverables.map(item => String(item.id)).sort(),
     criteria: ownerReview?.checks.map(({ criterion }) => criterion).sort() }
-  return verified('delivery_check', String(run.id), `运行 ${completed} · ${files.length} 个可读成果，${materials.length} 条可访问引用${ownerReview ? '，有所有者核对' : ''}`,
+  return verified('delivery_check', String(run.id),
+    `运行 ${completed} · ${files.length} 个可读成果，${materials.length} 条可访问引用，${deliverables.length} 份已核验交付物${ownerReview ? '，有所有者核对' : ''}`,
     String(review?.createdAt ?? run.createdAt), `delivery:${task.id}:${hash(names)}`, snapshot, {
       sequence: Number(review?.sequence ?? 0), sourceOrder: Number(run.runSequence), ownerReview,
       files: authorizedDelegation(db, goal, task, run, scope) ? files : [], supportsCompletion: true

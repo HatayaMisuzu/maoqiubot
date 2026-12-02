@@ -56,8 +56,12 @@ export const automationGoalsTools: Tool[] = [
       maxQueued: 'integer',
       workThreadId: 'string',
       budgetConfig: 'object',
+      budgetPreset: 'string',
       expectedRevision: 'integer',
       allowDelegate: 'boolean',
+      allowedTools: 'array',
+      modelId: 'string',
+      expiresAt: 'string',
       executorBotId: 'string',
       confirm: 'boolean'
     },
@@ -73,14 +77,14 @@ export const automationGoalsTools: Tool[] = [
             c.db,
             c.dir,
             { ...a, originThreadId: c.thread.id, projectId: c.thread.projectId ?? null, sourceMessageId: c.current.id },
-            { actor: c.actor === 'user' ? 'user' : 'system' }
+            { actor: c.actor === 'user' ? 'user' : 'system', plugins: c.plugins }
           )
         const scheduleId = required(a.id, '计划 ID')
         const schedule = getSchedule(c.db, scheduleId)
         if (schedule.projectId !== (c.thread.projectId ?? null)) fail('自动任务计划不在当前话题范围内', 403)
         if (action === 'get') return schedule
         if (action === 'history') return listOccurrences(c.db, scheduleId)
-        if (action === 'update') return updateSchedule(c.db, scheduleId, a, { dir: c.dir })
+        if (action === 'update') return updateSchedule(c.db, scheduleId, a, { dir: c.dir, plugins: c.plugins })
         if (action === 'pause') return pauseSchedule(c.db, scheduleId, a.expectedRevision)
         if (action === 'resume') return resumeSchedule(c.db, scheduleId, a.expectedRevision)
         if (action === 'cancel') return cancelSchedule(c.db, scheduleId, { expectedRevision: a.expectedRevision })

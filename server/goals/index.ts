@@ -8,6 +8,8 @@ import { collectGoalRunEvidence, evaluateGoalAcceptance, parseGoalAcceptanceChec
 import type { PluginHost } from '../plugins/host.ts'
 import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
 import { getTeam } from '../subbots/teams.ts'
+import { BUDGET_PRESETS } from '../chat/subbot-execution.ts'
+import type { BudgetPresetId } from '../chat/principal.ts'
 
 export type GoalMode = 'goal' | 'iteration' | 'watch'
 export type GoalStatus =
@@ -23,6 +25,7 @@ export type GoalBudgetConfig = {
   maxTotalSteps: number
   maxTotalTokens: number | null
   maxDurationMsPerIteration: number
+  maxWaitMs?: number | null
 }
 
 export type GoalBudgetUsed = {
@@ -36,13 +39,13 @@ export type GoalBudgetUsed = {
 }
 
 export const defaultGoalBudget: GoalBudgetConfig = {
-  maxIterations: 12,
-  maxModelCallsPerIteration: 8,
-  maxStepsPerIteration: 10,
-  maxTotalModelCalls: 80,
-  maxTotalSteps: 100,
+  maxIterations: 30,
+  maxModelCallsPerIteration: 30,
+  maxStepsPerIteration: 35,
+  maxTotalModelCalls: 400,
+  maxTotalSteps: 500,
   maxTotalTokens: null,
-  maxDurationMsPerIteration: 180_000
+  maxDurationMsPerIteration: 900_000
 }
 
 export const emptyGoalBudgetUsed = (): GoalBudgetUsed => ({
@@ -63,8 +66,9 @@ export function hydrateGoal(row: any) {
   ])
 }
 
-function parseGoalBudget(raw: any, ceiling?: GoalBudgetConfig): GoalBudgetConfig {
+function parseGoalBudget(raw: any, ceiling?: GoalBudgetConfig, presetId?: BudgetPresetId): GoalBudgetConfig {
   const b = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const preset = presetId ? BUDGET_PRESETS[presetId] : null
   const int = (v: unknown, def: number, min: number, max: number) => {
     if (v === undefined || v === null || v === '') return def
     const n = Number(v)
@@ -79,13 +83,14 @@ function parseGoalBudget(raw: any, ceiling?: GoalBudgetConfig): GoalBudgetConfig
     return n
   }
   const parsed: GoalBudgetConfig = {
-    maxIterations: int(b.maxIterations, defaultGoalBudget.maxIterations, 1, 500),
-    maxModelCallsPerIteration: int(b.maxModelCallsPerIteration, defaultGoalBudget.maxModelCallsPerIteration, 1, 30),
-    maxStepsPerIteration: int(b.maxStepsPerIteration, defaultGoalBudget.maxStepsPerIteration, 1, 50),
-    maxTotalModelCalls: int(b.maxTotalModelCalls, defaultGoalBudget.maxTotalModelCalls, 1, 5000),
-    maxTotalSteps: int(b.maxTotalSteps, defaultGoalBudget.maxTotalSteps, 1, 5000),
+    maxIterations: int(b.maxIterations, preset?.maxIterations ?? defaultGoalBudget.maxIterations, 1, 500),
+    maxModelCallsPerIteration: int(b.maxModelCallsPerIteration, preset ? Math.min(100, preset.maxModelCalls) : defaultGoalBudget.maxModelCallsPerIteration, 1, 100),
+    maxStepsPerIteration: int(b.maxStepsPerIteration, preset?.maxSteps ?? defaultGoalBudget.maxStepsPerIteration, 1, 150),
+    maxTotalModelCalls: int(b.maxTotalModelCalls, preset?.maxTotalModelCalls ?? defaultGoalBudget.maxTotalModelCalls, 1, 50_000),
+    maxTotalSteps: int(b.maxTotalSteps, preset?.maxTotalSteps ?? defaultGoalBudget.maxTotalSteps, 1, 50_000),
     maxTotalTokens: optInt(b.maxTotalTokens, defaultGoalBudget.maxTotalTokens, 100, 100_000_000),
-    maxDurationMsPerIteration: int(b.maxDurationMsPerIteration, defaultGoalBudget.maxDurationMsPerIteration, 5000, 1800_000)
+    maxDurationMsPerIteration: int(b.maxDurationMsPerIteration, preset?.maxDurationMs ?? defaultGoalBudget.maxDurationMsPerIteration, 5000, 3_600_000),
+    maxWaitMs: optInt(b.maxWaitMs, 24 * 60 * 60_000, 60_000, 7 * 24 * 60 * 60_000)
   }
   if (ceiling) {
     if (parsed.maxIterations > ceiling.maxIterations || parsed.maxTotalModelCalls > ceiling.maxTotalModelCalls ||
@@ -159,10 +164,12 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
   const allowedInstances = b.allowedInstances !== undefined ? cleanList(b.allowedInstances, 20, 128) : teamInfo.memberIds.slice(0, 20)
   const allowedTools = Array.isArray(b.allowedTools) ? cleanList(b.allowedTools, 40, 80) : null
   const modelId = typeof b.modelId === 'string' && b.modelId.trim() ? b.modelId.trim() : null
-  const maxNoProgress = Math.max(1, Math.min(20, Number(b.maxNoProgress ?? 3) || 3))
+  const presetId = b.budgetPreset !== undefined ? (['quick', 'standard', 'complex'].includes(String(b.budgetPreset)) ? b.budgetPreset as BudgetPresetId : fail('预算预设无效')) : undefined
+  const defaultNoProg = presetId ? BUDGET_PRESETS[presetId].maxNoProgress : (mode === 'watch' ? 3 : 5)
+  const maxNoProgress = Math.max(1, Math.min(20, Number(b.maxNoProgress ?? defaultNoProg) || defaultNoProg))
   const notifyPolicy = String(b.notifyPolicy ?? 'on_change')
   if (!['always', 'on_complete', 'on_change', 'on_error', 'silent'].includes(notifyPolicy)) fail('通知策略无效')
-  const budgetConfig = parseGoalBudget(b.budgetConfig)
+  const budgetConfig = parseGoalBudget(b.budgetConfig, undefined, presetId)
 
   // Dedicated isolated execution thread for this Goal so main chat stays clean
   const workThread = createThread(db, dir, {
@@ -975,6 +982,29 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     for (const row of settled) {
       wakeGoal(String(row.goalId), `dep-settled:${row.runId}:${row.status}`, 'dependency_event', {
         taskId: row.taskId, runId: row.runId, kind: row.status, status: row.status
+      })
+    }
+    // Auto-pause goals stuck waiting on an unresponsive dependency or approval beyond maxWaitMs.
+    const waiting = db.prepare(`
+      SELECT * FROM goals WHERE status IN ('waiting_dependency','waiting_approval') LIMIT 20
+    `).all().map(hydrateGoal)
+    const nowMs = clock()
+    for (const goal of waiting) {
+      const maxWaitMs = Number(goal.budgetConfig?.maxWaitMs ?? 24 * 60 * 60_000)
+      if (!Number.isFinite(maxWaitMs) || maxWaitMs <= 0) continue
+      const sinceIso = goal.waitingDependency?.since ?? goal.updatedAt
+      const sinceMs = Date.parse(String(sinceIso || ''))
+      if (!Number.isFinite(sinceMs) || nowMs - sinceMs < maxWaitMs) continue
+      const reason = `等待依赖或审批超过 ${Math.round(maxWaitMs / 60_000)} 分钟，已自动暂停并保留当前检查点，可随时恢复。`
+      inTransaction(db, () => {
+        db.prepare("UPDATE goals SET status='paused', pauseReason=?, updatedAt=? WHERE id=? AND status IN ('waiting_dependency','waiting_approval')")
+          .run(reason, nowIso, goal.id)
+        if (goal.originThreadId && goal.notifyPolicy !== 'silent') {
+          message(db, goal.originThreadId, 'assistant', 'goal_update', `持续目标「${goal.title}」已自动暂停：${reason}`, {
+            goalId: goal.id, status: 'paused', autoPaused: true
+          })
+        }
+        changed(db, 'goal', { goalId: goal.id, status: 'paused', reason })
       })
     }
   }

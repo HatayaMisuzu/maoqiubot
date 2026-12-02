@@ -146,7 +146,20 @@ export async function openCreateSubbotDialog(actions, opts = {}) {
     { key: 'allowHomeWrite', label: '允许写入普通笔记/交接/待办', options: yesNo, value: 'off', advanced: true },
     { key: 'allowExternalShare', label: '允许按授权使用外部模型和网络工具', options: yesNo, value: 'on', advanced: true },
     { key: 'allowPersonalMemory', label: '允许读取个人长期记忆（默认严格隔离）', options: yesNo, value: 'off', advanced: true },
-    { key: 'allowDelegate', label: '允许向指定工作 Bot 委派任务', options: yesNo, value: 'off', advanced: true }
+    { key: 'allowDelegate', label: '允许向指定工作 Bot 委派任务', options: yesNo, value: 'off', advanced: true },
+    {
+      key: 'budgetPreset',
+      label: '任务预算预设',
+      options: [
+        { id: 'standard', name: '标准工作（40步 / 15分钟）' },
+        { id: 'quick', name: '快速轻量（30步 / 5分钟）' },
+        { id: 'complex', name: '复杂长任务（120步 / 30分钟）' }
+      ],
+      value: 'standard',
+      advanced: true
+    },
+    { key: 'maxSteps', label: '单轮显式步数硬限（留空用预设，1-200）', type: 'number', min: 1, max: 200, value: '', advanced: true },
+    { key: 'maxDurationMs', label: '单轮显式时长硬限（毫秒，留空用预设，5000-3600000）', type: 'number', min: 5000, max: 3600000, value: '', advanced: true }
   ], '创建小毛球', async values => {
     const projectIds = checkedValues(projectChecks);
     const personalScope = values.personalScope === 'on';
@@ -157,6 +170,8 @@ export async function openCreateSubbotDialog(actions, opts = {}) {
     const allowedPlugins = pluginChecks ? checkedValues(pluginChecks) : [];
     const readRoots = readRootChecks ? checkedValues(readRootChecks) : [];
     const writeRoots = writeRootChecks ? checkedValues(writeRootChecks) : [];
+    const maxStepsVal = values.maxSteps !== '' && values.maxSteps != null ? Number(values.maxSteps) : undefined;
+    const maxDurationVal = values.maxDurationMs !== '' && values.maxDurationMs != null ? Number(values.maxDurationMs) : undefined;
     const created = await api('/subbots', {
       displayName: values.displayName,
       rolePrompt: values.rolePrompt,
@@ -175,7 +190,10 @@ export async function openCreateSubbotDialog(actions, opts = {}) {
         allowExternalShare: values.allowExternalShare === 'on',
         allowPersonalMemory: values.allowPersonalMemory === 'on',
         allowDelegate: values.allowDelegate === 'on',
-        allowedDelegateIds: values.allowDelegate === 'on' ? state.instances.filter(i => i.id !== 'main').map(i => i.id) : []
+        allowedDelegateIds: values.allowDelegate === 'on' ? state.instances.filter(i => i.id !== 'main').map(i => i.id) : [],
+        budgetPreset: values.budgetPreset || 'standard',
+        ...(maxStepsVal !== undefined ? { maxSteps: maxStepsVal, maxToolCalls: maxStepsVal } : {}),
+        ...(maxDurationVal !== undefined ? { maxDurationMs: maxDurationVal } : {})
       }
     });
     await actions.load({ full: false, instances: true });
@@ -371,11 +389,27 @@ export async function openSubbotSettingsDialog(subbotId, actions, back = null) {
     { key: 'allowHomeWrite', label: '允许写入普通笔记/交接/待办', options: yesNo, value: perms.allowHomeWrite ? 'on' : 'off', advanced: true },
     { key: 'allowExternalShare', label: '允许按授权使用外部模型和网络工具', options: yesNo, value: perms.allowExternalShare !== false ? 'on' : 'off', advanced: true },
     { key: 'allowPersonalMemory', label: '允许读取个人长期记忆', options: yesNo, value: perms.allowPersonalMemory ? 'on' : 'off', advanced: true },
-    { key: 'allowDelegate', label: '允许向其他 Bot 委派任务', options: yesNo, value: perms.allowDelegate ? 'on' : 'off', advanced: true }
+    { key: 'allowDelegate', label: '允许向其他 Bot 委派任务', options: yesNo, value: perms.allowDelegate ? 'on' : 'off', advanced: true },
+    {
+      key: 'budgetPreset',
+      label: '任务预算预设',
+      options: [
+        { id: '', name: '保持当前数值' },
+        { id: 'standard', name: '标准工作（40步 / 15分钟）' },
+        { id: 'quick', name: '快速轻量（30步 / 5分钟）' },
+        { id: 'complex', name: '复杂长任务（120步 / 30分钟）' }
+      ],
+      value: '',
+      advanced: true
+    },
+    { key: 'maxSteps', label: '单轮步数上限（1-200）', type: 'number', min: 1, max: 200, value: perms.maxSteps ?? 40, advanced: true },
+    { key: 'maxDurationMs', label: '单轮时长上限（毫秒，5000-3600000）', type: 'number', min: 5000, max: 3600000, value: perms.maxDurationMs ?? 900000, advanced: true }
   ], '保存修改', async values => {
     const projectIds = checkedValues(projectChecks);
     const personalScope = values.personalScope === 'on';
     if (!projectIds.length && !personalScope) throw Error('请至少保留一个授权项目或开启个人范围。');
+    const stepChanged = Number(values.maxSteps) !== perms.maxSteps;
+    const durChanged = Number(values.maxDurationMs) !== perms.maxDurationMs;
     await api('/subbots/' + url(sub.id), {
       expectedRevision: sub.revision,
       displayName: values.displayName,
@@ -398,7 +432,10 @@ export async function openSubbotSettingsDialog(subbotId, actions, back = null) {
         allowDelegate: values.allowDelegate === 'on',
         allowedDelegateIds: values.allowDelegate === 'on'
           ? (perms.allowedDelegateIds?.length ? perms.allowedDelegateIds : state.instances.filter(i => i.id !== 'main' && i.id !== sub.id).map(i => i.id))
-          : []
+          : [],
+        ...(values.budgetPreset ? { budgetPreset: values.budgetPreset } : {}),
+        ...(stepChanged && !values.budgetPreset ? { maxSteps: Number(values.maxSteps), maxToolCalls: Number(values.maxSteps) } : {}),
+        ...(durChanged && !values.budgetPreset ? { maxDurationMs: Number(values.maxDurationMs) } : {})
       }
     }, 'PATCH');
     await actions.load({ full: false, instances: true });
@@ -516,7 +553,7 @@ export async function openSubbotManagementPolicyDialog(back = null) {
     { key: 'allowPauseArchive', label: '允许毛球暂停、恢复和归档小毛球', options: yesNo, value: mgmt.allowPauseArchive ? 'on' : 'off' },
     { key: 'allowDeleteArchived', label: '允许毛球删除已归档的小毛球（保留历史与交付物）', options: yesNo, value: mgmt.allowDeleteArchived ? 'on' : 'off', advanced: true },
     { key: 'maxSubbots', label: '活跃小毛球数量上限（1 - 50）', type: 'number', min: 1, max: 50, value: mgmt.maxSubbots ?? 12 },
-    { key: 'maxConcurrentSubbots', label: '同时并发运行小毛球上限（1 - 10）', type: 'number', min: 1, max: 10, value: mgmt.maxConcurrentSubbots ?? 3 }
+    { key: 'maxConcurrentSubbots', label: '同时并发运行小毛球上限（1 - 10）', type: 'number', min: 1, max: 10, value: mgmt.maxConcurrentSubbots ?? 4 }
   ], '保存授权', async values => {
     const allowedModelIds = checkedValues(modelChecks);
     const allowedProjectIds = checkedValues(projectChecks);
@@ -559,6 +596,22 @@ export async function openSubbotManagementPolicyDialog(back = null) {
     advBody.append(modelChecks);
     if (state.projects.length) advBody.append(projectChecks);
   }
+  const presetBar = el('div', 'actions',
+    btn('一键应用：项目内自主协作', async () => {
+      await api('/chat/policy', {
+        authorizationPreset: 'project_autonomous',
+        subbotManagement: { allowedProjectIds: checkedValues(projectChecks).length ? checkedValues(projectChecks) : null }
+      });
+      notice('已应用项目内自主协作预设（高风险、跨项目和永久删除仍需确认）。');
+      await openSubbotManagementPolicyDialog(back);
+    }, 'secondary btn-sm'),
+    btn('一键撤销：恢复保守模式', async () => {
+      await api('/chat/policy', { authorizationPreset: 'conservative' });
+      notice('已撤销自主协作预授权并恢复保守模式。');
+      await openSubbotManagementPolicyDialog(back);
+    }, 'ghost btn-sm')
+  );
+  ui.body.prepend(presetBar);
 }
 
 export async function openProjectSpecsDialog(projectId, actions, back = null) {

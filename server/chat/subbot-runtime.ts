@@ -11,15 +11,16 @@ import { recordBotUsage } from '../db/bot-usage.ts'
 import { compatibleProvider } from './compatible.ts'
 import { codexChat, webResearchInstruction, type ChatProvider, type ToolCall } from './provider.ts'
 import { chatPolicy, selectActiveTools, toolCall, type Core, type ToolServices } from './tools.ts'
-import { proposeOperation, type Operation } from './approval.ts'
+import { approvalTtlForTool, approvalTurnScopeKey, isHighRiskApprovalTool, proposeOperation, type Operation } from './approval.ts'
 import { emptyCheckpoint, initialBudget, type ChatCheckpoint, type HistorySource } from './budget.ts'
 import { contextReset } from './context-boundary.ts'
 import { effectiveDataSharing, subbotPrincipal, type InitiatorKind, type InstructionOrigin } from './principal.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { buildContext, recordReportedUsage } from '../context/builder.ts'
-import { isContextLengthError, normalizeUsage } from '../context/budget.ts'
-import { agedSubbotWork, claimSubbotExecution, effectiveSubbotBudget } from './subbot-execution.ts'
-import { subbotTaskCompletionStatus } from './delivery.ts'
+import { isContextLengthError, normalizeUsage, specBudgetChars } from '../context/budget.ts'
+import { contextSettings } from '../context/settings.ts'
+import { agedSubbotWork, claimSubbotExecution, describeBudgetSource, formatBudgetSummary, MAX_TOOL_HARD_LIMIT, resolveEffectiveBudget } from './subbot-execution.ts'
+import { evaluateSubbotTaskAcceptance } from './delivery.ts'
 import { queueCompaction, runCompactionOnce } from '../context/compaction.ts'
 import {
   assertSubbotScopeAllowed, canPreauthorizeFactCoordination, getSubbot, resolveSubbotModel, subbotManagementPolicy, subbotNode
@@ -337,10 +338,7 @@ export function subbotWorker(
       ? authoritativeProjectSpecs(db, String(thread.projectId))
       : null
     if (specSnapshot && specSnapshot.specs.length) {
-      const maxSpecChars = config?.model.contextWindow
-        ? Math.floor(config.model.contextWindow * 1.5)
-        : (config?.model.inputChars ? Math.floor(config.model.inputChars * 0.65) : 48_000)
-      assertSpecsFitBudget(specSnapshot, maxSpecChars)
+      assertSpecsFitBudget(specSnapshot, specBudgetChars(config?.model ?? null, contextSettings(dir)))
     }
 
     let checkpoint: ChatCheckpoint
@@ -354,10 +352,11 @@ export function subbotWorker(
       checkpoint = emptyCheckpoint(subbot.permissions.maxSteps, subbot.permissions.maxToolCalls)
     }
 
-    const limits = effectiveSubbotBudget({
+    const limits = resolveEffectiveBudget({
       toolSteps: checkpoint.hardStepLimit ?? subbot.permissions.maxToolCalls,
       modelCalls: Infinity,
-      durationMs: Infinity
+      durationMs: Infinity,
+      source: 'task'
     }, policy, subbot.permissions)
     const hardStepLimit = limits.toolSteps
     let softStepLimit = Math.min(hardStepLimit, checkpoint.softStepLimit)
@@ -371,7 +370,13 @@ export function subbotWorker(
     const discoveredTools = new Set<string>()
     const webSources = new Map<string, { url: string; title: string; retrievedAt: string; body?: string }>()
     const webDestinations = new Set<string>()
-    const deadline = turnStarted + Math.max(0, limits.durationMs - previousElapsed)
+    const remainingDurationMs = Math.max(0, limits.durationMs - previousElapsed)
+    const deadline = turnStarted + remainingDurationMs
+    const deadlineTimer = Number.isFinite(remainingDurationMs)
+      ? setTimeout(() => {
+        abort.abort(Object.assign(new Error(`小毛球单轮执行超出时长上限（${Math.round(limits.durationMs / 1000)}s，来源：${describeBudgetSource(limits.sources.durationMs)}）`), { status: 408 }))
+      }, remainingDurationMs)
+      : null
 
     const accessChanged = '小毛球状态、权限、模型或资料范围在执行期间发生变化，已立即中止后续访问。'
     const stamp = () => createHash('sha256').update(JSON.stringify([
@@ -487,6 +492,7 @@ export function subbotWorker(
       db.prepare(`UPDATE chat_jobs SET checkpoint=?, inFlight=?, operation=CASE WHEN ? THEN NULL ELSE operation END WHERE id=?`)
         .run(JSON.stringify(checkpoint), inFlight ? JSON.stringify(inFlight) : null, Number(clearOperation), job.id)
     }
+    const turnApprovedScopes = new Set<string>(checkpoint.turnApprovedScopes ?? [])
     persistCheckpoint()
 
     async function executeToolStep(tool: string, args: string, step: number, approval = false, nativeCall?: ToolCall) {
@@ -495,19 +501,25 @@ export function subbotWorker(
       const evidence = { replyTo: current.id, tool, step, fingerprint: sig, executorId: subbotId, ...(runId ? { runId } : {}) }
       try {
         const call = toolCall(core, tool, args)
-        if (call.confirm && !approval) {
+        let parsedArgs: Record<string, unknown> = {}
+        try { parsedArgs = JSON.parse(args) } catch {}
+        const scopeKey = approvalTurnScopeKey(tool, thread.projectId ?? null, subbotId)
+        const scopeApproved = !isHighRiskApprovalTool(tool, parsedArgs) && turnApprovedScopes.has(scopeKey)
+        if (call.confirm && !approval && !scopeApproved) {
           if (!job || instructionOrigin !== 'user_direct') {
             fail('此操作超出小毛球自主授权范围，需要所有者或毛球确认', 403)
           }
           steps = step - 1
+          const ttlMs = approvalTtlForTool(tool, policy, parsedArgs)
           transaction(db, () => {
             persistCheckpoint()
             proposeOperation(db, job, {
-              id: id(), tool, args, stamp: stamp(), expires: Date.now() + 10 * 60_000,
+              id: id(), tool, args, stamp: stamp(), expires: Date.now() + ttlMs,
               call: nativeCall,
               executorKind: 'subbot', executorId: subbotId, initiator,
               projectId: thread.projectId ?? null, taskId: taskId ?? null,
               pluginRevision: authorizedPluginRevision,
+              scopeKey,
               continuation: { steps: step - 1, seen: [...seen], toolResults, exchanges }
             })
           })
@@ -561,6 +573,12 @@ export function subbotWorker(
         fail('审批执行主体与当前小毛球不匹配', 403)
       }
       if (steps >= hardStepLimit) fail('本轮小毛球可执行工具预算已用尽', 409)
+      let approvedArgs: Record<string, unknown> = {}
+      try { approvedArgs = JSON.parse(approved.args) } catch {}
+      if (approved.approvalScope === 'turn_tool_scope' && !isHighRiskApprovalTool(approved.tool, approvedArgs)) {
+        turnApprovedScopes.add(approved.scopeKey ?? approvalTurnScopeKey(approved.tool, thread.projectId ?? null, subbotId))
+        checkpoint.turnApprovedScopes = [...turnApprovedScopes]
+      }
       const res = await executeToolStep(approved.tool, approved.args, ++steps, true, approved.call)
       seen.add(fingerprint(approved.tool, approved.args))
       if (res) {
@@ -576,9 +594,14 @@ export function subbotWorker(
     let streamText = ''
     let lastPreviewAt = 0
 
+    try {
     for (;;) {
       check()
-      if (modelCalls >= limits.modelCalls) fail('本轮小毛球模型调用预算已用尽，已保留已有回执', 409)
+      if (modelCalls >= limits.modelCalls) fail(formatBudgetSummary({
+        usedSteps: steps, hardLimit: hardStepLimit, usedModelCalls: modelCalls, maxModelCalls: limits.modelCalls,
+        elapsedMs: previousElapsed + (performance.now() - turnStarted), maxDurationMs: limits.durationMs,
+        source: limits.sources.modelCalls, reason: '本轮小毛球模型调用预算已用尽，已保留已有回执'
+      }), 409)
       const enabledTools = plainTextOnly ? [] : selectActiveTools(core)
       const ownerReadSet = new Set(policy.readRoots)
       const ownerWriteSet = new Set(policy.writeRoots)
@@ -655,6 +678,7 @@ export function subbotWorker(
         persistCheckpoint()
         output = await provider.generate(promptHeader + '\n' + JSON.stringify(inputPayload), attachments, {
           signal: abort.signal,
+          timeoutMs: Number.isFinite(deadline) ? Math.max(5_000, Math.round(deadline - performance.now())) : undefined,
           tools: config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools,
           exchanges,
           plain: plainTextOnly,
@@ -718,19 +742,26 @@ export function subbotWorker(
       }
 
       if (steps >= hardStepLimit) {
-        const ceiling = effectiveSubbotBudget({ toolSteps: Infinity, modelCalls: Infinity, durationMs: Infinity }, policy, subbot.permissions).toolSteps
+        const ceilingResolved = resolveEffectiveBudget({ toolSteps: MAX_TOOL_HARD_LIMIT, modelCalls: Infinity, durationMs: Infinity, source: 'task' }, policy, subbot.permissions)
+        const ceiling = ceilingResolved.toolSteps
+        const summary = formatBudgetSummary({
+          usedSteps: steps, hardLimit: hardStepLimit, usedModelCalls: modelCalls, maxModelCalls: limits.modelCalls,
+          elapsedMs: previousElapsed + (performance.now() - turnStarted), maxDurationMs: limits.durationMs,
+          source: limits.sources.toolSteps, reason: '达到工具步数上限'
+        })
         if (job && instructionOrigin === 'user_direct' && hardStepLimit < ceiling) {
           transaction(db, () => {
             persistCheckpoint()
             db.prepare("UPDATE chat_jobs SET status='budget_paused', operation=NULL, inFlight=NULL WHERE id=?").run(job.id)
-            message(db, thread.id, 'system', 'activity', `小毛球「${subbot.displayName}」本轮已达到工具步数上限（${steps}/${hardStepLimit}）。`, {
-              replyTo: current.id, used: steps, hardLimit: hardStepLimit
+            message(db, thread.id, 'system', 'activity', `小毛球「${subbot.displayName}」${summary}`, {
+              replyTo: current.id, used: steps, hardLimit: hardStepLimit, ceiling,
+              effectiveSource: limits.sources.toolSteps, pauseReason: 'tool_hard_limit'
             })
           })
           return { paused: true, text: '', specSnapshot, usage: null, resolved }
         }
-        if (runId) fail(`已达到本轮工具调用上限（${steps}/${hardStepLimit}），现有工具回执已保留。`, 409)
-        finalDecision = { action: 'reply', text: `已达到本轮工具调用上限（${steps}/${hardStepLimit}），请查看上方已完成的工具回执。` }
+        if (runId) fail(`已达到本轮工具调用上限（${steps}/${hardStepLimit}，来源：${describeBudgetSource(limits.sources.toolSteps)}），现有工具回执已保留。`, 409)
+        finalDecision = { action: 'reply', text: `已达到本轮工具调用上限（${steps}/${hardStepLimit}，来源：${describeBudgetSource(limits.sources.toolSteps)}），请查看上方已完成的工具回执。` }
         break
       }
 
@@ -785,6 +816,9 @@ export function subbotWorker(
       }
       persistCheckpoint()
     }
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer)
+    }
 
     const replyText = finalDecision.text?.trim() || '（本轮已完成执行，无补充文本）'
     const usageSummary = totalTokens > 0 ? { model: resolved.config?.model.model ?? resolved.effectiveModelId, inputTokens: totalInputTokens, outputTokens: totalOutputTokens, totalTokens } : null
@@ -837,6 +871,9 @@ export function subbotWorker(
           replyTo: current.id
         })
         db.prepare("UPDATE chat_jobs SET status='done', operation=NULL, inFlight=NULL WHERE id=?").run(job.id)
+        if (typeof current.data?.botMessageId === 'string') {
+          db.prepare("UPDATE bot_messages SET status='acted' WHERE id=? AND recipientBotId=?").run(current.data.botMessageId, subbotId)
+        }
       })
       opts.onActivity?.()
     } catch (e) {
@@ -914,18 +951,23 @@ export function subbotWorker(
       })
 
       if (!db.isOpen || closed) return
-      const finalTaskStatus = task ? subbotTaskCompletionStatus(db, dir, task, runId, outcome.text) : 'completed'
+      const acceptance = task
+        ? evaluateSubbotTaskAcceptance(db, dir, task, runId, { text: outcome.text })
+        : null
+      const finalTaskStatus = acceptance?.status ?? 'completed'
+      const finalDeliveryText = acceptance?.deterministicSummary || outcome.text
       const needsReview = finalTaskStatus === 'awaiting_review'
 
       transaction(db, () => {
         if (outcome.usage) recordBotUsage(db, runId, now(), 'api_response', outcome.usage)
-        message(db, thread.id, 'assistant', 'message', outcome.text, {
+        message(db, thread.id, 'assistant', 'message', finalDeliveryText, {
           runId,
           model: outcome.resolved.modelName,
           effectiveModelId: outcome.resolved.effectiveModelId,
           specVersionDigest: outcome.specSnapshot?.versionDigest ?? null,
           specVersions: outcome.specSnapshot?.versions ?? [],
-          toolSteps: outcome.toolSteps
+          toolSteps: outcome.toolSteps,
+          ...(acceptance?.reportSuppressedOrTimedOut ? { hostVerifiedReceipt: true, verificationMode: acceptance.verificationMode } : {})
         }, [], task?.id ?? null, {
           sender: { kind: 'subbot', id: subbotId },
           recipient: senderKind === 'main_bot' ? { kind: 'bot', id: 'main' } : { kind: 'user', id: 'owner' },
@@ -938,23 +980,25 @@ export function subbotWorker(
         if (task) {
           db.prepare('UPDATE tasks SET status=? WHERE id=?').run(finalTaskStatus, task.id)
           if (outcome.specSnapshot) recordAppliedProjectSpecs(db, task.id, outcome.specSnapshot)
-          addTaskRecord(db, task.projectId, task.id, 'result', outcome.text, {
+          addTaskRecord(db, task.projectId, task.id, 'result', finalDeliveryText, {
             runId, instanceId: subbotId, status: finalTaskStatus,
-            doneWhen: task.brief?.doneWhen ?? [], remaining: [], verified: [],
-            verificationSource: 'agent', specVersionDigest: outcome.specSnapshot?.versionDigest ?? null
+            doneWhen: task.brief?.doneWhen ?? [], remaining: acceptance?.missingRequirements ?? [], verified: [],
+            verificationSource: acceptance?.reportSuppressedOrTimedOut ? 'host_objective' : 'agent',
+            verificationMode: acceptance?.verificationMode ?? 'none',
+            specVersionDigest: outcome.specSnapshot?.versionDigest ?? null
           })
           // Notify Maoqiu origin thread & supervision log on delivery
           if (task.originThreadId && task.originThreadId !== thread.id && !task.brief?.coordination?.paused && task.brief?.coordination?.mode !== 'assist') {
             const subName = one(db, 'SELECT displayName FROM subbots WHERE id=?', subbotId)?.displayName ?? subbotId
             message(db, task.originThreadId, 'assistant', 'task_update',
-              `${subName} ${finalTaskStatus === 'blocked' ? '未能交付任务' : '已完成任务'}「${task.goal}」${needsReview ? '（待验收）' : ''}：\n${outcome.text.slice(0, 1500)}`,
+              `${subName} ${finalTaskStatus === 'blocked' ? '未能交付任务' : '已完成任务'}「${task.goal}」${needsReview ? '（待验收）' : ''}：\n${finalDeliveryText.slice(0, 1500)}`,
               { workThreadId: thread.id, status: finalTaskStatus, runId, specVersionDigest: outcome.specSnapshot?.versionDigest ?? null },
               [], task.id,
               { sender: { kind: 'system', id: 'workbench' }, type: 'delivery_notice', replyTo: payload.communication?.sourceMessageId })
           }
           recordBotTaskEvent(db, {
             taskId: task.id, runId, source: 'subbot', kind: finalTaskStatus === 'blocked' ? 'blocked' : 'delivery',
-            body: `任务「${task.goal}」${finalTaskStatus === 'blocked' ? '未通过交付核验' : needsReview ? '待验收' : '已完成'}：${outcome.text.slice(0, 1000)}`
+            body: `任务「${task.goal}」${finalTaskStatus === 'blocked' ? '未通过交付核验' : needsReview ? '待验收' : '已完成'}：${finalDeliveryText.slice(0, 1000)}`
           })
           onTaskStatusChangedForDependencies(db, task.id, finalTaskStatus)
           emitTaskLifecycleEvent(db, {
@@ -966,7 +1010,7 @@ export function subbotWorker(
             threadId: thread.id,
             projectId: task.projectId ?? null,
             status: finalTaskStatus,
-            summary: outcome.text.slice(0, 500)
+            summary: finalDeliveryText.slice(0, 500)
           })
         }
         changed(db, 'run', { taskId: task?.id ?? null, runId, threadId: thread.id, instanceId: subbotId, status: 'completed', activity: 'completed' })
@@ -976,6 +1020,88 @@ export function subbotWorker(
       if (!db.isOpen || closed) return
       const detail = (error as Error).message || '小毛球任务执行失败'
       const status = (error as { status?: number }).status
+      const isTimeoutError = status === 408 || status === 504 || /超时|timed? ?out/i.test(detail)
+      const liveSubState = one(db, 'SELECT lifecycleState FROM subbots WHERE id=?', subbotId)?.lifecycleState
+      const authStillValid = liveSubState === 'active'
+      const timeoutAcceptance = !cancelledByUser && task && isTimeoutError && authStillValid
+        ? evaluateSubbotTaskAcceptance(db, dir, task, runId, { text: '', reportTimedOut: true })
+        : null
+      if (timeoutAcceptance && timeoutAcceptance.status === 'completed' && timeoutAcceptance.objectiveSatisfied) {
+        const receiptText = timeoutAcceptance.deterministicSummary || '宿主已客观核验本轮交付物并完成验收。'
+        transaction(db, () => {
+          message(db, thread.id, 'assistant', 'message', receiptText, {
+            runId,
+            hostVerifiedReceipt: true,
+            reportTimeoutError: detail,
+            verificationMode: timeoutAcceptance.verificationMode,
+            deliverableIds: timeoutAcceptance.delivery.deliverables.map(d => d.id)
+          }, [], task.id, {
+            sender: { kind: 'subbot', id: subbotId },
+            recipient: { kind: 'bot', id: 'main' },
+            type: 'delivery',
+            visibility: 'user_visible',
+            runId
+          })
+          db.prepare("UPDATE runs SET status='completed', pendingRequest=NULL WHERE id=?").run(runId)
+          db.prepare("UPDATE commands SET status='done', detail='宿主客观验收通过（汇报超时已兜底）' WHERE id=?").run(cmd.id)
+          db.prepare("UPDATE tasks SET status='completed' WHERE id=?").run(task.id)
+          addTaskRecord(db, task.projectId, task.id, 'result', receiptText, {
+            runId, instanceId: subbotId, status: 'completed',
+            doneWhen: task.brief?.doneWhen ?? [], remaining: [],
+            verified: timeoutAcceptance.delivery.deliverables.map(d => d.id),
+            verificationSource: 'host_objective',
+            reportTimeoutError: detail
+          })
+          if (task.originThreadId && task.originThreadId !== thread.id && !task.brief?.coordination?.paused && task.brief?.coordination?.mode !== 'assist') {
+            const subName = one(db, 'SELECT displayName FROM subbots WHERE id=?', subbotId)?.displayName ?? subbotId
+            message(db, task.originThreadId, 'assistant', 'task_update',
+              `${subName} 已完成任务「${task.goal}」（宿主客观验收通过）：\n${receiptText}`,
+              { workThreadId: thread.id, status: 'completed', runId, hostVerifiedReceipt: true },
+              [], task.id,
+              { sender: { kind: 'system', id: 'workbench' }, type: 'delivery_notice' })
+          }
+          recordBotTaskEvent(db, {
+            taskId: task.id, runId, source: 'subbot', kind: 'delivery',
+            body: `任务「${task.goal}」已完成（宿主客观验收通过，模型汇报超时）：${receiptText.slice(0, 800)}`
+          })
+          onTaskStatusChangedForDependencies(db, task.id, 'completed')
+          emitTaskLifecycleEvent(db, {
+            eventKey: `subbot-run-completed:${runId}`,
+            type: 'run.completed',
+            kind: 'completed',
+            taskId: task.id,
+            runId,
+            threadId: thread.id,
+            projectId: task.projectId ?? null,
+            status: 'completed',
+            summary: receiptText.slice(0, 500)
+          })
+          changed(db, 'run', { taskId: task.id, runId, threadId: thread.id, instanceId: subbotId, status: 'completed', activity: 'completed' })
+        })
+        opts.onActivity?.()
+        return
+      }
+      if (timeoutAcceptance && (timeoutAcceptance.status === 'awaiting_review' || timeoutAcceptance.status === 'partial')) {
+        const preservedStatus = timeoutAcceptance.status
+        const summary = `${detail}；已保留本轮已核验产物与回执，当前状态：${preservedStatus === 'awaiting_review' ? '待验收' : '部分完成'}（${timeoutAcceptance.missingRequirements.join('；')}）。`
+        transaction(db, () => {
+          db.prepare("UPDATE runs SET status='failed', pendingRequest=NULL WHERE id=?").run(runId)
+          db.prepare("UPDATE commands SET status='failed', detail=? WHERE id=?").run(summary, cmd.id)
+          message(db, thread.id, 'system', 'error', summary, { runId, executorId: subbotId, preservedStatus }, [], task.id)
+          db.prepare('UPDATE tasks SET status=? WHERE id=?').run(preservedStatus, task.id)
+          addTaskRecord(db, task.projectId, task.id, 'result', summary, {
+            runId, instanceId: subbotId, status: preservedStatus,
+            remaining: timeoutAcceptance.missingRequirements
+          })
+          recordBotTaskEvent(db, {
+            taskId: task.id, runId, source: 'subbot', kind: 'delivery',
+            body: `任务「${task.goal}」${preservedStatus === 'awaiting_review' ? '待验收' : '部分完成'}：${summary.slice(0, 800)}`
+          })
+          changed(db, 'run', { taskId: task.id, runId, threadId: thread.id, instanceId: subbotId, status: preservedStatus })
+        })
+        opts.onActivity?.()
+        return
+      }
       transaction(db, () => {
         if (cancelledByUser) {
           db.prepare("UPDATE runs SET status='cancelled', pendingRequest=NULL WHERE id=?").run(runId)

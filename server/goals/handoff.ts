@@ -137,6 +137,23 @@ function handoffSourcesValid(db: DatabaseSync, handoff: GoalHandoffRecord): bool
     const r = one(db, 'SELECT forgotten FROM records WHERE id=?', recordId)
     if (!r || Number(r.forgotten) === 1) return false
   }
+  const deliverableIds = Array.isArray((handoff.refs as any).deliverableIds) ? (handoff.refs as any).deliverableIds : []
+  for (const deliverableId of deliverableIds) {
+    const d = one(db, "SELECT status FROM deliverables WHERE id=?", deliverableId)
+    if (!d || d.status !== 'verified') return false
+  }
+  const recordedSpecDigest = typeof (handoff.refs as any).specVersionDigest === 'string' ? (handoff.refs as any).specVersionDigest : null
+  if (recordedSpecDigest) {
+    const goalRow = one(db, 'SELECT projectId FROM goals WHERE id=?', handoff.goalId) as { projectId?: string | null } | undefined
+    if (goalRow?.projectId) {
+      const liveSpecs = db.prepare("SELECT id, version FROM project_specs WHERE projectId=? AND status='active' ORDER BY id").all(goalRow.projectId) as { id: string; version: number }[]
+      const currentKey = liveSpecs.map(s => `${s.id}@v${s.version}`).join(',')
+      if (recordedSpecDigest !== currentKey && recordedSpecDigest !== 'empty') {
+        // Only invalidate when recordedSpecDigest used the version-key format or when specs exist after empty
+        if (recordedSpecDigest.includes('@v') || liveSpecs.length > 0) return false
+      }
+    }
+  }
   return true
 }
 

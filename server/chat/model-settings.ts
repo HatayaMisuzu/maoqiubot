@@ -10,7 +10,9 @@ const defaultPaths:Record<ModelProtocol,string>={
 export type ModelConfig={
   id:string; name:string; protocol:ModelProtocol; baseUrl:string; model:string;
   chatPath:string; modelsPath:string; headers:Record<string,string>; keyEnv?:string;
-  inputChars:number; contextWindow?:number; outputTokens:number; timeoutMs:number; outputLimitField?:'max_completion_tokens'|'max_tokens';
+  inputChars:number; contextWindow?:number; outputTokens:number; timeoutMs:number;
+  connectTimeoutMs?:number; streamIdleTimeoutMs?:number;
+  outputLimitField?:'max_completion_tokens'|'max_tokens';
   structured:boolean; tools:boolean; vision:boolean; stream:boolean; disabled?:boolean;
   allowLanHttp?:boolean; temperature?:number;
   shareProject:boolean; sharePersonal:boolean; shareAttachments:boolean;
@@ -74,10 +76,20 @@ function normalized(b:any,key:string):ModelConfig{
       fail('上下文窗口令牌数须为 1024 到 2000000 的整数')
     contextWindow=b.contextWindow
   }
+  let connectTimeoutMs:number|undefined
+  if(b.connectTimeoutMs!=null&&b.connectTimeoutMs!==''){
+    connectTimeoutMs=bounded(b.connectTimeoutMs,'连接探测超时毫秒数',250,60000,30000)
+  }
+  let streamIdleTimeoutMs:number|undefined
+  if(b.streamIdleTimeoutMs!=null&&b.streamIdleTimeoutMs!==''){
+    streamIdleTimeoutMs=bounded(b.streamIdleTimeoutMs,'流式空闲超时毫秒数',250,600000,120000)
+  }
+  const defaultOutputTokens=contextWindow!==undefined&&contextWindow>=32768?4096:1600
   return {id:key,name,protocol,baseUrl:base.href.replace(/\/$/,''),model,allowLanHttp:b.allowLanHttp===true,temperature:b.temperature??undefined,
     chatPath:pathSuffix(b.chatPath,defaultPaths[protocol],protocol==='gemini'),modelsPath:pathSuffix(b.modelsPath,'/models'),headers,keyEnv,
     inputChars:bounded(b.inputChars,'上下文字符预算',4000,1000000,24000),...(contextWindow!==undefined?{contextWindow}:{}),
-    outputTokens:bounded(b.outputTokens,'输出令牌预算',64,16384,1600),timeoutMs:bounded(b.timeoutMs,'模型超时毫秒数',250,180000,60000),
+    outputTokens:bounded(b.outputTokens,'输出令牌预算',64,32768,defaultOutputTokens),timeoutMs:bounded(b.timeoutMs,'模型超时毫秒数',250,1800000,300000),
+    ...(connectTimeoutMs!==undefined?{connectTimeoutMs}:{}),...(streamIdleTimeoutMs!==undefined?{streamIdleTimeoutMs}:{}),
     outputLimitField:b.outputLimitField??'max_completion_tokens',
     structured:b.structured===true,tools:b.tools===true,vision:b.vision===true,stream:b.stream===true,
     shareProject:b.shareProject===true,sharePersonal:b.sharePersonal===true,shareAttachments:b.shareAttachments===true}

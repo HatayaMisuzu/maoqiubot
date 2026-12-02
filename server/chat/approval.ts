@@ -1,66 +1,221 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed,fail,must,required,transaction } from '../db/index.ts'
+import { changed, fail, must, required, transaction } from '../db/index.ts'
 import { message } from '../tasks/index.ts'
 import type { ToolCall, ToolExchange } from './provider.ts'
+import { readLocal } from './model-settings.ts'
 
-export type Operation={id:string;tool:string;args:string;stamp:string;expires:number;approved?:boolean;call?:ToolCall;
-  executorKind?:'main_bot'|'subbot';executorId?:string;initiator?:string;projectId?:string|null;taskId?:string|null;
-  pluginRevision?:number;
-  pluginAuthorization?:{digest:string;trustCode:boolean;allowNetwork:boolean};
-  continuation?:{steps:number;seen:string[];toolResults:unknown[];exchanges:ToolExchange[]}}
+export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60_000
+export const HIGH_RISK_APPROVAL_TTL_MS = 10 * 60_000
 
-export function proposeOperation(db:DatabaseSync,job:any,operation:Operation){
-  db.prepare("UPDATE chat_jobs SET operation=?,status='awaiting_approval' WHERE id=?").run(JSON.stringify(operation),job.id)
-  changed(db,'chat',{threadId:job.threadId,messageId:job.messageId,status:'awaiting_approval'})
+const HIGH_RISK_APPROVAL_TOOLS = new Set([
+  'plugin_activate',
+  'plugin_switch',
+  'plugin_scaffold',
+  'plugin_runtime_test',
+  'workbench_policy_manage',
+  'workbench_model_manage',
+  'workbench_optimization_manage',
+  'bot_desktop_save',
+  'bot_desktop_reconnect',
+  'memory_forget',
+  'home_project_directory',
+  'home_workspace_register',
+  'bot_workspaces'
+])
+
+export function isHighRiskApprovalTool(tool: string, args?: Record<string, unknown>): boolean {
+  if (HIGH_RISK_APPROVAL_TOOLS.has(tool)) return true
+  if (tool === 'utility_daily' && args?.action === 'delete') return true
+  if (tool === 'subbot_manage' && args?.action === 'delete') return true
+  if (tool === 'automation_manage' && args?.action === 'delete') return true
+  if (tool === 'goal_manage' && args?.action === 'delete') return true
+  if (tool === 'workbench_context_manage' && args?.action === 'reset_context') return true
+  if (tool.startsWith('mcp__') || tool.includes('__')) return true
+  return false
 }
 
-export function resolveOperation(db:DatabaseSync,b:any){
-  const messageId=required(b.messageId,'messageId')
-  if(typeof b.approved!=='boolean')fail('请确认或拒绝这项操作')
-  const job=must(db,"SELECT * FROM chat_jobs WHERE messageId=? AND status='awaiting_approval'",messageId)
-  const operation=JSON.parse(job.operation) as Operation
-  if(required(b.approvalId,'approvalId')!==operation.id)fail('确认内容已改变，请重新查看',409)
-  if(operation.expires<Date.now())fail('该操作确认已过期，请重新发起',409)
-  if(b.approved){
-    const args=JSON.parse(operation.args) as Record<string,unknown>
-    const requiresPluginAuthorization=operation.tool==='plugin_activate'||
-      operation.tool==='plugin_switch'&&args.action==='rollback'
-    let pluginAuthorization:Operation['pluginAuthorization']
-    if(requiresPluginAuthorization){
-      const submitted=b.pluginAuthorization
-      if(!submitted||submitted.digest!==args.digest||typeof submitted.trustCode!=='boolean'||typeof submitted.allowNetwork!=='boolean')
-        fail('插件授权须在查看版本摘要与差异后明确选择',403)
-      pluginAuthorization={digest:submitted.digest,trustCode:submitted.trustCode,allowNetwork:submitted.allowNetwork}
+export function approvalTtlForTool(tool: string, policy?: { approvalTtlMs?: number }, args?: Record<string, unknown>): number {
+  const configured = typeof policy?.approvalTtlMs === 'number' && Number.isSafeInteger(policy.approvalTtlMs)
+    ? Math.max(60_000, Math.min(86_400_000, policy.approvalTtlMs))
+    : DEFAULT_APPROVAL_TTL_MS
+  if (isHighRiskApprovalTool(tool, args)) {
+    return Math.min(configured, HIGH_RISK_APPROVAL_TTL_MS)
+  }
+  return configured
+}
+
+export function approvalReasonForTool(tool: string, args: Record<string, unknown>): string {
+  if (tool === 'plugin_activate' || tool === 'plugin_switch') return '涉及插件代码版本激活或回退，需核对 SHA-256 摘要与网络/代码信任。'
+  if (tool === 'plugin_scaffold' || tool === 'plugin_runtime_test') return '涉及新建或执行扩展插件代码。'
+  if (tool === 'workbench_policy_manage' || tool === 'workbench_model_manage' || tool === 'workbench_optimization_manage') {
+    return '涉及工作台权限边界、模型数据外传或全局配置修改。'
+  }
+  if (tool === 'local_files_write' || tool === 'local_files_edit' || tool === 'deliverable_create' || tool === 'deliverable_update') {
+    return '涉及向本机授权目录写入或修改文件。'
+  }
+  if (tool === 'subbot_manage' || tool === 'team_manage') {
+    return '涉及小毛球或协作小组管理，当前操作超出已开启的自主协作预授权范围。'
+  }
+  if (tool === 'task_delegate' || tool === 'task_control') {
+    return '涉及任务委派或运行控制，当前操作不在例行协作豁免范围内。'
+  }
+  if (tool === 'automation_manage' || tool === 'goal_manage') {
+    return '涉及后台定时计划或持续目标的创建、修改或删除。'
+  }
+  if (tool === 'memory_forget' || tool === 'memory_save' || tool === 'memory_update') {
+    return '涉及长期个人记忆的新增、修改或遗忘。'
+  }
+  if (tool === 'thread_share') return '涉及将历史上下文分享至目标话题。'
+  if (tool === 'project_spec_manage') return '涉及修改项目权威共享规范，将影响项目内所有协作者。'
+  if (tool === 'utility_daily' && args.action === 'delete') return '涉及删除待办或提醒记录。'
+  return '该操作会产生持久状态变更或外部影响，需所有者核对后执行。'
+}
+
+export function approvalTurnScopeKey(tool: string, projectId: string | null, executorId: string): string {
+  return `${executorId}|${projectId ?? 'personal'}|${tool}`
+}
+
+export type Operation = {
+  id: string
+  tool: string
+  args: string
+  stamp: string
+  expires: number
+  approved?: boolean
+  expired?: boolean
+  expiredAt?: number
+  notifiedExpired?: boolean
+  riskLevel?: 'low' | 'medium' | 'high'
+  reason?: string
+  approvalScope?: 'once' | 'turn_tool_scope'
+  scopeKey?: string
+  call?: ToolCall
+  executorKind?: 'main_bot' | 'subbot'
+  executorId?: string
+  initiator?: string
+  projectId?: string | null
+  taskId?: string | null
+  pluginRevision?: number
+  pluginAuthorization?: { digest: string; trustCode: boolean; allowNetwork: boolean }
+  continuation?: { steps: number; seen: string[]; toolResults: unknown[]; exchanges: ToolExchange[] }
+}
+
+export function proposeOperation(db: DatabaseSync, job: any, operation: Operation) {
+  let parsedArgs: Record<string, unknown> = {}
+  try { parsedArgs = JSON.parse(operation.args) } catch {}
+  const highRisk = isHighRiskApprovalTool(operation.tool, parsedArgs)
+  const enriched: Operation = {
+    ...operation,
+    riskLevel: operation.riskLevel ?? (highRisk ? 'high' : 'medium'),
+    reason: operation.reason ?? approvalReasonForTool(operation.tool, parsedArgs),
+    scopeKey: operation.scopeKey ?? approvalTurnScopeKey(operation.tool, operation.projectId ?? null, operation.executorId ?? 'main')
+  }
+  db.prepare("UPDATE chat_jobs SET operation=?,status='awaiting_approval' WHERE id=?").run(JSON.stringify(enriched), job.id)
+  changed(db, 'chat', { threadId: job.threadId, messageId: job.messageId, status: 'awaiting_approval' })
+}
+
+export function resolveOperation(db: DatabaseSync, b: any, dir?: string) {
+  const messageId = required(b.messageId, 'messageId')
+  if (typeof b.approved !== 'boolean') fail('请确认或拒绝这项操作')
+  const job = must(db, "SELECT * FROM chat_jobs WHERE messageId=? AND status='awaiting_approval'", messageId)
+  const operation = JSON.parse(job.operation) as Operation
+  if (required(b.approvalId, 'approvalId') !== operation.id) fail('确认内容已改变，请重新查看', 409)
+  const isExpired = Boolean(operation.expired || operation.expires < Date.now())
+  if (b.approved) {
+    if (isExpired && b.refresh !== true) {
+      fail('该操作确认已过期，请重新核对参数后刷新确认，或取消本轮', 409)
+    }
+    const args = JSON.parse(operation.args) as Record<string, unknown>
+    const requiresPluginAuthorization = operation.tool === 'plugin_activate' ||
+      operation.tool === 'plugin_switch' && args.action === 'rollback'
+    let pluginAuthorization: Operation['pluginAuthorization']
+    if (requiresPluginAuthorization) {
+      const submitted = b.pluginAuthorization
+      if (!submitted || submitted.digest !== args.digest || typeof submitted.trustCode !== 'boolean' || typeof submitted.allowNetwork !== 'boolean')
+        fail('插件授权须在查看版本摘要与差异后明确选择', 403)
+      pluginAuthorization = { digest: submitted.digest, trustCode: submitted.trustCode, allowNetwork: submitted.allowNetwork }
+    }
+    const highRisk = isHighRiskApprovalTool(operation.tool, args)
+    const policy = dir ? readLocal<{ approvalTtlMs?: number }>(dir, 'chat-policy.json', {}) : {}
+    const nextExpires = isExpired
+      ? Date.now() + approvalTtlForTool(operation.tool, policy, args)
+      : operation.expires
+    const requestedScope = b.scope === 'turn_tool_scope' && !highRisk ? 'turn_tool_scope' : 'once'
+    const nextOp: Operation = {
+      ...operation,
+      approved: true,
+      expired: false,
+      expiredAt: undefined,
+      expires: nextExpires,
+      approvalScope: requestedScope,
+      ...(pluginAuthorization ? { pluginAuthorization } : {})
     }
     db.prepare("UPDATE chat_jobs SET operation=?,status='queued' WHERE id=?")
-      .run(JSON.stringify({...operation,approved:true,...(pluginAuthorization?{pluginAuthorization}:{})}),job.id)
-  }else{
+      .run(JSON.stringify(nextOp), job.id)
+  } else {
     db.prepare("UPDATE chat_jobs SET operation=NULL,status='cancelled' WHERE id=?").run(job.id)
-    message(db,job.threadId,'system','activity','已拒绝这项操作',{replyTo:messageId})
+    message(db, job.threadId, 'system', 'activity', '已拒绝这项操作', { replyTo: messageId })
   }
-  const status=b.approved?'queued':'cancelled'
-  changed(db,'chat',{threadId:job.threadId,messageId,status})
-  return {messageId,status}
+  const status = b.approved ? 'queued' : 'cancelled'
+  changed(db, 'chat', { threadId: job.threadId, messageId, status })
+  return { messageId, status }
 }
 
-export function pendingChat(db:DatabaseSync,threadId:string){
+export function pendingChat(db: DatabaseSync, threadId: string) {
+  const nowMs = Date.now()
   return db.prepare(`SELECT messageId,status,operation,checkpoint FROM chat_jobs WHERE threadId=?
-    AND status IN ('queued','working','awaiting_approval','budget_paused') ORDER BY id`).all(threadId).map(({messageId,status,operation,checkpoint})=>{
-    const data=status==='awaiting_approval'&&typeof operation==='string'?JSON.parse(operation) as Operation:null
-    const budget=status==='budget_paused'&&typeof checkpoint==='string'?JSON.parse(checkpoint):null
-    return {messageId,status,proposal:data?{id:data.id,tool:data.tool,arguments:JSON.parse(data.args),expires:data.expires,
-      executorKind:data.executorKind??'main_bot',executorId:data.executorId??'main',initiator:data.initiator??'owner'}:undefined,
-      budget:budget?{used:budget.steps,softLimit:budget.softStepLimit,hardLimit:budget.hardStepLimit}:undefined}
+    AND status IN ('queued','working','awaiting_approval','budget_paused') ORDER BY id`).all(threadId).map(({ messageId, status, operation, checkpoint }) => {
+    const data = status === 'awaiting_approval' && typeof operation === 'string' ? JSON.parse(operation) as Operation : null
+    const budget = status === 'budget_paused' && typeof checkpoint === 'string' ? JSON.parse(checkpoint) : null
+    const parsedArgs = data ? JSON.parse(data.args) : undefined
+    const highRisk = data ? isHighRiskApprovalTool(data.tool, parsedArgs) : false
+    return {
+      messageId,
+      status,
+      proposal: data ? {
+        id: data.id,
+        tool: data.tool,
+        arguments: parsedArgs,
+        expires: data.expires,
+        expired: Boolean(data.expired || data.expires <= nowMs),
+        riskLevel: data.riskLevel ?? (highRisk ? 'high' : 'medium'),
+        reason: data.reason ?? approvalReasonForTool(data.tool, parsedArgs ?? {}),
+        allowTurnScope: !highRisk,
+        executorKind: data.executorKind ?? 'main_bot',
+        executorId: data.executorId ?? 'main',
+        initiator: data.initiator ?? 'owner'
+      } : undefined,
+      budget: budget ? { used: budget.steps, softLimit: budget.softStepLimit, hardLimit: budget.hardStepLimit } : undefined
+    }
   })
 }
 
-export function expireApprovals(db:DatabaseSync){
-  transaction(db,()=>{
-    const expired=db.prepare(`UPDATE chat_jobs SET operation=NULL,status='cancelled'
-      WHERE status='awaiting_approval' AND json_extract(operation,'$.expires')<=? RETURNING threadId,messageId`).all(Date.now())
-    for(const {threadId,messageId} of expired){
-      message(db,String(threadId),'system','activity','操作确认已过期，请重新发起。',{replyTo:messageId})
-      changed(db,'chat',{threadId,messageId,status:'cancelled'})
+export function expireApprovals(db: DatabaseSync) {
+  const nowMs = Date.now()
+  transaction(db, () => {
+    const due = db.prepare(`
+      SELECT id, threadId, messageId, operation FROM chat_jobs
+      WHERE status='awaiting_approval'
+        AND json_extract(operation,'$.expires')<=?
+        AND COALESCE(json_extract(operation,'$.notifiedExpired'), 0)=0
+    `).all(nowMs) as { id: number; threadId: string; messageId: string; operation: string }[]
+    for (const row of due) {
+      let op: Operation
+      try { op = JSON.parse(row.operation) as Operation } catch { continue }
+      op.expired = true
+      op.expiredAt = nowMs
+      op.notifiedExpired = true
+      db.prepare("UPDATE chat_jobs SET operation=? WHERE id=? AND status='awaiting_approval'")
+        .run(JSON.stringify(op), row.id)
+      message(
+        db,
+        String(row.threadId),
+        'system',
+        'activity',
+        '操作确认已过期，本轮已完成的进度与回执已保留。可重新核对并确认继续，或取消本轮。',
+        { replyTo: row.messageId, approvalExpired: true, approvalId: op.id }
+      )
+      changed(db, 'chat', { threadId: row.threadId, messageId: row.messageId, status: 'awaiting_approval', expired: true })
     }
   })
 }

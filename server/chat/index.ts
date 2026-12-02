@@ -12,7 +12,7 @@ import { chatPolicy, selectActiveTools, toolCall } from './tools.ts'
 import type { Core, ToolServices } from './tools.ts'
 import { effectiveDataSharing, mainUserPrincipal } from './principal.ts'
 import { authoritativeProjectSpecs } from '../subbots/specs.ts'
-import { proposeOperation } from './approval.ts'
+import { approvalTtlForTool, approvalTurnScopeKey, isHighRiskApprovalTool, proposeOperation } from './approval.ts'
 import type { Operation } from './approval.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { offerMemory } from './memory.ts'
@@ -255,6 +255,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       const toolResults=checkpoint.toolResults
       const exchanges=checkpoint.exchanges
       const seen=new Set(checkpoint.seen)
+      const turnApprovedScopes=new Set<string>(checkpoint.turnApprovedScopes??[])
       const fingerprint=(tool:string,args:string)=>createHash('sha256').update(tool+'\u0000'+args).digest('hex')
       let d:Decision
       let usedMemories:any[]=[]
@@ -271,6 +272,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         checkpoint.hardStepLimit=hardStepLimit
         checkpoint.consecutiveFailures=consecutiveFailures
         checkpoint.historySources=Object.fromEntries(historyVersions)
+        checkpoint.turnApprovedScopes=[...turnApprovedScopes]
         checkpoint.authStamp=authStamp()
         db.prepare(`UPDATE chat_jobs SET checkpoint=?,inFlight=?,operation=CASE WHEN ? THEN NULL ELSE operation END WHERE id=?`)
           .run(JSON.stringify(checkpoint),inFlight?JSON.stringify(inFlight):null,Number(clearOperation),job.id)
@@ -283,13 +285,19 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         const evidence={replyTo:current.id,tool,step,fingerprint:signature}
         try{
           const call=toolCall(core,tool,args,pluginAuthorization)
-          if(call.confirm&&!approval){
+          let parsedArgs:Record<string,unknown>={}
+          try{parsedArgs=JSON.parse(args)}catch{}
+          const scopeKey=approvalTurnScopeKey(tool,thread.projectId??null,'main')
+          const scopeApproved=!isHighRiskApprovalTool(tool,parsedArgs)&&turnApprovedScopes.has(scopeKey)
+          if(call.confirm&&!approval&&!scopeApproved){
             steps=step-1
+            const ttlMs=approvalTtlForTool(tool,policy,parsedArgs)
             transaction(db,()=>{
               persistCheckpoint()
-              proposeOperation(db,job,{id:id(),tool,args,stamp:stamp(),expires:Date.now()+10*60_000,
+              proposeOperation(db,job,{id:id(),tool,args,stamp:stamp(),expires:Date.now()+ttlMs,
                 call:nativeCall,pluginRevision:authorizedPluginRevision,
                 executorKind:'main_bot',executorId:'main',initiator:'user',projectId:thread.projectId??null,
+                scopeKey,
                 continuation:{steps:step-1,seen:[...seen],toolResults,exchanges}})
             })
             return null
@@ -413,6 +421,11 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         const version=authorizedContext
         const pluginAuthorization=approved.pluginAuthorization&&approved.pluginRevision!==undefined
           ?{...approved.pluginAuthorization,pluginRevision:approved.pluginRevision}:approved.pluginAuthorization
+        let approvedArgs:Record<string,unknown>={}
+        try{approvedArgs=JSON.parse(approved.args)}catch{}
+        if(approved.approvalScope==='turn_tool_scope'&&!isHighRiskApprovalTool(approved.tool,approvedArgs)){
+          turnApprovedScopes.add(approved.scopeKey??approvalTurnScopeKey(approved.tool,thread.projectId??null,'main'))
+        }
         const result=await execute(approved.tool,approved.args,++steps,true,approved.call,pluginAuthorization)
         seen.add(fingerprint(approved.tool,approved.args))
         if(result)remember(result,approved.call,version)
@@ -491,11 +504,14 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         if(d.action!=='tool')break
         hardStepLimit=Math.min(hardStepLimit,chatPolicy(dir).toolHardLimit??100)
         if(steps>=hardStepLimit){
+          const globalHard=chatPolicy(dir).toolHardLimit??100
+          const effectiveSource=hardStepLimit>=globalHard?'policy':'task'
           transaction(db,()=>{
             persistCheckpoint()
             db.prepare("UPDATE chat_jobs SET status='budget_paused',operation=NULL,inFlight=NULL WHERE id=?").run(job.id)
-            message(db,thread.id,'system','activity','本轮已达到工具调用硬上限。可在工作台增加允许预算后继续同一轮。',
-              {replyTo:current.id,used:steps,hardLimit:hardStepLimit})
+            message(db,thread.id,'system','activity',
+              `本轮已达到工具调用硬上限（${steps}/${hardStepLimit}，生效来源：${effectiveSource==='policy'?'工作台全局上限':'会话/本轮预算'}）。可在工作台增加允许预算后继续同一轮。`,
+              {replyTo:current.id,used:steps,hardLimit:hardStepLimit,ceiling:globalHard,effectiveSource,pauseReason:'tool_hard_limit'})
           })
           return
         }

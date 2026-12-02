@@ -55,7 +55,7 @@ export async function extensions(back) {
   ];
 
   displayDialog('插件与 Skill', [
-    el('p', 'muted', 'Skill 是供模型读取的文档。声明式 API 按固定参数向配置的服务发送请求。可执行 JavaScript 扩展运行在工作台宿主进程中，并继承其本机权限。'),
+    el('p', 'muted', 'Skill 是供模型读取的文档。声明式 API 按固定参数向配置的服务发送请求。非内置的可执行 JavaScript 扩展在独立裁剪环境工作子进程中运行（提供崩溃隔离，不等同于 OS 沙箱），仍共享本机操作系统权限，请仅启用已审查摘要的可信扩展。'),
     ...body
   ], [
     btn('导入目录或 ZIP', () => importLocal(back), 'primary'),
@@ -220,7 +220,7 @@ function choosePluginAuthorization(manifest, data, mode) {
       el('p', 'muted', 'SHA-256 · ' + data.digest),
       el('p', 'muted', '声明能力 · ' + manifest.capabilities.join('、')),
       data.addedCapabilities.length ? el('p', 'muted', '新增能力 · ' + data.addedCapabilities.join('、')) : null,
-      hasCode ? el('p', 'form-err', '可执行代码会继承工作台宿主进程的本机权限。静态检查不能证明代码安全。') : null,
+      hasCode ? el('p', 'form-err', '可执行代码运行在独立工作子进程中（提供环境裁剪与故障隔离，不等同于 OS 沙箱），仍共享当前用户的本机文件与网络权限。静态检查不能证明代码安全。') : null,
       hasNetwork ? el('p', 'muted', '网络能力会允许插件向其实现或配置的网络服务发送请求。') : null,
       hasCode ? el('label', 'field', trust, el('span', 'field-label', '我已审查此摘要版本的代码，并授权其执行')) : null,
       hasNetwork ? el('label', 'field', network, el('span', 'field-label', '我授权此摘要版本使用声明的网络能力')) : null,

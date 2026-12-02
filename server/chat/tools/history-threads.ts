@@ -1,6 +1,6 @@
 import { fail, one } from '../../db/index.ts'
 import { createThread, getThread } from '../../tasks/index.ts'
-import { historyRead, historySearch, shareThread } from '../../sessions.ts'
+import { createExplicitHandoff, historyRead, historySearch, shareThread } from '../../sessions.ts'
 import { continueBudget } from '../budget.ts'
 import { chatPolicy, define, rememberHistorySource, workThread, type Tool } from './shared.ts'
 
@@ -106,6 +106,55 @@ export const historyThreadsTools: Tool[] = [
         }
         const result: any = shareThread(c.db, c.dir, sourceId, a)
         return { shareId: result.shareId, targetThreadId: result.targetThreadId, count: result.items.length }
+      }
+    }
+  ),
+  define(
+    'thread_handoff',
+    '在同项目授权范围内向另一会话或小毛球发送结构化显式交接包（仅含进度、已完成、未解决、验收条件、证据引用与规范版本，不复制全量聊天和凭据）。',
+    {
+      sourceThreadId: 'string',
+      targetThreadId: 'string',
+      newThread: 'object',
+      progress: 'string',
+      completed: 'array',
+      unresolved: 'array',
+      acceptanceCriteria: 'array',
+      evidenceRefs: 'array',
+      constraints: 'array',
+      dedupKey: 'string'
+    },
+    ['progress'],
+    {
+      confirm: true,
+      execute: (c, a) => {
+        const sourceId = a.sourceThreadId || c.thread.id
+        if (sourceId !== c.thread.id && !c.historyVersions?.get(sourceId)?.read) fail('请先读取来源会话后再发起交接', 403)
+        if (a.targetThreadId) {
+          const target = getThread(c.db, a.targetThreadId)
+          if (target.projectId !== c.thread.projectId) fail('禁止通过会话工具跨项目交接', 403)
+          if (target.instanceId !== 'main') workThread(c, target.id)
+        }
+        if (a.newThread && Object.hasOwn(a.newThread, 'projectId') && a.newThread.projectId !== c.thread.projectId) {
+          fail('禁止通过会话工具跨项目新建交接目标', 403)
+        }
+        if (
+          a.newThread &&
+          a.newThread.instanceId &&
+          a.newThread.instanceId !== 'main' &&
+          !c.allowedInstances.some((instance: any) => instance.id === a.newThread.instanceId)
+        ) {
+          fail('目标 Bot 不在当前授权范围', 403)
+        }
+        const res: any = createExplicitHandoff(c.db, c.dir, sourceId, a, false)
+        return {
+          handoffId: res.handoffId,
+          targetThreadId: res.targetThreadId,
+          deduplicated: res.deduplicated,
+          ack: res.ack,
+          specVersionDigest: res.specVersionDigest,
+          evidenceCount: res.evidenceRefs?.length ?? 0
+        }
       }
     }
   )

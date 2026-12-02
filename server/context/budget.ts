@@ -141,6 +141,15 @@ export function computeBudget(
   }
 }
 
+export function specBudgetChars(
+  model: Pick<ModelConfig, 'id' | 'inputChars' | 'outputTokens' | 'contextWindow'> | null | undefined,
+  settings: ContextSettings,
+  fallbackInputChars?: number
+): number {
+  const budget = computeBudget(model, settings, fallbackInputChars)
+  return Math.max(12_000, Math.floor(budget.availableInputChars * 0.45))
+}
+
 export function isContextLengthError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const e = error as { code?: unknown; status?: unknown; message?: unknown }

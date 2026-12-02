@@ -11,7 +11,7 @@ import { budgetOverride, continueBudget } from '../chat/budget.ts'
 import { projectWorkspaces } from '../tasks/workspaces.ts'
 import { dailyAction, listDaily } from '../chat/daily.ts'
 import { memoryCandidates, reviewMemory } from '../chat/memory.ts'
-import { listThreads, mainThread, threadLifecycle, threadImpact, shareThread, exportThread } from '../sessions.ts'
+import { listThreads, mainThread, threadLifecycle, threadImpact, shareThread, createExplicitHandoff, exportThread } from '../sessions.ts'
 import { botSettings, listBots, saveBotSettings } from '../tasks/bots.ts'
 import { registerApiBot } from '../tasks/api-bots.ts'
 import { contextSettings, saveContextSettings } from '../context/settings.ts'
@@ -315,7 +315,7 @@ export function route(db:DatabaseSync,ctx:any){
   }
   if(path==='/chat/approve'&&method==='POST'){
     if(!localRequest)fail('操作确认限本机',403)
-    return resolveOperation(db,b)
+    return resolveOperation(db,b,dataDir)
   }
   if(path==='/chat/continue'&&method==='POST'){
     if(!localRequest)fail('预算续行限本机所有者',403)
@@ -402,6 +402,7 @@ export function route(db:DatabaseSync,ctx:any){
     }
     if(['deleted','purged'].includes(thread.state))fail('会话已移出工作台；可在最近删除查看可恢复的会话',410)
     if(sub==='share'&&method==='POST')return shareThread(db,dataDir,key,b,localRequest)
+    if(sub==='handoff'&&method==='POST')return createExplicitHandoff(db,dataDir,key,b,localRequest)
     if(sub==='export'&&method==='GET')return exportThread(db,key)
     if(sub==='context'&&method==='GET'){
       if(!localRequest)fail('上下文状态限本机所有者读取',403)
