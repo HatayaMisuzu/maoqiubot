@@ -28,6 +28,7 @@
 - [工作台稳定性修复与验收](stability-repair-report.md)
 - [Codex 供应商切换与桌面发行验收](provider-stability-repair-report.md)
 - [上下文引擎、自动化与持续目标升级报告](context-automation-goals-report.md)
+- [v12 后续修复执行报告（F01–F05 归档）](reports/v12-followup-report.md)
 - [多 Bot 体系、协作与工具能力升级验收报告](multibot-upgrade-report.md)
 - [多 Bot 安全、协作与工具能力收尾验收报告](multibot-closeout-report.md)
 

@@ -4,7 +4,7 @@ import { lstatSync, readFileSync } from 'node:fs'
 import { join,resolve,extname,sep } from 'node:path'
 import { pathToFileURL,fileURLToPath } from 'node:url'
 import { openDatabase, transaction, one, fail, owner } from './db/index.ts'
-import { access,hash,secret } from './api/auth.ts'
+import { access,hash,same,secret } from './api/auth.ts'
 import { route } from './api/routes.ts'
 import { attachNodes } from './api/nodes.ts'
 import { mainWorker } from './chat/index.ts'
@@ -183,14 +183,17 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       }
       if(url.pathname==='/login'&&method==='GET'){
         if(!isLocal(req))fail('工作台登录链接限本机使用',403)
-        if(ticketExpires<=Date.now()||url.searchParams.get('ticket')!==ticket)fail('登录链接已使用或已过期',403)
+        const providedTicket=url.searchParams.get('ticket')
+        if(ticketExpires<=Date.now()||typeof providedTicket!=='string'||!providedTicket||!same(providedTicket,ticket))fail('登录链接已使用或已过期',403)
         ticketExpires=0
         const sid=secret();sessions.add(sid)
         res.writeHead(303,{'Location':'/','Cache-Control':'no-store','Set-Cookie':'maoqiu='+sid+'; HttpOnly; SameSite=Strict; Path=/'});res.end();return
       }
       if(!url.pathname.startsWith('/api/v1/')){
         if(method!=='GET')fail('接口不存在',404)
-        const rel=decodeURIComponent(url.pathname.slice(1))||'index.html'
+        let decodedPath:string
+        try{decodedPath=decodeURIComponent(url.pathname.slice(1))}catch{fail('请求路径编码无效',400)}
+        const rel=decodedPath||'index.html'
         const localAsset=rel==='vendor/markdown-it.mjs'?markdownModule:rel==='favicon.ico'?favicon:null
         const file=localAsset??resolve(webRoot,rel)
         const contentType=file===markdownModule?'text/javascript; charset=utf-8':mime[extname(file)]
@@ -532,10 +535,10 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     const closingAutomation=automation.close()
     const closingSystemTurns=systemTurns.close()
     const closingSubbots=subbots.close()
-    const closingMcp=plugins.closeMcp()
+    const closingPlugins=plugins.close()
     for(const r of streams.keys())r.end()
     await new Promise<void>((done)=>server.close(()=>done()))
-    await Promise.all([closingAutomation,closingSystemTurns,closingSubbots,closingMcp])
+    await Promise.all([closingAutomation,closingSystemTurns,closingSubbots,closingPlugins])
     db.close()
   }}
 }

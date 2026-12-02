@@ -7,7 +7,7 @@ import type { Principal } from '../home/common.ts'
 
 export const secret=()=>randomBytes(32).toString('base64url')
 export const hash=(s:string)=>createHash('sha256').update(s).digest('hex')
-const same=(a:string,b:string)=>timingSafeEqual(Buffer.from(hash(a)),Buffer.from(hash(b)))
+export const same=(a:string,b:string)=>timingSafeEqual(Buffer.from(hash(a)),Buffer.from(hash(b)))
 export function access(dir:string) {
   const file=join(dir,'access.local.json')
   try {writeFileSync(file,JSON.stringify({ownerToken:secret(),nodes:{local:secret()}},null,2),{flag:'wx',mode:0o600})}

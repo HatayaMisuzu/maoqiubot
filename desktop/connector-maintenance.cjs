@@ -1,4 +1,11 @@
-async function maintainConnector(lifecycle, { restart = false, keepPaused = false } = {}, operation = () => {}) {
+/**
+ * @template [T=void]
+ * @param {any} lifecycle
+ * @param {{ restart?: boolean; keepPaused?: boolean }} [options]
+ * @param {() => T | Promise<T>} [operation]
+ * @returns {Promise<{ result: T; startError?: Error }>}
+ */
+async function maintainConnector(lifecycle, { restart = false, keepPaused = false } = {}, operation = /** @type {any} */ (() => {})) {
   const previousPause = lifecycle.pause(true)
   let stopping = false
   let result

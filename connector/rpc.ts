@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline'
 import { EventEmitter } from 'node:events'
 import type {Instance} from './types.ts'
 import {codexEnvironment,codexServiceArgs} from '../contracts/codex-local.ts'
+import {resolveWindowsBatchLaunch} from './win-launcher.ts'
 
 function officialCodex(instance:Instance){
   return instance.adapterKey==='codex' && instance.codexProviderMode!=='native'
@@ -33,12 +34,10 @@ export class Rpc extends EventEmitter {
     const env=agentEnvironment(instance)
     const args=codex?['app-server','--listen','stdio://',...(officialCodex(instance)?codexServiceArgs:[])]:instance.args
     const batch=process.platform==='win32'&&(instance.adapterKey==='dsh'||hermes)&&/\.cmd$/i.test(instance.command)
-    // Windows requires cmd.exe for native batch launchers.
-    if(batch && [instance.command,...args].some(arg=>/[%!&|^"<>\r\n]/.test(arg)))throw Error('ACP 批处理启动参数包含不支持的字符')
-    const executable=batch?(process.env.ComSpec||'cmd.exe'):instance.command
-    const argv=batch?['/d','/s','/c','"'+[instance.command,...args].map(x=>'"'+x+'"').join(' ')+'"']:args
-    this.process = spawn(executable, argv, {
-      cwd:instance.workspaceRef, env, windowsHide:true, stdio:'pipe', shell:false,windowsVerbatimArguments:batch,
+    const launch=batch?resolveWindowsBatchLaunch(instance.command,args,env):{executable:instance.command,args,viaCmd:false}
+    const spawnEnv=launch.extraEnv?{...env,...launch.extraEnv}:env
+    this.process = spawn(launch.executable, launch.args, {
+      cwd:instance.workspaceRef, env:spawnEnv, windowsHide:true, stdio:'pipe', shell:false,windowsVerbatimArguments:launch.viaCmd,
       // Own the POSIX process group so a transport failure also stops Agent
       // tools that outlive their immediate parent.
       detached:process.platform!=='win32'

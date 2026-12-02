@@ -45,7 +45,12 @@ const paths = {
   stop: 'M6 6h12v12H6z'
 };
 
-export const $ = id => document.getElementById(id);
+/**
+ * @template {string} Id
+ * @param {Id} id
+ * @returns {Id extends 'dialog' | 'confirm-dialog' | 'palette' ? (MaoqiuDialogElement | null) : Id extends 'input' ? (HTMLTextAreaElement | null) : (HTMLElement | null)}
+ */
+export const $ = id => /** @type {any} */ (document.getElementById(id));
 export const isMac = () => navigator.userAgent.includes('Mac');
 
 export function localFlag(key, fallback) {
@@ -135,7 +140,7 @@ export function notice(msg, tone = 'info') {
   const confirm = $('confirm-dialog');
   const isError = tone === 'error';
   if (dialog?.open && !confirm?.open) {
-    let n = dialog.querySelector('.dialog-notice');
+    let n = /** @type {HTMLElement | null} */ (dialog.querySelector('.dialog-notice'));
     if (!n) {
       n = el('p', 'dialog-notice');
       n.setAttribute('role', 'status');
@@ -340,7 +345,7 @@ export function form(title, fields, submit, onSave, opts = {}) {
     if (save.disabled) return;
     save.disabled = true;
     error.textContent = '';
-    const staleNotice = dialog.querySelector('.dialog-notice');
+    const staleNotice = /** @type {HTMLElement | null} */ (dialog.querySelector('.dialog-notice'));
     if (staleNotice) staleNotice.hidden = true;
     try {
       const values = Object.fromEntries(
@@ -415,7 +420,7 @@ export async function upload(file, projectId, requestId) {
   if (file.size > 16 * 1024 * 1024) throw Error('单个附件不能超过 16 MiB');
   const data = await new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.split(',')[1]);
+    reader.onload = () => resolve(String(reader.result ?? '').split(',')[1]);
     reader.onerror = () => reject(new Error('无法读取附件'));
     reader.readAsDataURL(file);
   });

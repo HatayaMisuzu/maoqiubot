@@ -23,6 +23,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run check:unused
+      - run: npm run format:check
       - run: npx playwright install chromium --only-shell
       - run: npm test
       - run: npm run test:e2e

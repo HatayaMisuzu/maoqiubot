@@ -16,6 +16,7 @@ import { pluginManifest } from './manifest.ts'
 import { mcpHost, type McpProfiles } from './mcp.ts'
 import { toolEntry,validateSchema } from './registry.ts'
 import type { RegisteredTool } from './registry.ts'
+import { createPluginSandbox } from './sandbox-client.ts'
 import { zipSync } from 'fflate'
 
 type Package={folder:string;digest:string;manifest:PluginManifest;source:string;projectId?:string}
@@ -256,19 +257,127 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
       for(const tool of manifest.httpTools??[])context.registerTool(declarativeTool(tool))
       if(manifest.entry){
         mkdirSync(context.dataDir,{recursive:true,mode:0o700})
-        const mod=await lifecycle(()=>import(pathToFileURL(packagePath(path,manifest.entry!)).href)) as PluginModule
-        if(typeof mod.activate!=='function')fail('插件代码缺少 activate()')
-        live.stop=mod.deactivate
-        if(mod.test){
-          const test=mod.test
-          live.test=(config,input,signal)=>withLiveCall(()=>test(config,input,signal))
+        const entryPath=packagePath(path,manifest.entry!)
+        if(pkg.source==='bundled'){
+          const mod=await lifecycle(()=>import(pathToFileURL(entryPath).href)) as PluginModule
+          if(typeof mod.activate!=='function')fail('插件代码缺少 activate()')
+          live.stop=mod.deactivate
+          if(mod.test){
+            const test=mod.test
+            live.test=(config,input,signal)=>withLiveCall(()=>test(config,input,signal))
+          }
+          await lifecycle(()=>mod.activate(context))
+        }else{
+          const sandbox=createPluginSandbox()
+          live.stop=()=>sandbox.stop()
+          const {registrations,hasTest}=await lifecycle(()=>sandbox.activate({entryPath,config:item.config,dataDir:context.dataDir}))
+          const disposers=new Map<string,()=>void>()
+          const adapterEmitters=new Map<string,(event:PluginEmittedEvent)=>void>()
+          let hasStartableAdapters=false
+          for(const reg of registrations){
+            let dispose:(()=>void)|undefined
+            switch(reg.kind){
+              case 'tool':{
+                if(!reg.hasExecute)fail('插件工具缺少执行函数')
+                dispose=context.registerTool({
+                  name:reg.name,description:reg.description,parameters:reg.parameters,risk:reg.risk,network:reg.network,
+                  execute:(args,toolCtx)=>{
+                    const {signal,...rest}=toolCtx
+                    return sandbox.invoke('tool',reg.key,{args,ctx:rest},signal)
+                  }
+                })
+                break
+              }
+              case 'provider':{
+                if(!reg.hasGenerate)fail('插件模型提供方配置无效')
+                dispose=context.registerProvider({
+                  id:reg.id,name:reg.name,
+                  generate:input=>{
+                    const {signal,...rest}=input
+                    return sandbox.invoke('provider',reg.key,rest,signal)
+                  }
+                })
+                break
+              }
+              case 'skill':{
+                dispose=context.registerSkill({path:reg.path})
+                break
+              }
+              case 'event':{
+                dispose=context.on(reg.eventType,event=>{sandbox.publishEvent(reg.key,event)})
+                break
+              }
+              case 'summarizer':{
+                if(!reg.hasSummarize)fail('插件摘要器配置无效')
+                dispose=context.registerSummarizer!({
+                  id:reg.id,name:reg.name,
+                  summarize:input=>{
+                    const {signal,...rest}=input
+                    return sandbox.invoke('summarizer',reg.key,rest,signal)
+                  }
+                })
+                break
+              }
+              case 'embedding':{
+                if(!reg.hasEmbed)fail('插件 Embedding 提供方配置无效')
+                dispose=context.registerEmbeddingProvider!({
+                  id:reg.id,name:reg.name,model:reg.model,version:reg.version,
+                  embed:input=>{
+                    const {signal,...rest}=input
+                    return sandbox.invoke('embedding',reg.key,rest,signal)
+                  }
+                })
+                break
+              }
+              case 'retriever':{
+                if(!reg.hasRetrieve)fail('插件检索扩展配置无效')
+                dispose=context.registerRetriever!({
+                  id:reg.id,name:reg.name,
+                  retrieve:input=>{
+                    const {signal,...rest}=input
+                    return sandbox.invoke('retriever',reg.key,rest,signal)
+                  }
+                })
+                break
+              }
+              case 'checker':{
+                if(!reg.hasCheck)fail('插件条件检查器配置无效')
+                dispose=context.registerConditionChecker!({
+                  id:reg.id,name:reg.name,description:reg.description,
+                  check:input=>{
+                    const {signal,...rest}=input
+                    return sandbox.invoke('checker',reg.key,rest,signal)
+                  }
+                })
+                break
+              }
+              case 'adapter':{
+                if(reg.hasStart)hasStartableAdapters=true
+                dispose=context.registerEventAdapter!({
+                  id:reg.id,name:reg.name,eventTypes:reg.eventTypes,
+                  start:reg.hasStart?(emit=>{adapterEmitters.set(reg.key,emit)}):undefined
+                })
+                break
+              }
+            }
+            if(dispose)disposers.set(`${reg.kind}:${reg.key}`,dispose)
+          }
+          sandbox.onAdapterEvent((key,event)=>{adapterEmitters.get(key)?.(event)})
+          sandbox.onDispose((kind,key)=>{disposers.get(`${kind}:${key}`)?.()})
+          sandbox.onError(message=>{errors.set(manifest.id,message)})
+          if(hasStartableAdapters){
+            // Wait one microtask so registerEventAdapter's async start() populates adapterEmitters.
+            await Promise.resolve()
+            await lifecycle(()=>sandbox.startAdapters())
+          }
+          if(hasTest){
+            live.test=(config,input,signal)=>withLiveCall(()=>sandbox.invoke('test','test',{config,input},signal))
+          }
         }
-        await lifecycle(()=>mod.activate(context))
       }
       return live
     }catch(e){
-      if(manifest.entry&&pkg.source!=='bundled')restart.add(manifest.id)
-      try{await lifecycle(()=>live.stop?.())}catch{}
+      try{await lifecycle(()=>live.stop?.())}catch{if(manifest.entry&&pkg.source!=='bundled')restart.add(manifest.id)}
       throw e
     }
     finally{accepting=false}
@@ -305,7 +414,6 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
       for(const adapter of old.eventAdapters.values()){
         if(typeof adapter.stop==='function')try{await lifecycle(()=>adapter.stop!())}catch{}
       }
-      if(item.current?.source!=='bundled'&&old.manifest.entry)restart.add(name)
       try{await lifecycle(()=>old.stop?.())}catch{restart.add(name)}
     }
     errors.delete(name)
@@ -537,10 +645,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
           const networkConfig=item.current.manifest.capabilities.some(cap=>network.has(cap))&&
             JSON.stringify(item.config)!==JSON.stringify(next.config)
           if(item.enabled&&networkConfig&&body.allowNetwork!==true)fail('请确认更新后的网络配置',403)
-          if(item.enabled&&item.current.manifest.entry&&item.current.source!=='bundled'){
-            await replace(name,next)
-            restart.add(name)
-          }else if(item.enabled)await replace(name,next,()=>prepare(current,next));else save(name,next)
+          if(item.enabled)await replace(name,next,()=>prepare(current,next));else save(name,next)
           break
         }
         case 'disable':
@@ -586,7 +691,17 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     for(const skill of manifest.skills??[])skillMetadata(readText(packagePath(path,skill),'SKILL.md',128000),skill)
     return {id:manifest.id,digest:pkg.digest,files,checks:['plugin.json','JSON Schema','JavaScript / TypeScript 语法','SKILL.md'],executed:false}
   }
-  return {ready,manage,list,tools:registeredTools,closeMcp:mcp.close,
+  async function close(){
+    const closingMcp=mcp.close()
+    const stops=[...active.values()].map(item=>{
+      item.acceptingCalls=false
+      return Promise.resolve().then(()=>item.stop?.()).catch(()=>{})
+    })
+    active.clear()
+    snapshot()
+    await Promise.all([closingMcp,...stops])
+  }
+  return {ready,manage,list,tools:registeredTools,closeMcp:mcp.close,close,
     stageDraft(files:Map<string,Buffer>,signal:AbortSignal,projectId?:string){
       return exclusive(()=>{signal.throwIfAborted();return stage(files,'creator',projectId)})
     },

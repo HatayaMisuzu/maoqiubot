@@ -1,0 +1,353 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { changed, fail, one, owner, required } from '../../db/index.ts'
+import { getTask, getThread, taskView } from '../../tasks/index.ts'
+import { tasksForThread } from '../../tasks/bots.ts'
+import { homeApi } from '../../home/index.ts'
+import type { Principal } from '../../home/common.ts'
+import type { ChatToolDefinition } from '../provider.ts'
+import { readLocal, writeLocal, type ModelConfig } from '../model-settings.ts'
+import { allowedRoot, localFiles } from '../files.ts'
+import type { ToolEntry } from '../../plugins/registry.ts'
+import type { PluginHost } from '../../plugins/host.ts'
+import type { NativeHistory, NativeSession, NativeUsage } from '../../../contracts/node.ts'
+import type { HistorySource } from '../budget.ts'
+import type { ExecutionPrincipal } from '../principal.ts'
+import {
+  canPreauthorizeFactCoordination,
+  normalizeSubbotManagementPolicy,
+  subbotManagementPolicy,
+  type SubbotManagementPolicy
+} from '../../subbots/index.ts'
+import { getDeliverable } from '../../deliverables/index.ts'
+
+export type DesktopBridge = {
+  status(): unknown
+  restart(): Promise<unknown>
+  save(settings: unknown): unknown
+  openAgentManager?(instanceId?: string): Promise<unknown>
+  worktreeSource?(instance: { id: string; workspaceRef: string; adapterKey: string }): string | undefined
+  openPath(path: string): Promise<string>
+  notify?(body: string): void
+}
+
+export type ToolServices = {
+  desktop?: DesktopBridge
+  listSessions?(inst: any, cursor: string | null, projectId: string | null): Promise<{ items: NativeSession[]; nextCursor: string | null }>
+  readUsage?(instanceId: string): Promise<NativeUsage>
+  readNativeHistory?(thread: any, before?: string): Promise<NativeHistory>
+  compactThread?(threadId: string, signal?: AbortSignal): Promise<unknown>
+  rebuildContextIndex?(threadId: string, embeddings: boolean, signal?: AbortSignal): Promise<unknown>
+  runDreaming?(opts: { threadId?: string; projectId?: string | null; signal?: AbortSignal }): Promise<unknown>
+  testModel?(modelId: string, signal?: AbortSignal): Promise<unknown>
+  discoverModelIds?(modelId: string, signal?: AbortSignal): Promise<unknown>
+  probeModelCapability?(modelId: string, capability: string, signal?: AbortSignal): Promise<unknown>
+}
+
+export type Policy = {
+  task: boolean
+  memory: boolean
+  homeContent: boolean
+  homeSpace: boolean
+  personalInProject: boolean
+  readRoots: string[]
+  writeRoots: string[]
+  pluginCreator?: boolean
+  desktop?: boolean
+  memoryCandidates?: boolean
+  routineWrites?: boolean
+  routineRouting?: boolean
+  projectDirectories?: boolean
+  toolBudget?: number
+  toolHardLimit?: number
+  subbotManagement?: SubbotManagementPolicy
+}
+
+const policyFile = 'chat-policy.json'
+
+export const chatPolicy = (dir: string) => {
+  const raw = readLocal<Policy>(dir, policyFile, {
+    task: true,
+    memory: true,
+    homeContent: false,
+    homeSpace: false,
+    personalInProject: false,
+    readRoots: [],
+    writeRoots: []
+  })
+  return { ...raw, subbotManagement: subbotManagementPolicy(dir) }
+}
+
+export function saveChatPolicy(dir: string, b: any) {
+  const p = chatPolicy(dir)
+  for (const key of [
+    'task',
+    'memory',
+    'homeContent',
+    'homeSpace',
+    'personalInProject',
+    'pluginCreator',
+    'desktop',
+    'memoryCandidates',
+    'routineWrites',
+    'routineRouting',
+    'projectDirectories'
+  ] as const) {
+    if (b[key] === undefined) continue
+    if (typeof b[key] !== 'boolean') fail('工具授权须为布尔值')
+    p[key] = b[key]
+  }
+  for (const key of ['readRoots', 'writeRoots'] as const) {
+    if (b[key] === undefined) continue
+    if (!Array.isArray(b[key]) || b[key].length > 10) fail('每组最多配置十个资料目录')
+    p[key] = [...new Set<string>(b[key].map((v: unknown) => allowedRoot(required(v, '资料目录'), dir)))]
+  }
+  for (const [key, min, max] of [
+    ['toolBudget', 5, 100],
+    ['toolHardLimit', 10, 100]
+  ] as const) {
+    if (b[key] === undefined) continue
+    if (!Number.isSafeInteger(b[key]) || b[key] < min || b[key] > max) fail(key + ' 须为 ' + min + ' 到 ' + max + ' 的整数')
+    p[key] = b[key]
+  }
+  if ((p.toolBudget ?? 10) > (p.toolHardLimit ?? 100)) fail('软工具预算不能高于硬上限')
+  if (b.subbotManagement !== undefined) {
+    p.subbotManagement = normalizeSubbotManagementPolicy(b.subbotManagement, p.subbotManagement)
+  }
+  writeLocal(dir, policyFile, p)
+  return p
+}
+
+export type Core = {
+  db: DatabaseSync
+  dir: string
+  thread: any
+  current: any
+  model?: Pick<ModelConfig, 'shareProject' | 'sharePersonal' | 'shareAttachments'>
+  allowedInstances: any[]
+  materials: any[]
+  attachmentIds: string[]
+  signal: AbortSignal
+  actor: 'user' | 'work_bot' | 'system' | 'subbot'
+  principal?: ExecutionPrincipal
+  onWakeSubbot?: (subbotId: string, msg: any) => boolean | void
+  discoveredTools?: Set<string>
+  /** Immutable scope retained by system turns while tool routing changes the working view. */
+  backgroundProjectId?: string | null
+  backgroundAllowedInstanceIds?: ReadonlySet<string>
+  captureFileDigest?: boolean
+  historyVersions?: Map<string, HistorySource>
+  coordination?: { taskId: string; runId: string }
+  plugins?: PluginHost
+  webDestinations?: Set<string>
+  webSources?: Map<string, { url: string; title: string; retrievedAt: string; body?: string }>
+} & ToolServices
+
+export const projectRouteTools = new Set([
+  'bot_list',
+  'bot_get',
+  'bot_sessions',
+  'bot_native_catalog',
+  'bot_native_import',
+  'bot_open_topic',
+  'bot_history',
+  'bot_fork_session',
+  'task_list',
+  'task_progress',
+  'task_communications',
+  'task_check_delivery',
+  'task_delegate',
+  'task_control',
+  'bot_send_message'
+])
+
+export type Shape = 'string' | 'integer' | 'array' | 'boolean' | 'object'
+
+export type Tool = ToolEntry<Core> & {
+  group?: keyof Pick<Policy, 'task' | 'memory' | 'homeContent' | 'homeSpace' | 'desktop'>
+  project?: boolean
+  file?: 'read' | 'write'
+  public?: boolean
+  creator?: boolean
+}
+
+export function define(
+  name: string,
+  description: string,
+  shape: Record<string, Shape>,
+  requiredFields: string[],
+  opts: Omit<Tool, keyof ChatToolDefinition>
+): Tool {
+  if (projectRouteTools.has(name)) shape = { ...shape, projectId: 'string' }
+  const parameters = {
+    type: 'object',
+    properties: Object.fromEntries(
+      Object.entries(shape).map(([k, type]) => [
+        k,
+        {
+          type,
+          ...(type === 'array' ? { items: {}, maxItems: 30 } : {})
+        }
+      ])
+    ),
+    required: requiredFields,
+    additionalProperties: false
+  }
+  return { name, description, parameters, ...opts }
+}
+
+export function home(c: Core, method: string, path: string, body: object = {}, query: Record<string, string> = {}, asOwner = false) {
+  const project = c.thread.projectId
+  const principal: Principal = asOwner || !project ? owner : { id: c.principal?.executorId ?? 'main', owner: false, projects: [project] }
+  const result = homeApi(c.db, { method, path, body, dataDir: c.dir, principal, query: new URLSearchParams(query) })
+  if (result === undefined) fail('资料工具接口不存在', 404)
+  if (method !== 'GET' && (!('mode' in body) || (body as { mode?: unknown }).mode !== 'preview'))
+    changed(c.db, 'home', { path, projectId: project })
+  return result
+}
+
+export const isSubbot = (c: Core) => c.principal?.executorKind === 'subbot' || c.actor === 'subbot'
+export const scopeId = (c: Core): string | null => c.thread.projectId ?? null
+export const canShareScope = (c: Core) => !c.model || (scopeId(c) ? c.model.shareProject : c.model.sharePersonal)
+export const canShareDocuments = (c: Core) => canShareScope(c) && c.model?.shareAttachments !== false
+export const executorId = (c: Core) => c.principal?.executorId ?? (c.actor === 'user' ? 'main' : c.actor)
+export const directOwner = (c: Core) =>
+  c.backgroundProjectId === undefined &&
+  c.actor === 'user' &&
+  (!c.principal ||
+    (c.principal.initiator === 'owner' && c.principal.executorKind === 'main_bot' && c.principal.instructionOrigin === 'user_direct'))
+
+export function scopedDelivery(c: Core, id: string) {
+  const item = getDeliverable(c.db, id)
+  if (item.projectId !== scopeId(c) || (!item.projectId && isSubbot(c) && item.botId !== c.principal?.executorId)) {
+    fail('交付物不属于当前获准的范围', 403)
+  }
+  return item
+}
+
+export const trail = (c: Core) => ({ threadId: c.thread.id, messageId: c.current.id })
+
+export function scopedTask(c: Core, id: string) {
+  if (c.coordination && c.coordination.taskId !== id) fail('协调只允许检查当前任务', 403)
+  const task = getTask(c.db, id)
+  if (
+    task.projectId !== c.thread.projectId ||
+    (!task.projectId && !tasksForThread(c.db, c.thread.id).some((item: any) => item.id === task.id))
+  ) {
+    fail('任务不在当前话题或项目范围内', 403)
+  }
+  return task
+}
+
+export function progress(c: Core, id: string) {
+  const task = scopedTask(c, id)
+  const { run, commands, review } = taskView(c.db, task.id)
+  const updates = c.db
+    .prepare(
+      `SELECT id,kind,text,createdAt FROM messages WHERE threadId=? AND role<>'user' AND text<>''
+    AND (? IS NULL OR json_extract(data,'$.runId')=? OR kind='review') ORDER BY rowid DESC LIMIT 8`
+    )
+    .all(task.workThreadId, run?.id ?? null, run?.id ?? null)
+    .map(v => ({ ...v, text: String(v.text).slice(0, 500) }))
+  return {
+    task: { id: task.id, goal: task.goal, status: task.status, workThreadId: task.workThreadId, instanceId: task.instanceId },
+    run,
+    commands: commands.slice(-12).map(({ id: cmdId, kind, status, detail }: any) => ({ id: cmdId, kind, status, detail })),
+    updates,
+    review
+  }
+}
+
+export function recordForScope(c: Core, id: string, asOwner = false) {
+  const record = home(c, 'GET', '/records/' + encodeURIComponent(id), {}, {}, asOwner)
+  if (record.projectId !== c.thread.projectId) fail('记录不在当前范围内', 403)
+  return record
+}
+
+export const scopeQuery = (c: Core): Record<string, string> =>
+  c.thread.projectId ? { projectId: c.thread.projectId } : { scope: 'personal' }
+export const idPath = (v: unknown) => encodeURIComponent(required(v, '标识'))
+
+export function desktop(c: Core) {
+  if (!c.desktop) fail('此工作台没有桌面宿主', 409)
+  return c.desktop
+}
+
+export function rememberHistorySource(c: Core, id: string, read: boolean) {
+  const source = getThread(c.db, id)
+  const reset = one(c.db, 'SELECT version FROM thread_context_resets WHERE threadId=?', source.id)
+  c.historyVersions ??= new Map()
+  c.historyVersions.set(id, {
+    contextRevision: Number(source.contextRevision ?? 0),
+    resetVersion: Number(reset?.version ?? 0),
+    state: source.state,
+    read: read || c.historyVersions.get(id)?.read === true
+  })
+}
+
+export function botAllowed(c: Core, id: string) {
+  if (!c.allowedInstances.some(i => i.id === id)) fail('实例不在当前授权范围', 403)
+}
+
+export function workThread(c: Core, id: string) {
+  const thread = getThread(c.db, id)
+  if (thread.instanceId === 'main' || thread.projectId !== c.thread.projectId) fail('工作话题不在当前范围', 403)
+  botAllowed(c, thread.instanceId)
+  return thread
+}
+
+export function effectiveRoots(c: Core, kind: 'read' | 'write'): string[] {
+  const p = chatPolicy(c.dir)
+  const ownerRoots = kind === 'write' ? p.writeRoots : p.readRoots
+  if (c.actor === 'subbot' || c.principal?.executorKind === 'subbot') {
+    const perms = c.principal?.subbotPermissions
+    if (!perms) return []
+    const subRoots = kind === 'write' ? perms.writeRoots : perms.readRoots
+    const ownerSet = new Set(ownerRoots)
+    return subRoots.filter(r => ownerSet.has(r))
+  }
+  return ownerRoots
+}
+
+export function file(c: Core, a: any, operation: 'list' | 'read' | 'write' | 'open' | 'archive') {
+  const roots = effectiveRoots(c, operation === 'write' ? 'write' : 'read')
+  const root = roots[a.root]
+  if (!root) fail('没有授权该资料目录', 403)
+  try {
+    return localFiles(allowedRoot(root, c.dir), a.path ?? '', operation, a.body, Boolean(c.captureFileDigest && operation === 'read'))
+  } catch (e) {
+    if ((e as { status?: number }).status) throw e
+    fail('本机文件不可用、不可读取或同名文件已存在', 409)
+  }
+}
+
+export function routineWrite(c: Core, name: string, args: Record<string, unknown>) {
+  if (c.actor !== 'user') return false
+  const policy = chatPolicy(c.dir)
+  if (
+    name === 'task_delegate' &&
+    policy.task &&
+    args.coordination === 'assist' &&
+    !args.taskId &&
+    !args.workThreadId &&
+    (!args.handoffTargets || (Array.isArray(args.handoffTargets) && args.handoffTargets.length === 0)) &&
+    canPreauthorizeFactCoordination(c.db, c.dir, c.thread.projectId ?? null, String(args.instanceId))
+  )
+    return true
+  if (policy.routineRouting && policy.task) {
+    if (name === 'task_delegate' && [undefined, 'off', 'notify'].includes(args.coordination as any) && !args.handoffTargets) return true
+    if (name === 'task_control' && ['message', 'steer'].includes(String(args.action))) return true
+    if (name === 'bot_native_import') return true
+  }
+  if (!policy.routineWrites) return false
+  if (name === 'home_record_save') return ['note', 'todo'].includes(String(args.type)) && !args.sourceId && !args.refs
+  if (name === 'home_collection_entries') return args.action === 'create'
+  if (name !== 'utility_daily') return false
+  if (args.action === 'create') return args.kind === 'todo'
+  return (
+    args.action === 'complete' &&
+    typeof args.id === 'string' &&
+    args.body === undefined &&
+    args.dueAt === undefined &&
+    !!one(c.db, "SELECT 1 FROM daily_items WHERE id=? AND projectId IS ? AND kind='todo' AND state='open'", args.id, c.thread.projectId)
+  )
+}

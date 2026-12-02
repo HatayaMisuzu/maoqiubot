@@ -346,7 +346,7 @@ export const chat = actions => {
   }
 
   function syncScrollBottomBtn(content = $('content')) {
-    const btnNode = content?.querySelector('.scroll-bottom-btn');
+    const btnNode = /** @type {HTMLElement | null} */ (content?.querySelector('.scroll-bottom-btn'));
     if (!btnNode) return;
     const distance = content.scrollHeight - content.clientHeight - content.scrollTop;
     btnNode.hidden = distance < 60 || content.scrollHeight <= content.clientHeight + 20;

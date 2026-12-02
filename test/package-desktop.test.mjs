@@ -30,9 +30,10 @@ function stageRelease(path) {
   for (const file of [
     'THIRD_PARTY_NOTICES.md', 'connector/config.example.json', 'server/chat/decision.json', 'server/chat/goal-decision.json', 'scripts/project-api.ts',
     'scripts/backup.ts', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs', 'desktop/agent-manager.cjs',
-    'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs', 'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs',
-    'server/index.ts', 'server/db/index.ts', 'connector/index.ts', 'connector/store.ts', 'contracts/agent-runtime.ts',
-    'web-demo/index.html', 'web-demo/app.js', 'web-demo/connector-connection.js', 'plugins/web/plugin.json', 'plugins/web/index.ts',
+    'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs', 'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs',
+    'server/index.ts', 'server/db/index.ts', 'server/plugins/sandbox-worker.ts', 'server/plugins/sandbox-client.ts',
+    'connector/index.ts', 'connector/store.ts', 'connector/win-launcher.ts', 'contracts/agent-runtime.ts',
+    'web-demo/index.html', 'web-demo/app.js', 'web-demo/connector-connection.js', 'web-demo/html-sanitize.js', 'plugins/web/plugin.json', 'plugins/web/index.ts',
     'server/deliverables/markitdown-reader.py', 'plugins/document-tools/install.ps1',
     'plugins/document-tools/requirements-windows.txt', 'plugins/document-tools/README.md', 'node_modules/ws/package.json'
   ]) write(join(path, 'resources/app', file))

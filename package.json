@@ -2,6 +2,7 @@
   "name": "xiaomaoqiu-workbench",
   "version": "0.1.0",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
   "main": "desktop/main.cjs",
   "engines": {
@@ -12,7 +13,10 @@
     "build:agent-manager": "node scripts/build-agent-manager.mjs",
     "package:desktop": "node scripts/package-desktop.mjs",
     "local": "node scripts/local.ts",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && tsc -p tsconfig.js.json --noEmit",
+    "check:js": "tsc -p tsconfig.js.json --noEmit",
+    "format": "prettier --write --list-different \"server/chat/tools/*.ts\" server/plugins/sandbox-*.ts connector/win-launcher.ts desktop/ipc-schemas.cjs desktop/preload.cjs web-demo/html-sanitize.js web-demo/markdown.js test/security-hardening.test.mjs",
+    "format:check": "prettier --check \"server/chat/tools/*.ts\" server/plugins/sandbox-*.ts connector/win-launcher.ts desktop/ipc-schemas.cjs desktop/preload.cjs web-demo/html-sanitize.js web-demo/markdown.js test/security-hardening.test.mjs",
     "check:unused": "node scripts/check-unused.mjs",
     "start": "node server/index.ts",
     "connector": "node connector/index.ts",
@@ -41,6 +45,7 @@
     "@types/node": "22.20.7",
     "@types/ws": "^8.18.2",
     "electron": "45.5.0",
+    "prettier": "3.10.1",
     "typescript": "5.9.3"
   }
 }

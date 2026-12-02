@@ -1,0 +1,314 @@
+import { changed, fail, required } from '../../db/index.ts'
+import { updateModelSettings } from '../model-settings.ts'
+import { persona, savePersona } from '../persona.ts'
+import { budgetOverride } from '../budget.ts'
+import { botSettings, saveBotSettings } from '../../tasks/bots.ts'
+import { registerApiBot } from '../../tasks/api-bots.ts'
+import { agentMonitor } from '../../tasks/agent-monitor.ts'
+import { threadLifecycle } from '../../sessions.ts'
+import { contextSettings, saveContextSettings } from '../../context/settings.ts'
+import { contextStatus } from '../../context/compaction.ts'
+import { dreamingStatus } from '../../context/dreaming.ts'
+import {
+  applyOptimizationProposal,
+  createOptimizationProposal,
+  diagnoseWorkbench,
+  dismissOptimizationProposal,
+  listOptimizations,
+  revertOptimizationProposal,
+  unifiedWorkbenchConfig,
+  updateModelSafeParams
+} from '../../self-improve/index.ts'
+import { chatPolicy, define, desktop, saveChatPolicy, type Tool } from './shared.ts'
+
+export const workbenchTools: Tool[] = [
+  define(
+    'workbench_config_get',
+    '读取小毛球工作台的统一配置与运行状态（模型、上下文、记忆整理、权限、人格、工作 Bot、自动化、插件与待处理优化提案）。绝不返回 API 密钥。',
+    { scope: 'string' },
+    [],
+    {
+      public: true,
+      allowed: c => c.actor === 'user' || c.actor === 'system',
+      execute: (c, a) => {
+        let desktopStatus: unknown = null
+        if (c.desktop && (!a.scope || a.scope === 'all' || a.scope === 'desktop')) {
+          try {
+            desktopStatus = c.desktop.status()
+          } catch {}
+        }
+        return unifiedWorkbenchConfig(c.db, c.dir, {
+          scope: typeof a.scope === 'string' ? a.scope : 'all',
+          threadId: c.thread?.id ?? null,
+          plugins: c.plugins,
+          desktopStatus
+        })
+      }
+    }
+  ),
+  define(
+    'workbench_context_manage',
+    '检查或管理上下文引擎与记忆整理：status 查看当前预算/分段/索引；compact 立即无损压缩当前会话；rebuild_index 重建检索索引；dream_run 触发后台记忆候选整理；update_settings 调整阈值、轮次、召回或整理周期（需确认）；set_thread_budget 调整本会话工具预算（需确认）；reset_context 重置本会话上下文（需确认）。',
+    { action: 'string', settings: 'object', embeddings: 'boolean', softLimit: 'integer', hardLimit: 'integer', clearBudget: 'boolean' },
+    ['action'],
+    {
+      public: true,
+      allowed: c => c.actor === 'user',
+      async: true,
+      confirm: a => ['update_settings', 'set_thread_budget', 'reset_context'].includes(String(a.action)),
+      execute: async (c, a) => {
+        const action = String(a.action)
+        if (action === 'status') {
+          return {
+            settings: contextSettings(c.dir),
+            dreaming: dreamingStatus(c.db, c.dir),
+            thread: contextStatus(c.db, c.dir, c.thread.id, c.plugins)
+          }
+        }
+        if (action === 'compact') {
+          if (!c.compactThread) fail('上下文压缩服务不可用', 409)
+          return await c.compactThread(c.thread.id, c.signal)
+        }
+        if (action === 'rebuild_index') {
+          if (!c.rebuildContextIndex) fail('上下文索引服务不可用', 409)
+          return await c.rebuildContextIndex(c.thread.id, a.embeddings === true, c.signal)
+        }
+        if (action === 'dream_run') {
+          if (!c.runDreaming) fail('后台记忆整理服务不可用', 409)
+          return await c.runDreaming({ threadId: c.thread.id, projectId: c.thread.projectId ?? null, signal: c.signal })
+        }
+        if (action === 'update_settings') {
+          const saved = saveContextSettings(c.dir, a.settings, {
+            summarizers: c.plugins?.summarizers?.().map(s => s.id),
+            embeddings: c.plugins?.embeddingProviders?.().map(e => e.id)
+          })
+          changed(c.db, 'context', { action: 'settings' })
+          return saved
+        }
+        if (action === 'set_thread_budget') {
+          const next =
+            a.clearBudget === true
+              ? null
+              : budgetOverride(c.dir, {
+                  ...(a.softLimit != null ? { softLimit: a.softLimit } : {}),
+                  ...(a.hardLimit != null ? { hardLimit: a.hardLimit } : {})
+                })
+          c.db.prepare('UPDATE threads SET toolBudget=? WHERE id=?').run(next ? JSON.stringify(next) : null, c.thread.id)
+          changed(c.db, 'thread', { threadId: c.thread.id })
+          return { threadId: c.thread.id, toolBudget: next }
+        }
+        if (action === 'reset_context') {
+          return threadLifecycle(c.db, c.thread.id, { action: 'reset' }, c.dir)
+        }
+        fail('不支持的上下文管理操作')
+      }
+    }
+  ),
+  define(
+    'workbench_model_manage',
+    '查看、测试或调整主聊模型配置：list 列出模型；test/discover/probe_capability 检测连通性与能力；select 切换主聊模型（需确认）；update_params 调整温度、输出上限、流式、工具调用、超时、上下文窗口或资料共享开关（需确认）；toggle 启用或停用模型（需确认）；register_api_bot 将已配置的 API 模型注册为工作 Bot（需确认）。绝不读取或暴露 API 密钥。',
+    { action: 'string', modelId: 'string', params: 'object', disabled: 'boolean', capability: 'string', botName: 'string' },
+    ['action'],
+    {
+      public: true,
+      allowed: c => c.actor === 'user',
+      async: true,
+      confirm: a => ['select', 'update_params', 'toggle', 'register_api_bot'].includes(String(a.action)),
+      execute: async (c, a) => {
+        const action = String(a.action)
+        if (action === 'list') return unifiedWorkbenchConfig(c.db, c.dir, { scope: 'models', plugins: c.plugins }).models
+        const modelId = required(a.modelId, 'modelId')
+        if (action === 'select') {
+          const updated = updateModelSettings(c.dir, { action: 'select', id: modelId }, c.plugins?.providers())
+          changed(c.db, 'instance', {})
+          return { activeId: updated.activeId, activeName: updated.models.find(m => m.id === updated.activeId)?.name }
+        }
+        if (action === 'update_params') {
+          if (!a.params || typeof a.params !== 'object' || Array.isArray(a.params)) fail('请提供要更新的模型参数对象 params')
+          const out = updateModelSafeParams(c.dir, modelId, a.params as Record<string, unknown>, c.plugins)
+          changed(c.db, 'instance', {})
+          return { modelId, updated: out.updated.models.find(m => m.id === modelId) }
+        }
+        if (action === 'toggle') {
+          const updated = updateModelSettings(
+            c.dir,
+            { action: 'toggle', id: modelId, disabled: a.disabled === true },
+            c.plugins?.providers()
+          )
+          changed(c.db, 'instance', {})
+          return { modelId, disabled: a.disabled === true, activeId: updated.activeId }
+        }
+        if (action === 'register_api_bot') {
+          const bot = registerApiBot(c.db, c.dir, { modelId, name: typeof a.botName === 'string' ? a.botName : undefined })
+          changed(c.db, 'instance', { instanceId: bot.id })
+          return bot
+        }
+        if (action === 'test') {
+          if (!c.testModel) fail('模型连通性测试服务不可用', 409)
+          return await c.testModel(modelId, c.signal)
+        }
+        if (action === 'discover') {
+          if (!c.discoverModelIds) fail('模型列表读取服务不可用', 409)
+          return await c.discoverModelIds(modelId, c.signal)
+        }
+        if (action === 'probe_capability') {
+          if (!c.probeModelCapability) fail('模型能力探测服务不可用', 409)
+          return await c.probeModelCapability(modelId, required(a.capability, 'capability'), c.signal)
+        }
+        fail('不支持的模型管理操作')
+      }
+    }
+  ),
+  define(
+    'workbench_persona_manage',
+    '读取或更新小毛球主聊人格与回复风格设定：get 读取当前人格；append_rule 追加一条长期交互规范（需确认）；update 整体更新人格（需确认）；reset 恢复默认人格（需确认）。',
+    { action: 'string', text: 'string' },
+    ['action'],
+    {
+      public: true,
+      allowed: c => c.actor === 'user',
+      confirm: a => String(a.action) !== 'get',
+      execute: (c, a) => {
+        const action = String(a.action)
+        if (action === 'get') return persona(c.dir)
+        if (action === 'reset') return savePersona(c.dir, { reset: true })
+        if (action === 'append_rule') {
+          const rule = required(a.text, '补充规则')
+          const current = persona(c.dir)
+          const next = current.text.includes(rule) ? current.text : `${current.text}\n- ${rule}`
+          return savePersona(c.dir, { text: next })
+        }
+        if (action === 'update') return savePersona(c.dir, { text: required(a.text, '人格文本') })
+        fail('不支持的人格管理操作')
+      }
+    }
+  ),
+  define(
+    'workbench_bot_configure',
+    '查看或配置工作 Bot 策略与运行监控：list 列出全部工作 Bot；get 读取单个 Bot 设置；monitor 读取健康状态与用量汇总；update 修改 Bot 名称、擅长用途、启用状态、直聊/委派策略或项目白名单（需确认）；open_agent_manager 在桌面端唤起外接 Agent 管理窗口（需确认）。',
+    { action: 'string', instanceId: 'string', days: 'integer', settings: 'object' },
+    ['action'],
+    {
+      public: true,
+      allowed: c => c.actor === 'user',
+      async: true,
+      confirm: a => ['update', 'open_agent_manager'].includes(String(a.action)),
+      execute: async (c, a) => {
+        const action = String(a.action)
+        if (action === 'list') return unifiedWorkbenchConfig(c.db, c.dir, { scope: 'bots' }).bots
+        if (action === 'monitor') return agentMonitor(c.db, c.dir, { days: typeof a.days === 'number' ? a.days : 14 }, [])
+        if (action === 'open_agent_manager') {
+          const d = desktop(c)
+          if (!d.openAgentManager) fail('当前环境不支持唤起外接 Agent 管理窗口', 409)
+          return await d.openAgentManager(typeof a.instanceId === 'string' && a.instanceId ? a.instanceId : undefined)
+        }
+        const instanceId = required(a.instanceId, 'instanceId')
+        if (instanceId === 'main') fail('请使用主聊配置工具调整小毛球自身设置')
+        if (action === 'get') return botSettings(c.db, instanceId)
+        if (action === 'update') {
+          if (!a.settings || typeof a.settings !== 'object' || Array.isArray(a.settings)) fail('请提供要更新的 Bot 设置 settings')
+          const saved = saveBotSettings(c.db, instanceId, a.settings)
+          changed(c.db, 'instance', { instanceId })
+          return saved
+        }
+        fail('不支持的 Bot 配置操作')
+      }
+    }
+  ),
+  define(
+    'workbench_policy_manage',
+    '查看或提议调整主聊工具权限、自动授权策略、工具预算与资料目录：get 读取当前策略；propose_update 提议更新（必须经用户明确确认，绝不静默放权）。',
+    { action: 'string', policy: 'object' },
+    ['action'],
+    {
+      public: true,
+      allowed: c => c.actor === 'user',
+      confirm: a => String(a.action) !== 'get',
+      execute: (c, a) => {
+        const action = String(a.action)
+        if (action === 'get') return chatPolicy(c.dir)
+        if (action === 'propose_update') {
+          if (!a.policy || typeof a.policy !== 'object' || Array.isArray(a.policy)) fail('请提供要调整的策略字段 policy')
+          return saveChatPolicy(c.dir, a.policy)
+        }
+        fail('不支持的权限策略操作')
+      }
+    }
+  ),
+  define(
+    'workbench_self_diagnose',
+    '对工作台运行健康、上下文压力、记忆整理、工具预算摩擦、工作 Bot 稳定性与自动化异常做一次全面自检，自动生成可一键应用的改进提案。',
+    { recordProposals: 'boolean' },
+    [],
+    {
+      public: true,
+      allowed: c => c.actor === 'user' || c.actor === 'system',
+      execute: (c, a) =>
+        diagnoseWorkbench(c.db, c.dir, {
+          threadId: c.thread?.id ?? null,
+          plugins: c.plugins,
+          recordProposals: a.recordProposals !== false
+        })
+    }
+  ),
+  define(
+    'workbench_optimization_manage',
+    '管理工作台自改进提案：list 查看提案；propose 基于真实观察提交新的可回滚优化建议（不直接改动配置）；apply 应用某条待处理提案并保存回滚快照（需确认）；dismiss 忽略提案；revert 一键回滚已应用的优化（需确认）。',
+    {
+      action: 'string',
+      id: 'string',
+      status: 'string',
+      category: 'string',
+      title: 'string',
+      rationale: 'string',
+      impact: 'string',
+      actionKind: 'string',
+      payload: 'object'
+    },
+    ['action'],
+    {
+      public: true,
+      allowed: c => c.actor === 'user' || c.actor === 'system',
+      async: true,
+      confirm: a => ['apply', 'revert'].includes(String(a.action)),
+      execute: async (c, a) => {
+        const action = String(a.action)
+        if (action === 'list') return { items: listOptimizations(c.db, { status: (a.status as any) || 'all' }) }
+        if (action === 'propose') {
+          return createOptimizationProposal(c.db, {
+            source: c.actor === 'system' ? 'agent' : 'main_bot',
+            category: a.category as any,
+            title: required(a.title, 'title'),
+            rationale: required(a.rationale, 'rationale'),
+            impact: (a.impact as any) || 'low',
+            actionKind: a.actionKind as any,
+            payload: (a.payload as Record<string, unknown>) || {}
+          })
+        }
+        if (c.actor !== 'user' || c.backgroundProjectId !== undefined)
+          fail('后台任务仅允许查看或提议优化，不能直接应用、忽略或回滚配置', 403)
+        const proposalId = required(a.id, 'id')
+        if (action === 'dismiss') return dismissOptimizationProposal(c.db, proposalId)
+        if (action === 'apply') {
+          const out = applyOptimizationProposal(c.db, c.dir, proposalId, { plugins: c.plugins })
+          if (out.asyncAction?.kind === 'compact_thread' && c.compactThread) {
+            const targetId = out.asyncAction.threadId || c.thread.id
+            const comp = await c.compactThread(targetId, c.signal)
+            return { ...out, result: comp }
+          }
+          if (out.asyncAction?.kind === 'dream_run' && c.runDreaming) {
+            const dream = await c.runDreaming({
+              threadId: out.asyncAction.threadId || c.thread.id,
+              projectId: c.thread.projectId ?? null,
+              signal: c.signal
+            })
+            return { ...out, result: dream }
+          }
+          return out
+        }
+        if (action === 'revert') return revertOptimizationProposal(c.db, c.dir, proposalId, { plugins: c.plugins })
+        fail('不支持的优化提案操作')
+      }
+    }
+  )
+]

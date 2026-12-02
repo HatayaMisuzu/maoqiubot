@@ -33,7 +33,7 @@ function recoverCodexSwitch(file, db) {
     return
   }
   let record
-  try { record = JSON.parse(saved) } catch {}
+  try { record = JSON.parse(saved.toString('utf8')) } catch {}
   if (record?.version !== 1 || typeof record.id !== 'string' || !idPattern.test(record.id) ||
     typeof record.old !== 'string' || !sha256.test(record.old) || typeof record.next !== 'string' ||
     !sha256.test(record.next) || record.old === record.next) throw Error('无法核对 Codex 切换恢复记录，请保留恢复文件并检查连接器配置')

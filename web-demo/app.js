@@ -157,7 +157,7 @@ function toggleMobileSidebar(open) {
   document.body.classList.toggle('open', open);
   $('menu').setAttribute('aria-expanded', String(open));
   syncOverlays();
-  if (open) $('side').querySelector('button:not(:disabled)')?.focus();
+  if (open) /** @type {HTMLElement | null} */ ($('side').querySelector('button:not(:disabled)'))?.focus();
   else if (wasOpen && narrow.matches) $('menu').focus();
 }
 narrow.addEventListener('change', () => toggleMobileSidebar(false));
@@ -362,7 +362,7 @@ function enqueueCatalog(update) {
 }
 
 async function readThreads(instanceId, status, limit, offset = 0) {
-  return items(await api('/threads?' + new URLSearchParams({ instanceId, state: status, limit, offset })));
+  return items(await api('/threads?' + new URLSearchParams({ instanceId, state: status, limit: String(limit), offset: String(offset) })));
 }
 
 async function readActivePrefix(instanceId) {

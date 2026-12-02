@@ -68,6 +68,10 @@ function showUsage(row, names) {
   );
 }
 
+/**
+ * @param {Element} container
+ * @param {{ onBotSettings?: Function; usageContainer?: Element }} [options]
+ */
 export function mountAgentMonitor(container, { onBotSettings, usageContainer } = {}) {
   const desktop = window.maoqiuDesktop;
   const fetchMonitor = desktop?.agentMonitor

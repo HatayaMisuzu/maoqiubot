@@ -9,6 +9,7 @@ const { createAgentManager } = require('./agent-manager.cjs')
 const { recoverCodexSwitch } = require('./codex-switch-recovery.cjs')
 const { maintainConnector } = require('./connector-maintenance.cjs')
 const { discoverHermes, probeHermes } = require('./hermes-discovery.cjs')
+const { validateIpcPayload } = require('./ipc-schemas.cjs')
 const { agentHome } = require('../contracts/agent-runtime.ts')
 const {
   connectorSettings, settingsView, saveInstance, createWorktree, validateWorktreeRequest, worktreeSource, normalizeStablePath,
@@ -69,6 +70,11 @@ function show() {
   window.focus()
 }
 
+/**
+ * @param {string} root
+ * @param {string} login
+ * @param {() => Promise<{ lastError?: string }>} restartConnector
+ */
 function createWindow(root, login, restartConnector) {
   const iconFile = join(root, 'desktop', 'icon.png')
   const icon = nativeImage.createFromPath(iconFile)
@@ -294,10 +300,17 @@ async function start() {
     if (agentManager.status().active) throw Error('请先关闭外接 Agent 管理窗口，等待连接器恢复后再试')
     if (!recovery && recoveryError) throw Error(recoveryError)
   }
+  /**
+   * @template T
+   * @param {() => T | Promise<T>} operation
+   * @param {{ recovery?: boolean }} [options]
+   * @returns {Promise<T>}
+   */
   function exclusively(operation, options) {
     assertSettingsAvailable(options)
-    restarting = Promise.resolve().then(operation).finally(() => { restarting = undefined })
-    return restarting
+    const run = Promise.resolve().then(operation).finally(() => { restarting = undefined })
+    restarting = run
+    return run
   }
   function saveConnectorInstance(value) {
     assertSettingsAvailable()
@@ -347,7 +360,7 @@ async function start() {
     ipcMain.handle(channel, (event, value) => {
       if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame ||
         URL.parse(event.senderFrame.url)?.origin !== origin) throw Error('连接器设置限工作台主窗口')
-      return callback(value)
+      return callback(validateIpcPayload(channel, value))
     })
   }
   handle('connector:settings', view)

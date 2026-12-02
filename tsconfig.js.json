@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "lib": [
+      "ES2024",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "baseUrl": ".",
+    "paths": {
+      "/vendor/markdown-it.mjs": ["./web-demo/vendor-markdown-it.d.ts"]
+    },
+    "allowJs": true,
+    "checkJs": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": false,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "skipLibCheck": true
+  },
+  "include": [
+    "contracts/desktop-ipc.d.ts",
+    "web-demo/ambient.d.ts",
+    "desktop/**/*.cjs",
+    "desktop/**/*.mjs",
+    "web-demo/**/*.js"
+  ]
+}

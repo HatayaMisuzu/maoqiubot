@@ -26,9 +26,10 @@ const runtimeFiles = new Set([
 const requiredAppFiles = [
   ...runtimeFiles, 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs',
   'desktop/agent-manager.cjs', 'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs',
-  'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'server/index.ts', 'server/db/index.ts',
-  'connector/index.ts', 'connector/store.ts', 'contracts/agent-runtime.ts', 'web-demo/index.html',
-  'web-demo/app.js', 'web-demo/connector-connection.js', 'plugins/web/plugin.json', 'plugins/web/index.ts'
+  'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs', 'server/index.ts', 'server/db/index.ts',
+  'server/plugins/sandbox-worker.ts', 'server/plugins/sandbox-client.ts', 'connector/index.ts', 'connector/store.ts', 'connector/win-launcher.ts',
+  'contracts/agent-runtime.ts', 'web-demo/index.html', 'web-demo/app.js', 'web-demo/connector-connection.js', 'web-demo/html-sanitize.js',
+  'plugins/web/plugin.json', 'plugins/web/index.ts'
 ]
 const testPaths = /(?:^|\/)(?:__tests__|__fixtures__|tests?|fixtures?|test-results|playwright-report)(?:\/|$)|(?:^|[/.])(?:test|spec)[.-][^/]+$/i
 const privatePaths = /(?:^|\/)(?:data|backups?|credentials?|secrets?)(?:\/|\.|$)|(?:^|\/)(?:auth|desktop-connector)\.json$|\.(?:local|private)(?:\.|$)/i
