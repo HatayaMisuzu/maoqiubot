@@ -9,8 +9,8 @@ export type ResolvedWindowsLaunch = {
 }
 
 // Strict allowlist for any command path or argument that must still fall back to cmd.exe.
-const SAFE_WIN_CMD_PATH = /^[A-Za-z]:\\[\p{L}\p{N}_ .\\()[\]-]{1,512}\.cmd$/iu
-const SAFE_FALLBACK_ARG = /^[\p{L}\p{N}_ .:\\/()[\]=-]{1,512}$/u
+const SAFE_WIN_CMD_PATH = /^[A-Za-z]:\\[\p{L}\p{N}_ .~\\()[\]-]{1,512}\.cmd$/iu
+const SAFE_FALLBACK_ARG = /^[\p{L}\p{N}_ .~:\\/()[\]=-]{1,512}$/u
 const SHELL_META = /[%!&|^"<>\r\n\0]/
 const MAX_SHIM_BYTES = 64 * 1024
 
@@ -42,7 +42,7 @@ function resolveBatchFile(command: string, env: Record<string, string | undefine
   const direct = findOnPath(command, env)
   if (!direct) return null
   try {
-    const real = realpathSync(direct)
+    const real = realpathSync.native(direct)
     return !isUnc(real) && isFile(real) ? real : null
   } catch {
     return null

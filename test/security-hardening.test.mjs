@@ -158,8 +158,10 @@ test('Windows .cmd 启动器优先直接解析为底层可执行文件绕过 cmd
   assert.match(resolvedNpm.executable, /node\.exe$/i);
   assert.deepEqual(resolvedNpm.args, [cliJs, '--profile', 'acp']);
 
-  // Opaque fallback .cmd enforces strict allowlist
-  const opaqueCmd = join(dir, 'custom.cmd');
+  // Opaque fallback .cmd enforces strict allowlist (including paths with Windows 8.3 '~' segment)
+  const tildeDir = join(dir, 'RUNNER~1');
+  mkdirSync(tildeDir, { recursive: true });
+  const opaqueCmd = join(tildeDir, 'custom.cmd');
   writeFileSync(opaqueCmd, '@echo off\r\nif "%1"=="acp" exit /b 0\r\nexit /b 1\r\n');
   const safeFallback = resolveWindowsBatchLaunch(opaqueCmd, ['acp']);
   assert.equal(safeFallback.viaCmd, true);
