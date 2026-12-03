@@ -52,7 +52,9 @@ import {
   recoverInterruptedAgentApply,
   resetAgentSelectionOrBinding,
   resolveAgentExecutionPlan,
+  reuseLegacyImport,
   rollbackInstanceBinding,
+  routeAgentTaskTarget,
   runLegacyMigration,
   saveAgentProvider,
   selectThreadOrRunModel,
@@ -280,8 +282,8 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         const effectiveEffort = tm?.currentEffort ? String(tm.currentEffort) : null
         const source = tm?.effectiveSource ? String(tm.effectiveSource) : null
         const rerouted = source === 'rerouted' || Boolean(effectiveModel && modelId && effectiveModel !== modelId)
-        const modelConfirmed = Boolean(effectiveModel && (source === 'native_confirmed' || source === 'rerouted'))
-        const effortConfirmed = Boolean(reasoningEffort && effectiveEffort === reasoningEffort && (source === 'native_confirmed' || source === 'rerouted'))
+        const modelConfirmed = Boolean(effectiveModel && (source === 'native_confirmed' || source === 'model_confirmed' || source === 'rerouted'))
+        const effortConfirmed = Boolean(reasoningEffort && effectiveEffort === reasoningEffort && (source === 'native_confirmed' || source === 'effort_confirmed'))
 
         if (finalStatus !== 'completed') {
           return {
@@ -657,6 +659,32 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
           const kind=url.searchParams.get('kind')
           const validKind=kind==='mcp'||kind==='skill'||kind==='prompt'?kind:undefined
           return json(res,200,{items:listLegacyImports(db,validKind)})
+        }
+        const legacyReuseMatch=path.match(/^\/agent-models\/legacy-imports\/([\w-]{1,64})\/reuse$/)
+        if(method==='POST'&&legacyReuseMatch){
+          const action=String(b.action||'export') as 'enable'|'disable'|'apply_native'|'export'
+          if(!['enable','disable','apply_native','export'].includes(action))fail('无效的历史条目操作')
+          const out=reuseLegacyImport(db,dataDir,{
+            id:legacyReuseMatch[1],
+            action,
+            targetInstanceId:typeof b.targetInstanceId==='string'&&b.targetInstanceId?b.targetInstanceId:null
+          })
+          broadcast()
+          return json(res,200,out)
+        }
+        if(method==='POST'&&path==='/agent-models/route'){
+          const allLocal=db.prepare("SELECT id FROM instances WHERE id!='main' AND adapterKey IN ('codex','dsh','hermes')").all().map((r:any)=>String(r.id))
+          const out=await routeAgentTaskTarget(db,dataDir,{
+            allowedInstanceIds:allLocal,
+            adapterKey:b.adapterKey==='codex'||b.adapterKey==='dsh'||b.adapterKey==='hermes'?b.adapterKey:null,
+            providerId:typeof b.providerId==='string'&&b.providerId?b.providerId:null,
+            modelId:typeof b.modelId==='string'&&b.modelId?b.modelId:null,
+            reasoningEffort:typeof b.reasoningEffort==='string'&&b.reasoningEffort?b.reasoningEffort:null,
+            preferredInstanceId:typeof b.preferredInstanceId==='string'&&b.preferredInstanceId?b.preferredInstanceId:null,
+            allowLocalSwitch:b.allowLocalSwitch!==false
+          },agentModelHooks)
+          broadcast()
+          return json(res,200,out)
         }
         if(method==='GET'&&path==='/agent-models/migration/preview'){
           const custom=url.searchParams.get('root')

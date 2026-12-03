@@ -312,6 +312,8 @@ test('Codex 适配器支持 model/list 分页、错误透出、自定义模型�
   adapter.starts = new Map()
   adapter.turnUsage = new WeakMap()
   adapter.reroutedModel = new WeakMap()
+  adapter.confirmedModel = new WeakMap()
+  adapter.confirmedEffort = new WeakMap()
   adapter.turnStartTimeoutMs = 5000
   adapter.finish = () => {}
 

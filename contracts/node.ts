@@ -1,5 +1,5 @@
 export type ModelOption = {id:string,label:string,supportedEfforts?:string[]}
-export type ModelState = {current:string|null,options?:ModelOption[],currentEffort?:string|null,effortOptions?:string[],requestedModel?:string|null,requestedEffort?:string|null,confirmed?:boolean,rerouted?:boolean}
+export type ModelState = {current:string|null,options?:ModelOption[],currentEffort?:string|null,effortOptions?:string[],requestedModel?:string|null,requestedEffort?:string|null,stage?:'requested'|'accepted'|'confirmed'|'rerouted',confirmed?:boolean,modelConfirmed?:boolean,effortConfirmed?:boolean,rerouted?:boolean}
 export type NativeSession={id:string;title:string;updatedAt:number;active:boolean}
 export type NativeAction='fork'|'archive'|'unarchive'|'delete'
 export type NativeHistory={items:{id:string;turnId:string;role:'user'|'assistant';text:string}[];nextBefore:string|null;archived?:boolean;source?:'native';fetchedAt?:string}

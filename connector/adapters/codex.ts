@@ -65,6 +65,8 @@ export class Codex extends Native implements Adapter {
   private officialQuota=true
   private turnUsage=new WeakMap<Run,{turnId:string,total:TokenCounts,used:TokenUsage}>()
   private reroutedModel=new WeakMap<Run,string>()
+  private confirmedModel=new WeakMap<Run,string>()
+  private confirmedEffort=new WeakMap<Run,string>()
   async identity(){
     if(this.instance.codexProviderMode!=='native'){
       const {account}=await this.rpc.request('account/read',{refreshToken:false},10000)
@@ -279,7 +281,16 @@ export class Codex extends Native implements Adapter {
     }
     if(model && (model.length>256||/[\r\n\0]/.test(model)))throw Object.assign(Error('所选模型 ID 格式无效'),{code:-32602})
     if(effort && !/^[A-Za-z0-9_.-]{1,32}$/.test(effort))throw Object.assign(Error('推理强度参数格式无效'),{code:-32602})
-    run.emit('model_state',{sessionId:run.sessionId,...this.describeModels(run.sessionId),requestedModel:model??null,requestedEffort:effort??null,confirmed:false})
+    run.emit('model_state',{
+      sessionId:run.sessionId,
+      ...this.describeModels(run.sessionId),
+      requestedModel:model??null,
+      requestedEffort:effort??null,
+      stage:'requested',
+      confirmed:false,
+      modelConfirmed:false,
+      effortConfirmed:false
+    })
     this.active.set(run.sessionId,run)
     const end=Promise.withResolvers<void>()
     // A child exit can race turn/start acknowledgement.
@@ -298,19 +309,33 @@ export class Codex extends Native implements Adapter {
           const {turn}=result
           if(run.nativeRunId && run.nativeRunId!==turn.id) throw new Error('原生回执运行 ID 不一致')
           if(!run.nativeRunId) {run.nativeRunId=turn.id;run.emit('accepted',{sessionId:run.sessionId,nativeRunId:turn.id})}
+          // Record authoritative server-echoed model/effort if present on turn/start ack
+          if(typeof turn?.model==='string'&&turn.model.trim())this.confirmedModel.set(run,turn.model.trim())
+          const ackEffort=typeof turn?.effort==='string'&&turn.effort.trim()?turn.effort.trim():typeof turn?.reasoningEffort==='string'&&turn.reasoningEffort.trim()?turn.reasoningEffort.trim():null
+          if(ackEffort)this.confirmedEffort.set(run,ackEffort)
           // NEVER overwrite an already-received model/rerouted event with a late turn/start ack!
           const alreadyRerouted=this.reroutedModel.get(run)
-          if(model && !alreadyRerouted)this.sessionModels.set(run.sessionId,model)
-          if(effort)this.sessionEfforts.set(run.sessionId,effort)
-          if(!alreadyRerouted && (model||effort)){
-            // turn/start acknowledgement only proves request acceptance, not confirmed execution model yet.
+          const echoedModel=this.confirmedModel.get(run)
+          if(!alreadyRerouted){
+            if(echoedModel)this.sessionModels.set(run.sessionId,echoedModel)
+            else if(model)this.sessionModels.set(run.sessionId,model)
+          }
+          if(ackEffort)this.sessionEfforts.set(run.sessionId,ackEffort)
+          else if(effort)this.sessionEfforts.set(run.sessionId,effort)
+          if(!alreadyRerouted && (model||effort||echoedModel||ackEffort)){
+            const hasModelConfirm=Boolean(echoedModel)
+            const hasEffortConfirm=Boolean(ackEffort)
+            // turn/start acknowledgement alone only proves request acceptance unless server echoed authoritative fields!
             run.emit('model_state',{
               sessionId:run.sessionId,
-              current:this.sessionModels.get(run.sessionId)??null,
-              currentEffort:this.sessionEfforts.get(run.sessionId)??null,
+              current:echoedModel??this.sessionModels.get(run.sessionId)??null,
+              currentEffort:ackEffort??this.sessionEfforts.get(run.sessionId)??null,
               requestedModel:model??null,
               requestedEffort:effort??null,
-              confirmed:false,
+              stage:hasModelConfirm?'confirmed':'accepted',
+              confirmed:Boolean(hasModelConfirm&&(!effort||hasEffortConfirm)),
+              modelConfirmed:hasModelConfirm,
+              effortConfirmed:hasEffortConfirm,
               options:this.models,
               effortOptions:this.effortOptions
             })
@@ -345,16 +370,31 @@ export class Codex extends Native implements Adapter {
       const counts=this.turnUsage.get(run)
       const usage=counts&&counts.turnId===p.turn.id?counts.used:undefined
       if(p.turn?.status==='completed'){
-        const finalModel=this.reroutedModel.get(run)??usage?.model??this.sessionModels.get(run.sessionId)??null
-        if(finalModel){
+        if(typeof p.turn?.model==='string'&&p.turn.model.trim())this.confirmedModel.set(run,p.turn.model.trim())
+        const doneEffort=typeof p.turn?.effort==='string'&&p.turn.effort.trim()?p.turn.effort.trim():typeof p.turn?.reasoningEffort==='string'&&p.turn.reasoningEffort.trim()?p.turn.reasoningEffort.trim():null
+        if(doneEffort)this.confirmedEffort.set(run,doneEffort)
+        const rerouted=this.reroutedModel.get(run)
+        const confirmedM=rerouted??this.confirmedModel.get(run)??null
+        const confirmedE=this.confirmedEffort.get(run)??null
+        if(confirmedM)this.sessionModels.set(run.sessionId,confirmedM)
+        if(confirmedE)this.sessionEfforts.set(run.sessionId,confirmedE)
+        const reportedModel=confirmedM??this.sessionModels.get(run.sessionId)??null
+        const reportedEffort=confirmedE??this.sessionEfforts.get(run.sessionId)??null
+        const hasModelConfirm=Boolean(confirmedM)
+        const hasEffortConfirm=Boolean(confirmedE)
+        if(reportedModel||reportedEffort){
+          // Strictly distinguish runtime-confirmed evidence from accepted-only parameters!
           run.emit('model_state',{
             sessionId:run.sessionId,
-            current:finalModel,
-            currentEffort:this.sessionEfforts.get(run.sessionId)??null,
+            current:reportedModel,
+            currentEffort:reportedEffort,
             requestedModel:run.command.payload.modelId??null,
             requestedEffort:run.command.payload.reasoningEffort??null,
-            confirmed:true,
-            rerouted:Boolean(this.reroutedModel.get(run)),
+            stage:rerouted?'rerouted':hasModelConfirm?'confirmed':'accepted',
+            confirmed:Boolean(hasModelConfirm&&(!run.command.payload.reasoningEffort||hasEffortConfirm)),
+            modelConfirmed:hasModelConfirm,
+            effortConfirmed:hasEffortConfirm,
+            rerouted:Boolean(rerouted),
             options:this.models,
             effortOptions:this.effortOptions
           })
@@ -364,10 +404,13 @@ export class Codex extends Native implements Adapter {
     } else if(msg.method==='thread/tokenUsage/updated' && typeof p.turnId==='string' &&
       (!run.nativeRunId || p.turnId===run.nativeRunId)) {
       if(!run.nativeRunId)run.nativeRunId=p.turnId
+      if(typeof p.tokenUsage?.model==='string'&&p.tokenUsage.model.trim()){
+        this.confirmedModel.set(run,p.tokenUsage.model.trim())
+      }
       const total=tokenCounts(p.tokenUsage?.total),latest=tokenCounts(p.tokenUsage?.last)
       if(!total||!latest)return
       const previous=this.turnUsage.get(run)
-      const currentModel=this.reroutedModel.get(run)??run.command.payload.modelId??this.sessionModels.get(run.sessionId)??null
+      const currentModel=this.reroutedModel.get(run)??this.confirmedModel.get(run)??run.command.payload.modelId??this.sessionModels.get(run.sessionId)??null
       // Native totals are cumulative for the thread, and a turn can include multiple model requests.
       if(previous&&previous.turnId===p.turnId){
         if(usageFields.some(key=>total[key]<previous.total[key]))return
@@ -377,14 +420,19 @@ export class Codex extends Native implements Adapter {
       }else this.turnUsage.set(run,{turnId:p.turnId,total,used:{...latest,model:currentModel}})
     } else if(msg.method==='model/rerouted' && typeof p.toModel==='string') {
       this.reroutedModel.set(run,p.toModel)
+      this.confirmedModel.set(run,p.toModel)
       this.sessionModels.set(run.sessionId,p.toModel)
+      const hasEffortConfirm=this.confirmedEffort.has(run)
       run.emit('model_state',{
         sessionId:run.sessionId,
         current:p.toModel,
-        currentEffort:this.sessionEfforts.get(run.sessionId)??null,
+        currentEffort:this.confirmedEffort.get(run)??this.sessionEfforts.get(run.sessionId)??null,
         requestedModel:run.command.payload.modelId??p.fromModel??null,
         requestedEffort:run.command.payload.reasoningEffort??null,
-        confirmed:true,
+        stage:'rerouted',
+        confirmed:Boolean(!run.command.payload.reasoningEffort||hasEffortConfirm),
+        modelConfirmed:true,
+        effortConfirmed:hasEffortConfirm,
         rerouted:true,
         options:this.models,
         effortOptions:this.effortOptions

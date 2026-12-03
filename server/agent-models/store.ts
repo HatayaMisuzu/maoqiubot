@@ -1099,6 +1099,41 @@ export function setThreadModelSelection(
   return one(db, 'SELECT * FROM thread_models WHERE threadId=?', threadId)
 }
 
+export function getLegacyImport(db: DatabaseSync, importId: string): AgentLegacyImportRecord {
+  const row = one(db, 'SELECT * FROM agent_legacy_imports WHERE id=?', importId)
+  if (!row) fail('历史迁移条目不存在', 404)
+  return {
+    id: String(row.id),
+    kind: row.kind as 'mcp' | 'skill' | 'prompt',
+    name: String(row.name),
+    sourceDb: String(row.sourceDb),
+    sourceId: String(row.sourceId),
+    fingerprint: String(row.fingerprint),
+    enabled: Boolean(row.enabled),
+    payload: safeJsonParse<Record<string, unknown>>(row.payloadJson, {}),
+    status: row.status as 'imported' | 'preserved_native' | 'disabled',
+    note: row.note ? String(row.note) : null,
+    createdAt: String(row.createdAt),
+    updatedAt: String(row.updatedAt)
+  }
+}
+
+export function updateLegacyImport(
+  db: DatabaseSync,
+  importId: string,
+  patch: { enabled?: boolean; status?: 'imported' | 'preserved_native' | 'disabled'; note?: string | null }
+): AgentLegacyImportRecord {
+  const existing = getLegacyImport(db, importId)
+  const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled
+  const nextStatus = patch.status ?? existing.status
+  const nextNote = patch.note !== undefined ? patch.note : existing.note
+  const ts = now()
+  db.prepare('UPDATE agent_legacy_imports SET enabled=?, status=?, note=?, updatedAt=? WHERE id=?')
+    .run(Number(nextEnabled), nextStatus, nextNote ? nextNote.slice(0, 300) : null, ts, importId)
+  changed(db, 'agent_legacy_import', { id: importId, kind: existing.kind })
+  return getLegacyImport(db, importId)
+}
+
 export function listLegacyImports(db: DatabaseSync, kind?: 'mcp' | 'skill' | 'prompt'): AgentLegacyImportRecord[] {
   const rows = kind
     ? db.prepare('SELECT * FROM agent_legacy_imports WHERE kind=? ORDER BY updatedAt DESC, rowid ASC').all(kind)

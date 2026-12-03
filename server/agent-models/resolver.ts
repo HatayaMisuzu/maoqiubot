@@ -70,6 +70,7 @@ export type ResolvedExecutionPlan = {
     modelId: string | null
     reasoningEffort: string | null
     source: string | null
+    stage: 'rerouted' | 'confirmed' | 'accepted' | 'requested' | 'unverified'
     confirmed: boolean
     modelConfirmed: boolean
     providerConfirmed: boolean
@@ -102,7 +103,7 @@ export type ResolvedExecutionPlan = {
   status: AgentApplyState
 }
 
-const DEFAULT_CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh']
+const DEFAULT_CODEX_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'ultra']
 
 function safeJson(raw: unknown): any {
   if (typeof raw !== 'string' || !raw.trim()) return {}
@@ -509,12 +510,16 @@ export function resolveAgentExecutionPlan(
 
   // Supported reasoning efforts: prefer exact model's advertised efforts first!
   let supportedEfforts: string[] = []
+  let effortListExplicit = false
   if (selectedModelEntry?.supportedEfforts?.length) {
     supportedEfforts = selectedModelEntry.supportedEfforts
+    effortListExplicit = true
   } else if (providerMatchesActiveInstance && Array.isArray(caps?.effortOptions) && caps.effortOptions.length) {
     supportedEfforts = caps.effortOptions.filter((v: unknown): v is string => typeof v === 'string')
+    effortListExplicit = adapterKey !== 'codex'
   } else if (provider?.supportedEfforts?.length) {
     supportedEfforts = provider.supportedEfforts
+    effortListExplicit = true
   } else if (adapterKey === 'codex') {
     supportedEfforts = DEFAULT_CODEX_EFFORTS
   }
@@ -524,7 +529,7 @@ export function resolveAgentExecutionPlan(
       conflicts.push(`请求了推理强度「${resolvedEffort}」，但 Hermes 原生 ACP 未声明推理强度配置项，运行时将拒绝强行透传。`)
     } else if (adapterKey === 'dsh' && !supportedEfforts.length) {
       warnings.push(`请求了推理强度「${resolvedEffort}」，当前 DSH 原生 ACP 会话未声明独立推理强度选项，实际执行时若会话未声明将被显式拒绝。`)
-    } else if (supportedEfforts.length && !supportedEfforts.includes(resolvedEffort)) {
+    } else if (effortListExplicit && supportedEfforts.length && !supportedEfforts.includes(resolvedEffort)) {
       conflicts.push(`请求的推理强度「${resolvedEffort}」不在当前模型支持的选项（${supportedEfforts.join(', ')}）中。`)
     }
   }
@@ -552,7 +557,10 @@ export function resolveAgentExecutionPlan(
   )
   const threadSource = threadModel?.effectiveSource ? String(threadModel.effectiveSource) : null
   const threadModelConfirmed = Boolean(
-    threadModel?.current && (threadSource === 'native_confirmed' || threadSource === 'rerouted')
+    threadModel?.current && (threadSource === 'native_confirmed' || threadSource === 'model_confirmed' || threadSource === 'rerouted')
+  )
+  const threadEffortConfirmed = Boolean(
+    threadModel?.currentEffort && (threadSource === 'native_confirmed' || threadSource === 'effort_confirmed')
   )
   const liveCurrentModel = threadModel?.current
     ? String(threadModel.current)
@@ -560,17 +568,25 @@ export function resolveAgentExecutionPlan(
   const liveCurrentEffort = threadModel?.currentEffort
     ? String(threadModel.currentEffort)
     : (bindingEffectiveFresh ? binding!.effective.reasoningEffort ?? null : null)
-  const modelConfirmed = Boolean(
-    (threadModelConfirmed && (!resolvedModelId || String(threadModel.current) === resolvedModelId)) ||
-    (bindingEffectiveFresh && binding!.effective.modelConfirmed === true)
-  )
+  const hasThreadEvidence = Boolean(threadModel && (threadModel.current || threadModel.effectiveSource))
+  const modelConfirmed = hasThreadEvidence
+    ? Boolean(threadModelConfirmed && (!resolvedModelId || String(threadModel.current) === resolvedModelId))
+    : Boolean(bindingEffectiveFresh && binding!.effective.modelConfirmed === true)
   const providerConfirmed = Boolean(bindingEffectiveFresh && binding!.effective.providerConfirmed === true)
-  const effortConfirmed = Boolean(
-    (threadModelConfirmed && threadModel?.currentEffort && (!resolvedEffort || String(threadModel.currentEffort) === resolvedEffort)) ||
-    (bindingEffectiveFresh && binding!.effective.effortConfirmed === true)
-  )
+  const effortConfirmed = hasThreadEvidence
+    ? Boolean(threadEffortConfirmed && (!resolvedEffort || String(threadModel.currentEffort) === resolvedEffort))
+    : Boolean(bindingEffectiveFresh && binding!.effective.effortConfirmed === true)
   const effectiveConfirmed = Boolean(modelConfirmed && (!resolvedEffort || effortConfirmed))
-  const rerouted = Boolean(liveCurrentModel && resolvedModelId && liveCurrentModel !== resolvedModelId)
+  const rerouted = Boolean(threadSource === 'rerouted' || (liveCurrentModel && resolvedModelId && liveCurrentModel !== resolvedModelId))
+  const effectiveStage: ResolvedExecutionPlan['effective']['stage'] = rerouted
+    ? 'rerouted'
+    : effectiveConfirmed
+      ? 'confirmed'
+      : threadSource === 'accepted' || threadSource === 'model_confirmed' || threadSource === 'effort_confirmed' || threadSource === 'reported'
+        ? 'accepted'
+        : threadSource === 'requested'
+          ? 'requested'
+          : 'unverified'
   if (rerouted) {
     warnings.push(`请求模型为「${resolvedModelId}」，但原生后端实际回传生效模型为「${liveCurrentModel}」（可能发生了原生改路由或回退）。`)
   }
@@ -617,6 +633,7 @@ export function resolveAgentExecutionPlan(
       modelId: liveCurrentModel,
       reasoningEffort: liveCurrentEffort,
       source: threadSource ?? (bindingEffectiveFresh ? binding!.effective.source ?? null : null),
+      stage: effectiveStage,
       confirmed: effectiveConfirmed,
       modelConfirmed,
       providerConfirmed,
@@ -752,8 +769,16 @@ export function resolveAndValidateDispatch(
     if (plan.adapterKey === 'hermes' && !plan.supportedEfforts.length) {
       fail('Hermes 原生 ACP 当前未声明推理强度选项，无法应用推理强度', 409)
     }
-    if (plan.supportedEfforts.length && !plan.supportedEfforts.includes(resolvedEffort)) {
-      fail(`不支持的推理强度「${resolvedEffort}」，可选值：${plan.supportedEfforts.join(', ')}`, 400)
+    const modelAdvertisedEfforts = resolvedModel
+      ? plan.availableModels.find(m => m.id === resolvedModel)?.supportedEfforts
+      : undefined
+    const strictEfforts = modelAdvertisedEfforts?.length
+      ? modelAdvertisedEfforts
+      : plan.provider?.supportedEfforts?.length
+        ? plan.provider.supportedEfforts
+        : null
+    if (strictEfforts && !strictEfforts.includes(resolvedEffort)) {
+      fail(`不支持的推理强度「${resolvedEffort}」，可选值：${strictEfforts.join(', ')}`, 400)
     }
   }
 

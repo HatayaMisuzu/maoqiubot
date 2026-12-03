@@ -283,7 +283,11 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
       const testDiscoverBtn = btn('测发现', () => void runTest('discover'), 'ghost btn-sm');
       const testInferenceBtn = btn('测推理', () => void runTest('inference'), 'ghost btn-sm', 'zap');
 
-      const rollbackBtn = plan.binding?.previousBinding ? btn('回滚上次', async () => {
+      const canRollback = Boolean(
+        plan.binding?.previousBinding ||
+        (plan.binding?.appliedBinding && (plan.binding.applyState === 'failed' || plan.binding.isolatedReason || plan.savedIntent?.hasUnappliedChanges))
+      );
+      const rollbackBtn = canRollback ? btn('回滚上次', async () => {
         try {
           const res = await api(`/agent-models/instances/${encodeURIComponent(plan.instanceId)}/rollback`, {}, 'POST');
           dirtyInstances.delete(plan.instanceId);
@@ -321,7 +325,7 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
         el('small', 'muted',
           `实际回执：${plan.effective.modelId || '待执行确认'}` +
           (plan.effective.reasoningEffort ? ` · 推理 ${plan.effective.reasoningEffort}` : '') +
-          `（模型${plan.effective.modelConfirmed ? '已确认' : '未确认'} · 推理强度${plan.effective.effortConfirmed ? '已确认' : '未确认'}${plan.effective.rerouted ? ' · 已发生原生改路由' : ''}）`)
+          `（阶段=${plan.effective.stage || 'unverified'} · 模型${plan.effective.modelConfirmed ? '已确认' : '未确认'} · 推理强度${plan.effective.effortConfirmed ? '已确认' : '未确认'}${plan.effective.rerouted ? ' · 已发生原生改路由' : ''}）`)
       ].filter(Boolean);
       if (plan.discovery?.emptyReason) {
         infoLines.push(el('small', 'muted', '模型目录提示：' + plan.discovery.emptyReason));
@@ -642,12 +646,60 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
 
     const storageCap = overview.credentialStorage || { label: '本机凭据存储', description: '' };
     const legacyItems = overview.legacyImports || [];
+    const localMcpTargets = (overview.instances || []).filter(i => i.nodeId === 'local' && (i.adapterKey === 'codex' || i.adapterKey === 'hermes'));
     const legacyBox = legacyItems.length
       ? el('div', 'record',
-          el('strong', '', `已迁移的历史 MCP / Skills / 提示词（${legacyItems.length}，默认安全停用）`),
-          ...legacyItems.slice(0, 20).map(item =>
-            el('small', 'muted mono', `• [${item.kind}] ${item.name}（${item.status} · ${item.enabled ? '启用' : '停用'}）`)
-          )
+          el('strong', '', `已迁移的历史 MCP / Skills / 提示词（${legacyItems.length}，默认安全停用，可按需导出或应用）`),
+          ...legacyItems.slice(0, 20).map(item => {
+            const reuseActions = [];
+            reuseActions.push(btn(item.kind === 'mcp' ? '导出脱敏 JSON' : '导出可复用 Markdown', async () => {
+              try {
+                const res = await api(`/agent-models/legacy-imports/${encodeURIComponent(item.id)}/reuse`, { action: 'export' }, 'POST');
+                notice(res.message || '导出成功。');
+                await refreshAll(true);
+              } catch (error) {
+                notice('导出失败：' + error.message, 'error');
+              }
+            }, 'ghost btn-sm'));
+            if (item.kind === 'mcp' && localMcpTargets.length) {
+              reuseActions.push(btn(`写入 ${localMcpTargets[0].instanceName}`, async () => {
+                const ok = await confirmDialog({
+                  title: `将历史 MCP「${item.name}」写入原生配置？`,
+                  body: `仅写入脱敏后的 command/args/url 到「${localMcpTargets[0].instanceName}」，不含历史密钥。`,
+                  confirmLabel: '确认写入'
+                });
+                if (!ok) return;
+                try {
+                  const res = await api(`/agent-models/legacy-imports/${encodeURIComponent(item.id)}/reuse`, {
+                    action: 'apply_native',
+                    targetInstanceId: localMcpTargets[0].instanceId
+                  }, 'POST');
+                  notice(res.message || '已写入原生配置。');
+                  await refreshAll(true);
+                } catch (error) {
+                  notice('写入失败：' + error.message, 'error');
+                }
+              }, 'ghost btn-sm'));
+            }
+            reuseActions.push(btn(item.enabled ? '停用' : '标记可用', async () => {
+              try {
+                const res = await api(`/agent-models/legacy-imports/${encodeURIComponent(item.id)}/reuse`, {
+                  action: item.enabled ? 'disable' : 'enable'
+                }, 'POST');
+                notice(res.message || '已更新状态。');
+                await refreshAll(true);
+              } catch (error) {
+                notice('更新失败：' + error.message, 'error');
+              }
+            }, 'ghost btn-sm'));
+            return el('div', 'row between',
+              el('div', '',
+                el('small', 'muted mono', `• [${item.kind}] ${item.name}（${item.status} · ${item.enabled ? '可用' : '停用'}）`),
+                item.note ? el('small', 'muted', ' ' + item.note) : null
+              ),
+              el('div', 'actions', ...reuseActions)
+            );
+          })
         )
       : null;
 

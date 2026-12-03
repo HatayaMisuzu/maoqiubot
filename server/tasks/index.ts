@@ -114,7 +114,9 @@ export function selectModel(
   const view=modelView(db,thread)
   if(value!==null && value!==undefined){
     if(typeof value!=='string'||!value.trim()||value.length>256||/[\r\n\0]/.test(value))fail('原生会话未提供该模型',409)
-    if(!opts?.allowManual&&!view.options.some((m:any)=>m.id===value))fail('原生会话未提供该模型',409)
+    const instRow=one(db,'SELECT adapterKey FROM instances WHERE id=?',thread.instanceId)
+    const allowCodexCustom=instRow?.adapterKey==='codex'
+    if(!opts?.allowManual&&!allowCodexCustom&&!view.options.some((m:any)=>m.id===value))fail('原生会话未提供该模型',409)
   }
   if(opts?.reasoningEffort!==undefined&&opts.reasoningEffort!==null){
     if(typeof opts.reasoningEffort!=='string'||!/^[A-Za-z0-9_.-]{1,32}$/.test(opts.reasoningEffort))fail('推理强度参数格式无效',400)
@@ -1149,7 +1151,14 @@ export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
     if(latestRun(db,thread.id)?.id!==run.id)return
     const current=typeof data.current==='string'?data.current:null
     const currentEffort=typeof data.currentEffort==='string'?data.currentEffort:null
-    const effectiveSource=data.rerouted===true?'rerouted':data.confirmed===true?'native_confirmed':'reported'
+    let effectiveSource='reported'
+    if(data.rerouted===true)effectiveSource='rerouted'
+    else if(data.modelConfirmed===true&&data.effortConfirmed===true)effectiveSource='native_confirmed'
+    else if(data.modelConfirmed===true&&data.effortConfirmed===false)effectiveSource='model_confirmed'
+    else if(data.modelConfirmed===false&&data.effortConfirmed===true)effectiveSource='effort_confirmed'
+    else if(data.confirmed===true&&data.modelConfirmed!==false)effectiveSource='native_confirmed'
+    else if(data.stage==='accepted')effectiveSource='accepted'
+    else if(data.stage==='requested')effectiveSource='requested'
     const options=Array.isArray(data.options)?data.options.slice(0,200).filter((m:any)=>m && typeof m.id==='string'&&typeof m.label==='string'):null
     db.prepare(`INSERT INTO thread_models(threadId,current,currentEffort,effectiveSource,options,updatedAt) VALUES(?,?,?,?,?,?)
       ON CONFLICT(threadId) DO UPDATE SET current=excluded.current,currentEffort=COALESCE(excluded.currentEffort,thread_models.currentEffort),effectiveSource=excluded.effectiveSource,options=COALESCE(excluded.options,thread_models.options),updatedAt=excluded.updatedAt`)

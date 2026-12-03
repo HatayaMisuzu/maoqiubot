@@ -30,16 +30,43 @@ export type CodexNativeConfigSummary = {
   error: string | null
 }
 
+export type DshNativeProviderSummary = {
+  key: string
+  displayName: string | null
+  api: string | null
+  baseURL: string | null
+  apiKeyEnv: string | null
+  reasoning: string | null
+  models: Array<{ id: string; name: string }>
+}
+
 export type DshNativeConfigSummary = {
   homeDir: string
   nativeProfile: string | null
   profilePatchPath: string | null
   homePatchPath: string | null
+  credentialsPath: string | null
+  hasCredentialsFile: boolean
+  credentialRefKeys: string[]
   cliPatchArgs: string[]
+  defaultProvider: string | null
+  defaultModel: string | null
+  defaultReasoningEffort: string | null
+  providers: Record<string, DshNativeProviderSummary>
   overrides: Array<{ source: string; path?: string; model?: string | null; provider?: string | null }>
   effectiveModelHint: string | null
   conflicts: string[]
   error: string | null
+}
+
+export type HermesNativeProviderSummary = {
+  key: string
+  name: string | null
+  baseUrl: string | null
+  apiMode: string | null
+  keyEnv: string | null
+  defaultModel: string | null
+  models: string[]
 }
 
 export type HermesNativeConfigSummary = {
@@ -49,9 +76,17 @@ export type HermesNativeConfigSummary = {
   hasEnvFile: boolean
   defaultProvider: string | null
   defaultModel: string | null
-  reasoningSupported: false
+  defaultReasoningEffort: string | null
+  providers: Record<string, HermesNativeProviderSummary>
+  reasoningSupported: boolean
   limitations: string[]
   error: string | null
+}
+
+export type BackedUpNativeFile = {
+  targetPath: string
+  backupPath: string | null
+  existed: boolean
 }
 
 function unquoteTomlValue(raw: string): string | null {
@@ -408,29 +443,128 @@ export function rollbackCodexNativeConfig(
   }
 }
 
-function inspectDshPatchFile(filePath: string): { model: string | null; provider: string | null } {
+/**
+ * Restores an ordered list of backed-up native files atomically and verifies exact disk readback.
+ * Works identically for Codex (config.toml / auth.json), DSH (cordis.patch.yml / .credentials.yaml),
+ * and Hermes (config.yaml / .env), including partial mid-write rollbacks and crash recovery.
+ */
+export function restoreBackedUpFiles(files: BackedUpNativeFile[]): { ok: boolean; errors: string[] } {
+  const errors: string[] = []
+  for (const item of files) {
+    try {
+      if (!item.existed) {
+        if (existsSync(item.targetPath)) {
+          rmSync(item.targetPath, { force: true })
+          if (existsSync(item.targetPath)) {
+            errors.push(`回滚删除新建文件失败：${item.targetPath}`)
+          }
+        }
+      } else {
+        if (!item.backupPath || !existsSync(item.backupPath)) {
+          errors.push(`缺少回滚备份文件：${item.targetPath}`)
+          continue
+        }
+        const expected = readFileSync(item.backupPath, 'utf8')
+        atomicWriteFile(item.targetPath, expected, 0o600)
+        const actual = readFileSync(item.targetPath, 'utf8')
+        if (actual !== expected) {
+          errors.push(`回滚后文件校验不一致：${item.targetPath}`)
+        }
+      }
+    } catch (error) {
+      errors.push(`回滚文件 ${item.targetPath} 失败：${(error as Error).message}`)
+    }
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+function resolveDshProfileName(args: string[] = []): string {
+  const at = args.indexOf('--profile')
+  const selected = at >= 0 ? args[at + 1] : args.find(arg => typeof arg === 'string' && arg.startsWith('--profile='))?.slice(10) ?? args[0]
+  return typeof selected === 'string' && /^[\w-]+$/.test(selected) ? selected : 'acp'
+}
+
+function stripDshTupleModel(model: string | null | undefined): { providerFromTuple: string | null; bareModel: string | null } {
+  if (!model || typeof model !== 'string') return { providerFromTuple: null, bareModel: null }
+  const trimmed = model.trim()
+  if (!trimmed) return { providerFromTuple: null, bareModel: null }
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === 'string' && typeof parsed[1] === 'string') {
+        return { providerFromTuple: parsed[0].trim() || null, bareModel: parsed[1].trim() || null }
+      }
+    } catch {}
+  }
+  return { providerFromTuple: null, bareModel: trimmed }
+}
+
+function mapDshApiProtocol(protocol?: string | null, wireApi?: string | null): 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai' {
+  const raw = String(wireApi || protocol || '').trim().toLowerCase()
+  if (raw === 'responses' || raw === 'openai-responses' || raw === 'openai_responses' || raw === 'codex_responses') {
+    return 'openai-responses'
+  }
+  if (raw.includes('anthropic') || raw === 'messages') {
+    return 'anthropic-messages'
+  }
+  if (raw.includes('google') || raw.includes('gemini')) {
+    return 'google-generative-ai'
+  }
+  return 'openai-completions'
+}
+
+function inspectDshPatchFile(filePath: string): {
+  model: string | null
+  provider: string | null
+  reasoningEffort: string | null
+  providers: Record<string, DshNativeProviderSummary>
+} {
+  const providers: Record<string, DshNativeProviderSummary> = {}
+  let model: string | null = null
+  let provider: string | null = null
+  let reasoningEffort: string | null = null
   try {
     const raw = readFileSync(filePath, 'utf8')
     const parsed = YAML.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return { model: null, provider: null }
-    const model =
-      typeof (parsed as any).model === 'string'
-        ? (parsed as any).model
-        : typeof (parsed as any).plugins?.model === 'string'
-          ? (parsed as any).plugins.model
-          : typeof (parsed as any).agent?.model === 'string'
-            ? (parsed as any).agent.model
-            : null
-    const provider =
-      typeof (parsed as any).provider === 'string'
-        ? (parsed as any).provider
-        : typeof (parsed as any).agent?.provider === 'string'
-          ? (parsed as any).agent.provider
-          : null
-    return { model, provider }
-  } catch {
-    return { model: null, provider: null }
-  }
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') continue
+        const id = typeof entry.id === 'string' ? entry.id : ''
+        const cfg = entry.config && typeof entry.config === 'object' ? entry.config : null
+        if (!cfg) continue
+        if (id === 'llm-pi-ai' && cfg.providers && typeof cfg.providers === 'object' && !Array.isArray(cfg.providers)) {
+          for (const [key, val] of Object.entries(cfg.providers as Record<string, any>)) {
+            if (!val || typeof val !== 'object') continue
+            const models = Array.isArray(val.models)
+              ? val.models
+                  .filter((m: any) => m && typeof m.id === 'string' && m.id.trim())
+                  .map((m: any) => ({ id: String(m.id).trim(), name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : String(m.id).trim() }))
+              : []
+            providers[key] = {
+              key,
+              displayName: typeof val.displayName === 'string' ? val.displayName : null,
+              api: typeof val.api === 'string' ? val.api : null,
+              baseURL: typeof val.baseURL === 'string' ? val.baseURL : null,
+              apiKeyEnv: typeof val.apiKeyEnv === 'string' ? val.apiKeyEnv : null,
+              reasoning: typeof val.reasoning === 'string' ? val.reasoning : null,
+              models
+            }
+          }
+        } else if (id === 'agent-default-model' || id === 'acp') {
+          if (typeof cfg.provider === 'string' && cfg.provider.trim()) provider = cfg.provider.trim()
+          if (typeof cfg.model === 'string' && cfg.model.trim()) model = cfg.model.trim()
+          if (typeof cfg.reasoningEffort === 'string' && cfg.reasoningEffort.trim()) reasoningEffort = cfg.reasoningEffort.trim()
+        }
+      }
+      return { model, provider, reasoningEffort, providers }
+    }
+    if (parsed && typeof parsed === 'object') {
+      const obj = parsed as any
+      model = typeof obj.model === 'string' ? obj.model : typeof obj.plugins?.model === 'string' ? obj.plugins.model : typeof obj.agent?.model === 'string' ? obj.agent.model : null
+      provider = typeof obj.provider === 'string' ? obj.provider : typeof obj.agent?.provider === 'string' ? obj.agent.provider : null
+    }
+  } catch {}
+  return { model, provider, reasoningEffort, providers }
 }
 
 export function readDshNativeConfig(dshHome: string, args: string[] = []): DshNativeConfigSummary {
@@ -448,29 +582,47 @@ export function readDshNativeConfig(dshHome: string, args: string[] = []): DshNa
     }
   }
   const homePatchPath = existsSync(join(dshHome, 'cordis.patch.yml')) ? join(dshHome, 'cordis.patch.yml') : null
-  const profilePatchPath =
-    nativeProfile && existsSync(join(dshHome, 'profiles', nativeProfile, 'cordis.patch.yml'))
-      ? join(dshHome, 'profiles', nativeProfile, 'cordis.patch.yml')
-      : null
+  const resolvedProfile = nativeProfile ?? 'acp'
+  const profilePatchCandidate = join(dshHome, 'profiles', resolvedProfile, 'cordis.patch.yml')
+  const profilePatchPath = existsSync(profilePatchCandidate) ? profilePatchCandidate : null
+  const credentialsPath = join(dshHome, '.credentials.yaml')
+  const hasCredentialsFile = existsSync(credentialsPath)
+  const credentialRefKeys: string[] = []
+  if (hasCredentialsFile) {
+    try {
+      const parsedCred = YAML.parse(readFileSync(credentialsPath, 'utf8'))
+      if (parsedCred?.refs && typeof parsedCred.refs === 'object') {
+        credentialRefKeys.push(...Object.keys(parsedCred.refs))
+      }
+    } catch {}
+  }
 
   const overrides: DshNativeConfigSummary['overrides'] = []
+  const providers: Record<string, DshNativeProviderSummary> = {}
+  let defaultProvider: string | null = null
+  let defaultModel: string | null = null
+  let defaultReasoningEffort: string | null = null
   let effectiveModelHint: string | null = null
   const conflicts: string[] = []
 
-  if (homePatchPath) {
-    const info = inspectDshPatchFile(homePatchPath)
-    overrides.push({ source: 'dsh_home_patch', path: homePatchPath, ...info })
-    if (info.model) effectiveModelHint = info.model
+  const mergeInfo = (source: string, path: string, info: ReturnType<typeof inspectDshPatchFile>) => {
+    Object.assign(providers, info.providers)
+    overrides.push({ source, path, model: info.model, provider: info.provider })
+    if (info.provider) defaultProvider = info.provider
+    if (info.model) {
+      defaultModel = info.model
+      effectiveModelHint = info.provider ? JSON.stringify([info.provider, info.model]) : info.model
+    }
+    if (info.reasoningEffort) defaultReasoningEffort = info.reasoningEffort
   }
-  if (profilePatchPath) {
-    const info = inspectDshPatchFile(profilePatchPath)
-    overrides.push({ source: `dsh_profile:${nativeProfile}`, path: profilePatchPath, ...info })
-    if (info.model) effectiveModelHint = info.model
-  }
+
+  if (profilePatchPath) mergeInfo(`dsh_profile:${resolvedProfile}`, profilePatchPath, inspectDshPatchFile(profilePatchPath))
+  if (homePatchPath) mergeInfo('dsh_home_patch', homePatchPath, inspectDshPatchFile(homePatchPath))
   for (const patchArg of cliPatchArgs) {
-    const info = existsSync(patchArg) ? inspectDshPatchFile(patchArg) : { model: null, provider: null }
-    overrides.push({ source: 'cli_patch_arg', path: patchArg, ...info })
-    if (info.model) effectiveModelHint = info.model
+    const info = existsSync(patchArg)
+      ? inspectDshPatchFile(patchArg)
+      : { model: null, provider: null, reasoningEffort: null, providers: {} }
+    mergeInfo('cli_patch_arg', patchArg, info)
     conflicts.push(`启动参数包含 --patch (${patchArg})，其原生配置优先级可能高于默认模型设置；毛球不会自动删除用户自定义补丁。`)
   }
   if (homePatchPath && profilePatchPath) {
@@ -479,15 +631,205 @@ export function readDshNativeConfig(dshHome: string, args: string[] = []): DshNa
 
   return {
     homeDir: dshHome,
-    nativeProfile,
+    nativeProfile: nativeProfile ?? (profilePatchPath ? resolvedProfile : null),
     profilePatchPath,
     homePatchPath,
+    credentialsPath: hasCredentialsFile ? credentialsPath : null,
+    hasCredentialsFile,
+    credentialRefKeys,
     cliPatchArgs,
+    defaultProvider,
+    defaultModel,
+    defaultReasoningEffort,
+    providers,
     overrides,
     effectiveModelHint,
     conflicts,
     error: null
   }
+}
+
+export function getDshMutationTargets(dshHome: string, args: string[] = [], authMode: 'native' | 'api_key' | 'env_key'): {
+  profileName: string
+  patchPath: string
+  credentialsPath: string
+  willTouchCredentials: boolean
+} {
+  const profileName = resolveDshProfileName(args)
+  return {
+    profileName,
+    patchPath: join(dshHome, 'profiles', profileName, 'cordis.patch.yml'),
+    credentialsPath: join(dshHome, '.credentials.yaml'),
+    willTouchCredentials: authMode === 'api_key'
+  }
+}
+
+/**
+ * Surgically upserts a DSH custom provider into `$DSH_HOME/profiles/<profile>/cordis.patch.yml`
+ * (`llm-pi-ai`, `agent-default-model`, `acp` Cordis patch entries) and optionally updates
+ * `$DSH_HOME/.credentials.yaml` `refs` for `api_key` mode while preserving ALL existing providers,
+ * Cordis entries, and DeepSeek account grants.
+ */
+export function applyDshNativeProviderConfig(
+  dshHome: string,
+  input: {
+    args?: string[]
+    providerKey: string
+    providerName: string
+    authMode: 'native' | 'api_key' | 'env_key'
+    protocol?: string | null
+    wireApi?: string | null
+    baseUrl?: string | null
+    envKey?: string | null
+    apiKey?: string | null
+    headers?: Record<string, string>
+    models?: Array<{ id: string; label?: string; disabled?: boolean }>
+    model?: string | null
+    reasoningEffort?: string | null
+  }
+): {
+  patchPath: string
+  credentialsPath: string
+  credentialsModified: boolean
+  effectiveEnvKey: string | null
+  digest: string
+} {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(input.providerKey)) {
+    throw Error('DSH 供应商键名须为字母、数字、下划线或连字符')
+  }
+  const { patchPath, credentialsPath } = getDshMutationTargets(dshHome, input.args ?? [], input.authMode)
+  let entries: any[] = []
+  if (existsSync(patchPath)) {
+    const raw = readFileSync(patchPath, 'utf8')
+    if (raw.trim()) {
+      const parsed = YAML.parse(raw)
+      if (!Array.isArray(parsed)) {
+        throw Error(`DSH 配置文件 ${patchPath} 不是有效的 Cordis patch 列表，已拒绝覆盖`)
+      }
+      entries = parsed
+    }
+  }
+
+  let effectiveEnvKey: string | null = input.envKey?.trim() || null
+  let credentialsModified = false
+  const { providerFromTuple, bareModel } = stripDshTupleModel(input.model)
+  const targetDefaultProvider = input.authMode === 'native' ? (providerFromTuple || null) : input.providerKey
+
+  if (input.authMode === 'api_key' || input.authMode === 'env_key') {
+    if (!input.baseUrl) throw Error('自定义 DSH 供应商缺少 Base URL')
+    if (input.authMode === 'api_key' && !effectiveEnvKey) {
+      effectiveEnvKey = `${input.providerKey.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}_API_KEY`
+    }
+    if (input.authMode === 'env_key' && !effectiveEnvKey) {
+      throw Error('DSH env_key 模式供应商缺少环境变量名（envKeyName）')
+    }
+
+    let llmEntry = entries.find(e => e && typeof e === 'object' && e.id === 'llm-pi-ai')
+    if (!llmEntry) {
+      llmEntry = { id: 'llm-pi-ai', config: { providers: {} } }
+      entries.push(llmEntry)
+    }
+    if (!llmEntry.config || typeof llmEntry.config !== 'object') llmEntry.config = {}
+    if (!llmEntry.config.providers || typeof llmEntry.config.providers !== 'object' || Array.isArray(llmEntry.config.providers)) {
+      llmEntry.config.providers = {}
+    }
+
+    const prevProv =
+      llmEntry.config.providers[input.providerKey] && typeof llmEntry.config.providers[input.providerKey] === 'object'
+        ? { ...llmEntry.config.providers[input.providerKey] }
+        : {}
+
+    const modelListMap = new Map<string, Record<string, unknown>>()
+    if (Array.isArray(prevProv.models)) {
+      for (const m of prevProv.models) {
+        if (m && typeof m === 'object' && typeof m.id === 'string' && m.id.trim()) {
+          modelListMap.set(m.id.trim(), { ...m })
+        }
+      }
+    }
+    for (const m of input.models ?? []) {
+      if (m.disabled) continue
+      const { bareModel: bm } = stripDshTupleModel(m.id)
+      if (!bm) continue
+      const prevM = modelListMap.get(bm) ?? {}
+      modelListMap.set(bm, { ...prevM, id: bm, name: m.label || prevM.name || bm })
+    }
+    if (bareModel) {
+      const prevM = modelListMap.get(bareModel) ?? {}
+      modelListMap.set(bareModel, { ...prevM, id: bareModel, name: prevM.name || bareModel })
+    }
+
+    const nextProv: Record<string, unknown> = {
+      ...prevProv,
+      displayName: input.providerName,
+      apiKeyEnv: effectiveEnvKey,
+      api: mapDshApiProtocol(input.protocol, input.wireApi),
+      baseURL: input.baseUrl,
+      models: [...modelListMap.values()]
+    }
+    if (input.reasoningEffort) {
+      nextProv.reasoning = input.reasoningEffort
+    }
+    if (input.headers && Object.keys(input.headers).length) {
+      nextProv.headers = { ...(typeof prevProv.headers === 'object' && prevProv.headers ? prevProv.headers : {}), ...input.headers }
+    }
+    llmEntry.config.providers[input.providerKey] = nextProv
+  }
+
+  // Upsert default provider/model for both `agent-default-model` and `acp` if a target provider+model is known
+  if (targetDefaultProvider && bareModel) {
+    const upsertPatch = (id: string, cfg: Record<string, unknown>) => {
+      const existing = entries.find(e => e && typeof e === 'object' && e.id === id)
+      if (existing) {
+        existing.config = { ...(existing.config && typeof existing.config === 'object' ? existing.config : {}), ...cfg }
+      } else {
+        entries.push({ id, config: cfg })
+      }
+    }
+    upsertPatch('agent-default-model', {
+      provider: targetDefaultProvider,
+      model: bareModel,
+      ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {})
+    })
+    upsertPatch('acp', { provider: targetDefaultProvider, model: bareModel })
+  }
+
+  const nextYaml = YAML.stringify(entries)
+  atomicWriteFile(patchPath, nextYaml, 0o600)
+
+  if (input.authMode === 'api_key' && effectiveEnvKey && typeof input.apiKey === 'string' && input.apiKey.trim()) {
+    let credObj: Record<string, any> = { version: 1, refs: {}, records: {} }
+    if (existsSync(credentialsPath)) {
+      try {
+        const parsed = YAML.parse(readFileSync(credentialsPath, 'utf8'))
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          credObj = { version: parsed.version ?? 1, ...parsed, refs: { ...(parsed.refs ?? {}) } }
+        }
+      } catch {}
+    }
+    credObj.refs[effectiveEnvKey] = input.apiKey.trim()
+    atomicWriteFile(credentialsPath, YAML.stringify(credObj), 0o600)
+    credentialsModified = true
+  }
+
+  return {
+    patchPath,
+    credentialsPath,
+    credentialsModified,
+    effectiveEnvKey,
+    digest: createHash('sha256').update(nextYaml).digest('hex').slice(0, 16)
+  }
+}
+
+function mapHermesApiMode(protocol?: string | null, wireApi?: string | null): 'chat_completions' | 'codex_responses' | 'anthropic_messages' {
+  const raw = String(wireApi || protocol || '').trim().toLowerCase()
+  if (raw === 'responses' || raw === 'openai-responses' || raw === 'openai_responses' || raw === 'codex_responses') {
+    return 'codex_responses'
+  }
+  if (raw.includes('anthropic') || raw === 'messages') {
+    return 'anthropic_messages'
+  }
+  return 'chat_completions'
 }
 
 export function readHermesNativeConfig(hermesHome: string): HermesNativeConfigSummary {
@@ -496,6 +838,8 @@ export function readHermesNativeConfig(hermesHome: string): HermesNativeConfigSu
   const hasEnvFile = existsSync(join(hermesHome, '.env'))
   let defaultProvider: string | null = null
   let defaultModel: string | null = null
+  let defaultReasoningEffort: string | null = null
+  const providers: Record<string, HermesNativeProviderSummary> = {}
   let error: string | null = null
 
   if (configPath) {
@@ -505,9 +849,38 @@ export function readHermesNativeConfig(hermesHome: string): HermesNativeConfigSu
       if (parsed && typeof parsed === 'object') {
         const obj = parsed as Record<string, any>
         if (typeof obj.model === 'string') defaultModel = obj.model
-        else if (typeof obj.model?.default === 'string') defaultModel = obj.model.default
-        if (typeof obj.provider === 'string') defaultProvider = obj.provider
-        else if (typeof obj.model?.provider === 'string') defaultProvider = obj.model.provider
+        else if (obj.model && typeof obj.model === 'object') {
+          if (typeof obj.model.default === 'string') defaultModel = obj.model.default
+          else if (typeof obj.model.model === 'string') defaultModel = obj.model.model
+          if (typeof obj.model.provider === 'string') defaultProvider = obj.model.provider
+          if (typeof obj.model.reasoning_effort === 'string') defaultReasoningEffort = obj.model.reasoning_effort
+        }
+        if (!defaultProvider && typeof obj.provider === 'string') defaultProvider = obj.provider
+        if (obj.providers && typeof obj.providers === 'object' && !Array.isArray(obj.providers)) {
+          for (const [key, entry] of Object.entries(obj.providers as Record<string, any>)) {
+            if (!entry || typeof entry !== 'object') continue
+            const modelIds: string[] = []
+            if (Array.isArray(entry.models)) {
+              for (const m of entry.models) {
+                if (typeof m === 'string' && m.trim()) modelIds.push(m.trim())
+                else if (m && typeof m === 'object' && typeof m.id === 'string') modelIds.push(m.id.trim())
+              }
+            } else if (entry.models && typeof entry.models === 'object') {
+              for (const mk of Object.keys(entry.models)) {
+                if (!mk.startsWith('__')) modelIds.push(mk)
+              }
+            }
+            providers[key] = {
+              key,
+              name: typeof entry.name === 'string' ? entry.name : key,
+              baseUrl: typeof entry.base_url === 'string' ? entry.base_url : typeof entry.api === 'string' ? entry.api : typeof entry.url === 'string' ? entry.url : null,
+              apiMode: typeof entry.api_mode === 'string' ? entry.api_mode : typeof entry.transport === 'string' ? entry.transport : null,
+              keyEnv: typeof entry.key_env === 'string' ? entry.key_env : typeof entry.api_key_env === 'string' ? entry.api_key_env : null,
+              defaultModel: typeof entry.default_model === 'string' ? entry.default_model : typeof entry.model === 'string' ? entry.model : null,
+              models: modelIds
+            }
+          }
+        }
       }
     } catch (e) {
       error = '读取 Hermes 本地配置失败：' + (e as Error).message
@@ -521,8 +894,246 @@ export function readHermesNativeConfig(hermesHome: string): HermesNativeConfigSu
     hasEnvFile,
     defaultProvider,
     defaultModel,
-    reasoningSupported: false,
-    limitations: ['Hermes 通过 ACP 协议接入，模型切换以原生 ACP 会话返回的模型目录与确认回执为准；原生 ACP 未暴露独立推理强度配置项时不支持强行透传。'],
+    defaultReasoningEffort,
+    providers,
+    reasoningSupported: Boolean(defaultReasoningEffort),
+    limitations: ['Hermes 通过 ACP 协议接入，自定义供应商写入 config.yaml 与 .env 并局部重载生效；单轮推理强度仅在原生 ACP 声明对应配置项时实时下发。'],
     error
   }
+}
+
+export function getHermesMutationTargets(hermesHome: string, authMode: 'native' | 'api_key' | 'env_key'): {
+  configPath: string
+  envPath: string
+  willTouchEnv: boolean
+} {
+  const existing = [join(hermesHome, 'config.yaml'), join(hermesHome, 'config.yml')].find(p => existsSync(p))
+  return {
+    configPath: existing ?? join(hermesHome, 'config.yaml'),
+    envPath: join(hermesHome, '.env'),
+    willTouchEnv: authMode === 'api_key'
+  }
+}
+
+function upsertEnvFileKey(envPath: string, key: string, value: string): void {
+  if (!/^[A-Z_][A-Z0-9_]{1,63}$/.test(key)) throw Error(`无效的环境变量名：${key}`)
+  if (/[\r\n\0]/.test(value)) throw Error('环境变量值包含非法换行符')
+  const existing = existsSync(envPath) ? readFileSync(envPath, 'utf8') : ''
+  const lines = existing ? existing.replace(/^\uFEFF/, '').split(/\r?\n/) : []
+  const escapedVal = /[\s#'"]/.test(value) ? JSON.stringify(value) : value
+  const nextLine = `${key}=${escapedVal}`
+  const idx = lines.findIndex(line => new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`).test(line))
+  if (idx >= 0) lines[idx] = nextLine
+  else lines.push(nextLine)
+  const out = lines.filter((l, i, arr) => !(i === arr.length - 1 && l === '')).join('\n') + '\n'
+  atomicWriteFile(envPath, out, 0o600)
+}
+
+/**
+ * Surgically updates `$HERMES_HOME/config.yaml` (`providers.<key>` + `model:` section) using
+ * `YAML.parseDocument` to preserve comments and all unrelated Hermes settings, and upserts the
+ * provider API key into `$HERMES_HOME/.env` when `authMode === 'api_key'`.
+ */
+export function applyHermesNativeProviderConfig(
+  hermesHome: string,
+  input: {
+    providerKey: string
+    providerName: string
+    authMode: 'native' | 'api_key' | 'env_key'
+    protocol?: string | null
+    wireApi?: string | null
+    baseUrl?: string | null
+    envKey?: string | null
+    apiKey?: string | null
+    headers?: Record<string, string>
+    models?: Array<{ id: string; label?: string; disabled?: boolean }>
+    model?: string | null
+    reasoningEffort?: string | null
+  }
+): {
+  configPath: string
+  envPath: string
+  envModified: boolean
+  effectiveEnvKey: string | null
+  digest: string
+} {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(input.providerKey)) {
+    throw Error('Hermes 供应商键名须为字母、数字、下划线或连字符')
+  }
+  const { configPath, envPath } = getHermesMutationTargets(hermesHome, input.authMode)
+  const raw = existsSync(configPath) ? readFileSync(configPath, 'utf8') : ''
+  const doc = raw.trim() ? YAML.parseDocument(raw) : new YAML.Document({})
+  if (doc.errors.length) {
+    throw Error(`解析 Hermes 配置文件 ${configPath} 失败：${doc.errors[0].message}`)
+  }
+  if (!doc.contents || typeof (doc.contents as any).set !== 'function') {
+    doc.contents = doc.createNode({})
+  }
+
+  let effectiveEnvKey: string | null = input.envKey?.trim() || null
+  let envModified = false
+  const stripHermesPrefix = (rawModel: string | null | undefined): string | null => {
+    if (!rawModel || typeof rawModel !== 'string') return null
+    const t = rawModel.trim()
+    if (!t) return null
+    const customPrefix = `custom:${input.providerKey}:`
+    if (t.toLowerCase().startsWith(customPrefix.toLowerCase())) return t.slice(customPrefix.length)
+    const directPrefix = `${input.providerKey}:`
+    if (t.toLowerCase().startsWith(directPrefix.toLowerCase())) return t.slice(directPrefix.length)
+    return t
+  }
+  const bareModel = stripHermesPrefix(input.model)
+
+  if (input.authMode === 'api_key' || input.authMode === 'env_key') {
+    if (!input.baseUrl) throw Error('自定义 Hermes 供应商缺少 Base URL')
+    if (input.authMode === 'api_key' && !effectiveEnvKey) {
+      effectiveEnvKey = `HERMES_${input.providerKey.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}_API_KEY`
+    }
+    if (input.authMode === 'env_key' && !effectiveEnvKey) {
+      throw Error('Hermes env_key 模式供应商缺少环境变量名（envKeyName）')
+    }
+    const apiMode = mapHermesApiMode(input.protocol, input.wireApi)
+    const existingProviders = doc.get('providers', true) as any
+    if (!existingProviders || typeof existingProviders.set !== 'function') {
+      doc.set('providers', doc.createNode({}))
+    }
+    const existingEntry = doc.getIn(['providers', input.providerKey], true) as any
+    const prevObj = existingEntry && typeof existingEntry.toJSON === 'function' ? existingEntry.toJSON() : {}
+    const modelsMap: Record<string, unknown> =
+      prevObj?.models && typeof prevObj.models === 'object' && !Array.isArray(prevObj.models) ? { ...prevObj.models } : {}
+    for (const m of input.models ?? []) {
+      if (m.disabled) continue
+      const bm = stripHermesPrefix(m.id)
+      if (bm && !(bm in modelsMap)) modelsMap[bm] = {}
+    }
+    if (bareModel && !(bareModel in modelsMap)) modelsMap[bareModel] = {}
+
+    const nextEntry: Record<string, unknown> = {
+      ...(prevObj && typeof prevObj === 'object' ? prevObj : {}),
+      name: input.providerName,
+      base_url: input.baseUrl,
+      api_mode: apiMode,
+      key_env: effectiveEnvKey,
+      ...(bareModel ? { default_model: bareModel } : {}),
+      ...(Object.keys(modelsMap).length ? { models: modelsMap } : {})
+    }
+    delete nextEntry.api_key // Prefer key_env + .env so raw API keys stay out of config.yaml
+    if (input.headers && Object.keys(input.headers).length) {
+      nextEntry.extra_headers = { ...(prevObj?.extra_headers ?? {}), ...input.headers }
+    }
+    doc.setIn(['providers', input.providerKey], doc.createNode(nextEntry))
+
+    const existingModel = doc.get('model', true) as any
+    const prevModelObj =
+      existingModel && typeof existingModel.toJSON === 'function' && typeof existingModel.toJSON() === 'object' && existingModel.toJSON() !== null
+        ? existingModel.toJSON()
+        : {}
+    const nextModelObj: Record<string, unknown> = {
+      ...prevModelObj,
+      provider: input.providerKey,
+      base_url: input.baseUrl,
+      api_mode: apiMode,
+      key_env: effectiveEnvKey,
+      ...(bareModel ? { default: bareModel } : {}),
+      ...(input.reasoningEffort ? { reasoning_effort: input.reasoningEffort } : {})
+    }
+    doc.set('model', doc.createNode(nextModelObj))
+  } else if (bareModel || input.reasoningEffort) {
+    // Native mode: only update model.default / model.reasoning_effort without disturbing existing provider
+    const existingModel = doc.get('model', true) as any
+    const prevModelObj =
+      existingModel && typeof existingModel.toJSON === 'function' && typeof existingModel.toJSON() === 'object' && existingModel.toJSON() !== null
+        ? existingModel.toJSON()
+        : {}
+    doc.set(
+      'model',
+      doc.createNode({
+        ...prevModelObj,
+        ...(bareModel ? { default: bareModel } : {}),
+        ...(input.reasoningEffort ? { reasoning_effort: input.reasoningEffort } : {})
+      })
+    )
+  }
+
+  const nextYaml = doc.toString()
+  atomicWriteFile(configPath, nextYaml, 0o600)
+
+  if (input.authMode === 'api_key' && effectiveEnvKey && typeof input.apiKey === 'string' && input.apiKey.trim()) {
+    upsertEnvFileKey(envPath, effectiveEnvKey, input.apiKey.trim())
+    envModified = true
+  }
+
+  return {
+    configPath,
+    envPath,
+    envModified,
+    effectiveEnvKey,
+    digest: createHash('sha256').update(nextYaml).digest('hex').slice(0, 16)
+  }
+}
+
+/**
+ * Surgically inserts or updates a sanitized MCP server entry into Codex `config.toml`
+ * (`[mcp_servers.<name>]`) without touching provider settings or other sections.
+ */
+export function upsertCodexMcpServer(
+  codexHome: string,
+  serverKey: string,
+  spec: { command?: string; args?: string[]; url?: string }
+): { configPath: string } {
+  const safeKey = serverKey.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 64)
+  if (!safeKey) throw Error('MCP 服务名称无效')
+  if (!spec.command && !spec.url) throw Error('MCP 配置缺少 command 或 url')
+  const configPath = join(codexHome, 'config.toml')
+  const existing = existsSync(configPath) ? readFileSync(configPath, 'utf8') : ''
+  const lines = existing ? existing.replace(/^\uFEFF/, '').split(/\r?\n/) : []
+  const headerRe = new RegExp(`^\\s*\\[mcp_servers\\.(?:${safeKey}|"${safeKey}"|'${safeKey}')\\]\\s*(?:#.*)?$`)
+  const secLines = [`[mcp_servers.${safeKey}]`]
+  if (spec.command) secLines.push(`command = ${escapeTomlString(spec.command)}`)
+  if (Array.isArray(spec.args) && spec.args.length) {
+    secLines.push(`args = [${spec.args.map(a => escapeTomlString(String(a))).join(', ')}]`)
+  }
+  if (spec.url) secLines.push(`url = ${escapeTomlString(spec.url)}`)
+  const start = lines.findIndex(l => headerRe.test(l))
+  if (start >= 0) {
+    let end = lines.length
+    for (let i = start + 1; i < lines.length; i++) {
+      if (/^\s*\[/.test(lines[i])) {
+        end = i
+        break
+      }
+    }
+    lines.splice(start, end - start, ...secLines, '')
+  } else {
+    if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('')
+    lines.push(...secLines, '')
+  }
+  atomicWriteFile(configPath, lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n', 0o600)
+  return { configPath }
+}
+
+/**
+ * Surgically inserts or updates a sanitized MCP server entry into Hermes `config.yaml`
+ * (`mcp_servers.<name>`) while preserving comments and other settings.
+ */
+export function upsertHermesMcpServer(
+  hermesHome: string,
+  serverKey: string,
+  spec: { command?: string; args?: string[]; url?: string }
+): { configPath: string } {
+  const safeKey = serverKey.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 64)
+  if (!safeKey) throw Error('MCP 服务名称无效')
+  if (!spec.command && !spec.url) throw Error('MCP 配置缺少 command 或 url')
+  const { configPath } = getHermesMutationTargets(hermesHome, 'native')
+  const raw = existsSync(configPath) ? readFileSync(configPath, 'utf8') : ''
+  const doc = raw.trim() ? YAML.parseDocument(raw) : new YAML.Document({})
+  if (!doc.contents || typeof (doc.contents as any).set !== 'function') doc.contents = doc.createNode({})
+  if (!doc.get('mcp_servers', true)) doc.set('mcp_servers', doc.createNode({}))
+  const entry: Record<string, unknown> = {}
+  if (spec.command) entry.command = spec.command
+  if (Array.isArray(spec.args) && spec.args.length) entry.args = spec.args.map(String)
+  if (spec.url) entry.url = spec.url
+  doc.setIn(['mcp_servers', safeKey], doc.createNode(entry))
+  atomicWriteFile(configPath, doc.toString(), 0o600)
+  return { configPath }
 }

@@ -5,7 +5,7 @@ import {Native} from './base.ts'
 import type {Run,Input,Adapter} from '../types.ts'
 import type {ModelOption,ModelState,NativeAction,NativeSession} from '../../contracts/node.ts'
 
-type AcpModelState=ModelState & {configId?:string;effortConfigId?:string}
+type AcpModelState=ModelState & {configId?:string;effortConfigId?:string;modelConfirmed?:boolean;effortConfirmed?:boolean}
 
 function modelOption(id:string,name:unknown,group?:string):ModelOption {
   // DSH uses a JSON tuple for provider-qualified models. Keep its wire value intact.
@@ -48,12 +48,14 @@ function readModels(result:any):AcpModelState|undefined {
   const option=Array.isArray(configOptions)?configOptions.find((v:any)=>
     v?.type==='select' && typeof v.id==='string' && (v.category==='model'||v.id==='model')):undefined
   if(option)return {configId:option.id,current:typeof option.currentValue==='string'?option.currentValue:null,
-    options:Array.isArray(option.options)?choices(option.options):[],...effort}
+    options:Array.isArray(option.options)?choices(option.options):[],modelConfirmed:typeof option.currentValue==='string',...effort,
+    effortConfirmed:typeof effort.currentEffort==='string'}
   const legacy=result?.models
   if(Array.isArray(legacy?.availableModels))return {current:typeof legacy.currentModelId==='string'?legacy.currentModelId:null,
-    options:legacy.availableModels.flatMap((m:any)=>typeof m?.modelId==='string'&&m.modelId?[modelOption(m.modelId,m.name)]:[]),...effort}
+    options:legacy.availableModels.flatMap((m:any)=>typeof m?.modelId==='string'&&m.modelId?[modelOption(m.modelId,m.name)]:[]),modelConfirmed:typeof legacy.currentModelId==='string',...effort,
+    effortConfirmed:typeof effort.currentEffort==='string'}
   // An explicitly replaced config with no model selector clears the cached options.
-  if(Array.isArray(configOptions))return {current:null,options:[],...effort}
+  if(Array.isArray(configOptions))return {current:null,options:[],modelConfirmed:false,...effort,effortConfirmed:typeof effort.currentEffort==='string'}
 }
 
 export class Acp extends Native implements Adapter {
@@ -83,11 +85,17 @@ export class Acp extends Native implements Adapter {
   }
   describeModels(sessionId:string):ModelState{
     const model=this.modelState.get(sessionId)
+    const modelConfirmed=model?.modelConfirmed===true
+    const effortConfirmed=model?.effortConfirmed===true
     return {
       current:model?.current??null,
       currentEffort:model?.currentEffort??null,
       options:model?.options??[],
-      effortOptions:model?.effortOptions??[]
+      effortOptions:model?.effortOptions??[],
+      stage:modelConfirmed?'confirmed':model?.current?'accepted':'requested',
+      confirmed:Boolean(modelConfirmed&&(!model?.currentEffort||effortConfirmed)),
+      modelConfirmed,
+      effortConfirmed
     }
   }
   flush(run:Run) {
@@ -197,7 +205,8 @@ export class Acp extends Native implements Adapter {
       if(this.modelState.get(sessionId)?.current!==selected)throw Error('原生 Agent 未确认选择')
     }else{
       await this.rpc.request('session/set_model',{sessionId,modelId:selected},timeout)
-      this.modelState.set(sessionId,{...model,current:selected})
+      // Legacy session/set_model only proves acceptance unless a config_option_update confirms it!
+      this.modelState.set(sessionId,{...model,current:selected,modelConfirmed:false})
     }
   }
   async setEffort(sessionId:string,selectedEffort:string) {

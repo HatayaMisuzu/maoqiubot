@@ -1,13 +1,20 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { fail, now, one } from '../db/index.ts'
+import { fail, now, one, transaction } from '../db/index.ts'
 import { importCcSwitchMigration, previewCcSwitchMigration } from './migration.ts'
 import {
   applyCodexNativeProviderConfig,
+  applyDshNativeProviderConfig,
+  applyHermesNativeProviderConfig,
+  getDshMutationTargets,
+  getHermesMutationTargets,
   readCodexNativeConfig,
-  rollbackCodexNativeConfig
+  restoreBackedUpFiles,
+  upsertCodexMcpServer,
+  upsertHermesMcpServer,
+  type BackedUpNativeFile
 } from './native-config.ts'
 import {
   normalizeHomePath,
@@ -21,6 +28,7 @@ import {
   getAgentProvider,
   getCredentialStorageCapabilities,
   getInstanceBinding,
+  getLegacyImport,
   listAgentProviders,
   listInstanceBindings,
   listLegacyImports,
@@ -30,6 +38,7 @@ import {
   saveAgentProvider,
   saveInstanceBinding,
   setThreadModelSelection,
+  updateLegacyImport,
   updateProviderDiscoveryCache,
   type AgentAdapterKey,
   type AgentModelEntry,
@@ -81,23 +90,28 @@ export type AgentModelRuntimeHooks = {
 }
 
 type ApplyRecoveryJournal = {
-  version: 1
+  version: 1 | 2
   id: string
   startedAt: string
   instanceId: string
+  adapterKey?: AgentAdapterKey
   affectedInstances: string[]
-  codexHome: string | null
-  backupConfigPath: string | null
-  backupAuthPath: string | null
-  configExisted: boolean
-  authExisted: boolean
-  authModified: boolean
+  /** v2 unified file backups covering Codex, DSH, and Hermes */
+  files?: BackedUpNativeFile[]
+  /** Legacy v1 Codex fields (kept for backward-compatible recovery on upgrade) */
+  codexHome?: string | null
+  backupConfigPath?: string | null
+  backupAuthPath?: string | null
+  configExisted?: boolean
+  authExisted?: boolean
+  authModified?: boolean
   previousModes: Record<string, 'official' | 'native'>
   previousScopes: Record<string, string | null>
 }
 
 const inFlightApplyLocks = new Set<string>()
-const RECOVERY_JOURNAL_FILE = 'agent-apply-recovery.json'
+const LEGACY_RECOVERY_JOURNAL_FILE = 'agent-apply-recovery.json'
+const RECOVERY_JOURNALS_DIR = '.agent-apply-journals'
 const MAX_DISCOVERY_BODY_BYTES = 2 * 1024 * 1024
 
 function sanitizeErrorText(raw: string): string {
@@ -129,8 +143,14 @@ function activeRunCountFor(db: DatabaseSync, instanceId: string): number {
   return Number(row?.c ?? 0)
 }
 
+function journalPathFor(dir: string, journalId: string): string {
+  return join(dir, RECOVERY_JOURNALS_DIR, `${journalId}.json`)
+}
+
 function writeJournalAtomic(dir: string, journal: ApplyRecoveryJournal) {
-  const target = join(dir, RECOVERY_JOURNAL_FILE)
+  const jDir = join(dir, RECOVERY_JOURNALS_DIR)
+  mkdirSync(jDir, { recursive: true })
+  const target = journalPathFor(dir, journal.id)
   const tmp = `${target}.${randomUUID()}.tmp`
   try {
     writeFileSync(tmp, JSON.stringify(journal, null, 2) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' })
@@ -140,88 +160,212 @@ function writeJournalAtomic(dir: string, journal: ApplyRecoveryJournal) {
   }
 }
 
-function clearJournalAndBackups(dir: string, journalId?: string) {
-  rmSync(join(dir, RECOVERY_JOURNAL_FILE), { force: true })
-  if (journalId) {
-    rmSync(join(dir, '.agent-apply-backups', journalId), { recursive: true, force: true })
+function clearJournalAndBackups(dir: string, journalId: string, explicitFilePath?: string) {
+  rmSync(explicitFilePath ?? journalPathFor(dir, journalId), { force: true })
+  rmSync(join(dir, '.agent-apply-backups', journalId), { recursive: true, force: true })
+}
+
+function backupNativeTargets(backupDir: string, targetPaths: string[]): BackedUpNativeFile[] {
+  mkdirSync(backupDir, { recursive: true })
+  return targetPaths.map((targetPath, idx) => {
+    const existed = existsSync(targetPath)
+    if (!existed) return { targetPath, backupPath: null, existed: false }
+    const backupPath = join(backupDir, `file-${idx}.bak`)
+    writeFileSync(backupPath, readFileSync(targetPath, 'utf8'), { mode: 0o600 })
+    return { targetPath, backupPath, existed: true }
+  })
+}
+
+function isolateInstancesInDb(db: DatabaseSync, dir: string, instanceIds: string[], reason: string) {
+  const hints = readConnectorInstanceHints(dir)
+  transaction(db, () => {
+    for (const instId of instanceIds) {
+      const existing = getInstanceBinding(db, instId)
+      const inst = one(db, 'SELECT adapterKey FROM instances WHERE id=?', instId)
+      const hint = hints.find(h => h.id === instId)
+      const adapterKey = (existing?.adapterKey ?? inst?.adapterKey ?? hint?.adapterKey) as AgentAdapterKey | undefined
+      if (!adapterKey || !['codex', 'dsh', 'hermes'].includes(adapterKey)) continue
+      saveInstanceBinding(db, dir, {
+        instanceId: instId,
+        adapterKey,
+        providerId: existing?.providerId ?? existing?.appliedBinding?.providerId ?? null,
+        defaultModel: existing?.defaultModel ?? existing?.appliedBinding?.defaultModel ?? null,
+        defaultEffort: existing?.defaultEffort ?? existing?.appliedBinding?.defaultEffort ?? null,
+        applyState: 'failed',
+        isolatedReason: reason,
+        clearPendingIntent: true
+      })
+    }
+  })
+}
+
+function journalFilesForRecovery(journal: ApplyRecoveryJournal): BackedUpNativeFile[] {
+  if (Array.isArray(journal.files)) return journal.files
+  const legacy: BackedUpNativeFile[] = []
+  if (journal.codexHome) {
+    legacy.push({
+      targetPath: join(journal.codexHome, 'config.toml'),
+      backupPath: journal.backupConfigPath ?? null,
+      existed: Boolean(journal.configExisted)
+    })
+    if (journal.authModified !== false) {
+      legacy.push({
+        targetPath: join(journal.codexHome, 'auth.json'),
+        backupPath: journal.backupAuthPath ?? null,
+        existed: Boolean(journal.authExisted)
+      })
+    }
   }
+  return legacy
 }
 
 /**
- * Recovers any interrupted agent-model apply transaction left over from a mid-apply crash.
- * Restores backed-up config.toml/auth.json & connector mode, or isolates affected instances if recovery fails.
+ * Recovers ALL interrupted agent-model apply transactions left over from mid-apply crashes.
+ * Each concurrent apply writes its own journal under `.agent-apply-journals/<id>.json` (with
+ * legacy single-file fallback), so concurrent applies never overwrite or delete each other.
+ * Corrupt journals are quarantined and affected or in-flight local instances are isolated cleanly.
  */
 export async function recoverInterruptedAgentApply(
   db: DatabaseSync,
   dir: string,
   hooks?: AgentModelRuntimeHooks
-): Promise<{ recovered: boolean; isolated: boolean; detail?: string }> {
-  const journalPath = join(dir, RECOVERY_JOURNAL_FILE)
-  if (!existsSync(journalPath)) return { recovered: false, isolated: false }
-  let journal: ApplyRecoveryJournal | null = null
-  try {
-    journal = JSON.parse(readFileSync(journalPath, 'utf8')) as ApplyRecoveryJournal
-  } catch (error) {
-    return { recovered: false, isolated: true, detail: `无法解析中断恢复日志：${(error as Error).message}` }
+): Promise<{ recovered: boolean; isolated: boolean; recoveredCount: number; isolatedCount: number; detail?: string }> {
+  const journalPaths: string[] = []
+  const legacyPath = join(dir, LEGACY_RECOVERY_JOURNAL_FILE)
+  if (existsSync(legacyPath)) journalPaths.push(legacyPath)
+  const jDir = join(dir, RECOVERY_JOURNALS_DIR)
+  if (existsSync(jDir)) {
+    for (const name of readdirSync(jDir)) {
+      if (name.endsWith('.json')) journalPaths.push(join(jDir, name))
+    }
   }
-  if (!journal || journal.version !== 1 || !Array.isArray(journal.affectedInstances)) {
-    return { recovered: false, isolated: true, detail: '中断恢复日志格式无效' }
-  }
-
-  const errors: string[] = []
-  if (journal.codexHome) {
-    const prevConfig = journal.configExisted && journal.backupConfigPath && existsSync(journal.backupConfigPath)
-      ? readFileSync(journal.backupConfigPath, 'utf8')
-      : null
-    const prevAuth = journal.authExisted && journal.backupAuthPath && existsSync(journal.backupAuthPath)
-      ? readFileSync(journal.backupAuthPath, 'utf8')
-      : null
-    const rb = rollbackCodexNativeConfig(journal.codexHome, {
-      previousConfigText: prevConfig,
-      previousAuthText: prevAuth,
-      authModified: journal.authModified
-    })
-    if (!rb.ok) errors.push(rb.error || '恢复 Codex 原生文件失败')
+  if (!journalPaths.length) {
+    return { recovered: false, isolated: false, recoveredCount: 0, isolatedCount: 0 }
   }
 
-  for (const [instId, prevMode] of Object.entries(journal.previousModes || {})) {
-    if (hooks?.syncDesktopInstanceMode) {
+  let recoveredCount = 0
+  let isolatedCount = 0
+  const details: string[] = []
+
+  for (const journalPath of journalPaths) {
+    let rawText = ''
+    let journal: ApplyRecoveryJournal | null = null
+    let parseErr: string | null = null
+    try {
+      rawText = readFileSync(journalPath, 'utf8')
+      journal = JSON.parse(rawText) as ApplyRecoveryJournal
+    } catch (error) {
+      parseErr = (error as Error).message
+    }
+
+    const valid = Boolean(
+      !parseErr &&
+      journal &&
+      (journal.version === 1 || journal.version === 2) &&
+      typeof journal.id === 'string' &&
+      Array.isArray(journal.affectedInstances) &&
+      journal.affectedInstances.length > 0
+    )
+
+    if (!valid || !journal) {
+      // Quarantine corrupt journal so it doesn't loop forever while preserving forensic evidence
+      const stamp = Date.now()
+      const corruptDir = join(dir, RECOVERY_JOURNALS_DIR)
+      mkdirSync(corruptDir, { recursive: true })
+      const quarantinePath = join(corruptDir, `corrupt-${stamp}-${randomUUID().slice(0, 8)}.bak`)
       try {
-        const res = await hooks.syncDesktopInstanceMode({ instanceId: instId, adapterKey: 'codex', codexProviderMode: prevMode })
-        if (!res.ok) errors.push(`恢复实例 ${instId} 模式失败：${res.error || '未知错误'}`)
-      } catch (e) {
-        errors.push(`恢复实例 ${instId} 模式异常：${(e as Error).message}`)
+        renameSync(journalPath, quarantinePath)
+      } catch {
+        rmSync(journalPath, { force: true })
+      }
+      // Best-effort extraction of affected instance IDs from corrupt text; fall back to in-flight local bindings
+      const extractedIds = new Set<string>()
+      const idMatches = rawText.matchAll(/"instanceId"\s*:\s*"([A-Za-z0-9_.-]{1,64})"/g)
+      for (const m of idMatches) extractedIds.add(m[1])
+      if (!extractedIds.size) {
+        for (const b of listInstanceBindings(db)) {
+          if (b.applyState === 'saved' || b.applyState === 'pending_apply' || b.applyState === 'failed') {
+            extractedIds.add(b.instanceId)
+          }
+        }
+      }
+      const reason = `中断恢复日志已损坏（${parseErr || '格式无效'}），已隔离备份至 ${quarantinePath}，请核对原生配置后重新应用或回滚`
+      if (extractedIds.size) {
+        isolateInstancesInDb(db, dir, [...extractedIds], reason)
+        isolatedCount += extractedIds.size
+      } else {
+        isolatedCount += 1
+      }
+      details.push(reason)
+      continue
+    }
+
+    const errors: string[] = []
+    const files = journalFilesForRecovery(journal)
+    if (files.length) {
+      const rb = restoreBackedUpFiles(files)
+      if (!rb.ok) errors.push(...rb.errors)
+    }
+
+    for (const [instId, prevMode] of Object.entries(journal.previousModes || {})) {
+      if (hooks?.syncDesktopInstanceMode) {
+        try {
+          const res = await hooks.syncDesktopInstanceMode({ instanceId: instId, adapterKey: 'codex', codexProviderMode: prevMode })
+          if (!res.ok) errors.push(`恢复实例 ${instId} 模式失败：${res.error || '未知错误'}`)
+        } catch (e) {
+          errors.push(`恢复实例 ${instId} 模式异常：${(e as Error).message}`)
+        }
       }
     }
-  }
 
-  for (const [instId, prevScope] of Object.entries(journal.previousScopes || {})) {
-    if (prevScope) {
-      db.prepare('UPDATE instances SET runtimeScopeId=? WHERE id=?').run(prevScope, instId)
-    }
-  }
-
-  if (errors.length) {
-    const reason = '启动恢复未能完整还原上次中断的配置应用：' + errors.join('；')
-    for (const instId of journal.affectedInstances) {
-      const existing = getInstanceBinding(db, instId)
-      if (existing) {
-        saveInstanceBinding(db, dir, {
-          instanceId: instId,
-          adapterKey: existing.adapterKey,
-          providerId: existing.providerId,
-          defaultModel: existing.defaultModel,
-          defaultEffort: existing.defaultEffort,
-          applyState: 'failed',
-          isolatedReason: reason
-        })
+    for (const [instId, prevScope] of Object.entries(journal.previousScopes || {})) {
+      if (prevScope) {
+        db.prepare('UPDATE instances SET runtimeScopeId=? WHERE id=?').run(prevScope, instId)
       }
     }
-    return { recovered: false, isolated: true, detail: reason }
+
+    if (errors.length) {
+      const reason = '启动恢复未能完整还原上次中断的配置应用：' + errors.join('；')
+      isolateInstancesInDb(db, dir, journal.affectedInstances, reason)
+      isolatedCount += journal.affectedInstances.length
+      details.push(reason)
+      continue
+    }
+
+    // Reload any affected instance that happens to be online already
+    if (hooks?.reloadInstance) {
+      for (const instId of journal.affectedInstances) {
+        const instRow = one(db, 'SELECT online FROM instances WHERE id=?', instId)
+        if (!instRow?.online) continue
+        try {
+          const rr = await hooks.reloadInstance(instId, { allowScopeChange: true })
+          if (!rr.ok) errors.push(`恢复重载实例 ${instId} 失败：${rr.error || '未知错误'}`)
+        } catch (e) {
+          errors.push(`恢复重载实例 ${instId} 异常：${(e as Error).message}`)
+        }
+      }
+    }
+
+    if (errors.length) {
+      const reason = '启动恢复文件已还原，但重载在线实例失败：' + errors.join('；')
+      isolateInstancesInDb(db, dir, journal.affectedInstances, reason)
+      isolatedCount += journal.affectedInstances.length
+      details.push(reason)
+      continue
+    }
+
+    clearJournalAndBackups(dir, journal.id, journalPath)
+    recoveredCount += 1
+    details.push(`已自动恢复实例 ${journal.affectedInstances.join('、')} 上次中断的配置应用。`)
   }
 
-  clearJournalAndBackups(dir, journal.id)
-  return { recovered: true, isolated: false, detail: '已自动恢复上次中断的外接 Agent 配置应用。' }
+  return {
+    recovered: recoveredCount > 0 && isolatedCount === 0,
+    isolated: isolatedCount > 0,
+    recoveredCount,
+    isolatedCount,
+    detail: details.join(' ')
+  }
 }
 
 export function listAgentInstancesOverview(
@@ -487,8 +631,12 @@ export function selectThreadOrRunModel(
   if (input.reasoningEffort && plan.adapterKey === 'hermes' && !plan.supportedEfforts.length) {
     fail('Hermes 原生 ACP 当前未声明推理强度选项，无法设置推理强度', 409)
   }
-  if (input.reasoningEffort && plan.supportedEfforts.length && !plan.supportedEfforts.includes(input.reasoningEffort)) {
-    fail(`不支持的推理强度「${input.reasoningEffort}」，可选值：${plan.supportedEfforts.join(', ')}`, 400)
+  if (input.reasoningEffort) {
+    const modelEfforts = input.modelId ? plan.availableModels.find(m => m.id === input.modelId)?.supportedEfforts : undefined
+    const strictEfforts = modelEfforts?.length ? modelEfforts : plan.provider?.supportedEfforts?.length ? plan.provider.supportedEfforts : null
+    if (strictEfforts && !strictEfforts.includes(input.reasoningEffort)) {
+      fail(`不支持的推理强度「${input.reasoningEffort}」，可选值：${strictEfforts.join(', ')}`, 400)
+    }
   }
 
   const scope = input.scope ?? 'run'
@@ -595,10 +743,11 @@ export async function applyInstanceBinding(
   if (!provider) fail('目标供应商不存在，无法应用', 404)
   if (!provider.enabled) fail(`供应商「${provider.name}」已停用，无法应用`, 409)
 
-  // Guard 2: Honest adapter support — NEVER pretend DSH/Hermes custom non-native provider was written to disk!
-  if ((plan.adapterKey === 'dsh' || plan.adapterKey === 'hermes') && provider.authMode !== 'native') {
+  // Guard 2: Local native home is required for writing custom DSH / Hermes providers
+  const isCustomWrite = provider.authMode === 'api_key' || provider.authMode === 'env_key'
+  if ((plan.adapterKey === 'dsh' || plan.adapterKey === 'hermes') && isCustomWrite && !hint?.configurationHome) {
     fail(
-      `${plan.adapterKey.toUpperCase()} 当前仅支持原生配置（native / profile / patch / ACP）绑定，不支持将自定义 ${provider.authMode} 供应商直接写入原生配置文件；请使用原生配置或独立配置目录实例`,
+      `${plan.adapterKey.toUpperCase()} 未配置本机原生配置目录（${plan.adapterKey === 'dsh' ? 'DSH_HOME' : 'HERMES_HOME'}），无法写入自定义供应商配置`,
       409
     )
   }
@@ -613,7 +762,7 @@ export async function applyInstanceBinding(
     fail('当前使用只读独立连接器 JSON（MAOQIU_CONNECTOR_CONFIG），无法自动切换 codexProviderMode，请在原配置文件中修改', 409)
   }
 
-  // Acquire per-home/instance concurrency lock to prevent concurrent apply races!
+  // Acquire per-home/instance concurrency lock to prevent concurrent apply races on the SAME home!
   const lockKey = normalizeHomePath(hint?.configurationHome) || `inst:${instanceId}`
   if (inFlightApplyLocks.has(lockKey)) {
     fail('同一配置目录或实例正在执行配置应用，请稍候重试', 409)
@@ -626,7 +775,8 @@ export async function applyInstanceBinding(
   const journalId = randomUUID()
   const previousModes: Record<string, 'official' | 'native'> = {}
   const previousScopes: Record<string, string | null> = {}
-  let codexSnapshot: { codexHome: string; previousConfigText: string | null; previousAuthText: string | null; authModified: boolean } | null = null
+  let backedUpFiles: BackedUpNativeFile[] = []
+  let filesTouched = false
   let configPath: string | null = null
   let modeChangedInstances: string[] = []
   let reloadedInstances: string[] = []
@@ -668,54 +818,57 @@ export async function applyInstanceBinding(
       }
     }
 
-    // Prepare crash-safe backup files on disk before any mutation
+    // Determine exact native target files for Codex / DSH / Hermes & back them up BEFORE any write!
     const backupDir = join(dir, '.agent-apply-backups', journalId)
-    let backupConfigPath: string | null = null
-    let backupAuthPath: string | null = null
-    let configExisted = false
-    let authExisted = false
+    const targetFilePaths: string[] = []
     const needsCodexFileWrite =
       plan.adapterKey === 'codex' &&
-      (provider.authMode === 'api_key' || provider.authMode === 'env_key') &&
+      isCustomWrite &&
       Boolean(hint?.configurationHome)
+    const needsDshFileWrite =
+      plan.adapterKey === 'dsh' &&
+      Boolean(hint?.configurationHome) &&
+      (isCustomWrite || Boolean(binding.defaultModel))
+    const needsHermesFileWrite =
+      plan.adapterKey === 'hermes' &&
+      Boolean(hint?.configurationHome) &&
+      (isCustomWrite || Boolean(binding.defaultModel) || Boolean(binding.defaultEffort))
 
     if (needsCodexFileWrite && hint?.configurationHome) {
-      mkdirSync(backupDir, { recursive: true })
-      const cfgFile = join(hint.configurationHome, 'config.toml')
-      const authFile = join(hint.configurationHome, 'auth.json')
-      if (existsSync(cfgFile)) {
-        configExisted = true
-        backupConfigPath = join(backupDir, 'config.toml.bak')
-        writeFileSync(backupConfigPath, readFileSync(cfgFile, 'utf8'), { mode: 0o600 })
-      }
-      if (existsSync(authFile)) {
-        authExisted = true
-        backupAuthPath = join(backupDir, 'auth.json.bak')
-        writeFileSync(backupAuthPath, readFileSync(authFile, 'utf8'), { mode: 0o600 })
-      }
+      targetFilePaths.push(join(hint.configurationHome, 'config.toml'))
+      if (provider.authMode === 'api_key') targetFilePaths.push(join(hint.configurationHome, 'auth.json'))
+    } else if (needsDshFileWrite && hint?.configurationHome) {
+      const dshTargets = getDshMutationTargets(hint.configurationHome, hint.args ?? [], provider.authMode as 'native' | 'api_key' | 'env_key')
+      targetFilePaths.push(dshTargets.patchPath)
+      if (dshTargets.willTouchCredentials) targetFilePaths.push(dshTargets.credentialsPath)
+    } else if (needsHermesFileWrite && hint?.configurationHome) {
+      const hermesTargets = getHermesMutationTargets(hint.configurationHome, provider.authMode as 'native' | 'api_key' | 'env_key')
+      targetFilePaths.push(hermesTargets.configPath)
+      if (hermesTargets.willTouchEnv) targetFilePaths.push(hermesTargets.envPath)
     }
 
+    if (targetFilePaths.length) {
+      backedUpFiles = backupNativeTargets(backupDir, targetFilePaths)
+    }
+
+    // Write per-transaction recovery journal BEFORE any disk/mode mutation
     const journal: ApplyRecoveryJournal = {
-      version: 1,
+      version: 2,
       id: journalId,
       startedAt: now(),
       instanceId,
+      adapterKey: plan.adapterKey,
       affectedInstances: plan.affectedInstances,
-      codexHome: needsCodexFileWrite ? (hint?.configurationHome ?? null) : null,
-      backupConfigPath,
-      backupAuthPath,
-      configExisted,
-      authExisted,
-      authModified: false,
+      files: backedUpFiles,
       previousModes,
       previousScopes
     }
     writeJournalAtomic(dir, journal)
     journalWritten = true
 
-    // Step 1: Write Codex native config ONLY for api_key / env_key custom providers (NEVER clobber official/native files!)
-    if (needsCodexFileWrite && hint?.configurationHome) {
-      if (!provider.baseUrl) fail('自定义 Codex 供应商缺少 Base URL，无法写入原生配置', 400)
+    // Step 1: Write adapter-specific native config safely (Codex TOML, DSH Cordis YAML, Hermes YAML/.env)
+    const resolveCustomCredential = () => {
+      if (!provider.baseUrl) fail(`自定义 ${plan.adapterKey.toUpperCase()} 供应商缺少 Base URL，无法写入原生配置`, 400)
       const expectedOrigin = URL.parse(provider.baseUrl)?.origin ?? null
       const cred = provider.authMode === 'api_key'
         ? readProviderCredentialForOrigin(dir, provider.id, expectedOrigin, { protocol: provider.protocol, authMode: provider.authMode })
@@ -726,28 +879,63 @@ export async function applyInstanceBinding(
       if (provider.authMode === 'env_key' && !provider.envKeyName) {
         fail('env_key 模式供应商缺少环境变量名（envKeyName）', 400)
       }
-      const providerKey = String(provider.extraConfig?.providerKey || provider.id.replace(/[^A-Za-z0-9_-]/g, '_')).slice(0, 64)
+      return cred.value ?? undefined
+    }
+    const providerKey = String(provider.extraConfig?.providerKey || provider.id.replace(/[^A-Za-z0-9_-]/g, '_')).slice(0, 64)
+
+    if (needsCodexFileWrite && hint?.configurationHome) {
+      const apiKey = resolveCustomCredential()
+      filesTouched = true
       const res = applyCodexNativeProviderConfig(hint.configurationHome, {
         providerKey,
         providerName: provider.name,
-        baseUrl: provider.baseUrl,
+        baseUrl: provider.baseUrl!,
         authMode: provider.authMode as 'api_key' | 'env_key',
         wireApi: provider.wireApi || 'responses',
         envKey: provider.envKeyName,
         headers: provider.headers,
         model: binding.defaultModel ?? provider.defaultModel ?? undefined,
         reasoningEffort: binding.defaultEffort ?? provider.defaultEffort ?? undefined,
-        apiKey: provider.authMode === 'api_key' ? (cred.value ?? undefined) : undefined
+        apiKey
       })
-      codexSnapshot = {
-        codexHome: hint.configurationHome,
-        previousConfigText: res.previousConfigText,
-        previousAuthText: res.previousAuthText,
-        authModified: res.authModified
-      }
       configPath = res.configPath
-      journal.authModified = res.authModified
-      writeJournalAtomic(dir, journal)
+    } else if (needsDshFileWrite && hint?.configurationHome) {
+      const apiKey = isCustomWrite ? resolveCustomCredential() : undefined
+      filesTouched = true
+      const res = applyDshNativeProviderConfig(hint.configurationHome, {
+        args: hint.args ?? [],
+        providerKey,
+        providerName: provider.name,
+        authMode: provider.authMode as 'native' | 'api_key' | 'env_key',
+        protocol: provider.protocol,
+        wireApi: provider.wireApi,
+        baseUrl: provider.baseUrl,
+        envKey: provider.envKeyName,
+        apiKey,
+        headers: provider.headers,
+        models: [...provider.models, ...provider.cachedModels],
+        model: binding.defaultModel ?? provider.defaultModel ?? undefined,
+        reasoningEffort: binding.defaultEffort ?? provider.defaultEffort ?? undefined
+      })
+      configPath = res.patchPath
+    } else if (needsHermesFileWrite && hint?.configurationHome) {
+      const apiKey = isCustomWrite ? resolveCustomCredential() : undefined
+      filesTouched = true
+      const res = applyHermesNativeProviderConfig(hint.configurationHome, {
+        providerKey,
+        providerName: provider.name,
+        authMode: provider.authMode as 'native' | 'api_key' | 'env_key',
+        protocol: provider.protocol,
+        wireApi: provider.wireApi,
+        baseUrl: provider.baseUrl,
+        envKey: provider.envKeyName,
+        apiKey,
+        headers: provider.headers,
+        models: [...provider.models, ...provider.cachedModels],
+        model: binding.defaultModel ?? provider.defaultModel ?? undefined,
+        reasoningEffort: binding.defaultEffort ?? provider.defaultEffort ?? undefined
+      })
+      configPath = res.configPath
     }
 
     // Step 2: Sync desktop connector codexProviderMode across ALL affected shared-home instances
@@ -765,8 +953,9 @@ export async function applyInstanceBinding(
 
     // Step 3: Per-instance non-disruptive local reload (ONLY affectedInstances, NEVER stopping unrelated instances!)
     const scopeChanged = Boolean(
-      plan.adapterKey === 'codex' &&
-      (provider.id !== plan.activeProviderId || desiredCodexMode !== currentCodexMode || needsCodexFileWrite)
+      (plan.adapterKey === 'codex' && (provider.id !== plan.activeProviderId || desiredCodexMode !== currentCodexMode || needsCodexFileWrite)) ||
+      (plan.adapterKey === 'dsh' && needsDshFileWrite) ||
+      (plan.adapterKey === 'hermes' && needsHermesFileWrite)
     )
     const newScopes: Record<string, string | null> = {}
     let reloadConfirmed = false
@@ -790,33 +979,35 @@ export async function applyInstanceBinding(
       }
     }
 
-    // Step 4: Atomically persist appliedBinding across ALL affected shared-home instances so DB stays 100% consistent!
-    for (const targetId of plan.affectedInstances) {
-      const targetBinding = targetId === instanceId ? binding : getInstanceBinding(db, targetId)
-      saveInstanceBinding(db, dir, {
-        instanceId: targetId,
-        adapterKey: plan.adapterKey,
-        providerId: binding.providerId,
-        defaultModel: targetId === instanceId ? binding.defaultModel : (targetBinding?.defaultModel ?? binding.defaultModel),
-        defaultEffort: targetId === instanceId ? binding.defaultEffort : (targetBinding?.defaultEffort ?? binding.defaultEffort),
-        markApplied: true,
-        applyState: 'applied',
-        appliedCodexMode: desiredCodexMode,
-        appliedRuntimeScopeId: newScopes[targetId] ?? previousScopes[targetId] ?? null,
-        effective: {
+    // Step 4: Atomically persist appliedBinding across ALL affected shared-home instances in ONE SQLite transaction!
+    transaction(db, () => {
+      for (const targetId of plan.affectedInstances) {
+        const targetBinding = targetId === instanceId ? binding : getInstanceBinding(db, targetId)
+        saveInstanceBinding(db, dir, {
+          instanceId: targetId,
+          adapterKey: plan.adapterKey,
           providerId: binding.providerId,
-          modelId: targetId === instanceId ? (binding.defaultModel ?? provider.defaultModel ?? null) : (targetBinding?.defaultModel ?? provider.defaultModel ?? null),
-          reasoningEffort: targetId === instanceId ? (binding.defaultEffort ?? provider.defaultEffort ?? null) : (targetBinding?.defaultEffort ?? provider.defaultEffort ?? null),
-          source: reloadConfirmed ? 'local_reload' : 'config_written',
-          confirmed: false,
-          modelConfirmed: false,
-          providerConfirmed: reloadConfirmed,
-          effortConfirmed: false,
-          runtimeScopeId: newScopes[targetId] ?? previousScopes[targetId] ?? null,
-          configPath
-        }
-      })
-    }
+          defaultModel: targetId === instanceId ? binding.defaultModel : (targetBinding?.defaultModel ?? binding.defaultModel),
+          defaultEffort: targetId === instanceId ? binding.defaultEffort : (targetBinding?.defaultEffort ?? binding.defaultEffort),
+          markApplied: true,
+          applyState: 'applied',
+          appliedCodexMode: desiredCodexMode,
+          appliedRuntimeScopeId: newScopes[targetId] ?? previousScopes[targetId] ?? null,
+          effective: {
+            providerId: binding.providerId,
+            modelId: targetId === instanceId ? (binding.defaultModel ?? provider.defaultModel ?? null) : (targetBinding?.defaultModel ?? provider.defaultModel ?? null),
+            reasoningEffort: targetId === instanceId ? (binding.defaultEffort ?? provider.defaultEffort ?? null) : (targetBinding?.defaultEffort ?? provider.defaultEffort ?? null),
+            source: reloadConfirmed ? 'local_reload' : 'config_written',
+            confirmed: false,
+            modelConfirmed: false,
+            providerConfirmed: reloadConfirmed,
+            effortConfirmed: false,
+            runtimeScopeId: newScopes[targetId] ?? previousScopes[targetId] ?? null,
+            configPath
+          }
+        })
+      }
+    })
 
     clearJournalAndBackups(dir, journalId)
     journalWritten = false
@@ -838,14 +1029,10 @@ export async function applyInstanceBinding(
     const failureMsg = sanitizeErrorText((error as Error).message)
     const rollbackErrors: string[] = []
 
-    // Rollback 1: Restore config.toml & auth.json and verify disk readback!
-    if (codexSnapshot) {
-      const rb = rollbackCodexNativeConfig(codexSnapshot.codexHome, {
-        previousConfigText: codexSnapshot.previousConfigText,
-        previousAuthText: codexSnapshot.previousAuthText,
-        authModified: codexSnapshot.authModified
-      })
-      if (!rb.ok) rollbackErrors.push(rb.error || 'Codex 原生文件回滚失败')
+    // Rollback 1: Restore ALL backed-up native files from pre-write disk backups (covers mid-write exceptions too!)
+    if (filesTouched && backedUpFiles.length) {
+      const rb = restoreBackedUpFiles(backedUpFiles)
+      if (!rb.ok) rollbackErrors.push(...rb.errors)
     }
 
     // Rollback 2: Restore desktop connector mode for all modified instances
@@ -862,7 +1049,7 @@ export async function applyInstanceBinding(
       }
     }
 
-    // Rollback 3: Restore previous runtimeScopeId and reload any instance that was already reloaded
+    // Rollback 3: Restore previous runtimeScopeId and reload previously reloaded instances so runtime matches restored files
     for (const targetId of reloadedInstances) {
       if (previousScopes[targetId]) {
         db.prepare('UPDATE instances SET runtimeScopeId=? WHERE id=?').run(previousScopes[targetId], targetId)
@@ -886,33 +1073,33 @@ export async function applyInstanceBinding(
       clearJournalAndBackups(dir, journalId)
     }
 
-    // Mark failed state WITHOUT corrupting existing appliedBinding!
-    saveInstanceBinding(db, dir, {
-      instanceId,
-      adapterKey: plan.adapterKey,
-      providerId: binding.providerId,
-      defaultModel: binding.defaultModel,
-      defaultEffort: binding.defaultEffort,
-      applyState: 'failed',
-      isolatedReason,
-      clearPendingIntent: true
-    })
-    if (isolatedReason) {
-      for (const siblingId of plan.sharedHomeInstances) {
-        const sb = getInstanceBinding(db, siblingId)
-        if (sb) {
+    // Atomically mark failed/isolated state WITHOUT corrupting existing appliedBinding!
+    transaction(db, () => {
+      saveInstanceBinding(db, dir, {
+        instanceId,
+        adapterKey: plan.adapterKey,
+        providerId: binding.providerId,
+        defaultModel: binding.defaultModel,
+        defaultEffort: binding.defaultEffort,
+        applyState: 'failed',
+        isolatedReason,
+        clearPendingIntent: true
+      })
+      if (isolatedReason && plan.sharedHomeInstances.length) {
+        for (const siblingId of plan.sharedHomeInstances) {
+          const sb = getInstanceBinding(db, siblingId)
           saveInstanceBinding(db, dir, {
             instanceId: siblingId,
-            adapterKey: sb.adapterKey,
-            providerId: sb.providerId,
-            defaultModel: sb.defaultModel,
-            defaultEffort: sb.defaultEffort,
+            adapterKey: sb?.adapterKey ?? plan.adapterKey,
+            providerId: sb?.providerId ?? sb?.appliedBinding?.providerId ?? null,
+            defaultModel: sb?.defaultModel ?? null,
+            defaultEffort: sb?.defaultEffort ?? null,
             applyState: 'failed',
             isolatedReason
           })
         }
       }
-    }
+    })
 
     return {
       applied: false,
@@ -920,10 +1107,10 @@ export async function applyInstanceBinding(
       deferred: false,
       busyInstances: [],
       affectedInstances: plan.affectedInstances,
-      rolledBack: rollbackFullyOk && Boolean(codexSnapshot || modeChangedInstances.length || reloadedInstances.length),
+      rolledBack: rollbackFullyOk && Boolean(filesTouched || modeChangedInstances.length || reloadedInstances.length),
       recoveryRequired: !rollbackFullyOk,
       message: rollbackFullyOk
-        ? `应用失败：${failureMsg}${codexSnapshot || modeChangedInstances.length ? '（已完整回滚配置、模式与连接状态）' : ''}`
+        ? `应用失败：${failureMsg}${filesTouched || modeChangedInstances.length ? '（已完整回滚配置、模式与连接状态）' : ''}`
         : `应用失败：${failureMsg}；自动回滚未完全成功（${rollbackErrors.join('；')}），受影响实例已隔离，请核对后重试恢复。`,
       plan: resolveAgentExecutionPlan(db, dir, { instanceId, connectorHints: hints })
     }
@@ -968,21 +1155,42 @@ export async function rollbackInstanceBinding(
   opts: { connectorHints?: ConnectorInstanceHint[] } = {}
 ) {
   const existing = getInstanceBinding(db, instanceId)
-  const target = existing?.previousBinding
-    || (existing?.appliedBinding && (existing.applyState === 'failed' || existing.applyState === 'saved' || existing.providerId !== existing.appliedBinding.providerId)
-      ? existing.appliedBinding
-      : null)
+  if (!existing) {
+    fail('当前实例没有可回滚的上一份已应用配置快照', 409)
+  }
+  // Unambiguous rollback target selection:
+  // 1. If a newer draft / failed / isolated intent differs from appliedBinding (or apply failed), restore appliedBinding.
+  // 2. If currently running on appliedBinding (e.g. A -> B succeeded), roll back to previousBinding (A).
+  let target: { providerId: string | null; defaultModel: string | null; defaultEffort: string | null } | null = null
+  const hasUnappliedOrFailedDraft = Boolean(
+    existing.appliedBinding &&
+    (existing.applyState === 'failed' ||
+      existing.applyState === 'saved' ||
+      existing.applyState === 'pending_apply' ||
+      existing.isolatedReason ||
+      existing.providerId !== existing.appliedBinding.providerId ||
+      existing.defaultModel !== existing.appliedBinding.defaultModel ||
+      existing.defaultEffort !== existing.appliedBinding.defaultEffort)
+  )
+  if (hasUnappliedOrFailedDraft && existing.appliedBinding) {
+    target = existing.appliedBinding
+  } else if (existing.previousBinding) {
+    target = existing.previousBinding
+  } else if (existing.appliedBinding) {
+    target = existing.appliedBinding
+  }
   if (!target) {
     fail('当前实例没有可回滚的上一份已应用配置快照', 409)
   }
+  const priorIsolation = existing.isolatedReason
   saveInstanceBinding(db, dir, {
     instanceId,
-    adapterKey: existing!.adapterKey,
+    adapterKey: existing.adapterKey,
     providerId: target.providerId,
     defaultModel: target.defaultModel,
     defaultEffort: target.defaultEffort,
     applyState: 'saved',
-    isolatedReason: null
+    isolatedReason: priorIsolation
   })
   return await applyInstanceBinding(db, dir, instanceId, hooks, opts)
 }
@@ -1206,10 +1414,12 @@ export async function testAgentInstance(
           (!input.modelId || input.modelId === (plan.binding.appliedBinding?.defaultModel ?? plan.resolved.modelId)) &&
           (!input.reasoningEffort || input.reasoningEffort === (plan.binding.appliedBinding?.defaultEffort ?? plan.resolved.reasoningEffort))
         )
-        const modelConfirmed = probe.modelConfirmed === true || Boolean(probe.ok && effectiveModel)
+        // STRICT confirmation: NEVER promote accepted-only probes to confirmed!
+        const modelConfirmed = probe.modelConfirmed === true
         const providerConfirmed = probe.providerConfirmed === true
-        const effortConfirmed = probe.effortConfirmed === true || Boolean(probe.ok && plan.resolved.reasoningEffort && effectiveEffort === plan.resolved.reasoningEffort)
-        allowMarkVerified = Boolean(probe.ok && matchesAppliedBinding && modelConfirmed && !rerouted)
+        const effortConfirmed = probe.effortConfirmed === true
+        const effectiveConfirmed = Boolean(probe.ok && modelConfirmed && (!plan.resolved.reasoningEffort || effortConfirmed))
+        allowMarkVerified = Boolean(probe.ok && matchesAppliedBinding && modelConfirmed && !rerouted && (!plan.resolved.reasoningEffort || effortConfirmed))
         report = {
           kind: 'inference',
           ok: probe.ok,
@@ -1221,8 +1431,8 @@ export async function testAgentInstance(
             providerId: plan.activeProviderId,
             modelId: effectiveModel,
             reasoningEffort: effectiveEffort,
-            source: 'inference_probe',
-            confirmed: Boolean(probe.ok && modelConfirmed),
+            source: modelConfirmed ? 'inference_probe_confirmed' : 'inference_probe_accepted',
+            confirmed: effectiveConfirmed,
             modelConfirmed,
             providerConfirmed,
             effortConfirmed,
@@ -1281,4 +1491,339 @@ export function runLegacyMigration(
 
 export function detectCodexNativeProviders(codexHome: string) {
   return readCodexNativeConfig(codexHome)
+}
+
+/**
+ * Autonomous task routing helper for Maoqiu:
+ * 1. Prefers an already-configured, online, idle, non-isolated authorized instance matching the requested adapter/provider/model.
+ * 2. If none currently has the target provider active and `allowLocalSwitch !== false`, picks an idle authorized instance of the
+ *    matching adapter (verifying all shared-home siblings are authorized & idle) and locally switches it without disturbing busy instances.
+ * 3. Returns exact `nextTaskParams` for `task_delegate`, or an honest `ready: false` explanation if no safe target is available.
+ */
+export async function routeAgentTaskTarget(
+  db: DatabaseSync,
+  dir: string,
+  input: {
+    allowedInstanceIds: string[]
+    adapterKey?: AgentAdapterKey | null
+    providerId?: string | null
+    modelId?: string | null
+    reasoningEffort?: string | null
+    preferredInstanceId?: string | null
+    allowLocalSwitch?: boolean
+    connectorHints?: ConnectorInstanceHint[]
+  },
+  hooks?: AgentModelRuntimeHooks
+): Promise<{
+  ready: boolean
+  switched: boolean
+  instanceId: string | null
+  adapterKey: AgentAdapterKey | null
+  providerId: string | null
+  modelId: string | null
+  reasoningEffort: string | null
+  reason: string
+  nextTaskParams: {
+    instanceId: string
+    providerId?: string
+    modelId?: string
+    reasoningEffort?: string
+    selectionScope: 'run'
+  } | null
+  applyResult?: Awaited<ReturnType<typeof applyInstanceBinding>>
+  candidates: Array<{ instanceId: string; adapterKey: AgentAdapterKey; online: boolean; busy: boolean; activeProviderId: string | null; isolated: boolean }>
+}> {
+  ensureBuiltinProviders(db)
+  const allowedSet = new Set(input.allowedInstanceIds)
+  const hints = input.connectorHints ?? readConnectorInstanceHints(dir)
+  let targetProvider: AgentProviderRecord | null = null
+  if (input.providerId) {
+    targetProvider = getAgentProvider(db, dir, input.providerId)
+    if (!targetProvider.enabled) fail(`目标供应商「${targetProvider.name}」已停用`, 409)
+  }
+  const requiredAdapter = targetProvider?.adapterKey ?? input.adapterKey ?? null
+  if (targetProvider && input.adapterKey && targetProvider.adapterKey !== input.adapterKey) {
+    fail(`供应商「${targetProvider.name}」适配 ${targetProvider.adapterKey}，与请求的 ${input.adapterKey} 不匹配`, 409)
+  }
+  if (targetProvider && input.modelId) {
+    const modelEntry = [...targetProvider.models, ...targetProvider.cachedModels].find(m => m.id === input.modelId)
+    if (modelEntry?.disabled) fail(`模型「${input.modelId}」已在供应商「${targetProvider.name}」中停用`, 409)
+  }
+
+  const overview = listAgentInstancesOverview(db, dir, { connectorHints: hints })
+  const plans = overview.instances.filter(p => allowedSet.has(p.instanceId) && (!requiredAdapter || p.adapterKey === requiredAdapter))
+  // Prefer user/caller's preferredInstanceId first when tie-breaking
+  plans.sort((a, b) => {
+    if (input.preferredInstanceId) {
+      if (a.instanceId === input.preferredInstanceId && b.instanceId !== input.preferredInstanceId) return -1
+      if (b.instanceId === input.preferredInstanceId && a.instanceId !== input.preferredInstanceId) return 1
+    }
+    if (a.online !== b.online) return a.online ? -1 : 1
+    if (a.busy !== b.busy) return a.busy ? 1 : -1
+    return a.instanceId.localeCompare(b.instanceId)
+  })
+
+  const candidates = plans.map(p => ({
+    instanceId: p.instanceId,
+    adapterKey: p.adapterKey,
+    online: p.online,
+    busy: p.busy,
+    activeProviderId: p.activeProviderId,
+    isolated: Boolean(p.isolatedReason)
+  }))
+
+  const supportsEffortFor = (plan: ResolvedExecutionPlan) => {
+    if (!input.reasoningEffort) return true
+    if (plan.adapterKey === 'hermes' && !plan.supportedEfforts.length) return false
+    return true
+  }
+
+  // Priority 1: Already-configured, online, non-isolated, idle instance matching providerId (or adapterKey + model)
+  const readyMatch = plans.find(p =>
+    p.online &&
+    !p.isolatedReason &&
+    !p.busy &&
+    (!targetProvider || p.activeProviderId === targetProvider.id) &&
+    supportsEffortFor(p) &&
+    (!input.modelId || !p.availableModels.find(m => m.id === input.modelId)?.disabled)
+  )
+  if (readyMatch) {
+    const chosenProvider = targetProvider?.id ?? readyMatch.activeProviderId
+    const chosenModel = input.modelId ?? readyMatch.resolved.modelId
+    const chosenEffort = input.reasoningEffort ?? readyMatch.resolved.reasoningEffort
+    return {
+      ready: true,
+      switched: false,
+      instanceId: readyMatch.instanceId,
+      adapterKey: readyMatch.adapterKey,
+      providerId: chosenProvider,
+      modelId: chosenModel,
+      reasoningEffort: chosenEffort,
+      reason: `命中已就绪且空闲的实例「${readyMatch.instanceName}」（当前供应商：${chosenProvider ?? '默认'}），无需改动配置或重载。`,
+      nextTaskParams: {
+        instanceId: readyMatch.instanceId,
+        ...(chosenProvider ? { providerId: chosenProvider } : {}),
+        ...(chosenModel ? { modelId: chosenModel } : {}),
+        ...(chosenEffort ? { reasoningEffort: chosenEffort } : {}),
+        selectionScope: 'run'
+      },
+      candidates
+    }
+  }
+
+  // Priority 2: If a specific provider was requested and local switch is allowed, switch an idle authorized local instance!
+  if (targetProvider && input.allowLocalSwitch !== false) {
+    const switchCandidate = plans.find(p => {
+      if (!p.online || p.busy || p.isolatedReason || p.nodeId !== 'local') return false
+      if (!supportsEffortFor(p)) return false
+      // Ensure ALL shared-home siblings are authorized and idle so we never disrupt another running task!
+      const siblingsOk = p.affectedInstances.every(id => allowedSet.has(id) && activeRunCountFor(db, id) === 0)
+      return siblingsOk
+    })
+    if (switchCandidate) {
+      updateInstanceDefaults(db, dir, {
+        instanceId: switchCandidate.instanceId,
+        adapterKey: switchCandidate.adapterKey,
+        providerId: targetProvider.id,
+        defaultModel: input.modelId ?? targetProvider.defaultModel ?? switchCandidate.resolved.modelId,
+        defaultEffort: input.reasoningEffort ?? targetProvider.defaultEffort ?? switchCandidate.resolved.reasoningEffort
+      })
+      const applyResult = await applyInstanceBinding(db, dir, switchCandidate.instanceId, hooks, {
+        connectorHints: hints,
+        autoApplyWhenIdle: true
+      })
+      if (applyResult.applied) {
+        const chosenModel = input.modelId ?? targetProvider.defaultModel ?? applyResult.plan.resolved.modelId
+        const chosenEffort = input.reasoningEffort ?? targetProvider.defaultEffort ?? applyResult.plan.resolved.reasoningEffort
+        return {
+          ready: true,
+          switched: true,
+          instanceId: switchCandidate.instanceId,
+          adapterKey: switchCandidate.adapterKey,
+          providerId: targetProvider.id,
+          modelId: chosenModel,
+          reasoningEffort: chosenEffort,
+          reason: `已将空闲授权实例「${switchCandidate.instanceName}」局部安全切换至供应商「${targetProvider.name}」，未中断其他运行中任务。`,
+          nextTaskParams: {
+            instanceId: switchCandidate.instanceId,
+            providerId: targetProvider.id,
+            ...(chosenModel ? { modelId: chosenModel } : {}),
+            ...(chosenEffort ? { reasoningEffort: chosenEffort } : {}),
+            selectionScope: 'run'
+          },
+          applyResult,
+          candidates
+        }
+      }
+      return {
+        ready: false,
+        switched: false,
+        instanceId: switchCandidate.instanceId,
+        adapterKey: switchCandidate.adapterKey,
+        providerId: targetProvider.id,
+        modelId: input.modelId ?? null,
+        reasoningEffort: input.reasoningEffort ?? null,
+        reason: applyResult.message,
+        nextTaskParams: null,
+        applyResult,
+        candidates
+      }
+    }
+  }
+
+  // Priority 3: Check if a busy instance already matches (can queue without switching!)
+  const busyMatch = plans.find(p =>
+    p.online &&
+    !p.isolatedReason &&
+    (!targetProvider || p.activeProviderId === targetProvider.id) &&
+    supportsEffortFor(p)
+  )
+  if (busyMatch) {
+    const chosenProvider = targetProvider?.id ?? busyMatch.activeProviderId
+    const chosenModel = input.modelId ?? busyMatch.resolved.modelId
+    const chosenEffort = input.reasoningEffort ?? busyMatch.resolved.reasoningEffort
+    return {
+      ready: true,
+      switched: false,
+      instanceId: busyMatch.instanceId,
+      adapterKey: busyMatch.adapterKey,
+      providerId: chosenProvider,
+      modelId: chosenModel,
+      reasoningEffort: chosenEffort,
+      reason: `匹配实例「${busyMatch.instanceName}」已绑定目标供应商（当前忙碌中，可排队等待其空闲后执行）。`,
+      nextTaskParams: {
+        instanceId: busyMatch.instanceId,
+        ...(chosenProvider ? { providerId: chosenProvider } : {}),
+        ...(chosenModel ? { modelId: chosenModel } : {}),
+        ...(chosenEffort ? { reasoningEffort: chosenEffort } : {}),
+        selectionScope: 'run'
+      },
+      candidates
+    }
+  }
+
+  return {
+    ready: false,
+    switched: false,
+    instanceId: null,
+    adapterKey: requiredAdapter,
+    providerId: targetProvider?.id ?? null,
+    modelId: input.modelId ?? null,
+    reasoningEffort: input.reasoningEffort ?? null,
+    reason: plans.length
+      ? `当前授权范围内没有可直接执行${targetProvider ? `供应商「${targetProvider.name}」` : '目标组合'}的在线空闲实例（已有实例均在忙、离线、隔离或不支持所选推理强度）。`
+      : '当前授权范围内没有符合条件的外接 Agent 实例。',
+    nextTaskParams: null,
+    candidates
+  }
+}
+
+/**
+ * Safely reuses a migrated historical CC Switch resource (MCP / Skill / Prompt) ONLY on explicit action:
+ * - `mcp`: writes sanitized server metadata (command/args/url) into a target local Codex/Hermes config without touching secrets or other sections.
+ * - `skill`: materializes a sanitized Markdown skill reference under `<dataDir>/legacy-skills/<safe-name>.md` (non-executable).
+ * - `prompt`: exports a sanitized Markdown prompt file under `<dataDir>/legacy-prompts/<safe-name>.md` and returns its text for reuse.
+ */
+export function reuseLegacyImport(
+  db: DatabaseSync,
+  dir: string,
+  input: {
+    id: string
+    action: 'enable' | 'disable' | 'apply_native' | 'export'
+    targetInstanceId?: string | null
+    connectorHints?: ConnectorInstanceHint[]
+  }
+): {
+  item: ReturnType<typeof getLegacyImport>
+  appliedPath?: string | null
+  content?: string | null
+  message: string
+} {
+  const item = getLegacyImport(db, input.id)
+  if (input.action === 'disable') {
+    const updated = updateLegacyImport(db, item.id, { enabled: false, status: 'disabled' })
+    return { item: updated, message: `已停用历史条目「${item.name}」。` }
+  }
+  if (input.action === 'enable') {
+    const updated = updateLegacyImport(db, item.id, { enabled: true, status: 'imported' })
+    return { item: updated, message: `已标记历史条目「${item.name}」为可用。` }
+  }
+
+  const safeSlug = item.name.replace(/[^A-Za-z0-9_\u4e00-\u9fa5-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || item.id
+  if (item.kind === 'mcp') {
+    const p = item.payload || {}
+    let cfg: any = p
+    if (typeof p.server_config === 'string') {
+      try { cfg = JSON.parse(p.server_config) } catch {}
+    } else if (typeof p.config === 'string') {
+      try { cfg = JSON.parse(p.config) } catch {}
+    } else if (p.server_config && typeof p.server_config === 'object') {
+      cfg = p.server_config
+    } else if (p.config && typeof p.config === 'object') {
+      cfg = p.config
+    }
+    const command = typeof cfg.command === 'string' && cfg.command.trim() ? cfg.command.trim() : undefined
+    const args = Array.isArray(cfg.args) ? cfg.args.map(String) : undefined
+    const url = typeof cfg.url === 'string' && /^https?:\/\//i.test(cfg.url.trim()) ? cfg.url.trim() : undefined
+    if (!command && !url) {
+      fail(`历史 MCP 条目「${item.name}」缺少可安全复用的 command 或 url 字段`, 400)
+    }
+    if (input.action === 'apply_native') {
+      if (!input.targetInstanceId) fail('应用历史 MCP 到原生 Agent 需要指定 targetInstanceId', 400)
+      const hints = input.connectorHints ?? readConnectorInstanceHints(dir)
+      const plan = resolveAgentExecutionPlan(db, dir, { instanceId: input.targetInstanceId, connectorHints: hints })
+      const hint = hints.find(h => h.id === input.targetInstanceId)
+      if (plan.nodeId !== 'local' || !hint?.configurationHome) {
+        fail('只能向本机具有原生配置目录的 Agent 实例写入历史 MCP 配置', 409)
+      }
+      let appliedPath: string
+      if (plan.adapterKey === 'codex') {
+        appliedPath = upsertCodexMcpServer(hint.configurationHome, item.name, { command, args, url }).configPath
+      } else if (plan.adapterKey === 'hermes') {
+        appliedPath = upsertHermesMcpServer(hint.configurationHome, item.name, { command, args, url }).configPath
+      } else {
+        fail(`当前暂不支持自动向 ${plan.adapterKey.toUpperCase()} 写入历史 MCP，可使用导出功能手动核对`, 409)
+      }
+      const updated = updateLegacyImport(db, item.id, {
+        enabled: true,
+        status: 'preserved_native',
+        note: `已手动应用至 ${plan.instanceName} (${appliedPath})`
+      })
+      return { item: updated, appliedPath, message: `已将脱敏后的 MCP「${item.name}」写入 ${plan.instanceName} 原生配置（不含旧密钥）。` }
+    }
+    // Export sanitized JSON snippet
+    const outDir = join(dir, 'legacy-mcp')
+    mkdirSync(outDir, { recursive: true })
+    const outPath = join(outDir, `${safeSlug}.json`)
+    const content = JSON.stringify({ name: item.name, ...(command ? { command } : {}), ...(args ? { args } : {}), ...(url ? { url } : {}) }, null, 2) + '\n'
+    writeFileSync(outPath, content, { encoding: 'utf8', mode: 0o600 })
+    const updated = updateLegacyImport(db, item.id, { enabled: true, status: 'imported', note: `已导出至 ${outPath}` })
+    return { item: updated, appliedPath: outPath, content, message: `已将历史 MCP「${item.name}」脱敏导出至 ${outPath}。` }
+  }
+
+  // Skill or Prompt -> extract sanitized text content & materialize safely as Markdown
+  const p = item.payload || {}
+  const rawContent =
+    typeof p.content === 'string' ? p.content
+      : typeof p.prompt === 'string' ? p.prompt
+        : typeof p.body === 'string' ? p.body
+          : typeof p.description === 'string' ? p.description
+            : JSON.stringify(p, null, 2)
+  const folder = item.kind === 'skill' ? 'legacy-skills' : 'legacy-prompts'
+  const outDir = join(dir, folder)
+  mkdirSync(outDir, { recursive: true })
+  const outPath = join(outDir, `${safeSlug}.md`)
+  const md = `# ${item.name}\n\n> 来源：历史 CC Switch ${item.kind} 归档（已脱敏）\n\n${rawContent}\n`
+  writeFileSync(outPath, md, { encoding: 'utf8', mode: 0o600 })
+  const updated = updateLegacyImport(db, item.id, {
+    enabled: true,
+    status: 'preserved_native',
+    note: `已安全导出为可复用 Markdown：${outPath}`
+  })
+  return {
+    item: updated,
+    appliedPath: outPath,
+    content: md,
+    message: `已将历史 ${item.kind === 'skill' ? 'Skill' : '提示词'}「${item.name}」安全导出至 ${outPath}，可直接复用。`
+  }
 }

@@ -1,3 +1,4 @@
+import { listAgentInstancesOverview } from '../../agent-models/index.ts'
 import { fail, must, one, required } from '../../db/index.ts'
 import {
   control,
@@ -443,9 +444,10 @@ export const botsTasksTools: Tool[] = [
   }),
   define(
     'task_delegate',
-    '创建工作任务。可指定 modelId、reasoningEffort、providerId 控制本次执行模型/推理强度，指定 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；同项目小毛球获预授权后可用 assist 自动答复已确认事实，其它 assist 或 handoff 须用户确认。',
+    '创建工作任务。可指定 instanceId，或仅提供 adapterKey / providerId / modelId / reasoningEffort 让系统自动优先选择已就绪的授权实例（若需先切换空闲实例供应商，先调用 agent_model_manage({ action: "route", ... })）。支持 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；同项目小毛球获预授权后可用 assist 自动答复已确认事实，其它 assist 或 handoff 须用户确认。',
     {
       instanceId: 'string',
+      adapterKey: 'string',
       goal: 'string',
       workThreadId: 'string',
       taskId: 'string',
@@ -464,27 +466,55 @@ export const botsTasksTools: Tool[] = [
       teamId: 'string',
       priority: 'integer'
     },
-    ['instanceId', 'goal'],
+    ['goal'],
     {
       group: 'task',
       confirm: true,
       execute: (c, a) => {
+        let targetInstanceId = typeof a.instanceId === 'string' && a.instanceId.trim() ? a.instanceId.trim() : ''
+        if (!targetInstanceId) {
+          // Autonomous ready-instance selection from authorized pool when instanceId is omitted
+          const allowedSet = new Set(c.allowedInstances.map(i => i.id))
+          const overview = listAgentInstancesOverview(c.db, c.dir)
+          const wantedAdapter = a.adapterKey === 'codex' || a.adapterKey === 'dsh' || a.adapterKey === 'hermes' ? a.adapterKey : null
+          const wantedProvider = typeof a.providerId === 'string' && a.providerId.trim() ? a.providerId.trim() : null
+          const candidates = overview.instances
+            .filter(
+              p => allowedSet.has(p.instanceId) && p.online && !p.isolatedReason && (!wantedAdapter || p.adapterKey === wantedAdapter)
+            )
+            .sort((x, y) => {
+              const xMatch = wantedProvider ? Number(x.activeProviderId === wantedProvider) : 0
+              const yMatch = wantedProvider ? Number(y.activeProviderId === wantedProvider) : 0
+              if (xMatch !== yMatch) return yMatch - xMatch
+              if (x.busy !== y.busy) return x.busy ? 1 : -1
+              return x.instanceId.localeCompare(y.instanceId)
+            })
+          const picked = wantedProvider ? candidates.find(p => p.activeProviderId === wantedProvider) : candidates[0]
+          if (!picked) {
+            fail(
+              wantedProvider
+                ? `当前授权范围内没有已应用供应商「${wantedProvider}」的在线实例，请先调用 agent_model_manage({ action: "route", providerId: "${wantedProvider}" }) 自动切换空闲实例`
+                : '当前授权范围内没有可用的在线外接 Agent 实例，请明确指定 instanceId',
+              409
+            )
+          }
+          targetInstanceId = picked.instanceId
+        }
         if (c.actor === 'subbot' || c.principal?.executorKind === 'subbot') {
           const perms = c.principal?.subbotPermissions
-          if (!perms?.allowDelegate || !perms.allowedDelegateIds.includes(String(a.instanceId)))
-            fail('该小毛球未获准向目标 Bot 委派任务', 403)
+          if (!perms?.allowDelegate || !perms.allowedDelegateIds.includes(targetInstanceId)) fail('该小毛球未获准向目标 Bot 委派任务', 403)
         }
-        if (!c.allowedInstances.some(i => i.id === a.instanceId)) fail('实例不在当前授权范围', 403)
+        if (!c.allowedInstances.some(i => i.id === targetInstanceId)) fail('实例不在当前授权范围', 403)
         if (a.routeReason !== undefined && (typeof a.routeReason !== 'string' || a.routeReason.length > 1000))
           fail('路由依据最多 1000 字符')
         if (a.taskId) {
           const task = scopedTask(c, a.taskId)
-          if (task.instanceId !== a.instanceId || (a.workThreadId && task.workThreadId !== a.workThreadId)) {
+          if (task.instanceId !== targetInstanceId || (a.workThreadId && task.workThreadId !== a.workThreadId)) {
             fail('接续任务或工作话题与所选 Bot 不匹配', 403)
           }
         } else if (a.workThreadId) {
           const work = workThread(c, a.workThreadId)
-          if (work.instanceId !== a.instanceId) fail('工作话题不属于所选 Bot', 403)
+          if (work.instanceId !== targetInstanceId) fail('工作话题不属于所选 Bot', 403)
         }
         const refs = (a.refs ?? []).map((v: any) => ({ type: v?.type, id: v?.id }))
         return delegate(
@@ -492,6 +522,7 @@ export const botsTasksTools: Tool[] = [
           c.dir,
           {
             ...a,
+            instanceId: targetInstanceId,
             originThreadId: c.thread.id,
             projectId: c.thread.projectId,
             attachmentIds: c.attachmentIds,
@@ -499,7 +530,10 @@ export const botsTasksTools: Tool[] = [
           },
           c.current.id,
           undefined,
-          { preauthorizedFactCoordination: a.coordination === 'assist' && routineWrite(c, 'task_delegate', a) }
+          {
+            preauthorizedFactCoordination:
+              a.coordination === 'assist' && routineWrite(c, 'task_delegate', { ...a, instanceId: targetInstanceId })
+          }
         )
       }
     }

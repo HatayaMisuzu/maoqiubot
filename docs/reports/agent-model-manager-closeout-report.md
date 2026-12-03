@@ -115,3 +115,29 @@
 1. **DSH / Hermes 第三方非原生配置落盘**：当前仅 Codex 原生 TOML 支持完整的局部安全应用与回滚；DSH（profile/patch）与 Hermes（ACP 配置）仍保持原生托管，非原生自定义供应商尝试应用会明确返回 409 拒绝（不伪造已生效）。后续如需扩展 DSH/Hermes 私有写入格式，需先针对各自真实 CLI 版本补充官方配置 schema 与回滚测试。
 2. **真实在线外部供应商短推理验收（F2）**：本次未擅自消耗用户真实在线付费账号/额度；建议启动新版 `Xiaomaoqiu.exe` 后，在「外接 Agent 模型管理」中分别对已登录的 Codex / DSH / Hermes 实例点击「测推理」确认端到端真实返回。
 3. **本机日常数据库平滑升级**：尚未在本次测试中直接打开生产目录 `E:\xiaomaoqiu\data\workbench.sqlite`（保护日用数据）；v17→v19 迁移已由自动化测试覆盖，建议首次启动新版前按习惯留一份 `data/workbench.sqlite` 副本。
+
+---
+
+## 9. 最终收尾补充记录（基于 `33ef327`）
+
+围绕审查反馈的 8 项收尾目标完成了二次深度修复与验证：
+
+1. **回滚逻辑与优先级清晰化**：重写 `server/agent-models/index.ts` 中 `rollbackInstanceBinding` 的目标选择（消除混合运算符歧义），明确区分「未应用/失败草稿回退到 `appliedBinding`」与「已应用状态（A → B）回滚到 `previousBinding`（A）」，且在回滚成功前不提前清除 `isolatedReason`；同步更新前端回滚按钮可见条件。
+2. **并发独立恢复日志与损坏日志隔离**：将单文件 `agent-apply-recovery.json` 升级为按事务隔离的 `.agent-apply-journals/<journalId>.json`（保留旧单文件启动兼容），并发应用不同实例/配置目录互不覆盖或误删；`recoverInterruptedAgentApply` 遇到损坏 JSON 时归档至 `corrupt-*.bak` 并隔离受影响/在途实例；共享目录多实例 DB 写入与失败标记统一纳入 SQLite `transaction(db, ...)`；文件备份先于任何写入落盘，中途异常亦按磁盘备份字节级校验回滚。
+3. **DSH 与 Hermes 真实自定义供应商原生应用**：基于本机实装版本协议（DSH `0.2.2-rc.5` Cordis `profiles/<profile>/cordis.patch.yml` + `.credentials.yaml`；Hermes `config.yaml` `providers`/`model` + `.env`），在 `server/agent-models/native-config.ts` 与 `server/agent-models/index.ts` 实现无损局部写入与回滚（保留既有供应商、DeepSeek 账号记录、注释与其他配置段，且 `env_key` 模式绝不改动凭据文件）。
+4. **毛球自主选型与低摩擦调度**：`agent_model_manage` 新增 `action: 'route'`（无需额外确认），优先命中已就绪空闲实例，无命中时在授权范围内安全局部切换空闲实例并避开运行中任务；`task_delegate` 支持省略 `instanceId` 按 `providerId`/`adapterKey` 自动择优派发；取消对 Codex 自定义模型与 `ultra`/`minimal` 等合法推理强度的不合理硬拦截。
+5. **严格三阶段生效确认（杜绝假确认）**：在 `contracts/node.ts`、`connector/adapters/codex.ts`、`connector/adapters/acp.ts`、`server/tasks/index.ts`、`server/agent-models/resolver.ts`、`server/index.ts` 中独立追踪 `stage`（`requested`/`accepted`/`confirmed`/`rerouted`）、`modelConfirmed` 与 `effortConfirmed`，绝不因 `turn/completed` 或旧探测记录伪造未回传的模型/推理强度确认。
+6. **历史 MCP / Skills / 提示词安全复用**：新增 `reuseLegacyImport`、`POST /api/v1/agent-models/legacy-imports/:id/reuse` 及 Tab 4 操作按钮，支持将历史提示词/Skill 导出为脱敏 Markdown、将历史 MCP 脱敏写入 Codex/Hermes 原生配置或启停归档。
+
+### 最新验证与发行产物（基于 `33ef327` + 本轮 14 个文件改动）
+- `npm.cmd run check`：通过（0 错误）
+- `npm.cmd run check:unused`：通过（86 个 JS/CJS/MJS 文件 + TS 源码）
+- `npm.cmd run format:check`：通过
+- `npm.cmd test`：**213 passed, 0 failed, 1 skipped**（1 项为 POSIX 专用 SIGTERM 测试）
+- `npm.cmd run test:e2e`：**30 passed, 0 failed**（17.9s）
+- `git diff --check`：通过（0 告警）
+- `npm.cmd run package:desktop`：通过
+  - 最新完整包：`E:\xiaomaoqiu\dist\Xiaomaoqiu-win32-x64\Xiaomaoqiu.exe`
+  - 本轮自动归档旧包：`E:\xiaomaoqiu\backups\desktop-packages\Xiaomaoqiu-win32-x64-20261203-235040`
+- `node scripts/smoke-closeout-desktop.mjs`：通过（独立中文路径启动封装 EXE，退出码 `0`）
+- **未代跑项（诚实标注）**：仍未擅自消耗用户个人在线第三方供应商真实付费额度执行实机推理；请在启动新版 `Xiaomaoqiu.exe` 后按需对真实在线 Codex / DSH / Hermes 实例执行一次「测推理」确认。

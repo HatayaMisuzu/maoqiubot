@@ -37,6 +37,7 @@ import {
   resetAgentSelectionOrBinding,
   resolveAgentExecutionPlan,
   rollbackInstanceBinding,
+  routeAgentTaskTarget,
   selectThreadOrRunModel,
   testAgentInstance,
   updateInstanceDefaults
@@ -207,16 +208,19 @@ export const workbenchTools: Tool[] = [
   ),
   define(
     'agent_model_manage',
-    '毛球原生外接 Agent（Codex / DSH / Hermes）模型与供应商管理工具：list 列出已授权实例与供应商目录；inspect 查看实例绑定、原生配置、模型目录、冲突与状态；discover 发现/刷新可用模型；resolve 预演本次执行的供应商/模型/推理强度解析结果；select 设置本次或本话题的模型/供应商/推理强度（不影响长期默认）；apply 对目标实例执行局部安全应用（空闲时局部重载，忙碌时挂起 pending_apply，失败自动回滚）；rollback 回滚至上一份已应用配置；test 分层验证（config/handshake/discover/inference）；reset 重置话题选择或实例默认；update_defaults 修改实例长期默认供应商/模型/推理强度（需用户确认）。绝不读取或暴露任何 API 密钥或 auth.json 原文。',
+    '毛球原生外接 Agent（Codex / DSH / Hermes）模型与供应商管理工具：route 根据任务需要的 adapterKey/providerId/modelId/reasoningEffort 自动选择已就绪实例，或在授权范围内自主对空闲实例执行局部安全切换（不中断运行中任务、无需频繁向用户确认），返回可直接传给 task_delegate 的参数；list 列出已授权实例与供应商目录；inspect 查看实例绑定、原生配置、模型目录、冲突与状态；discover 发现/刷新可用模型；resolve 预演解析结果；select 设置本次或本话题的模型/供应商/推理强度；apply 执行局部安全应用；rollback 回滚至上一份已应用配置；test 分层验证（config/handshake/discover/inference）；reset 重置话题选择或实例默认；update_defaults 修改长期默认（需确认）。绝不读取或暴露任何 API 密钥或 auth.json 原文。',
     {
       action: 'string',
+      adapterKey: 'string',
       instanceId: 'string',
+      preferredInstanceId: 'string',
       providerId: 'string',
       threadId: 'string',
       modelId: 'string',
       reasoningEffort: 'string',
       scope: 'string',
-      testKind: 'string'
+      testKind: 'string',
+      allowLocalSwitch: 'boolean'
     },
     ['action'],
     {
@@ -250,6 +254,34 @@ export const workbenchTools: Tool[] = [
           if (unauthSibling) {
             fail(`该操作会影响共享原生配置目录的未授权实例「${unauthSibling}」，已拒绝执行`, 403)
           }
+        }
+        if (action === 'route') {
+          const preferred =
+            typeof a.preferredInstanceId === 'string' && a.preferredInstanceId
+              ? assertAuthorizedInstance(a.preferredInstanceId)
+              : typeof a.instanceId === 'string' && a.instanceId
+                ? assertAuthorizedInstance(a.instanceId)
+                : null
+          const providerId = typeof a.providerId === 'string' && a.providerId ? a.providerId : null
+          if (providerId) {
+            const prov = getAgentProvider(c.db, c.dir, providerId)
+            if (!allowedAdapters.has(prov.adapterKey)) fail('目标供应商不在当前授权实例类型范围内', 403)
+          }
+          const adapterKey = a.adapterKey === 'codex' || a.adapterKey === 'dsh' || a.adapterKey === 'hermes' ? a.adapterKey : null
+          return await routeAgentTaskTarget(
+            c.db,
+            c.dir,
+            {
+              allowedInstanceIds: [...allowedIds],
+              adapterKey,
+              providerId,
+              modelId: typeof a.modelId === 'string' && a.modelId ? a.modelId : null,
+              reasoningEffort: typeof a.reasoningEffort === 'string' && a.reasoningEffort ? a.reasoningEffort : null,
+              preferredInstanceId: preferred,
+              allowLocalSwitch: a.allowLocalSwitch !== false
+            },
+            c.agentModelHooks
+          )
         }
         if (action === 'list') {
           const overview = listAgentInstancesOverview(c.db, c.dir)

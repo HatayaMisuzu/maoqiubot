@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import YAML from 'yaml'
 import {
   applyInstanceBinding,
   discoverAgentModels,
@@ -14,9 +15,13 @@ import {
   listLegacyImports,
   migratePlaintextCredentials,
   processPendingAppliesForInstance,
+  readDshNativeConfig,
+  readHermesNativeConfig,
   recoverInterruptedAgentApply,
   resolveAgentExecutionPlan,
   resolveAndValidateDispatch,
+  reuseLegacyImport,
+  rollbackInstanceBinding,
   runLegacyMigration,
   saveAgentProvider,
   selectThreadOrRunModel,
@@ -110,7 +115,9 @@ rl.on('line', line => {
     appendFileSync(logPath, JSON.stringify({
       modelProvider, baseUrl, threadId: params.threadId, turnId, model: chosenModel, effort: chosenEffort
     }) + '\\n')
-    const simulateReroute = typeof params.input?.[0]?.text === 'string' && params.input[0].text.includes('TRIGGER_REROUTE')
+    const promptText = typeof params.input?.[0]?.text === 'string' ? params.input[0].text : ''
+    const simulateReroute = promptText.includes('TRIGGER_REROUTE')
+    const simulateUnconfirmed = promptText.includes('TRIGGER_UNCONFIRMED')
     if (simulateReroute) {
       // Emit model/rerouted BEFORE turn/start response to verify late ack never overwrites reroute!
       send({ method: 'turn/started', params: { threadId: params.threadId, turn: { id: turnId, status: 'inProgress' } } })
@@ -120,7 +127,10 @@ rl.on('line', line => {
       send({ id, result: { turn: { id: turnId, status: 'inProgress' } } })
       setTimeout(() => {
         send({ method: 'item/completed', params: { threadId: params.threadId, turnId, item: { id: 'msg-' + turnId, type: 'agentMessage', text: 'OK from ' + modelProvider } } })
-        send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: turnId, status: 'completed' } } })
+        const completedTurn = simulateUnconfirmed
+          ? { id: turnId, status: 'completed' }
+          : { id: turnId, status: 'completed', model: simulateReroute ? 'rerouted-real-model' : chosenModel, ...(chosenEffort ? { effort: chosenEffort } : {}) }
+        send({ method: 'turn/completed', params: { threadId: params.threadId, turn: completedTurn } })
       }, 25)
     }, simulateReroute ? 20 : 5)
   } else if (method === 'turn/interrupt' || method === 'turn/steer' || method === 'thread/read' || method === 'thread/turns/list' || method === 'thread/fork' || method === 'thread/archive' || method === 'thread/unarchive') {
@@ -331,9 +341,22 @@ test('R01/R03/R04/R06 真实全链路集成：Server + WebSocket Connector + 双
   const tmRow = app.db.prepare('SELECT current, effectiveSource FROM thread_models WHERE threadId=?').get(thId)
   assert.equal(tmRow.current, 'rerouted-real-model')
   assert.equal(tmRow.effectiveSource, 'rerouted')
+
+  // 6. Strict 3-stage confirmation: when native server completes WITHOUT echoing model/effort, NEVER fake confirmed=true!
+  const unconfTh = await apiCall('/threads', 'POST', { instanceId: 'codex-a', title: 'unconfirmed-test' })
+  const unconfId = unconfTh.data.id
+  const run4 = await apiCall(`/threads/${unconfId}/messages`, 'POST', { text: 'TRIGGER_UNCONFIRMED check honesty' })
+  await waitFor(() => app.db.prepare('SELECT status FROM runs WHERE id=?').get(run4.data.runId)?.status === 'completed')
+  const unconfTm = app.db.prepare('SELECT current, effectiveSource FROM thread_models WHERE threadId=?').get(unconfId)
+  assert.equal(unconfTm.effectiveSource, 'accepted')
+  const unconfPlan = await apiCall(`/agent-models/instances/codex-a?threadId=${encodeURIComponent(unconfId)}`)
+  assert.equal(unconfPlan.data.effective.stage, 'accepted')
+  assert.equal(unconfPlan.data.effective.modelConfirmed, false)
+  assert.equal(unconfPlan.data.effective.effortConfirmed, false)
+  assert.equal(unconfPlan.data.effective.confirmed, false)
 })
 
-test('R02/R03 故障注入与安全边界：DSH/Hermes 非原生写入拒绝、中断恢复日志、部分回滚隔离、pending_apply 自动触发', async t => {
+test('R01/R02/R03 真实 DSH/Hermes 供应商应用、A→B→A 回滚、并发恢复日志隔离、损坏日志隔离与 pending_apply', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'maoqiu-closeout-b-'))
   const db = openDatabase(dir)
   t.after(() => {
@@ -341,27 +364,165 @@ test('R02/R03 故障注入与安全边界：DSH/Hermes 非原生写入拒绝、�
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
 
-  // 1. DSH custom non-native provider apply MUST fail honestly instead of pretending applied!
+  // 1. REAL DSH custom provider apply (Cordis YAML + .credentials.yaml preserving existing providers & account records) + rollback!
+  const dshHome = join(dir, 'dsh-home')
+  mkdirSync(join(dshHome, 'profiles', 'acp'), { recursive: true })
+  const initialDshPatch = YAML.stringify([
+    {
+      id: 'llm-pi-ai',
+      config: {
+        providers: {
+          existing_vendor: {
+            displayName: 'Existing Vendor',
+            apiKeyEnv: 'EXISTING_KEY',
+            api: 'openai-completions',
+            baseURL: 'https://existing.invalid/v1',
+            models: [{ id: 'existing-m1', name: 'Existing M1' }]
+          }
+        }
+      }
+    }
+  ])
+  const initialDshCreds = YAML.stringify({
+    version: 1,
+    refs: { DEEPSEEK_API_KEY: 'ds-orig-secret' },
+    records: { 'deepseek-account-platform/default': { kind: 'grant', payload: { version: 1, token: 'keep-me' } } }
+  })
+  writeFileSync(join(dshHome, 'profiles', 'acp', 'cordis.patch.yml'), initialDshPatch, 'utf8')
+  writeFileSync(join(dshHome, '.credentials.yaml'), initialDshCreds, 'utf8')
   db.prepare(`INSERT INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId,runtimeScopeId)
     VALUES('dsh-1','local','DSH','dsh',?,'["run"]',?,1,'{}','default',?)`).run(dir, new Date().toISOString(), 'b'.repeat(64))
+  const dshHints = [{ id: 'dsh-1', adapterKey: 'dsh', configurationHome: dshHome, args: ['--profile', 'acp'], editable: true }]
   const { provider: dshCustom } = saveAgentProvider(db, dir, {
-    name: 'DSH 自定义', adapterKey: 'dsh', authMode: 'api_key', baseUrl: 'https://dsh-custom.invalid/v1', apiKey: 'sk-dsh-123'
+    id: 'dsh_xingchi', name: 'DSH 星驰', adapterKey: 'dsh', authMode: 'api_key',
+    baseUrl: 'https://dsh-custom.invalid/v1/responses', wireApi: 'responses', apiKey: 'sk-dsh-123',
+    defaultModel: 'gpt-6-fast', defaultEffort: 'xhigh', models: ['gpt-6-fast']
   })
-  updateInstanceDefaults(db, dir, { instanceId: 'dsh-1', providerId: dshCustom.id })
-  await assert.rejects(() => applyInstanceBinding(db, dir, 'dsh-1'), /仅支持原生配置/)
+  updateInstanceDefaults(db, dir, { instanceId: 'dsh-1', providerId: dshCustom.id, defaultModel: 'gpt-6-fast', defaultEffort: 'xhigh' })
+  const dshApplied = await applyInstanceBinding(db, dir, 'dsh-1', { reloadInstance: async () => ({ ok: true }) }, { connectorHints: dshHints })
+  assert.equal(dshApplied.applied, true)
+  const dshRead = readDshNativeConfig(dshHome, ['--profile', 'acp'])
+  assert.ok(dshRead.providers.existing_vendor, 'existing DSH provider preserved')
+  assert.equal(dshRead.providers.dsh_xingchi.baseURL, 'https://dsh-custom.invalid/v1/responses')
+  assert.equal(dshRead.providers.dsh_xingchi.api, 'openai-responses')
+  assert.equal(dshRead.defaultProvider, 'dsh_xingchi')
+  assert.equal(dshRead.defaultModel, 'gpt-6-fast')
+  const dshCredsAfter = YAML.parse(readFileSync(join(dshHome, '.credentials.yaml'), 'utf8'))
+  assert.equal(dshCredsAfter.refs.DEEPSEEK_API_KEY, 'ds-orig-secret')
+  assert.equal(dshCredsAfter.refs.DSH_XINGCHI_API_KEY, 'sk-dsh-123')
+  assert.equal(dshCredsAfter.records['deepseek-account-platform/default'].payload.token, 'keep-me')
 
-  // 2. Partial rollback failure marks instance isolated and blocks subsequent dispatch!
+  // Simulate DSH reload failure on second provider -> BOTH cordis.patch.yml and .credentials.yaml roll back!
+  const { provider: dshFailProv } = saveAgentProvider(db, dir, {
+    id: 'dsh_bad', name: 'DSH Bad', adapterKey: 'dsh', authMode: 'api_key',
+    baseUrl: 'https://dsh-bad.invalid/v1', apiKey: 'sk-bad-999', defaultModel: 'bad-model'
+  })
+  updateInstanceDefaults(db, dir, { instanceId: 'dsh-1', providerId: dshFailProv.id, defaultModel: 'bad-model' })
+  const dshFailed = await applyInstanceBinding(db, dir, 'dsh-1', { reloadInstance: async () => ({ ok: false, error: 'DSH reload failed' }) }, { connectorHints: dshHints })
+  assert.equal(dshFailed.applied, false)
+  assert.equal(dshFailed.rolledBack, true)
+  assert.equal(readDshNativeConfig(dshHome, ['--profile', 'acp']).defaultProvider, 'dsh_xingchi')
+  assert.equal(YAML.parse(readFileSync(join(dshHome, '.credentials.yaml'), 'utf8')).refs.DSH_BAD_API_KEY, undefined)
+
+  // 2. REAL Hermes custom provider apply (config.yaml preserving comments/unrelated keys + .env) + rollback!
+  const hermesHome = join(dir, 'hermes-home')
+  mkdirSync(hermesHome, { recursive: true })
+  const initialHermesYaml = '# user hermes comment\npersonality: warm\nmodel:\n  default: old-m\n  provider: old-p\n'
+  writeFileSync(join(hermesHome, 'config.yaml'), initialHermesYaml, 'utf8')
+  writeFileSync(join(hermesHome, '.env'), 'EXISTING_ENV=keep\n', 'utf8')
+  db.prepare(`INSERT INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId,runtimeScopeId)
+    VALUES('hermes-1','local','Hermes','hermes',?,'["run"]',?,1,'{}','default',?)`).run(dir, new Date().toISOString(), 'e'.repeat(64))
+  const hermesHints = [{ id: 'hermes-1', adapterKey: 'hermes', configurationHome: hermesHome, editable: true }]
+  const { provider: hermesProv } = saveAgentProvider(db, dir, {
+    id: 'hermes_relay', name: 'Hermes 中转', adapterKey: 'hermes', authMode: 'api_key',
+    baseUrl: 'https://hermes-relay.invalid', wireApi: 'responses', apiKey: 'sk-hermes-777',
+    defaultModel: 'gpt-6-sol', defaultEffort: 'high', models: ['gpt-6-sol']
+  })
+  updateInstanceDefaults(db, dir, { instanceId: 'hermes-1', providerId: hermesProv.id, defaultModel: 'gpt-6-sol', defaultEffort: 'high' })
+  const hermesApplied = await applyInstanceBinding(db, dir, 'hermes-1', { reloadInstance: async () => ({ ok: true }) }, { connectorHints: hermesHints })
+  assert.equal(hermesApplied.applied, true)
+  const hermesTextAfter = readFileSync(join(hermesHome, 'config.yaml'), 'utf8')
+  assert.match(hermesTextAfter, /# user hermes comment/)
+  assert.match(hermesTextAfter, /personality:\s*warm/)
+  const hermesSummary = readHermesNativeConfig(hermesHome)
+  assert.equal(hermesSummary.defaultProvider, 'hermes_relay')
+  assert.equal(hermesSummary.defaultModel, 'gpt-6-sol')
+  assert.equal(hermesSummary.defaultReasoningEffort, 'high')
+  assert.equal(hermesSummary.providers.hermes_relay.apiMode, 'codex_responses')
+  const hermesEnvAfter = readFileSync(join(hermesHome, '.env'), 'utf8')
+  assert.match(hermesEnvAfter, /EXISTING_ENV=keep/)
+  assert.match(hermesEnvAfter, /HERMES_HERMES_RELAY_API_KEY=sk-hermes-777/)
+
+  // 3. A -> B -> rollback -> A (and A -> B -> fail C -> rollback -> B -> rollback -> A)
   const codexHome = join(dir, 'codex-iso')
   mkdirSync(codexHome, { recursive: true })
   writeFileSync(join(codexHome, 'config.toml'), 'model_provider = "old"\n', 'utf8')
   db.prepare(`INSERT INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId,runtimeScopeId)
     VALUES('codex-iso','local','Codex Iso','codex',?,'["run"]',?,1,'{}','default',?)`).run(dir, new Date().toISOString(), 'c'.repeat(64))
+  const { provider: pA } = saveAgentProvider(db, dir, {
+    id: 'p_a', name: 'Prov A', adapterKey: 'codex', authMode: 'api_key', baseUrl: 'https://a.invalid/v1', apiKey: 'sk-a', defaultModel: 'm-a'
+  })
+  const { provider: pB } = saveAgentProvider(db, dir, {
+    id: 'p_b', name: 'Prov B', adapterKey: 'codex', authMode: 'api_key', baseUrl: 'https://b.invalid/v1', apiKey: 'sk-b', defaultModel: 'm-b'
+  })
+  const hints = [{ id: 'codex-iso', adapterKey: 'codex', configurationHome: codexHome, codexProviderMode: 'native', editable: true }]
+  updateInstanceDefaults(db, dir, { instanceId: 'codex-iso', providerId: pA.id, defaultModel: 'm-a' })
+  assert.equal((await applyInstanceBinding(db, dir, 'codex-iso', { reloadInstance: async () => ({ ok: true }) }, { connectorHints: hints })).applied, true)
+  updateInstanceDefaults(db, dir, { instanceId: 'codex-iso', providerId: pB.id, defaultModel: 'm-b' })
+  assert.equal((await applyInstanceBinding(db, dir, 'codex-iso', { reloadInstance: async () => ({ ok: true }) }, { connectorHints: hints })).applied, true)
+  assert.equal(getInstanceBinding(db, 'codex-iso').appliedBinding.providerId, pB.id)
+  assert.equal(getInstanceBinding(db, 'codex-iso').previousBinding.providerId, pA.id)
+
+  // Rollback from B MUST restore A cleanly on DB and config.toml!
+  const rbToA = await rollbackInstanceBinding(db, dir, 'codex-iso', { reloadInstance: async () => ({ ok: true }) }, { connectorHints: hints })
+  assert.equal(rbToA.applied, true)
+  assert.equal(getInstanceBinding(db, 'codex-iso').appliedBinding.providerId, pA.id)
+  assert.match(readFileSync(join(codexHome, 'config.toml'), 'utf8'), /model_provider = "p_a"/)
+
+  // 4. Concurrent multi-instance applies use independent per-transaction journals (NEVER overwrite or delete each other!)
+  const codexHome2 = join(dir, 'codex-conc-2')
+  mkdirSync(codexHome2, { recursive: true })
+  writeFileSync(join(codexHome2, 'config.toml'), 'model_provider = "init2"\n', 'utf8')
+  db.prepare(`INSERT INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId,runtimeScopeId)
+    VALUES('codex-2','local','Codex 2','codex',?,'["run"]',?,1,'{}','default',?)`).run(dir, new Date().toISOString(), 'f'.repeat(64))
+  const concHints = [
+    ...hints,
+    { id: 'codex-2', adapterKey: 'codex', configurationHome: codexHome2, codexProviderMode: 'native', editable: true }
+  ]
+  updateInstanceDefaults(db, dir, { instanceId: 'codex-iso', providerId: pB.id, defaultModel: 'm-b' })
+  updateInstanceDefaults(db, dir, { instanceId: 'codex-2', providerId: pA.id, defaultModel: 'm-a' })
+  const jDir = join(dir, '.agent-apply-journals')
+  let releaseFirst
+  const firstHold = new Promise(r => { releaseFirst = r })
+  let journalsWhileBothInFlight = 0
+  let journalsAfterSecondDone = 0
+  const apply1 = applyInstanceBinding(db, dir, 'codex-iso', {
+    reloadInstance: async () => {
+      await firstHold
+      return { ok: true }
+    }
+  }, { connectorHints: concHints })
+  await new Promise(r => setTimeout(r, 30))
+  const apply2 = applyInstanceBinding(db, dir, 'codex-2', {
+    reloadInstance: async () => {
+      journalsWhileBothInFlight = readdirSync(jDir).filter(f => f.endsWith('.json')).length
+      return { ok: true }
+    }
+  }, { connectorHints: concHints })
+  assert.equal((await apply2).applied, true)
+  journalsAfterSecondDone = readdirSync(jDir).filter(f => f.endsWith('.json')).length
+  releaseFirst()
+  assert.equal((await apply1).applied, true)
+  assert.equal(journalsWhileBothInFlight, 2, 'both concurrent journals exist independently')
+  assert.equal(journalsAfterSecondDone, 1, 'finishing apply2 never deletes apply1 journal')
+  assert.equal(readdirSync(jDir).filter(f => f.endsWith('.json')).length, 0)
+
+  // 5. Partial rollback failure marks instance isolated + per-transaction startup recovery restores it!
+  writeFileSync(join(codexHome, 'config.toml'), 'model_provider = "old"\n', 'utf8')
   const { provider: pIso } = saveAgentProvider(db, dir, {
     name: 'Iso Prov', adapterKey: 'codex', authMode: 'api_key', baseUrl: 'https://iso.invalid/v1', apiKey: 'sk-iso-123'
   })
-  const hints = [{ id: 'codex-iso', adapterKey: 'codex', configurationHome: codexHome, codexProviderMode: 'official', editable: true }]
   updateInstanceDefaults(db, dir, { instanceId: 'codex-iso', providerId: pIso.id })
-
   let modeCalls = 0
   const failedPartial = await applyInstanceBinding(db, dir, 'codex-iso', {
     syncDesktopInstanceMode: async () => {
@@ -370,24 +531,31 @@ test('R02/R03 故障注入与安全边界：DSH/Hermes 非原生写入拒绝、�
       return { ok: false, error: '回滚写入连接器配置失败' }
     },
     reloadInstance: async () => ({ ok: false, error: '握手失败' })
-  }, { connectorHints: hints })
+  }, { connectorHints: [{ id: 'codex-iso', adapterKey: 'codex', configurationHome: codexHome, codexProviderMode: 'official', editable: true }] })
   assert.equal(failedPartial.applied, false)
   assert.equal(failedPartial.rolledBack, false)
   assert.equal(failedPartial.recoveryRequired, true)
   assert.ok(getInstanceBinding(db, 'codex-iso').isolatedReason)
   assert.throws(() => resolveAndValidateDispatch(db, dir, { instanceId: 'codex-iso', connectorHints: hints }), /恢复隔离状态/)
 
-  // 3. Startup recovery journal restores config.toml & cleans up journal!
-  const journalPath = join(dir, 'agent-apply-recovery.json')
-  assert.equal(existsSync(journalPath), true)
+  assert.equal(readdirSync(jDir).filter(f => f.endsWith('.json')).length, 1)
   const rec = await recoverInterruptedAgentApply(db, dir, {
-    syncDesktopInstanceMode: async () => ({ ok: true })
+    syncDesktopInstanceMode: async () => ({ ok: true }),
+    reloadInstance: async () => ({ ok: true })
   })
   assert.equal(rec.recovered, true)
-  assert.equal(existsSync(journalPath), false)
+  assert.equal(readdirSync(jDir).filter(f => f.endsWith('.json')).length, 0)
   assert.equal(readFileSync(join(codexHome, 'config.toml'), 'utf8'), 'model_provider = "old"\n')
 
-  // 4. pending_apply automatically applies when active run transitions to completed!
+  // 6. Corrupt recovery journal is quarantined and isolates affected instance instead of silently succeeding!
+  writeFileSync(join(jDir, 'broken.json'), '{"instanceId":"codex-iso", BROKEN JSON', 'utf8')
+  const corruptRec = await recoverInterruptedAgentApply(db, dir)
+  assert.equal(corruptRec.isolated, true)
+  assert.equal(existsSync(join(jDir, 'broken.json')), false)
+  assert.ok(readdirSync(jDir).some(f => f.startsWith('corrupt-') && f.endsWith('.bak')))
+  assert.match(getInstanceBinding(db, 'codex-iso').isolatedReason || '', /损坏/)
+
+  // 7. pending_apply automatically applies when active run transitions to completed!
   db.prepare(`INSERT INTO threads(id,title,instanceId,projectId,taskId,sessionId,createdAt,kind,state,source,lastActivity)
     VALUES('th-p','p','codex-iso',NULL,NULL,NULL,?,'native','active','direct',?)`).run(new Date().toISOString(), new Date().toISOString())
   db.prepare(`INSERT INTO runs(id,threadId,taskId,instanceId,status,nativeRunId,pendingRequest,createdAt)
@@ -504,4 +672,80 @@ test('R05/R06/R07 目录严格隔离、跨项目/共享目录越权拦截、无 
   const legacyItems = listLegacyImports(db)
   assert.equal(legacyItems.length, 3)
   assert.equal(legacyItems.every(i => i.enabled === false), true)
+
+  // 6. Safe reuse of migrated MCP / Skill / Prompt (export Markdown + surgical Codex MCP upsert without secrets)
+  const skillItem = legacyItems.find(x => x.kind === 'skill')
+  const promptItem = legacyItems.find(x => x.kind === 'prompt')
+  const mcpItem = legacyItems.find(x => x.kind === 'mcp')
+  const expPrompt = reuseLegacyImport(db, dir, { id: promptItem.id, action: 'export' })
+  assert.ok(expPrompt.appliedPath && existsSync(expPrompt.appliedPath))
+  assert.match(readFileSync(expPrompt.appliedPath, 'utf8'), /be concise/)
+  const expSkill = reuseLegacyImport(db, dir, { id: skillItem.id, action: 'export' })
+  assert.ok(expSkill.appliedPath && existsSync(expSkill.appliedPath))
+
+  const mcpCodexHome = join(dir, 'mcp-codex-home')
+  mkdirSync(mcpCodexHome, { recursive: true })
+  writeFileSync(join(mcpCodexHome, 'config.toml'), 'model_provider = "keep"\n', 'utf8')
+  const appliedMcp = reuseLegacyImport(db, dir, {
+    id: mcpItem.id,
+    action: 'apply_native',
+    targetInstanceId: 'codex-1',
+    connectorHints: [{ id: 'codex-1', adapterKey: 'codex', configurationHome: mcpCodexHome, editable: true }]
+  })
+  assert.equal(appliedMcp.item.enabled, true)
+  const mcpToml = readFileSync(join(mcpCodexHome, 'config.toml'), 'utf8')
+  assert.match(mcpToml, /model_provider = "keep"/)
+  assert.match(mcpToml, /\[mcp_servers\.ext-mcp\]/)
+  assert.match(mcpToml, /command = "npx mcp"/)
+
+  // 7. Autonomous Maoqiu `agent_model_manage({ action: 'route' })` + `task_delegate` without `instanceId`!
+  const idleHome = join(dir, 'idle-codex-home')
+  mkdirSync(idleHome, { recursive: true })
+  writeFileSync(join(dir, 'desktop-connector.json'), JSON.stringify({
+    nodeId: 'local',
+    instances: [
+      { id: 'codex-1', name: 'Codex 1', adapterKey: 'codex', workspaceRef: dir, codexProviderMode: 'native', env: { CODEX_HOME: mcpCodexHome } },
+      { id: 'codex-idle', name: 'Codex Idle', adapterKey: 'codex', workspaceRef: dir, codexProviderMode: 'native', env: { CODEX_HOME: idleHome } }
+    ]
+  }), 'utf8')
+  db.prepare(`INSERT INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId,runtimeScopeId)
+    VALUES('codex-idle','local','Codex Idle','codex',?,'["run"]',?,1,'{}','default',?)`).run(dir, new Date().toISOString(), '9'.repeat(64))
+  // Make codex-1 busy so autonomous route leaves codex-1 untouched and switches codex-idle instead!
+  db.prepare(`INSERT INTO threads(id,title,instanceId,projectId,taskId,sessionId,createdAt,kind,state,source,lastActivity)
+    VALUES('th-busy-r','busy','codex-1',NULL,NULL,NULL,?,'native','active','direct',?)`).run(new Date().toISOString(), new Date().toISOString())
+  db.prepare(`INSERT INTO runs(id,threadId,taskId,instanceId,status,nativeRunId,pendingRequest,createdAt)
+    VALUES('run-busy-r','th-busy-r',NULL,'codex-1','running',NULL,NULL,?)`).run(new Date().toISOString())
+  const mainThreadId = String(db.prepare("SELECT id FROM threads WHERE kind='main' LIMIT 1").get().id)
+  db.prepare(`INSERT INTO messages(id,threadId,role,kind,text,data,refs,taskId,createdAt)
+    VALUES('msg-route-1',?,'user','text','请自主选模型派发','{}','[]',NULL,?)`).run(mainThreadId, new Date().toISOString())
+  const routeCtx = {
+    db, dir, actor: 'user',
+    thread: { id: mainThreadId, instanceId: 'main', projectId: null },
+    current: { id: 'msg-route-1' },
+    allowedInstances: [
+      { id: 'codex-1', name: 'Codex 1', adapterKey: 'codex', online: true },
+      { id: 'codex-idle', name: 'Codex Idle', adapterKey: 'codex', online: true }
+    ],
+    attachmentIds: [], materials: [],
+    agentModelHooks: { reloadInstance: async () => ({ ok: true }) }
+  }
+  const routeCall = toolCall(routeCtx, 'agent_model_manage', JSON.stringify({
+    action: 'route', providerId: provB.id, modelId: 'gpt-5-ultra', reasoningEffort: 'ultra'
+  }))
+  assert.equal(routeCall.confirm, false, 'autonomous route needs no extra confirmation')
+  const routeRes = await routeCall.execute()
+  assert.equal(routeRes.ready, true)
+  assert.equal(routeRes.switched, true)
+  assert.equal(routeRes.instanceId, 'codex-idle')
+  assert.equal(routeRes.nextTaskParams.providerId, provB.id)
+  // Second route for the SAME provider immediately reuses already-ready codex-idle with switched=false!
+  const routeAgain = await toolCall(routeCtx, 'agent_model_manage', JSON.stringify({ action: 'route', providerId: provB.id })).execute()
+  assert.equal(routeAgain.ready, true)
+  assert.equal(routeAgain.switched, false)
+  assert.equal(routeAgain.instanceId, 'codex-idle')
+  // task_delegate works WITHOUT explicit instanceId when providerId matches an online ready instance!
+  const autoDel = toolCall(routeCtx, 'task_delegate', JSON.stringify({
+    providerId: provB.id, modelId: 'gpt-5-ultra', reasoningEffort: 'ultra', goal: '自主路由派发验证'
+  })).execute()
+  assert.equal(db.prepare('SELECT instanceId FROM tasks WHERE id=?').get(autoDel.taskId).instanceId, 'codex-idle')
 })
