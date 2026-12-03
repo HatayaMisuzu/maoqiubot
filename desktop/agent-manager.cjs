@@ -4,12 +4,11 @@ const { join } = require('node:path')
 const { DatabaseSync } = require('node:sqlite')
 
 /**
- * Native Agent Model Management compatibility layer.
+ * Read-only legacy CC Switch storage & DSH historical usage helper.
  * External Agent (Codex / DSH / Hermes) provider & model management is now built natively
  * into Maoqiu (`server/agent-models/` and `web-demo/agent-management.js`).
- * This module retains read-only legacy `cc-switch.db` discovery for migration and historical
- * DSH usage log inspection without spawning any standalone `agent-manager.exe` binary or
- * stopping the local connector.
+ * This module ONLY locates legacy read-only `cc-switch.db` files for one-time migration and
+ * historical DSH usage log inspection; it never launches any external binary or mutates config.
  */
 function createAgentManager({ userData }) {
   const stateDir = join(userData, 'agent-manager')
@@ -64,24 +63,7 @@ function createAgentManager({ userData }) {
     return [stateDir]
   }
 
-  function status() {
-    return { available: true, active: false, native: true }
-  }
-
-  async function open() {
-    return {
-      available: true,
-      active: false,
-      native: true,
-      message: '外接 Agent 模型与供应商已原生集成在小毛球「Agent 设置」中，无需启动外部管理窗口。'
-    }
-  }
-
-  function setTheme() {}
-
-  async function stop() {}
-
-  return { status, open, setTheme, stop, dshDatabases, codexProviders, legacyRoots }
+  return { dshDatabases, codexProviders, legacyRoots }
 }
 
 module.exports = { createAgentManager }

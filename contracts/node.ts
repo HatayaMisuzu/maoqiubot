@@ -18,7 +18,7 @@ export type NodeCommand = {
   id: string, threadId: string, runId: string, taskId: string | null, instanceId: string,
   projectId?: string | null, profileId?: string, workspaceRef?: string, runtimeScopeId?: string,
   kind: 'run' | 'prepare' | 'steer' | 'cancel' | 'answer',
-  payload: {text?: string, inputText?:string, sessionId?: string, nativeRunId?: string, requestId?: string, choice?: string, modelId?:string, reasoningEffort?:string, providerId?:string, attachmentIds?: string[],
+  payload: {text?: string, inputText?:string, sessionId?: string, nativeRunId?: string, requestId?: string, choice?: string, modelId?:string, reasoningEffort?:string, providerId?:string, expectedProviderKey?:string, attachmentIds?: string[],
     materials?:unknown[],importSessionId?:string,nativeOperation?:{action:NativeAction|'release';sourceThreadId:string;sourceSessionId:string},communication?:Communication,communicationAccess?:{token:string},
     homeAccess?: {token:string,projectId:string,permission?:'read'|'append'|'manage'}}
 }

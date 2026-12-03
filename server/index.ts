@@ -11,7 +11,7 @@ import { mainWorker } from './chat/index.ts'
 import type { ChatProvider } from './chat/provider.ts'
 import { selectedModel } from './chat/model-settings.ts'
 import { discoverModels, probeCapability, probeModel } from './chat/compatible.ts'
-import { checkQueuedInput, getThread, homeRead, nativeSessionCatalogTarget, onTaskLifecycleEvent } from './tasks/index.ts'
+import { checkQueuedInput, control, createThread, getThread, homeRead, nativeSessionCatalogTarget, onTaskLifecycleEvent, sendInput } from './tasks/index.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
 import { documentSetup } from './plugins/document-setup.ts'
@@ -44,8 +44,12 @@ import {
   discoverAgentModels,
   listAgentInstancesOverview,
   listAgentProviders,
+  listLegacyImports,
   manageProviderModels,
+  migratePlaintextCredentials,
   previewLegacyMigration,
+  processPendingAppliesForInstance,
+  recoverInterruptedAgentApply,
   resetAgentSelectionOrBinding,
   resolveAgentExecutionPlan,
   rollbackInstanceBinding,
@@ -188,6 +192,14 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       status:event.status,
       summary:event.summary
     })
+    if(event.runId&&['completed','failed','cancelled','blocked'].includes(String(event.status))){
+      const runRow=one(db,'SELECT instanceId FROM runs WHERE id=?',event.runId)
+      if(runRow?.instanceId){
+        void processPendingAppliesForInstance(db,dataDir,String(runRow.instanceId),agentModelHooks)
+          .then(res=>{if(res.triggered)broadcast()})
+          .catch(()=>{})
+      }
+    }
     if(event.projectId){
       const subscribers=db.prepare("SELECT id,maintenancePolicy FROM goals WHERE projectId=? AND maintenancePolicy IS NOT NULL AND status NOT IN ('completed','cancelled','paused','budget_paused')").all(event.projectId) as any[]
       for(const sub of subscribers){
@@ -208,9 +220,106 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
   const ticket=secret(), sessions=new Set<string>();let ticketExpires=Date.now()+5*60000
   const streams=new Map<ServerResponse,number>()
   const agentModelHooks: AgentModelRuntimeHooks = {
-    reloadInstance: (instanceId: string) => nodes.reloadInstance(instanceId),
+    reloadInstance: (instanceId: string, opts?: { allowScopeChange?: boolean }) => nodes.reloadInstance(instanceId, opts),
+    pauseInstanceDispatch: (instanceIds: string[], paused: boolean) => nodes.pauseInstanceDispatch(instanceIds, paused),
     syncDesktopInstanceMode: opts.desktop?.syncInstanceMode,
-    legacyRoots: opts.desktop?.legacyAgentManagerRoots
+    legacyRoots: opts.desktop?.legacyAgentManagerRoots,
+    runInferenceProbe: async ({ instanceId, providerId, modelId, reasoningEffort }) => {
+      const inst = one(db, 'SELECT * FROM instances WHERE id=?', instanceId)
+      if (!inst || !inst.online) {
+        return { ok: false, errorCode: 'INSTANCE_OFFLINE', message: '实例当前离线，无法执行真实推理探测。' }
+      }
+      let probeThread: any = null
+      let probeRunId: string | null = null
+      try {
+        probeThread = transaction(db, () =>
+          createThread(db, dataDir, {
+            instanceId,
+            projectId: null,
+            title: '[探测] 模型推理验证',
+            source: 'direct',
+            ...(modelId ? { modelId, allowManualModel: true } : {}),
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+            ...(providerId ? { providerId } : {}),
+            selectionScope: 'run'
+          })
+        )
+        const dispatched = transaction(db, () =>
+          sendInput(db, dataDir, probeThread, {
+            text: '请仅回复 OK，不要调用任何工具、不要修改任何文件或执行命令。'
+          })
+        )
+        probeRunId = String((dispatched as any).runId || '')
+        if (!probeRunId) {
+          return { ok: false, errorCode: 'PROBE_DISPATCH_FAILED', message: '探测任务未能建立运行回执。' }
+        }
+        nodes.flush()
+        broadcast()
+
+        const deadline = Date.now() + 30_000
+        let finalStatus = 'queued'
+        while (Date.now() < deadline && db.isOpen) {
+          const row = one(db, 'SELECT status FROM runs WHERE id=?', probeRunId)
+          finalStatus = String(row?.status || 'failed')
+          if (['completed', 'failed', 'cancelled', 'blocked', 'uncertain'].includes(finalStatus)) break
+          await new Promise(r => setTimeout(r, 80))
+        }
+
+        if (!['completed', 'failed', 'cancelled', 'blocked', 'uncertain'].includes(finalStatus)) {
+          try {
+            transaction(db, () => control(db, dataDir, probeRunId!, { kind: 'cancel' }))
+            nodes.flush()
+          } catch {}
+          return { ok: false, errorCode: 'PROBE_TIMEOUT', message: '真实推理探测等待超时（30 秒），已尝试取消本次探测。' }
+        }
+
+        const tm = one(db, 'SELECT current,currentEffort,effectiveSource FROM thread_models WHERE threadId=?', probeThread.id)
+        const errMsg = one(db, "SELECT text FROM messages WHERE threadId=? AND kind='error' ORDER BY rowid DESC LIMIT 1", probeThread.id)
+        const replyMsg = one(db, "SELECT text FROM messages WHERE threadId=? AND role='assistant' AND kind='text' ORDER BY rowid DESC LIMIT 1", probeThread.id)
+        const effectiveModel = tm?.current ? String(tm.current) : null
+        const effectiveEffort = tm?.currentEffort ? String(tm.currentEffort) : null
+        const source = tm?.effectiveSource ? String(tm.effectiveSource) : null
+        const rerouted = source === 'rerouted' || Boolean(effectiveModel && modelId && effectiveModel !== modelId)
+        const modelConfirmed = Boolean(effectiveModel && (source === 'native_confirmed' || source === 'rerouted'))
+        const effortConfirmed = Boolean(reasoningEffort && effectiveEffort === reasoningEffort && (source === 'native_confirmed' || source === 'rerouted'))
+
+        if (finalStatus !== 'completed') {
+          return {
+            ok: false,
+            errorCode: `PROBE_${finalStatus.toUpperCase()}`,
+            message: errMsg?.text ? String(errMsg.text) : `探测运行终态为 ${finalStatus}。`,
+            effectiveModel,
+            effectiveEffort,
+            providerConfirmed: false,
+            modelConfirmed,
+            effortConfirmed,
+            rerouted
+          }
+        }
+        return {
+          ok: true,
+          message: `真实 Agent 推理探测完成${replyMsg?.text ? `（回执摘要：${String(replyMsg.text).slice(0, 60)}）` : ''}。`,
+          effectiveModel,
+          effectiveEffort,
+          providerConfirmed: true,
+          modelConfirmed,
+          effortConfirmed,
+          rerouted
+        }
+      } catch (e) {
+        return {
+          ok: false,
+          errorCode: 'PROBE_ERROR',
+          message: `真实推理探测失败：${(e as Error).message}`
+        }
+      } finally {
+        if (probeThread?.id && db.isOpen) {
+          try {
+            db.prepare("UPDATE threads SET state='archived' WHERE id=?").run(probeThread.id)
+          } catch {}
+        }
+      }
+    }
   }
   const toolServices={desktop:opts.desktop,agentModelHooks,listSessions:(inst:any,cursor:string|null,projectId:string|null)=>nodes.listSessions(inst,cursor,projectId),
     readUsage:(instanceId:string)=>nodes.readUsage(instanceId),
@@ -544,6 +653,11 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
           broadcast()
           return json(res,200,out)
         }
+        if(method==='GET'&&path==='/agent-models/legacy-imports'){
+          const kind=url.searchParams.get('kind')
+          const validKind=kind==='mcp'||kind==='skill'||kind==='prompt'?kind:undefined
+          return json(res,200,{items:listLegacyImports(db,validKind)})
+        }
         if(method==='GET'&&path==='/agent-models/migration/preview'){
           const custom=url.searchParams.get('root')
           return json(res,200,previewLegacyMigration(db,dataDir,custom?[custom]:undefined,agentModelHooks))
@@ -620,6 +734,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
               instanceId,
               kind,
               threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
+              providerId:typeof b.providerId==='string'&&b.providerId?b.providerId:null,
               modelId:typeof b.modelId==='string'&&b.modelId?b.modelId:null,
               reasoningEffort:typeof b.reasoningEffort==='string'&&b.reasoningEffort?b.reasoningEffort:null
             },agentModelHooks)
@@ -733,6 +848,8 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     }
   })
   const nodes=attachNodes(server,db,auth.node,dataDir,opts.desktop?.worktreeSource)
+  void recoverInterruptedAgentApply(db,dataDir,agentModelHooks).catch(()=>{})
+  try{migratePlaintextCredentials(dataDir)}catch{}
   if(!opts.desktop&&lstatSync(join(dataDir,'desktop-connector.json.codex-switch.json'),{throwIfNoEntry:false})){
     nodes.expectLocalGeneration(null)
     console.warn('本机连接器已暂停：Codex 供应商切换尚待恢复。请用同一数据目录启动桌面工作台。')

@@ -163,18 +163,19 @@ async function start() {
         instances:result.instances.map(({id,name,adapterKey,workspaceRef,profileId,detectedCommand})=>({id,name,adapterKey,workspaceRef,profileId,detectedCommand})) }
     },
     save: saveConnectorInstance,
-    openAgentManager: instanceId => agentManager.open(instanceId),
     legacyAgentManagerRoots: () => agentManager?.legacyRoots?.() ?? [],
     syncInstanceMode: async ({ instanceId, adapterKey, codexProviderMode }) => {
       if (adapterKey !== 'codex' || !['official', 'native'].includes(codexProviderMode)) return { ok: true }
       const current = settings()
-      if (!current.editable) return { ok: true }
+      if (!current.editable) return { ok: false, error: '当前使用只读独立连接器 JSON，无法自动修改 codexProviderMode' }
       const raw = JSON.parse(readFileSync(current.file, 'utf8'))
       if (!Array.isArray(raw.instances)) return { ok: false, error: '连接器配置无效' }
       let found = false
+      let previousMode = 'official'
       raw.instances = raw.instances.map(item => {
         if (item.id !== instanceId) return item
         found = true
+        previousMode = item.codexProviderMode === 'native' ? 'native' : 'official'
         const next = { ...item }
         if (codexProviderMode === 'native') next.codexProviderMode = 'native'
         else delete next.codexProviderMode
@@ -184,7 +185,7 @@ async function start() {
       const tmp = current.file + '.tmp'
       writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 })
       renameSync(tmp, current.file)
-      return { ok: true }
+      return { ok: true, previousMode }
     },
     worktreeSource: instance => worktreeSource(settings(), instance),
     restart: async () => { await restartConnector(); return {connectorRunning:!!connector} },
@@ -365,11 +366,8 @@ async function start() {
   handle('connector:restart', restartConnector)
   handle('connector:hermes-discover', () => discoverHermes(settings()))
   handle('connector:hermes-probe', value => exclusively(() => probeHermes(settings(), value)))
-  handle('agent-manager:status', agentManager.status)
-  handle('agent-manager:open', agentManager.open)
   handle('workbench:theme', theme => {
     if (theme !== 'light' && theme !== 'dark') return
-    agentManager.setTheme(theme)
     if (window && !window.isDestroyed()) {
       window.setBackgroundColor(theme === 'dark' ? '#111111' : '#ffffff')
     }
@@ -457,7 +455,6 @@ async function stopConnector(force = false) {
 }
 async function stop() {
   await restarting?.catch(() => {})
-  await agentManager?.stop()
   await stopConnector(true)
   if (workbench) await workbench.close()
   tray?.destroy()

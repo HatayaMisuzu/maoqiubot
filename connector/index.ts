@@ -347,7 +347,7 @@ function buildRegistration(entry:Entry){
     ...(runtimeScopeId?{runtimeScopeId}:{}),...caps,nativeBindingRelease:caps.sessionList===true,
     usage:typeof entry.adapter?.readUsage==='function'&&caps.usage!==false,error,online:!!runtimeScopeId&&!error}
 }
-async function reloadSingleInstance(instanceId:string){
+async function reloadSingleInstance(instanceId:string,allowScopeChange=false){
   const entry=instances.get(instanceId)
   if(!entry)return {ok:false,error:'连接器未注册此实例'}
   const busy=[...running.values()].some(v=>v.run.command.instanceId===instanceId)||
@@ -365,14 +365,24 @@ async function reloadSingleInstance(instanceId:string){
     }
   }catch{}
   const prevAdapter=entry.adapter
+  const prevScope=entry.runtimeScopeId
+  const prevExpected=expectedScopes.get(instanceId)
   entry.generation+=1
   entry.adapter=undefined
   entry.error=undefined
-  entry.runtimeScopeId=undefined
-  expectedScopes.delete(instanceId)
+  // Only relax scope pin when the authorized apply flow explicitly allows a verified provider/mode change!
+  if(allowScopeChange){
+    entry.runtimeScopeId=undefined
+    expectedScopes.delete(instanceId)
+  }else if(prevScope){
+    expectedScopes.set(instanceId,prevScope)
+  }
   try{prevAdapter?.close()}catch{}
   await startAdapter(entry,false)
   const registration=buildRegistration(entry)
+  if(!registration.online && allowScopeChange && prevExpected){
+    expectedScopes.set(instanceId,prevExpected)
+  }
   return {ok:Boolean(registration.online&&!entry.error),error:entry.error,registration}
 }
 function connect(){
@@ -438,7 +448,7 @@ function connect(){
       }
       else if(frame.type==='reload_instance'&&typeof frame.id==='string'&&typeof frame.instanceId==='string'){
         const socket=ws
-        const result=await reloadSingleInstance(frame.instanceId)
+        const result=await reloadSingleInstance(frame.instanceId,frame.allowScopeChange===true)
         if(ws===socket)send({type:'instance_reloaded',id:frame.id,...result})
       }
       else if(frame.type==='inspect_command'&&typeof frame.commandId==='string'){

@@ -22,6 +22,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
   const online=new Map<string,{ws:WebSocket,sent:Set<string>,lookups:Map<string,number>,missing:Set<string>,receiptLookup:boolean,cancelBeforeStart:boolean,scopedCommands:boolean,alive:boolean,instances:Set<string>}>()
   const catalogs=new Map<string,{ws:WebSocket; type:string; respond:(frame:any)=>void}>()
   let localDispatchPaused=false
+  const pausedInstances=new Set<string>()
   let expectedLocalGeneration:string|null|undefined
   let localRegistration:{generation:string,ws:WebSocket,instances:LocalRegistration[],error?:string}|undefined
   server.on('upgrade',(req,socket,head)=>{
@@ -190,7 +191,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
     changed(db,'receipt',{threadId:c.threadId,runId:c.runId,commandId:c.id,status:uncertain?'uncertain':'failed'})
   }
   function freeze(c:any,scopedCommands:boolean):NodeCommand{
-    const {dispatch:previous,attachmentIds,modelId,reasoningEffort,providerId,requestId,choice,text,inputText,communication,importSessionId,...rest}=JSON.parse(c.payload)
+    const {dispatch:previous,attachmentIds,modelId,reasoningEffort,providerId,expectedProviderKey,requestId,choice,text,inputText,communication,importSessionId,...rest}=JSON.parse(c.payload)
     const input=['run','steer','prepare'].includes(c.kind)
     const projectRun=c.kind==='run'&&c.projectId
     const binding=projectRun?one(db,'SELECT agentPermission FROM project_workspaces WHERE projectId=? AND instanceId=? AND allowAgentAccess=1',c.projectId,c.instanceId)?.agentPermission??null:null
@@ -226,7 +227,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
       .run(JSON.stringify(dispatch),c.id)
     return {id:c.id,threadId:c.threadId,runId:c.runId,taskId:c.taskId,instanceId:c.instanceId,projectId:c.projectId,
       profileId:c.profileId,workspaceRef:c.workspaceRef,runtimeScopeId:dispatch.runtimeScopeId,kind:c.kind,payload:{text:dispatch.text,sessionId:dispatch.sessionId,nativeRunId:dispatch.nativeRunId,
-        attachmentIds,modelId,...(reasoningEffort?{reasoningEffort}:{}),...(providerId?{providerId}:{}),requestId,choice,inputText,materials:rest.materials,nativeOperation:rest.nativeOperation,communication,importSessionId,
+        attachmentIds,modelId,...(reasoningEffort?{reasoningEffort}:{}),...(providerId?{providerId}:{}),...(expectedProviderKey?{expectedProviderKey}:{}),requestId,choice,inputText,materials:rest.materials,nativeOperation:rest.nativeOperation,communication,importSessionId,
         ...(grant?{homeAccess:grant}:{}),...(communicationAccess?{communicationAccess}:{})}}
   }
   function flush(){
@@ -243,7 +244,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
       for(const id of link.missing)if(!activeIds.has(id))link.missing.delete(id)
       const pending=new Set<string>()
       for(const c of rows){
-        if(!link.instances.has(c.instanceId)||pending.has(c.threadId)&&c.kind!=='cancel')continue
+        if(!link.instances.has(c.instanceId)||pausedInstances.has(String(c.instanceId))||pending.has(c.threadId)&&c.kind!=='cancel')continue
         if(c.status==='queued')pending.add(c.threadId)
         if(link.sent.has(c.id))continue
         const fresh=one(db,'SELECT c.status,r.status AS runStatus FROM commands c JOIN runs r ON r.id=c.runId WHERE c.id=?',c.id)
@@ -359,13 +360,14 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
       return {source:'codex_app_server',fetchedAt:now(),windows}
     }catch{return unknown}
   }
-  async function reloadInstance(instanceId:string):Promise<{ok:boolean;error?:string;models?:any[];effortOptions?:string[];runtimeScopeId?:string|null}>{
+  async function reloadInstance(instanceId:string,opts?:{allowScopeChange?:boolean}):Promise<{ok:boolean;error?:string;models?:any[];effortOptions?:string[];runtimeScopeId?:string|null}>{
     const inst=one(db,'SELECT * FROM instances WHERE id=?',instanceId)
     if(!inst)return {ok:false,error:'实例不存在'}
     if(inst.nodeId==='local'&&localDispatchPaused)return {ok:false,error:'本机连接器正在维护'}
     const link=online.get(String(inst.nodeId))
     if(!link||link.ws.readyState!==WebSocket.OPEN)return {ok:false,error:'原生节点离线'}
     const {ws}=link
+    const allowScopeChange=opts?.allowScopeChange===true
     return await new Promise(resolve=>{
       const id=secret()
       let settled=false
@@ -384,6 +386,10 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
         const reg=frame.registration
         if(reg&&typeof reg==='object'&&reg.id===inst.id){
           const runtimeScopeId=typeof reg.runtimeScopeId==='string'&&/^[a-f0-9]{64}$/.test(reg.runtimeScopeId)?reg.runtimeScopeId:null
+          if(!allowScopeChange && inst.runtimeScopeId && runtimeScopeId && runtimeScopeId!==inst.runtimeScopeId){
+            finish({ok:false,error:'重载后原生账号或供应商身份范围意外变化，已拒绝静默替换'})
+            return
+          }
           const caps={
             version:reg.version,resume:reg.resume,history:reg.history,sessionList:reg.sessionList===true,
             nativeHistory:reg.nativeHistory===true,sessionImport:reg.sessionList===true&&reg.sessionImport!==false,
@@ -413,12 +419,19 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
         }
         finish({ok:Boolean(frame.ok),error:frame.error||'局部重载失败'})
       }})
-      ws.send(JSON.stringify({type:'reload_instance',id,instanceId:inst.id}),err=>{
+      ws.send(JSON.stringify({type:'reload_instance',id,instanceId:inst.id,allowScopeChange}),err=>{
         if(err)finish({ok:false,error:'未能发送局部重载指令'})
       })
     })
   }
-  return {flush,listSessions,readHistory,readUsage,reloadInstance,
+  function pauseInstanceDispatch(instanceIds:string[],paused:boolean){
+    for(const instanceId of instanceIds){
+      if(paused)pausedInstances.add(instanceId)
+      else pausedInstances.delete(instanceId)
+    }
+    if(!paused)flush()
+  }
+  return {flush,listSessions,readHistory,readUsage,reloadInstance,pauseInstanceDispatch,
   expectLocalGeneration(generation:string|null){
     expectedLocalGeneration=generation
     const previous=online.get('local')

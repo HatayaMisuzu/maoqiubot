@@ -96,8 +96,8 @@ test('供应商目录独立于多目录哈希，凭据按域名绑定且不落 S
   updateInstanceDefaults(db, dir, { instanceId: 'codex-1', providerId: saved.provider.id, defaultModel: 'gpt-5-codex' })
   const planA = resolveAgentExecutionPlan(db, dir, { instanceId: 'codex-1', connectorHints: hintsA })
   const planB = resolveAgentExecutionPlan(db, dir, { instanceId: 'codex-1', connectorHints: hintsB })
-  assert.equal(planA.resolved.providerId, saved.provider.id)
-  assert.equal(planB.resolved.providerId, saved.provider.id)
+  assert.equal(planA.savedIntent.providerId, saved.provider.id)
+  assert.equal(planB.savedIntent.providerId, saved.provider.id)
 })
 
 test('模型发现成功缓存、失败不清空旧缓存、支持手动增删停用与禁用拦截', async t => {
@@ -136,10 +136,10 @@ test('模型发现成功缓存、失败不清空旧缓存、支持手动增删�
   seedInstance(db, { id: 'codex-1', adapterKey: 'codex' })
   updateInstanceDefaults(db, dir, { instanceId: 'codex-1', providerId: provider.id })
 
-  const plan = resolveAgentExecutionPlan(db, dir, { instanceId: 'codex-1' })
+  const plan = resolveAgentExecutionPlan(db, dir, { instanceId: 'codex-1', requestedProviderId: provider.id })
   assert.ok(plan.availableModels.some(m => m.id === 'custom-preview' && !m.disabled))
   assert.throws(
-    () => selectThreadOrRunModel(db, dir, { instanceId: 'codex-1', modelId: 'gpt-5-mini' }),
+    () => selectThreadOrRunModel(db, dir, { instanceId: 'codex-1', providerId: provider.id, modelId: 'gpt-5-mini' }),
     /已停用/
   )
 })
@@ -257,6 +257,12 @@ test('优先级解析、临时覆盖隔离、共享目录告警与分层验证',
     VALUES('th-1','t','codex-a',NULL,NULL,NULL,?, 'native','active','direct',?)`).run(new Date().toISOString(), new Date().toISOString())
 
   updateInstanceDefaults(db, dir, { instanceId: 'codex-a', providerId: 'codex-official', defaultModel: 'gpt-5-codex', defaultEffort: 'medium' })
+  await applyInstanceBinding(db, dir, 'codex-a', {}, {
+    connectorHints: [
+      { id: 'codex-a', adapterKey: 'codex', configurationHome: sharedHome, codexProviderMode: 'official' },
+      { id: 'codex-b', adapterKey: 'codex', configurationHome: sharedHome, codexProviderMode: 'official' }
+    ]
+  })
   // Thread override MUST NOT overwrite persistent instance defaults
   selectThreadOrRunModel(db, dir, { instanceId: 'codex-a', threadId: 'th-1', modelId: 'gpt-5-codex', reasoningEffort: 'high', scope: 'thread' })
   assert.equal(getInstanceBinding(db, 'codex-a').defaultEffort, 'medium')
@@ -278,7 +284,7 @@ test('优先级解析、临时覆盖隔离、共享目录告警与分层验证',
   resetAgentSelectionOrBinding(db, dir, { instanceId: 'codex-a', threadId: 'th-1', scope: 'thread' })
   const afterReset = resolveAgentExecutionPlan(db, dir, { instanceId: 'codex-a', threadId: 'th-1', connectorHints: hints })
   assert.equal(afterReset.resolved.reasoningEffort, 'medium')
-  assert.equal(afterReset.sources.reasoningEffort, 'instance_binding')
+  assert.equal(afterReset.sources.reasoningEffort, 'applied_instance_binding')
 
   // Layered tests: handshake passes, inference fails honestly without probe, succeeds & verifies with probe
   const hs = await testAgentInstance(db, dir, { instanceId: 'codex-a', kind: 'handshake' })
@@ -287,7 +293,7 @@ test('优先级解析、临时覆盖隔离、共享目录告警与分层验证',
   assert.equal(noProbe.ok, false)
   assert.equal(noProbe.errorCode, 'INFERENCE_PROBE_UNAVAILABLE')
   const withProbe = await testAgentInstance(db, dir, { instanceId: 'codex-a', kind: 'inference' }, {
-    runInferenceProbe: async () => ({ ok: true, message: 'OK', effectiveModel: 'gpt-5-codex', effectiveEffort: 'medium' })
+    runInferenceProbe: async () => ({ ok: true, message: 'OK', effectiveModel: 'gpt-5-codex', effectiveEffort: 'medium', modelConfirmed: true, providerConfirmed: true, effortConfirmed: true })
   })
   assert.equal(withProbe.ok, true)
   assert.equal(getInstanceBinding(db, 'codex-a').applyState, 'verified')
@@ -606,7 +612,7 @@ test('既有 v17 数据库平滑升级至 v18，补齐 agent_providers / agent_i
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
   await new Promise(resolve => app.server.once('listening', resolve))
-  assert.equal(app.db.prepare('PRAGMA user_version').get().user_version, 18)
+  assert.equal(app.db.prepare('PRAGMA user_version').get().user_version, 19)
 
   const port = app.server.address().port
   const headers = { Authorization: 'Bearer ' + app.auth.cfg.ownerToken }

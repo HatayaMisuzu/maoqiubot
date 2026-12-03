@@ -27,12 +27,11 @@ export type DesktopBridge = {
   status(): unknown
   restart(): Promise<unknown>
   save(settings: unknown): unknown
-  openAgentManager?(instanceId?: string): Promise<unknown>
   syncInstanceMode?(input: {
     instanceId: string
     adapterKey: 'codex' | 'dsh' | 'hermes'
     codexProviderMode?: 'official' | 'native'
-  }): Promise<{ ok: boolean; error?: string }>
+  }): Promise<{ ok: boolean; error?: string; previousMode?: 'official' | 'native' | null }>
   legacyAgentManagerRoots?(): string[]
   worktreeSource?(instance: { id: string; workspaceRef: string; adapterKey: string }): string | undefined
   openPath(path: string): Promise<string>

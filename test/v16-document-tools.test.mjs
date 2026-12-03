@@ -224,7 +224,7 @@ test('v15 交付附件升级可核验、下载和恢复，不需要重写旧文�
   } finally { raw.close() }
   const upgraded = openDatabase(data)
   try {
-    assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 18)
+    assert.equal(upgraded.prepare('PRAGMA user_version').get().user_version, 19)
     assert.ok(verifyDeliverableOnDisk(upgraded, data, item.id).ok)
     assert.ok(readDeliverableBinary(upgraded, data, item.id, 1).bytes.equals(bytes))
     assert.equal(readDeliverableContent(upgraded, data, item.id).source, null)

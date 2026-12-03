@@ -281,6 +281,7 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
       const testConfigBtn = btn('测配置', () => void runTest('config'), 'ghost btn-sm');
       const testHandshakeBtn = btn('测握手', () => void runTest('handshake'), 'ghost btn-sm');
       const testDiscoverBtn = btn('测发现', () => void runTest('discover'), 'ghost btn-sm');
+      const testInferenceBtn = btn('测推理', () => void runTest('inference'), 'ghost btn-sm', 'zap');
 
       const rollbackBtn = plan.binding?.previousBinding ? btn('回滚上次', async () => {
         try {
@@ -312,13 +313,16 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
 
       const infoLines = [
         el('small', 'muted mono',
-          `解析目标：供应商=${plan.resolved.providerName || '未指定'} · 模型=${plan.resolved.modelId || '跟随原生默认'}` +
+          `已生效供应商：${plan.activeProviderId || '未指定'} · 解析模型=${plan.resolved.modelId || '跟随原生默认'}` +
           (plan.resolved.reasoningEffort ? ` · 推理=${plan.resolved.reasoningEffort}` : '')),
+        plan.savedIntent?.hasUnappliedChanges ? el('small', 'muted',
+          `已保存意图（v${plan.savedIntent.configVersion}，尚未替换生效配置）：供应商=${plan.savedIntent.providerId || '默认'} · 模型=${plan.savedIntent.defaultModel || '默认'}`) : null,
+        plan.isolatedReason ? el('small', 'muted', `⚠ 恢复隔离中：${plan.isolatedReason}`) : null,
         el('small', 'muted',
-          `实际生效：${plan.effective.modelId || '待执行确认'}` +
+          `实际回执：${plan.effective.modelId || '待执行确认'}` +
           (plan.effective.reasoningEffort ? ` · 推理 ${plan.effective.reasoningEffort}` : '') +
-          `（${plan.effective.confirmed ? '已由原生回执确认' : '尚未实测确认'}${plan.effective.rerouted ? ' · 已发生原生改路由' : ''}）`)
-      ];
+          `（模型${plan.effective.modelConfirmed ? '已确认' : '未确认'} · 推理强度${plan.effective.effortConfirmed ? '已确认' : '未确认'}${plan.effective.rerouted ? ' · 已发生原生改路由' : ''}）`)
+      ].filter(Boolean);
       if (plan.discovery?.emptyReason) {
         infoLines.push(el('small', 'muted', '模型目录提示：' + plan.discovery.emptyReason));
       }
@@ -348,7 +352,7 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
         el('label', 'field', el('span', 'field-label', '或手动指定自定义模型 ID（可选）'), manualModelInput),
         el('label', 'field', el('span', 'field-label', '默认推理强度'), effortSelect),
         feedback,
-        el('div', 'actions', saveBtn, applyBtn, discoverBtn, testConfigBtn, testHandshakeBtn, testDiscoverBtn, rollbackBtn, resetBtn)
+        el('div', 'actions', saveBtn, applyBtn, discoverBtn, testConfigBtn, testHandshakeBtn, testDiscoverBtn, testInferenceBtn, rollbackBtn, resetBtn)
       );
     });
 
@@ -374,8 +378,9 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
     adapterSelect.value = editing?.adapterKey || 'codex';
     adapterSelect.disabled = isEdit;
 
+    const storageCap = overview.credentialStorage || { mode: 'local_file_restricted', label: '本机凭据存储', description: '' };
     const authSelect = el('select', '',
-      (() => { const o = el('option', '', 'API Key（本机 0600 凭据存储）'); o.value = 'api_key'; return o; })(),
+      (() => { const o = el('option', '', `API Key（${storageCap.label}）`); o.value = 'api_key'; return o; })(),
       (() => { const o = el('option', '', '环境变量（env_key）'); o.value = 'env_key'; return o; })(),
       (() => { const o = el('option', '', '官方账号登录（Official）'); o.value = 'official'; return o; })(),
       (() => { const o = el('option', '', '原生配置（Native）'); o.value = 'native'; return o; })()
@@ -618,15 +623,15 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
 
     const importBtn = btn('备份并安全导入', async () => {
       const ok = await confirmDialog({
-        title: '从历史 CC Switch 导入供应商？',
-        body: '导入前会自动备份历史数据库，仅将供应商与加密凭据写入毛球原生存储；不会修改 ~/.codex / ~/.dsh / ~/.hermes 或删除原 CC Switch 数据，且支持重复导入去重。',
+        title: '从历史 CC Switch 导入配置？',
+        body: '导入前会自动执行一致性备份（含 WAL），将供应商与历史 MCP/Skills/提示词元数据导入毛球原生存储（凭据按本机实际保护级别存储，第三方 MCP/Skills 默认停用不自动执行）；不会修改 ~/.codex / ~/.dsh / ~/.hermes 或删除原 CC Switch 数据，支持重复导入幂等去重。',
         confirmLabel: '开始导入'
       });
       if (!ok) return;
       try {
         const root = customRootInput.value.trim();
         const res = await api('/agent-models/migration/import', root ? { roots: [root] } : {}, 'POST');
-        notice(`迁移完成：导入 ${res.importedCount} 条，跳过重复 ${res.skippedDuplicates} 条，冲突加后缀 ${res.conflictCount} 条。`);
+        notice(`迁移完成：导入供应商 ${res.importedCount} 条（跳过重复 ${res.skippedDuplicates}，冲突 ${res.conflictCount}），归档 MCP ${res.importedMcpCount || 0} / Skills ${res.importedSkillCount || 0} / 提示词 ${res.importedPromptCount || 0}。`);
         migrationPreviewData = await api('/agent-models/migration/preview' + (root ? '?root=' + encodeURIComponent(root) : ''));
         renderPreviewBox();
         await refreshAll(true);
@@ -635,21 +640,34 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
       }
     }, 'primary btn-sm');
 
+    const storageCap = overview.credentialStorage || { label: '本机凭据存储', description: '' };
+    const legacyItems = overview.legacyImports || [];
+    const legacyBox = legacyItems.length
+      ? el('div', 'record',
+          el('strong', '', `已迁移的历史 MCP / Skills / 提示词（${legacyItems.length}，默认安全停用）`),
+          ...legacyItems.slice(0, 20).map(item =>
+            el('small', 'muted mono', `• [${item.kind}] ${item.name}（${item.status} · ${item.enabled ? '启用' : '停用'}）`)
+          )
+        )
+      : null;
+
     diagnosticsWrap.replaceChildren(
       el('div', 'record',
-        el('strong', '', '运行模式与本机配置目录'),
+        el('strong', '', '运行模式、凭据保护与本机配置目录'),
         el('small', 'muted', isDesktop
           ? '桌面模式：外接 Agent 供应商、模型与推理强度已由小毛球原生托管，修改单个实例不会中断其他正在运行的 Agent。'
           : '浏览器模式：可查看并管理已接入实例的模型目录、供应商配置与历史迁移；本机进程路径与 Worktree 配置仅桌面端可用。'),
+        el('small', 'muted', `凭据存储模式：${storageCap.label}${storageCap.description ? ' — ' + storageCap.description : ''}`),
         pathItems.length ? el('ul', 'muted mono agent-configuration-paths', ...pathItems) : null
       ),
       el('div', 'record',
-        el('strong', '', '历史 CC Switch 数据平滑迁移（只读扫描 + 备份后导入）'),
-        el('small', 'muted', '自动兼容读取旧版 CC Switch（cc-switch.db）中的供应商配置，绝不回显明文密钥、绝不覆盖或删除原官方登录与原生目录。'),
+        el('strong', '', '历史 CC Switch 数据平滑迁移（只读扫描 + 一致性备份后导入）'),
+        el('small', 'muted', '自动兼容读取旧版 CC Switch（cc-switch.db）中的供应商及 MCP/Skills/提示词元数据，绝不回显明文密钥、绝不覆盖或删除原官方登录与原生目录。'),
         el('label', 'field', el('span', 'field-label', '扫描路径（可选）'), customRootInput),
         el('div', 'actions', scanBtn, importBtn),
         previewBox
-      )
+      ),
+      legacyBox
     );
   }
 

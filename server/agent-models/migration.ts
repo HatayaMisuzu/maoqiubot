@@ -7,7 +7,10 @@ import { changed, fail } from '../db/index.ts'
 import {
   fingerprintCredential,
   listAgentProviders,
+  listLegacyImports,
   saveAgentProvider,
+  saveLegacyImport,
+  validateEnvKeyName,
   validateProviderBaseUrl,
   type AgentAdapterKey,
   type AgentProviderAuthMode
@@ -33,31 +36,46 @@ export type LegacyCcSwitchProviderPreview = {
   conflictReason: string | null
 }
 
+export type LegacyCcSwitchResourcePreview = {
+  sourceDb: string
+  id: string
+  name: string
+  enabled: boolean
+  fingerprint: string
+  duplicateOfId: string | null
+}
+
 export type LegacyCcSwitchMigrationPreview = {
   scannedRoots: string[]
   sourceFiles: Array<{
     path: string
     readable: boolean
     error: string | null
+    hasWal: boolean
     providerCount: number
     mcpCount: number
     skillCount: number
     promptCount: number
   }>
   providers: LegacyCcSwitchProviderPreview[]
-  mcpServers: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }>
-  skills: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }>
-  prompts: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }>
+  mcpServers: LegacyCcSwitchResourcePreview[]
+  skills: LegacyCcSwitchResourcePreview[]
+  prompts: LegacyCcSwitchResourcePreview[]
   conflicts: Array<{ name: string; adapterKey: AgentAdapterKey; existingId: string; reason: string }>
   diagnostics: string[]
 }
 
 export type LegacyCcSwitchImportResult = {
   backupDir: string | null
+  backupMethod: 'sqlite_vacuum_into' | 'file_copy_with_wal' | null
   importedCount: number
   skippedDuplicates: number
   conflictCount: number
   importedIds: string[]
+  importedMcpCount: number
+  importedSkillCount: number
+  importedPromptCount: number
+  skippedResourceDuplicates: number
   conflicts: Array<{ name: string; createdId: string; existingId: string; reason: string }>
   diagnostics: string[]
 }
@@ -66,6 +84,11 @@ type InternalParsedProvider = LegacyCcSwitchProviderPreview & {
   rawApiKey: string | null
   providerKey: string | null
   extraConfig: Record<string, unknown>
+}
+
+type InternalParsedResource = LegacyCcSwitchResourcePreview & {
+  kind: 'mcp' | 'skill' | 'prompt'
+  payload: Record<string, unknown>
 }
 
 function unquoteToml(raw: string): string | null {
@@ -113,9 +136,7 @@ function parseCodexTomlFragment(tomlText: string) {
 function mapAppType(raw: unknown): AgentAdapterKey | null {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
   if (value === 'codex') return 'codex'
-  if (value === 'dsh' || value === 'openclaw' || value === 'claude' || value === 'claudecode') {
-    return value === 'dsh' ? 'dsh' : null
-  }
+  if (value === 'dsh') return 'dsh'
   if (value === 'hermes') return 'hermes'
   return null
 }
@@ -163,23 +184,31 @@ function listTables(conn: DatabaseSync): Set<string> {
   return new Set(rows.map(r => String(r.name)))
 }
 
+function sanitizeResourcePayload(row: Record<string, any>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(row)) {
+    if (/key|token|secret|password|auth|env/i.test(k)) continue
+    if (typeof v === 'string') out[k] = v.slice(0, 2000)
+    else if (typeof v === 'number' || typeof v === 'boolean' || v === null) out[k] = v
+  }
+  return out
+}
+
 function readLegacyDatabase(dbPath: string): {
   readable: boolean
   error: string | null
+  hasWal: boolean
   providers: InternalParsedProvider[]
-  mcpServers: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }>
-  skills: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }>
-  prompts: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }>
+  resources: InternalParsedResource[]
 } {
+  const hasWal = existsSync(dbPath + '-wal') || existsSync(dbPath + '-shm')
   let conn: DatabaseSync | null = null
   try {
     conn = new DatabaseSync(dbPath, { open: true, readOnly: true })
     conn.exec('PRAGMA query_only=ON')
     const tables = listTables(conn)
     const providers: InternalParsedProvider[] = []
-    const mcpServers: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }> = []
-    const skills: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }> = []
-    const prompts: Array<{ sourceDb: string; id: string; name: string; enabled: boolean }> = []
+    const resources: InternalParsedResource[] = []
 
     if (tables.has('providers')) {
       const cols = new Set(
@@ -228,13 +257,20 @@ function readLegacyDatabase(dbPath: string): {
           rawApiKey = settings.api_key.trim()
         }
 
-        // Validate baseUrl safely; keep null if invalid and record diagnostic later
         let normalizedUrl: string | null = null
         if (baseUrl) {
           try {
             normalizedUrl = validateProviderBaseUrl(baseUrl, true)?.href ?? null
           } catch {
             normalizedUrl = null
+          }
+        }
+        // Validate envKeyName safely; drop forbidden internal env names during migration
+        if (envKeyName) {
+          try {
+            envKeyName = validateEnvKeyName(envKeyName)
+          } catch {
+            envKeyName = null
           }
         }
 
@@ -287,49 +323,41 @@ function readLegacyDatabase(dbPath: string): {
       }
     }
 
-    if (tables.has('mcp_servers')) {
-      const rows = conn.prepare('SELECT * FROM mcp_servers').all() as Array<Record<string, any>>
+    const collectResource = (table: string, kind: 'mcp' | 'skill' | 'prompt') => {
+      if (!tables.has(table)) return
+      const rows = conn!.prepare(`SELECT * FROM ${table}`).all() as Array<Record<string, any>>
       for (const r of rows) {
-        mcpServers.push({
+        const resId = String(r.id || r.name || '').trim() || `${kind}-${resources.length + 1}`
+        const name = String(r.name || r.id || 'unnamed').trim().slice(0, 120)
+        const payload = sanitizeResourcePayload(r)
+        const fingerprint = createHash('sha256')
+          .update([kind, name.toLowerCase(), JSON.stringify(payload)].join('|'))
+          .digest('hex')
+          .slice(0, 24)
+        resources.push({
+          kind,
           sourceDb: dbPath,
-          id: String(r.id || r.name || ''),
-          name: String(r.name || r.id || 'unnamed').slice(0, 120),
-          enabled: r.enabled === undefined ? true : Boolean(r.enabled)
+          id: resId,
+          name,
+          enabled: r.enabled === undefined ? true : Boolean(r.enabled),
+          fingerprint,
+          duplicateOfId: null,
+          payload
         })
       }
     }
-    if (tables.has('skills')) {
-      const rows = conn.prepare('SELECT * FROM skills').all() as Array<Record<string, any>>
-      for (const r of rows) {
-        skills.push({
-          sourceDb: dbPath,
-          id: String(r.id || r.name || ''),
-          name: String(r.name || r.id || 'unnamed').slice(0, 120),
-          enabled: r.enabled === undefined ? true : Boolean(r.enabled)
-        })
-      }
-    }
-    if (tables.has('prompts')) {
-      const rows = conn.prepare('SELECT * FROM prompts').all() as Array<Record<string, any>>
-      for (const r of rows) {
-        prompts.push({
-          sourceDb: dbPath,
-          id: String(r.id || r.name || ''),
-          name: String(r.name || r.id || 'unnamed').slice(0, 120),
-          enabled: r.enabled === undefined ? true : Boolean(r.enabled)
-        })
-      }
-    }
+    collectResource('mcp_servers', 'mcp')
+    collectResource('skills', 'skill')
+    collectResource('prompts', 'prompt')
 
-    return { readable: true, error: null, providers, mcpServers, skills, prompts }
+    return { readable: true, error: null, hasWal, providers, resources }
   } catch (error) {
     return {
       readable: false,
       error: `无法读取历史数据库 ${basename(dbPath)}：${(error as Error).message}`,
+      hasWal,
       providers: [],
-      mcpServers: [],
-      skills: [],
-      prompts: []
+      resources: []
     }
   } finally {
     try {
@@ -338,28 +366,55 @@ function readLegacyDatabase(dbPath: string): {
   }
 }
 
+/**
+ * Performs a WAL/SHM-consistent SQLite backup into backupTarget using `VACUUM INTO`,
+ * falling back to copying main db + `-wal` + `-shm` if VACUUM INTO is unavailable.
+ */
+function backupSqliteConsistently(sourcePath: string, backupTarget: string): 'sqlite_vacuum_into' | 'file_copy_with_wal' {
+  let conn: DatabaseSync | null = null
+  try {
+    conn = new DatabaseSync(sourcePath, { open: true, readOnly: true })
+    conn.exec('PRAGMA query_only=ON')
+    const escaped = backupTarget.replace(/'/g, "''")
+    conn.exec(`VACUUM INTO '${escaped}'`)
+    return 'sqlite_vacuum_into'
+  } catch {
+    copyFileSync(sourcePath, backupTarget)
+    if (existsSync(sourcePath + '-wal')) copyFileSync(sourcePath + '-wal', backupTarget + '-wal')
+    if (existsSync(sourcePath + '-shm')) copyFileSync(sourcePath + '-shm', backupTarget + '-shm')
+    return 'file_copy_with_wal'
+  } finally {
+    try { conn?.close() } catch {}
+  }
+}
+
 function scanAndClassify(
   db: DbType,
   dir: string,
   roots: string[]
-): { preview: LegacyCcSwitchMigrationPreview; internalProviders: InternalParsedProvider[] } {
-  const existing = listAgentProviders(db, dir)
+): {
+  preview: LegacyCcSwitchMigrationPreview
+  internalProviders: InternalParsedProvider[]
+  internalResources: InternalParsedResource[]
+} {
+  const existingProviders = listAgentProviders(db, dir)
+  const existingLegacy = listLegacyImports(db)
   const byFingerprint = new Map<string, string>()
   const byNameAdapter = new Map<string, { id: string; baseUrl: string | null }>()
-  for (const p of existing) {
+  for (const p of existingProviders) {
     if (p.sourceFingerprint) byFingerprint.set(p.sourceFingerprint, p.id)
     byNameAdapter.set(`${p.adapterKey}:${p.name.toLowerCase()}`, { id: p.id, baseUrl: p.baseUrl })
   }
+  const existingResourceFp = new Map<string, string>(existingLegacy.map(r => [r.fingerprint, r.id]))
 
   const dbPaths = discoverCcSwitchDbPaths(roots)
   const sourceFiles: LegacyCcSwitchMigrationPreview['sourceFiles'] = []
   const internalProviders: InternalParsedProvider[] = []
-  const mcpServers: LegacyCcSwitchMigrationPreview['mcpServers'] = []
-  const skills: LegacyCcSwitchMigrationPreview['skills'] = []
-  const prompts: LegacyCcSwitchMigrationPreview['prompts'] = []
+  const internalResources: InternalParsedResource[] = []
   const conflicts: LegacyCcSwitchMigrationPreview['conflicts'] = []
   const diagnostics: string[] = []
   const seenBatchFingerprints = new Map<string, string>()
+  const seenResourceFingerprints = new Map<string, string>()
 
   if (!dbPaths.length) {
     diagnostics.push('未在扫描目录中发现历史 CC Switch 数据库（cc-switch.db）。')
@@ -367,22 +422,23 @@ function scanAndClassify(
 
   for (const dbPath of dbPaths) {
     const res = readLegacyDatabase(dbPath)
+    const mcpCount = res.resources.filter(r => r.kind === 'mcp').length
+    const skillCount = res.resources.filter(r => r.kind === 'skill').length
+    const promptCount = res.resources.filter(r => r.kind === 'prompt').length
     sourceFiles.push({
       path: dbPath,
       readable: res.readable,
       error: res.error,
+      hasWal: res.hasWal,
       providerCount: res.providers.length,
-      mcpCount: res.mcpServers.length,
-      skillCount: res.skills.length,
-      promptCount: res.prompts.length
+      mcpCount,
+      skillCount,
+      promptCount
     })
     if (!res.readable && res.error) {
       diagnostics.push(res.error)
       continue
     }
-    mcpServers.push(...res.mcpServers)
-    skills.push(...res.skills)
-    prompts.push(...res.prompts)
 
     for (const item of res.providers) {
       const existingByFp = byFingerprint.get(item.fingerprint) ?? seenBatchFingerprints.get(item.fingerprint) ?? null
@@ -404,24 +460,34 @@ function scanAndClassify(
       }
       internalProviders.push(item)
     }
+
+    for (const r of res.resources) {
+      const dup = existingResourceFp.get(r.fingerprint) ?? seenResourceFingerprints.get(r.fingerprint) ?? null
+      if (dup) r.duplicateOfId = dup
+      else seenResourceFingerprints.set(r.fingerprint, r.id)
+      internalResources.push(r)
+    }
   }
 
   const sanitizedProviders: LegacyCcSwitchProviderPreview[] = internalProviders.map(
     ({ rawApiKey: _secret, providerKey: _pk, extraConfig: _ec, ...rest }) => rest
   )
+  const toPreviewRes = (list: InternalParsedResource[]): LegacyCcSwitchResourcePreview[] =>
+    list.map(({ kind: _k, payload: _p, ...rest }) => rest)
 
   return {
     preview: {
       scannedRoots: roots,
       sourceFiles,
       providers: sanitizedProviders,
-      mcpServers,
-      skills,
-      prompts,
+      mcpServers: toPreviewRes(internalResources.filter(r => r.kind === 'mcp')),
+      skills: toPreviewRes(internalResources.filter(r => r.kind === 'skill')),
+      prompts: toPreviewRes(internalResources.filter(r => r.kind === 'prompt')),
       conflicts,
       diagnostics
     },
-    internalProviders
+    internalProviders,
+    internalResources
   }
 }
 
@@ -433,29 +499,48 @@ export function importCcSwitchMigration(
   db: DbType,
   dir: string,
   roots: string[],
-  options: { selectedFingerprints?: string[] } = {}
+  options: { selectedFingerprints?: string[]; includeResources?: boolean } = {}
 ): LegacyCcSwitchImportResult {
-  const { preview, internalProviders } = scanAndClassify(db, dir, roots)
+  const { preview, internalProviders, internalResources } = scanAndClassify(db, dir, roots)
   const readableFiles = preview.sourceFiles.filter(f => f.readable)
   const diagnostics = [...preview.diagnostics]
 
+  // Empty selectedFingerprints array MUST mean "import 0 items", NOT "import all"!
+  const hasExplicitSelection = options.selectedFingerprints !== undefined
+  const allowSet = hasExplicitSelection ? new Set(options.selectedFingerprints ?? []) : null
+  if (allowSet && allowSet.size === 0) {
+    return {
+      backupDir: null,
+      backupMethod: null,
+      importedCount: 0,
+      skippedDuplicates: 0,
+      conflictCount: 0,
+      importedIds: [],
+      importedMcpCount: 0,
+      importedSkillCount: 0,
+      importedPromptCount: 0,
+      skippedResourceDuplicates: 0,
+      conflicts: [],
+      diagnostics: [...diagnostics, '已选择空迁移集合，未导入任何条目。']
+    }
+  }
+
   let backupDir: string | null = null
+  let backupMethod: LegacyCcSwitchImportResult['backupMethod'] = null
   if (readableFiles.length) {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     backupDir = join(dir, 'backups', `cc-switch-migration-${stamp}`)
     mkdirSync(backupDir, { recursive: true })
     readableFiles.forEach((file, idx) => {
       try {
-        copyFileSync(file.path, join(backupDir!, `cc-switch-${idx + 1}.db`))
+        const target = join(backupDir!, `cc-switch-${idx + 1}.db`)
+        const method = backupSqliteConsistently(file.path, target)
+        if (!backupMethod || method === 'file_copy_with_wal') backupMethod = method
       } catch (error) {
-        fail(`迁移前备份源数据库失败，已中止导入：${(error as Error).message}`, 500)
+        fail(`迁移前一致性备份源数据库失败，已中止导入：${(error as Error).message}`, 500)
       }
     })
   }
-
-  const allowSet = Array.isArray(options.selectedFingerprints) && options.selectedFingerprints.length
-    ? new Set(options.selectedFingerprints)
-    : null
 
   let importedCount = 0
   let skippedDuplicates = 0
@@ -499,16 +584,61 @@ export function importCcSwitchMigration(
     }
   }
 
-  if (importedCount > 0) {
-    changed(db, 'agent_provider', { action: 'migrated_cc_switch', importedCount })
+  // Migrate MCP / Skills / Prompts metadata into isolated agent_legacy_imports (disabled by default for safety!)
+  let importedMcpCount = 0
+  let importedSkillCount = 0
+  let importedPromptCount = 0
+  let skippedResourceDuplicates = 0
+  if (options.includeResources !== false) {
+    for (const r of internalResources) {
+      if (allowSet && !allowSet.has(r.fingerprint)) continue
+      if (r.duplicateOfId) {
+        skippedResourceDuplicates++
+        continue
+      }
+      const saved = saveLegacyImport(db, {
+        kind: r.kind,
+        name: r.name,
+        sourceDb: r.sourceDb,
+        sourceId: r.id,
+        fingerprint: r.fingerprint,
+        // Never auto-enable migrated third-party MCPs/skills; preserve safely as disabled for explicit review!
+        enabled: false,
+        payload: r.payload,
+        status: r.enabled ? 'imported' : 'disabled',
+        note: '已从历史 CC Switch 安全归档导入（默认停用，不会自动启动或混入毛球宿主权限域；如需使用请在对应原生 Agent 或插件页显式核对启用）。'
+      })
+      if (saved.created) {
+        if (r.kind === 'mcp') importedMcpCount++
+        else if (r.kind === 'skill') importedSkillCount++
+        else importedPromptCount++
+      } else {
+        skippedResourceDuplicates++
+      }
+    }
+  }
+
+  if (importedCount > 0 || importedMcpCount > 0 || importedSkillCount > 0 || importedPromptCount > 0) {
+    changed(db, 'agent_provider', {
+      action: 'migrated_cc_switch',
+      importedCount,
+      importedMcpCount,
+      importedSkillCount,
+      importedPromptCount
+    })
   }
 
   return {
     backupDir,
+    backupMethod,
     importedCount,
     skippedDuplicates,
     conflictCount: conflicts.length,
     importedIds,
+    importedMcpCount,
+    importedSkillCount,
+    importedPromptCount,
+    skippedResourceDuplicates,
     conflicts,
     diagnostics
   }

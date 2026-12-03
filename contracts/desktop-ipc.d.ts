@@ -46,8 +46,6 @@ export interface MaoqiuDesktopBridge {
   probeHermes(value: DesktopHermesProbeInput): Promise<{ status: string; detail: string }>
   createWorktree(value: DesktopWorktreeInput): Promise<any>
   restartConnector(): Promise<any>
-  agentManagerStatus(): Promise<{ available: boolean; active: boolean; instanceId?: string | null; error?: string }>
-  openAgentManager(instanceId?: string): Promise<any>
   agentMonitor(options?: DesktopMonitorOptions): Promise<any>
   agentQuota(instanceId: string): Promise<any>
   setTheme(theme: WorkbenchTheme): Promise<void>

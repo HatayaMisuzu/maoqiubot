@@ -173,7 +173,7 @@ function summarizeApprovalArgs(args) {
       reset: '恢复默认', propose_update: '更新权限策略', apply: '应用优化提案',
       revert: '回滚优化', create: '创建', delete: '删除', pause: '暂停', resume: '恢复',
       set_thread_budget: '调整会话工具预算', reset_context: '重置上下文',
-      open_agent_manager: '查看 Agent 模型管理', register_api_bot: '注册为工作 Bot',
+      register_api_bot: '注册为工作 Bot',
       update_defaults: '修改实例默认模型与供应商', rollback: '回滚上一份配置'
     };
     push('操作', actionMap[args.action] || String(args.action));

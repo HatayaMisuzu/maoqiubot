@@ -1,3 +1,4 @@
+import { resolveAndValidateDispatch } from '../agent-models/resolver.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { budgetOverride } from '../chat/budget.ts'
 import type { NodeEvent, Actor, Audience, Communication, NativeCommandResult } from '../../contracts/node.ts'
@@ -68,8 +69,12 @@ export function modelView(db:DatabaseSync,thread:any){
   const optionMap=new Map<string,any>(baseOptions.map((m:any)=>[m.id,m]))
   let effortOptions:string[]=Array.isArray(caps?.effortOptions)?caps.effortOptions:[]
   if(thread.instanceId!=='main'){
-    const binding=one(db,'SELECT providerId FROM agent_instance_bindings WHERE instanceId=?',thread.instanceId)
-    const providerId=saved?.selectedProviderId??binding?.providerId??null
+    const binding=one(db,'SELECT appliedBindingJson FROM agent_instance_bindings WHERE instanceId=?',thread.instanceId)
+    let appliedProviderId:string|null=null
+    if(binding?.appliedBindingJson){
+      try{appliedProviderId=JSON.parse(String(binding.appliedBindingJson))?.providerId??null}catch{}
+    }
+    const providerId=saved?.selectedProviderId??appliedProviderId??null
     if(providerId){
       const prov=one(db,'SELECT modelsJson,cachedModelsJson,supportedEffortsJson FROM agent_providers WHERE id=?',providerId)
       if(prov){
@@ -118,7 +123,7 @@ export function selectModel(
   const nextSelected=value===undefined?(existing?.selected??null):value
   const nextProvider=opts?.providerId===undefined?(existing?.selectedProviderId??null):opts.providerId
   const nextEffort=opts?.reasoningEffort===undefined?(existing?.selectedEffort??null):opts.reasoningEffort
-  const nextScope=opts?.scope===undefined?(existing?.selectionScope??(nextSelected||nextEffort||nextProvider?'run':null)):opts.scope
+  const nextScope=opts?.scope===undefined?(existing?.selectionScope??null):opts.scope
   db.prepare(`INSERT INTO thread_models(threadId,selected,selectedProviderId,selectedEffort,selectionScope,updatedAt) VALUES(?,?,?,?,?,?)
     ON CONFLICT(threadId) DO UPDATE SET selected=excluded.selected,selectedProviderId=excluded.selectedProviderId,selectedEffort=excluded.selectedEffort,selectionScope=excluded.selectionScope,updatedAt=excluded.updatedAt`)
     .run(thread.id,nextSelected,nextProvider,nextEffort,nextScope,now())
@@ -506,15 +511,54 @@ function inputPayload(text:string,attachmentIds:string[],materials:any[]){
   if(!materials.length)return {text,attachmentIds}
   return {inputText:text,text:text+'\n显式引用\n'+JSON.stringify(materials),attachmentIds,materials}
 }
-function nextModel(db:DatabaseSync,threadId:string,payload:any){
-  const tm=one(db,'SELECT selected,selectedProviderId,selectedEffort,selectionScope FROM thread_models WHERE threadId=?',threadId)
+function nextModel(db:DatabaseSync,threadId:string,payload:any,dir?:string){
+  const tm=one(db,'SELECT selected,selectedProviderId,selectedEffort,selectionScope,current,currentEffort,baselineModel,baselineEffort,restoreBaselineNext FROM thread_models WHERE threadId=?',threadId)
   const thread=one(db,'SELECT instanceId FROM threads WHERE id=?',threadId)
-  const binding=thread?.instanceId&&thread.instanceId!=='main'
-    ? one(db,'SELECT providerId,defaultModel,defaultEffort FROM agent_instance_bindings WHERE instanceId=?',thread.instanceId)
-    : null
-  const modelId=payload.modelId??tm?.selected??binding?.defaultModel??undefined
-  const reasoningEffort=payload.reasoningEffort??tm?.selectedEffort??binding?.defaultEffort??undefined
-  const providerId=payload.providerId??tm?.selectedProviderId??binding?.providerId??undefined
+  const inst=thread?.instanceId&&thread.instanceId!=='main'?one(db,'SELECT adapterKey FROM instances WHERE id=?',thread.instanceId):null
+  const isExternalAgent=Boolean(inst&&['codex','dsh','hermes'].includes(String(inst.adapterKey)))
+  if(isExternalAgent && thread?.instanceId){
+    const plan=resolveAndValidateDispatch(db,dir??process.env.MAOQIU_DATA??'data',{
+      instanceId:String(thread.instanceId),
+      threadId,
+      requestedProviderId:payload.providerId??null,
+      requestedModelId:payload.modelId??null,
+      requestedEffort:payload.reasoningEffort??null
+    })
+    const hasThreadSelection=Boolean(tm && (tm.selected||tm.selectedEffort||tm.selectedProviderId))
+    const isExplicitOneShot=Boolean(hasThreadSelection && tm.selectionScope==='run')
+    const isLegacyOnce=Boolean(hasThreadSelection && tm.selectionScope==null)
+    if(isExplicitOneShot){
+      const binding=one(db,'SELECT appliedBindingJson FROM agent_instance_bindings WHERE instanceId=?',thread.instanceId)
+      let applied:any=null
+      try{if(binding?.appliedBindingJson)applied=JSON.parse(String(binding.appliedBindingJson))}catch{}
+      const baseModel=applied?.defaultModel??(tm?.current&&tm.current!==tm.selected?tm.current:null)??null
+      const baseEffort=applied?.defaultEffort??(tm?.currentEffort&&tm.currentEffort!==tm.selectedEffort?tm.currentEffort:null)??null
+      db.prepare(`UPDATE thread_models
+        SET selected=NULL,selectedEffort=NULL,selectedProviderId=NULL,selectionScope=NULL,
+            baselineModel=?,baselineEffort=?,restoreBaselineNext=1,updatedAt=?
+        WHERE threadId=?`).run(baseModel,baseEffort,now(),threadId)
+    }else if(isLegacyOnce){
+      db.prepare(`UPDATE thread_models
+        SET selected=NULL,selectedEffort=NULL,selectedProviderId=NULL,selectionScope=NULL,updatedAt=?
+        WHERE threadId=?`).run(now(),threadId)
+    }else if(plan.restoreBaselineUsed){
+      db.prepare('UPDATE thread_models SET restoreBaselineNext=0,baselineModel=NULL,baselineEffort=NULL,updatedAt=? WHERE threadId=?').run(now(),threadId)
+    }
+    const shouldSendModel=Boolean(plan.modelId&&(plan.restoreBaselineUsed||plan.source.model!=='session_current'))
+    const shouldSendEffort=Boolean(plan.reasoningEffort&&(plan.restoreBaselineUsed||plan.source.reasoningEffort!=='session_current'))
+    const attachRouting=Boolean(shouldSendModel||shouldSendEffort||payload.providerId||tm?.selectedProviderId||plan.appliedVersion>0||plan.restoreBaselineUsed)
+    if(!attachRouting)return payload
+    return {
+      ...payload,
+      ...(shouldSendModel?{modelId:plan.modelId}:{}),
+      ...(shouldSendEffort?{reasoningEffort:plan.reasoningEffort}:{}),
+      ...(plan.providerId?{providerId:plan.providerId}:{}),
+      ...(plan.expectedProviderKey?{expectedProviderKey:plan.expectedProviderKey}:{})
+    }
+  }
+  const modelId=payload.modelId??tm?.selected??undefined
+  const reasoningEffort=payload.reasoningEffort??tm?.selectedEffort??undefined
+  const providerId=payload.providerId??tm?.selectedProviderId??undefined
   if(tm && tm.selectionScope!=='thread' && (tm.selected||tm.selectedEffort||tm.selectedProviderId)){
     db.prepare('UPDATE thread_models SET selected=NULL,selectedEffort=NULL,selectedProviderId=NULL,selectionScope=NULL WHERE threadId=?').run(threadId)
   }
@@ -526,10 +570,10 @@ function nextModel(db:DatabaseSync,threadId:string,payload:any){
     ...(providerId?{providerId}:{})
   }
 }
-function enqueue(db:DatabaseSync,run:any,kind:string,payload:any,status='queued'){
+function enqueue(db:DatabaseSync,run:any,kind:string,payload:any,status='queued',dir?:string){
   const key=id()
   if(payload.communication)payload={...payload,communication:{...payload.communication,runId:run.id,taskId:run.taskId}}
-  if(kind==='run'&&status==='queued')payload=nextModel(db,run.threadId,payload)
+  if(kind==='run'&&status==='queued')payload=nextModel(db,run.threadId,payload,dir)
   db.prepare('INSERT INTO commands VALUES(?,?,?,?,?,?,?,?,?,?)').run(key,run.threadId,run.id,run.taskId,run.instanceId,kind,JSON.stringify(payload),status,null,now())
   changed(db,'command',{threadId:run.threadId,runId:run.id,commandId:key,status})
   return key
@@ -790,7 +834,7 @@ export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:strin
     sourceMessageId,runId:run.id,taskId,threadId:thread.id,projectId}
   const assignment=message(db,thread.id,'user','brief',prompt,{brief},[],taskId,communication)
   message(db,origin.id,'assistant','task_card',goal,{workThreadId:thread.id,instanceId:inst.id,replyTo:sourceMessageId,teamId},[],taskId,{sender:system,type:'assignment_notice'})
-  enqueue(db,run,'run',{text:prompt,attachmentIds,materials,coordination,communication:{...communication,messageId:assignment}})
+  enqueue(db,run,'run',{text:prompt,attachmentIds,materials,coordination,communication:{...communication,messageId:assignment}},'queued',dir)
   addTaskRecord(db,projectId,taskId,'start',goal,{instanceId:inst.id,runId:run.id,workThreadId:thread.id,workspaceRef:inst.workspaceRef,doneWhen:brief.doneWhen,teamId,specVersionDigest:specSnap?.versionDigest})
   let status='queued'
   if(Array.isArray(b.dependsOnTaskIds)&&b.dependsOnTaskIds.length){
@@ -833,7 +877,7 @@ function continueTask(db:DatabaseSync,dir:string,origin:any,inst:any,projectId:s
   linkTaskThread(db,task.id,origin.id,origin.id===thread.id?'direct':'origin')
   db.prepare('UPDATE threads SET taskId=? WHERE id=?').run(task.id,thread.id)
   const coordination=coordinationResponse?{taskId:task.id,revision:task.brief.coordination.revision}:undefined
-  enqueue(db,run,'run',{text,attachmentIds,materials,coordination,communication:{...communication,messageId:mid}})
+  enqueue(db,run,'run',{text,attachmentIds,materials,coordination,communication:{...communication,messageId:mid}},'queued',dir)
   message(db,origin.id,'assistant','task_card',goal,{workThreadId:thread.id,instanceId:inst.id,continuation:true},[],task.id,
     {sender:system,type:'task_continuation'})
   addTaskRecord(db,projectId,task.id,'resume',goal,{runId:run.id,instanceId:inst.id,workThreadId:thread.id,reason,sourceMessageId:sourceMessageId??null})
@@ -938,10 +982,10 @@ export function sendInput(db:DatabaseSync,dir:string,thread:any,b:any,sourceMess
   if(active && !terminal.has(active.status)){
     const canSteer=JSON.parse(instance(db,thread.instanceId).availableActions).includes('steer') && active.nativeRunId && active.status==='running'
     const status=canSteer?'queued':active.status==='cancelling'?'held':'waiting'
-    const commandId=enqueue(db,active,canSteer?'steer':'run',{...payload,communication:{...communication,messageId:mid}},status)
+    const commandId=enqueue(db,active,canSteer?'steer':'run',{...payload,communication:{...communication,messageId:mid}},status,dir)
     return {messageId:mid,runId:active.id,commandId,status}
   }
-  const run=startRun(db,thread),commandId=enqueue(db,run,'run',{...payload,communication:{...communication,messageId:mid}})
+  const run=startRun(db,thread),commandId=enqueue(db,run,'run',{...payload,communication:{...communication,messageId:mid}},'queued',dir)
   return {messageId:mid,runId:run.id,commandId,status:'queued'}
 }
 export function control(db:DatabaseSync,dir:string,key:string,b:any,sourceMessageId?:string){
@@ -961,7 +1005,7 @@ export function control(db:DatabaseSync,dir:string,key:string,b:any,sourceMessag
       }
       checkManualRetry(db,active,b)
       projectWorkspace(db,thread.projectId,thread.instanceId)
-      const next=startRun(db,thread),payload=nextModel(db,thread.id,JSON.parse(cmd.payload))
+      const next=startRun(db,thread),payload=nextModel(db,thread.id,JSON.parse(cmd.payload),dir)
       if(payload.communication)payload.communication.runId=next.id
       db.prepare("UPDATE commands SET runId=?,payload=?,status='queued' WHERE id=?").run(next.id,JSON.stringify(payload),cmd.id)
       changed(db,'command',{threadId:thread.id,runId:next.id,commandId:cmd.id,status:'queued'})
@@ -992,8 +1036,15 @@ export function control(db:DatabaseSync,dir:string,key:string,b:any,sourceMessag
       db.prepare("UPDATE commands SET status='withdrawn' WHERE id=?").run(unsent.id)
       db.prepare("UPDATE runs SET status='cancelled' WHERE id=?").run(key)
       if(unsent.kind==='run'){
-        const {modelId}=JSON.parse(unsent.payload)
-        if(modelId)db.prepare('UPDATE thread_models SET selected=? WHERE threadId=? AND selected IS NULL').run(modelId,thread.id)
+        const {modelId,reasoningEffort,providerId}=JSON.parse(unsent.payload)
+        if(modelId||reasoningEffort||providerId){
+          db.prepare(`UPDATE thread_models
+            SET selected=COALESCE(selected,?),
+                selectedEffort=COALESCE(selectedEffort,?),
+                selectedProviderId=COALESCE(selectedProviderId,?),
+                restoreBaselineNext=0
+            WHERE threadId=?`).run(modelId??null,reasoningEffort??null,providerId??null,thread.id)
+        }
       }
       if(run.taskId){
         db.prepare("UPDATE tasks SET status='cancelled' WHERE id=?").run(run.taskId)

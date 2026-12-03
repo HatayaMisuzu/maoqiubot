@@ -431,3 +431,43 @@ export function initAgentModelsSchema(db: DatabaseSync) {
   addColumnIfMissing(db, 'thread_models', 'effectiveSource', 'TEXT')
   addColumnIfMissing(db, 'thread_models', 'updatedAt', 'TEXT')
 }
+
+export function initAgentModelsCloseoutSchema(db: DatabaseSync) {
+  addColumnIfMissing(db, 'agent_instance_bindings', 'appliedBindingJson', 'TEXT')
+  addColumnIfMissing(db, 'agent_instance_bindings', 'pendingIntentJson', 'TEXT')
+  addColumnIfMissing(db, 'agent_instance_bindings', 'isolatedReason', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'baselineModel', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'baselineEffort', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'restoreBaselineNext', 'INTEGER NOT NULL DEFAULT 0')
+
+  // Backfill appliedBindingJson for already-applied v18 bindings so upgrades preserve applied defaults.
+  db.exec(`
+    UPDATE agent_instance_bindings
+    SET appliedBindingJson = json_object(
+      'providerId', providerId,
+      'defaultModel', defaultModel,
+      'defaultEffort', defaultEffort,
+      'version', appliedVersion,
+      'appliedAt', updatedAt
+    )
+    WHERE appliedBindingJson IS NULL
+      AND appliedVersion > 0
+      AND applyState IN ('applied', 'verified');
+
+    CREATE TABLE IF NOT EXISTS agent_legacy_imports(
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL CHECK(kind IN ('mcp','skill','prompt')),
+      name TEXT NOT NULL,
+      sourceDb TEXT NOT NULL,
+      sourceId TEXT NOT NULL,
+      fingerprint TEXT NOT NULL UNIQUE,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      payloadJson TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'imported' CHECK(status IN ('imported','preserved_native','disabled')),
+      note TEXT,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS agent_legacy_imports_kind ON agent_legacy_imports(kind, status, updatedAt DESC);
+  `)
+}

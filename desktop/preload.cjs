@@ -98,11 +98,6 @@ function validateMonitorOptions(options) {
   return clean
 }
 
-function validateOptionalInstanceId(instanceId) {
-  if (instanceId === undefined || instanceId === null) return undefined
-  return assertString(instanceId, 'instanceId', 1, 64, SAFE_ID)
-}
-
 const desktopApi = Object.freeze({
   settings: () => ipcRenderer.invoke('connector:settings'),
   saveInstance: value => ipcRenderer.invoke('connector:save', validateSaveInstance(value)),
@@ -111,8 +106,6 @@ const desktopApi = Object.freeze({
   probeHermes: value => ipcRenderer.invoke('connector:hermes-probe', validateProbeHermes(value)),
   createWorktree: value => ipcRenderer.invoke('connector:worktree', validateCreateWorktree(value)),
   restartConnector: () => ipcRenderer.invoke('connector:restart'),
-  agentManagerStatus: () => ipcRenderer.invoke('agent-manager:status'),
-  openAgentManager: instanceId => ipcRenderer.invoke('agent-manager:open', validateOptionalInstanceId(instanceId)),
   agentMonitor: options => ipcRenderer.invoke('agent-manager:monitor', validateMonitorOptions(options)),
   agentQuota: instanceId => ipcRenderer.invoke('agent-manager:quota', assertString(instanceId, 'instanceId', 1, 64, SAFE_ID)),
   setTheme: theme => ipcRenderer.invoke('workbench:theme', assertEnum(theme, 'theme', ['light', 'dark']))

@@ -15,7 +15,6 @@ const schemas = {
   'connector:settings': null,
   'connector:restart': null,
   'connector:hermes-discover': null,
-  'agent-manager:status': null,
   'connector:save': {
     type: 'object',
     additionalProperties: false,
@@ -64,9 +63,6 @@ const schemas = {
       instanceId: safeId
     }
   },
-  'agent-manager:open': {
-    anyOf: [{ type: 'null' }, safeId]
-  },
   'agent-manager:monitor': {
     type: 'object',
     additionalProperties: false,
@@ -89,7 +85,7 @@ function validateIpcPayload(channel, value) {
     if (value !== undefined) throw Error(`IPC 通道 ${channel} 不接受参数`)
     return undefined
   }
-  if ((channel === 'agent-manager:open' || channel === 'agent-manager:monitor') && value === undefined) {
+  if (channel === 'agent-manager:monitor' && value === undefined) {
     return undefined
   }
   if (!validate(value)) {

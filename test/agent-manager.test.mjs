@@ -10,20 +10,16 @@ import { test } from 'node:test'
 const require = createRequire(import.meta.url)
 const { createAgentManager } = require('../desktop/agent-manager.cjs')
 
-test('原生内置 Agent 管理兼容层不启动独立 EXE、不中断连接器并暴露只读迁移路径', async t => {
+test('历史 CC Switch 只读辅助模块仅暴露迁移根目录与 DSH 用量库，不提供外部进程启动能力', t => {
   const root = mkdtempSync(join(tmpdir(), 'maoqiu-agent-manager-'))
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
   const userData = join(root, 'userData')
   const manager = createAgentManager({ userData })
 
-  assert.deepEqual(manager.status(), { available: true, active: false, native: true })
-  const opened = await manager.open('codex-local')
-  assert.equal(opened.available, true)
-  assert.equal(opened.active, false)
-  assert.equal(opened.native, true)
+  assert.equal('open' in manager, false)
+  assert.equal('status' in manager, false)
   assert.deepEqual(manager.legacyRoots(), [join(userData, 'agent-manager')])
-  await manager.stop()
-  assert.equal(manager.status().active, false)
+  assert.deepEqual(manager.dshDatabases(join(root, 'dsh-home')), [])
 })
 
 test('createAgentManager.codexProviders 仅读取非敏感供应商摘要且缺库时返回空数组', t => {

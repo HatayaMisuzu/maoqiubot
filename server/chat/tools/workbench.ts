@@ -1,4 +1,4 @@
-import { changed, fail, required } from '../../db/index.ts'
+import { changed, fail, one, required } from '../../db/index.ts'
 import { updateModelSettings } from '../model-settings.ts'
 import { persona, savePersona } from '../persona.ts'
 import { budgetOverride } from '../budget.ts'
@@ -32,6 +32,7 @@ import {
 import {
   applyInstanceBinding,
   discoverAgentModels,
+  getAgentProvider,
   listAgentInstancesOverview,
   resetAgentSelectionOrBinding,
   resolveAgentExecutionPlan,
@@ -226,26 +227,50 @@ export const workbenchTools: Tool[] = [
       execute: async (c, a) => {
         const action = String(a.action)
         const allowedIds = new Set(c.allowedInstances.map(i => i.id))
+        const allowedAdapters = new Set(c.allowedInstances.map(i => i.adapterKey))
         const assertAuthorizedInstance = (rawId: unknown) => {
           const id = required(rawId, 'instanceId')
           if (!allowedIds.has(id)) fail('目标外接 Agent 实例不在当前授权范围', 403)
           return id
         }
+        const assertAuthorizedThread = (rawThreadId: unknown, instanceId: string): string | null => {
+          if (typeof rawThreadId !== 'string' || !rawThreadId.trim()) return null
+          const tid = rawThreadId.trim()
+          const thread = one(c.db, 'SELECT id, instanceId, projectId FROM threads WHERE id=?', tid)
+          if (!thread) fail('目标话题不存在', 404)
+          if (String(thread.instanceId) !== instanceId) fail('目标话题不属于所选外接 Agent 实例', 403)
+          if ((thread.projectId ?? null) !== (c.thread.projectId ?? null)) {
+            fail('目标话题不在当前项目或会话授权范围内，禁止跨项目访问', 403)
+          }
+          return tid
+        }
+        const assertSharedHomeAuthorized = (instanceId: string) => {
+          const preview = resolveAgentExecutionPlan(c.db, c.dir, { instanceId })
+          const unauthSibling = preview.affectedInstances.find(id => !allowedIds.has(id))
+          if (unauthSibling) {
+            fail(`该操作会影响共享原生配置目录的未授权实例「${unauthSibling}」，已拒绝执行`, 403)
+          }
+        }
         if (action === 'list') {
           const overview = listAgentInstancesOverview(c.db, c.dir)
           return {
-            providers: overview.providers,
-            instances: overview.instances.filter(inst => allowedIds.has(inst.instanceId))
+            providers: overview.providers.filter(p => allowedAdapters.has(p.adapterKey)),
+            instances: overview.instances.filter(inst => allowedIds.has(inst.instanceId)),
+            credentialStorage: overview.credentialStorage
           }
         }
         if (action === 'discover') {
           const instanceId = typeof a.instanceId === 'string' && a.instanceId ? assertAuthorizedInstance(a.instanceId) : undefined
           const providerId = typeof a.providerId === 'string' && a.providerId ? a.providerId : undefined
           if (!instanceId && !providerId) fail('discover 需要提供 instanceId 或 providerId')
+          if (providerId) {
+            const prov = getAgentProvider(c.db, c.dir, providerId)
+            if (!allowedAdapters.has(prov.adapterKey)) fail('目标供应商不在当前授权实例类型范围内', 403)
+          }
           return await discoverAgentModels(c.db, c.dir, { instanceId, providerId }, c.agentModelHooks)
         }
         const instanceId = assertAuthorizedInstance(a.instanceId)
-        const threadId = typeof a.threadId === 'string' && a.threadId ? a.threadId : null
+        const threadId = assertAuthorizedThread(a.threadId, instanceId)
         if (action === 'inspect') {
           return resolveAgentExecutionPlan(c.db, c.dir, { instanceId, threadId })
         }
@@ -270,6 +295,7 @@ export const workbenchTools: Tool[] = [
           })
         }
         if (action === 'update_defaults') {
+          assertSharedHomeAuthorized(instanceId)
           return updateInstanceDefaults(c.db, c.dir, {
             instanceId,
             providerId: a.providerId !== undefined ? (a.providerId ? String(a.providerId) : null) : undefined,
@@ -278,9 +304,11 @@ export const workbenchTools: Tool[] = [
           })
         }
         if (action === 'apply') {
+          assertSharedHomeAuthorized(instanceId)
           return await applyInstanceBinding(c.db, c.dir, instanceId, c.agentModelHooks)
         }
         if (action === 'rollback') {
+          assertSharedHomeAuthorized(instanceId)
           return await rollbackInstanceBinding(c.db, c.dir, instanceId, c.agentModelHooks)
         }
         if (action === 'test') {
@@ -294,6 +322,7 @@ export const workbenchTools: Tool[] = [
               instanceId,
               kind,
               threadId,
+              providerId: typeof a.providerId === 'string' && a.providerId ? a.providerId : null,
               modelId: typeof a.modelId === 'string' && a.modelId ? a.modelId : null,
               reasoningEffort: typeof a.reasoningEffort === 'string' && a.reasoningEffort ? a.reasoningEffort : null
             },
@@ -302,6 +331,7 @@ export const workbenchTools: Tool[] = [
         }
         if (action === 'reset') {
           const scope = a.scope === 'instance' ? 'instance' : 'thread'
+          if (scope === 'instance') assertSharedHomeAuthorized(instanceId)
           return resetAgentSelectionOrBinding(c.db, c.dir, { instanceId, threadId, scope })
         }
         fail('不支持的 agent_model_manage 操作')
@@ -310,7 +340,7 @@ export const workbenchTools: Tool[] = [
   ),
   define(
     'workbench_bot_configure',
-    '查看或配置工作 Bot 策略与运行监控：list 列出全部工作 Bot；get 读取单个 Bot 设置；monitor 读取健康状态与用量汇总；update 修改 Bot 名称、擅长用途、启用状态、直聊/委派策略或项目白名单（需确认）；open_agent_manager 引导至小毛球内置 Agent 模型管理。',
+    '查看或配置工作 Bot 策略与运行监控：list 列出全部工作 Bot；get 读取单个 Bot 设置；monitor 读取健康状态与用量汇总；update 修改 Bot 名称、擅长用途、启用状态、直聊/委派策略或项目白名单（需确认）。外接 Agent 模型与供应商请使用 agent_model_manage。',
     { action: 'string', instanceId: 'string', days: 'integer', settings: 'object' },
     ['action'],
     {
@@ -322,14 +352,6 @@ export const workbenchTools: Tool[] = [
         const action = String(a.action)
         if (action === 'list') return unifiedWorkbenchConfig(c.db, c.dir, { scope: 'bots' }).bots
         if (action === 'monitor') return agentMonitor(c.db, c.dir, { days: typeof a.days === 'number' ? a.days : 14 }, [])
-        if (action === 'open_agent_manager') {
-          return {
-            native: true,
-            opened: false,
-            message:
-              '外接 Agent 模型与供应商已原生集成在小毛球「Agent 管理」面板中，请直接使用 agent_model_manage 工具或打开界面中的「Agent 管理」。'
-          }
-        }
         const instanceId = required(a.instanceId, 'instanceId')
         if (instanceId === 'main') fail('请使用主聊配置工具调整小毛球自身设置')
         if (action === 'get') return botSettings(c.db, instanceId)

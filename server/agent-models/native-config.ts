@@ -220,8 +220,11 @@ function atomicWriteFile(path: string, content: string, mode = 0o600) {
 
 /**
  * Surgically updates Codex's config.toml top-level model_provider/model/model_reasoning_effort
- * and the selected [model_providers.<providerKey>] section, while preserving all unrelated TOML
- * sections (e.g. MCP servers, profiles, user comments) and returning a rollback snapshot.
+ * and only the managed keys inside [model_providers.<providerKey>], while preserving all unrelated
+ * TOML sections, sub-tables (e.g. [model_providers.<key>.http_headers], MCP servers, profiles),
+ * custom fields, and user comments.
+ * Respects authMode: api_key sets requires_openai_auth=true and updates OPENAI_API_KEY in auth.json
+ * without wiping ChatGPT tokens; env_key sets env_key + requires_openai_auth=false without touching auth.json.
  */
 export function applyCodexNativeProviderConfig(
   codexHome: string,
@@ -229,61 +232,59 @@ export function applyCodexNativeProviderConfig(
     providerKey: string
     providerName: string
     baseUrl: string
+    authMode?: 'api_key' | 'env_key'
     wireApi?: string | null
     envKey?: string | null
+    headers?: Record<string, string>
     model?: string | null
     reasoningEffort?: string | null
     apiKey?: string | null
   }
 ): {
   configPath: string
+  authPath: string
   previousConfigText: string | null
   previousAuthText: string | null
+  authModified: boolean
   digest: string
 } {
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(input.providerKey)) {
     throw Error('Codex model_provider 键名须为字母、数字、下划线或连字符')
   }
+  const authMode = input.authMode ?? (input.envKey && !input.apiKey ? 'env_key' : 'api_key')
   const configPath = join(codexHome, 'config.toml')
   const authPath = join(codexHome, 'auth.json')
   const previousConfigText = existsSync(configPath) ? readFileSync(configPath, 'utf8') : null
   const previousAuthText = existsSync(authPath) ? readFileSync(authPath, 'utf8') : null
 
   const lines = (previousConfigText ?? '').replace(/^\uFEFF/, '').split(/\r?\n/)
-  // 1. Locate first section index
   let firstSectionIdx = lines.findIndex(line => /^\s*\[/.test(line))
   if (firstSectionIdx < 0) firstSectionIdx = lines.length
 
   const topLines = lines.slice(0, firstSectionIdx)
   const restLines = lines.slice(firstSectionIdx)
 
-  const upsertTopKey = (arr: string[], key: string, value: string | null | undefined) => {
+  const upsertKey = (arr: string[], key: string, value: string | boolean | null | undefined, insertAtEnd = false) => {
     const idx = arr.findIndex(l => new RegExp(`^\\s*${key}\\s*=`).test(l))
     if (value === undefined) return
     if (value === null || value === '') {
       if (idx >= 0) arr.splice(idx, 1)
       return
     }
-    const line = `${key} = ${escapeTomlString(value)}`
+    const formatted = typeof value === 'boolean' ? String(value) : escapeTomlString(value)
+    const line = `${key} = ${formatted}`
     if (idx >= 0) arr[idx] = line
+    else if (insertAtEnd) arr.push(line)
     else arr.unshift(line)
   }
 
-  upsertTopKey(topLines, 'model_provider', input.providerKey)
-  if (input.model !== undefined) upsertTopKey(topLines, 'model', input.model)
-  if (input.reasoningEffort !== undefined) upsertTopKey(topLines, 'model_reasoning_effort', input.reasoningEffort)
+  upsertKey(topLines, 'model_provider', input.providerKey)
+  if (input.model !== undefined) upsertKey(topLines, 'model', input.model)
+  if (input.reasoningEffort !== undefined) upsertKey(topLines, 'model_reasoning_effort', input.reasoningEffort)
 
-  // 2. Replace or append [model_providers.<providerKey>] section cleanly
+  // Surgically update keys inside [model_providers.<providerKey>] while preserving custom fields & sub-tables!
   const headerRe = new RegExp(`^\\s*\\[model_providers\\.(?:${input.providerKey}|"${input.providerKey}"|'${input.providerKey}')\\]\\s*(?:#.*)?$`)
   const secStart = restLines.findIndex(l => headerRe.test(l))
-  const newSectionLines = [
-    `[model_providers.${input.providerKey}]`,
-    `name = ${escapeTomlString(input.providerName)}`,
-    `base_url = ${escapeTomlString(input.baseUrl)}`,
-    `wire_api = ${escapeTomlString(input.wireApi || 'responses')}`,
-    ...(input.envKey ? [`env_key = ${escapeTomlString(input.envKey)}`] : []),
-    'requires_openai_auth = true'
-  ]
   if (secStart >= 0) {
     let secEnd = restLines.length
     for (let i = secStart + 1; i < restLines.length; i++) {
@@ -292,10 +293,55 @@ export function applyCodexNativeProviderConfig(
         break
       }
     }
-    restLines.splice(secStart, secEnd - secStart, ...newSectionLines, '')
+    const sectionBody = restLines.slice(secStart + 1, secEnd)
+    // Trim trailing blank lines inside body before upserting
+    while (sectionBody.length && sectionBody[sectionBody.length - 1].trim() === '') sectionBody.pop()
+    upsertKey(sectionBody, 'name', input.providerName, true)
+    upsertKey(sectionBody, 'base_url', input.baseUrl, true)
+    upsertKey(sectionBody, 'wire_api', input.wireApi || 'responses', true)
+    if (authMode === 'env_key') {
+      upsertKey(sectionBody, 'env_key', input.envKey ?? null, true)
+      upsertKey(sectionBody, 'requires_openai_auth', false, true)
+    } else {
+      upsertKey(sectionBody, 'env_key', input.envKey ? input.envKey : null, true)
+      upsertKey(sectionBody, 'requires_openai_auth', true, true)
+    }
+    restLines.splice(secStart, secEnd - secStart, `[model_providers.${input.providerKey}]`, ...sectionBody, '')
   } else {
+    const newSectionLines = [
+      `[model_providers.${input.providerKey}]`,
+      `name = ${escapeTomlString(input.providerName)}`,
+      `base_url = ${escapeTomlString(input.baseUrl)}`,
+      `wire_api = ${escapeTomlString(input.wireApi || 'responses')}`,
+      ...(input.envKey ? [`env_key = ${escapeTomlString(input.envKey)}`] : []),
+      `requires_openai_auth = ${authMode === 'env_key' ? 'false' : 'true'}`
+    ]
     if (restLines.length && restLines[restLines.length - 1].trim() !== '') restLines.push('')
     restLines.push(...newSectionLines, '')
+  }
+
+  // Optional non-secret safe http_headers sub-table
+  const headerEntries = Object.entries(input.headers ?? {}).filter(([k, v]) => Boolean(k && v))
+  if (headerEntries.length) {
+    const hdrRe = new RegExp(`^\\s*\\[model_providers\\.(?:${input.providerKey}|"${input.providerKey}"|'${input.providerKey}')\\.http_headers\\]\\s*(?:#.*)?$`)
+    const hdrStart = restLines.findIndex(l => hdrRe.test(l))
+    const hdrLines = [
+      `[model_providers.${input.providerKey}.http_headers]`,
+      ...headerEntries.map(([k, v]) => `${escapeTomlString(k)} = ${escapeTomlString(v)}`)
+    ]
+    if (hdrStart >= 0) {
+      let hdrEnd = restLines.length
+      for (let i = hdrStart + 1; i < restLines.length; i++) {
+        if (/^\s*\[/.test(restLines[i])) {
+          hdrEnd = i
+          break
+        }
+      }
+      restLines.splice(hdrStart, hdrEnd - hdrStart, ...hdrLines, '')
+    } else {
+      if (restLines.length && restLines[restLines.length - 1].trim() !== '') restLines.push('')
+      restLines.push(...hdrLines, '')
+    }
   }
 
   const nextConfigText = [...topLines.filter((l, i, arr) => !(l.trim() === '' && i === arr.length - 1)), '', ...restLines]
@@ -305,7 +351,8 @@ export function applyCodexNativeProviderConfig(
 
   atomicWriteFile(configPath, nextConfigText, 0o600)
 
-  if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
+  let authModified = false
+  if (authMode === 'api_key' && typeof input.apiKey === 'string' && input.apiKey.trim()) {
     let authObj: Record<string, unknown> = {}
     if (previousAuthText) {
       try {
@@ -315,29 +362,49 @@ export function applyCodexNativeProviderConfig(
     }
     authObj.OPENAI_API_KEY = input.apiKey.trim()
     atomicWriteFile(authPath, JSON.stringify(authObj, null, 2) + '\n', 0o600)
+    authModified = true
   }
 
   return {
     configPath,
+    authPath,
     previousConfigText,
     previousAuthText,
+    authModified,
     digest: createHash('sha256').update(nextConfigText).digest('hex').slice(0, 16)
   }
 }
 
 export function rollbackCodexNativeConfig(
   codexHome: string,
-  snapshot: { previousConfigText: string | null; previousAuthText: string | null }
-) {
+  snapshot: { previousConfigText: string | null; previousAuthText: string | null; authModified?: boolean }
+): { ok: boolean; error?: string } {
   const configPath = join(codexHome, 'config.toml')
   const authPath = join(codexHome, 'auth.json')
-  if (snapshot.previousConfigText === null) rmSync(configPath, { force: true })
-  else atomicWriteFile(configPath, snapshot.previousConfigText, 0o600)
-  if (snapshot.previousAuthText === null) {
-    // Only remove auth.json if it did not exist previously
-    rmSync(authPath, { force: true })
-  } else {
-    atomicWriteFile(authPath, snapshot.previousAuthText, 0o600)
+  try {
+    if (snapshot.previousConfigText === null) {
+      rmSync(configPath, { force: true })
+      if (existsSync(configPath)) return { ok: false, error: '回滚删除新建的 config.toml 失败' }
+    } else {
+      atomicWriteFile(configPath, snapshot.previousConfigText, 0o600)
+      if (readFileSync(configPath, 'utf8') !== snapshot.previousConfigText) {
+        return { ok: false, error: '回滚后的 config.toml 内容校验不一致' }
+      }
+    }
+    if (snapshot.authModified !== false) {
+      if (snapshot.previousAuthText === null) {
+        rmSync(authPath, { force: true })
+        if (existsSync(authPath)) return { ok: false, error: '回滚删除新建的 auth.json 失败' }
+      } else {
+        atomicWriteFile(authPath, snapshot.previousAuthText, 0o600)
+        if (readFileSync(authPath, 'utf8') !== snapshot.previousAuthText) {
+          return { ok: false, error: '回滚后的 auth.json 内容校验不一致' }
+        }
+      }
+    }
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, error: (error as Error).message }
   }
 }
 

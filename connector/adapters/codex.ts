@@ -273,6 +273,10 @@ export class Codex extends Native implements Adapter {
   async run(run:Run,input:Input) {
     const model=typeof run.command.payload.modelId==='string'&&run.command.payload.modelId.trim()?run.command.payload.modelId.trim():undefined
     const effort=typeof run.command.payload.reasoningEffort==='string'&&run.command.payload.reasoningEffort.trim()?run.command.payload.reasoningEffort.trim():undefined
+    const expectedProviderKey=typeof run.command.payload.expectedProviderKey==='string'&&run.command.payload.expectedProviderKey.trim()?run.command.payload.expectedProviderKey.trim():undefined
+    if(expectedProviderKey && this.providerId && this.providerId!==expectedProviderKey){
+      throw Object.assign(Error(`Codex 当前原生供应商为「${this.providerId}」，与预期供应商「${expectedProviderKey}」不符，已拒绝错误路由`),{code:-32602})
+    }
     if(model && (model.length>256||/[\r\n\0]/.test(model)))throw Object.assign(Error('所选模型 ID 格式无效'),{code:-32602})
     if(effort && !/^[A-Za-z0-9_.-]{1,32}$/.test(effort))throw Object.assign(Error('推理强度参数格式无效'),{code:-32602})
     run.emit('model_state',{sessionId:run.sessionId,...this.describeModels(run.sessionId),requestedModel:model??null,requestedEffort:effort??null,confirmed:false})
@@ -294,16 +298,19 @@ export class Codex extends Native implements Adapter {
           const {turn}=result
           if(run.nativeRunId && run.nativeRunId!==turn.id) throw new Error('原生回执运行 ID 不一致')
           if(!run.nativeRunId) {run.nativeRunId=turn.id;run.emit('accepted',{sessionId:run.sessionId,nativeRunId:turn.id})}
-          if(model)this.sessionModels.set(run.sessionId,model)
+          // NEVER overwrite an already-received model/rerouted event with a late turn/start ack!
+          const alreadyRerouted=this.reroutedModel.get(run)
+          if(model && !alreadyRerouted)this.sessionModels.set(run.sessionId,model)
           if(effort)this.sessionEfforts.set(run.sessionId,effort)
-          if(model||effort){
+          if(!alreadyRerouted && (model||effort)){
+            // turn/start acknowledgement only proves request acceptance, not confirmed execution model yet.
             run.emit('model_state',{
               sessionId:run.sessionId,
               current:this.sessionModels.get(run.sessionId)??null,
               currentEffort:this.sessionEfforts.get(run.sessionId)??null,
               requestedModel:model??null,
               requestedEffort:effort??null,
-              confirmed:true,
+              confirmed:false,
               options:this.models,
               effortOptions:this.effortOptions
             })
@@ -337,6 +344,22 @@ export class Codex extends Native implements Adapter {
       }
       const counts=this.turnUsage.get(run)
       const usage=counts&&counts.turnId===p.turn.id?counts.used:undefined
+      if(p.turn?.status==='completed'){
+        const finalModel=this.reroutedModel.get(run)??usage?.model??this.sessionModels.get(run.sessionId)??null
+        if(finalModel){
+          run.emit('model_state',{
+            sessionId:run.sessionId,
+            current:finalModel,
+            currentEffort:this.sessionEfforts.get(run.sessionId)??null,
+            requestedModel:run.command.payload.modelId??null,
+            requestedEffort:run.command.payload.reasoningEffort??null,
+            confirmed:true,
+            rerouted:Boolean(this.reroutedModel.get(run)),
+            options:this.models,
+            effortOptions:this.effortOptions
+          })
+        }
+      }
       if(terminal(p.turn,run.emit,usage)) this.endings.get(run.sessionId)?.finish()
     } else if(msg.method==='thread/tokenUsage/updated' && typeof p.turnId==='string' &&
       (!run.nativeRunId || p.turnId===run.nativeRunId)) {
