@@ -9,8 +9,9 @@ const build = join(root, 'build')
 const executablePath = resolve(process.argv[2] ?? join(root, 'dist/Xiaomaoqiu-win32-x64/Xiaomaoqiu.exe'))
 const product = dirname(executablePath)
 for (const file of [
-  'resources/agent-manager/agent-manager.exe', 'resources/agent-manager/LICENSE-CC-Switch.txt',
-  'resources/agent-manager/THIRD_PARTY_NOTICES-agent-manager.txt',
+  'resources/app/server/agent-models/index.ts',
+  'resources/app/web-demo/agent-management.js',
+  'resources/app/THIRD_PARTY_NOTICES.md',
   'resources/app/node_modules/@modelcontextprotocol/client/package.json',
   'resources/app/node_modules/@playwright/mcp/package.json',
   'resources/app/plugins/document-tools/install.ps1',

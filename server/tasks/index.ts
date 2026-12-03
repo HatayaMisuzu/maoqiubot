@@ -58,20 +58,70 @@ export const latestRun = (db: DatabaseSync,key:string) => unpack(one(db,`SELECT 
     SELECT 1 FROM commands c WHERE c.runId=r.id AND json_extract(c.payload,'$.nativeOperation.action') IS NOT NULL))
     ORDER BY r.rowid DESC LIMIT 1`,key),['pendingRequest','recovery'])
 export function modelView(db:DatabaseSync,thread:any){
-  const saved=unpack(one(db,'SELECT selected,current,options FROM thread_models WHERE threadId=?',thread.id),['options'])
+  const saved=unpack(one(db,'SELECT selected,current,options,selectedProviderId,selectedEffort,currentEffort,selectionScope,effectiveSource FROM thread_models WHERE threadId=?',thread.id),['options'])
   const caps=thread.instanceId==='main'?null:unpack(instance(db,thread.instanceId),['capabilities']).capabilities
   const run=latestRun(db,thread.id)
   const previewError=run?.modelSetup&&terminal.has(run.status)&&run.status!=='completed'
     ? one(db,"SELECT text FROM messages WHERE threadId=? AND kind='error' AND json_extract(data,'$.runId')=? LIMIT 1",thread.id,run.id)?.text??'读取原生模型失败'
     : null
-  return {selected:saved?.selected??null,current:saved?.current??null,options:saved?.options??caps?.models??[],previewError}
+  const baseOptions:any[]=Array.isArray(saved?.options)?saved.options:Array.isArray(caps?.models)?caps.models:[]
+  const optionMap=new Map<string,any>(baseOptions.map((m:any)=>[m.id,m]))
+  let effortOptions:string[]=Array.isArray(caps?.effortOptions)?caps.effortOptions:[]
+  if(thread.instanceId!=='main'){
+    const binding=one(db,'SELECT providerId FROM agent_instance_bindings WHERE instanceId=?',thread.instanceId)
+    const providerId=saved?.selectedProviderId??binding?.providerId??null
+    if(providerId){
+      const prov=one(db,'SELECT modelsJson,cachedModelsJson,supportedEffortsJson FROM agent_providers WHERE id=?',providerId)
+      if(prov){
+        const parse=(raw:unknown)=>{try{const v=JSON.parse(String(raw||'[]'));return Array.isArray(v)?v:[]}catch{return []}}
+        for(const item of [...parse(prov.cachedModelsJson),...parse(prov.modelsJson)]){
+          if(!item||typeof item.id!=='string'||!item.id)continue
+          if(item.disabled){optionMap.delete(item.id);continue}
+          if(!optionMap.has(item.id))optionMap.set(item.id,{id:item.id,label:item.label||item.id,...(Array.isArray(item.supportedEfforts)?{supportedEfforts:item.supportedEfforts}:{})})
+        }
+        const provEfforts=parse(prov.supportedEffortsJson).filter((v:unknown):v is string=>typeof v==='string')
+        if(!effortOptions.length&&provEfforts.length)effortOptions=provEfforts
+      }
+    }
+  }
+  return {
+    selected:saved?.selected??null,
+    current:saved?.current??null,
+    selectedEffort:saved?.selectedEffort??null,
+    currentEffort:saved?.currentEffort??null,
+    selectedProviderId:saved?.selectedProviderId??null,
+    selectionScope:saved?.selectionScope??null,
+    effectiveSource:saved?.effectiveSource??null,
+    options:[...optionMap.values()],
+    effortOptions,
+    previewError
+  }
 }
-export function selectModel(db:DatabaseSync,thread:any,value:unknown){
+export function selectModel(
+  db:DatabaseSync,
+  thread:any,
+  value:unknown,
+  opts?:{reasoningEffort?:string|null;providerId?:string|null;scope?:'run'|'thread'|null;allowManual?:boolean}
+){
   if(thread.instanceId==='main')fail('主聊使用本机 Codex 配置')
   const active=latestRun(db,thread.id)
   if(active&&!terminal.has(active.status))fail('请在当前运行结束后选择下一轮模型',409)
-  if(value!==null && (typeof value!=='string'||!modelView(db,thread).options.some((m:any)=>m.id===value)))fail('原生会话未提供该模型',409)
-  db.prepare('INSERT INTO thread_models(threadId,selected) VALUES(?,?) ON CONFLICT(threadId) DO UPDATE SET selected=excluded.selected').run(thread.id,value)
+  const view=modelView(db,thread)
+  if(value!==null && value!==undefined){
+    if(typeof value!=='string'||!value.trim()||value.length>256||/[\r\n\0]/.test(value))fail('原生会话未提供该模型',409)
+    if(!opts?.allowManual&&!view.options.some((m:any)=>m.id===value))fail('原生会话未提供该模型',409)
+  }
+  if(opts?.reasoningEffort!==undefined&&opts.reasoningEffort!==null){
+    if(typeof opts.reasoningEffort!=='string'||!/^[A-Za-z0-9_.-]{1,32}$/.test(opts.reasoningEffort))fail('推理强度参数格式无效',400)
+  }
+  const existing=one(db,'SELECT selected,selectedProviderId,selectedEffort,selectionScope FROM thread_models WHERE threadId=?',thread.id)
+  const nextSelected=value===undefined?(existing?.selected??null):value
+  const nextProvider=opts?.providerId===undefined?(existing?.selectedProviderId??null):opts.providerId
+  const nextEffort=opts?.reasoningEffort===undefined?(existing?.selectedEffort??null):opts.reasoningEffort
+  const nextScope=opts?.scope===undefined?(existing?.selectionScope??(nextSelected||nextEffort||nextProvider?'run':null)):opts.scope
+  db.prepare(`INSERT INTO thread_models(threadId,selected,selectedProviderId,selectedEffort,selectionScope,updatedAt) VALUES(?,?,?,?,?,?)
+    ON CONFLICT(threadId) DO UPDATE SET selected=excluded.selected,selectedProviderId=excluded.selectedProviderId,selectedEffort=excluded.selectedEffort,selectionScope=excluded.selectionScope,updatedAt=excluded.updatedAt`)
+    .run(thread.id,nextSelected,nextProvider,nextEffort,nextScope,now())
   changed(db,'model',{threadId:thread.id})
   return modelView(db,thread)
 }
@@ -95,7 +145,14 @@ export function createThread(db: DatabaseSync,dir:string,b:any) {
     .run(key,String(b.title || '新话题'),instanceId,b.projectId||null,null,null,created,kind,'active',source,created)
   changed(db,'thread',{threadId:key,instanceId})
   const thread=getThread(db,key)
-  if(b.modelId!=null)selectModel(db,thread,b.modelId)
+  if(b.modelId!=null||b.reasoningEffort!=null||b.providerId!=null){
+    selectModel(db,thread,b.modelId??null,{
+      reasoningEffort:b.reasoningEffort??undefined,
+      providerId:b.providerId??undefined,
+      scope:b.selectionScope==='thread'?'thread':'run',
+      allowManual:Boolean(b.allowManualModel)
+    })
+  }
   return thread
 }
 const user:Actor={kind:'user',id:'owner'}
@@ -450,10 +507,24 @@ function inputPayload(text:string,attachmentIds:string[],materials:any[]){
   return {inputText:text,text:text+'\n显式引用\n'+JSON.stringify(materials),attachmentIds,materials}
 }
 function nextModel(db:DatabaseSync,threadId:string,payload:any){
-  const selected=one(db,'SELECT selected FROM thread_models WHERE threadId=?',threadId)?.selected
-  if(!selected) return payload
-  db.prepare('UPDATE thread_models SET selected=NULL WHERE threadId=?').run(threadId)
-  return {...payload,modelId:selected}
+  const tm=one(db,'SELECT selected,selectedProviderId,selectedEffort,selectionScope FROM thread_models WHERE threadId=?',threadId)
+  const thread=one(db,'SELECT instanceId FROM threads WHERE id=?',threadId)
+  const binding=thread?.instanceId&&thread.instanceId!=='main'
+    ? one(db,'SELECT providerId,defaultModel,defaultEffort FROM agent_instance_bindings WHERE instanceId=?',thread.instanceId)
+    : null
+  const modelId=payload.modelId??tm?.selected??binding?.defaultModel??undefined
+  const reasoningEffort=payload.reasoningEffort??tm?.selectedEffort??binding?.defaultEffort??undefined
+  const providerId=payload.providerId??tm?.selectedProviderId??binding?.providerId??undefined
+  if(tm && tm.selectionScope!=='thread' && (tm.selected||tm.selectedEffort||tm.selectedProviderId)){
+    db.prepare('UPDATE thread_models SET selected=NULL,selectedEffort=NULL,selectedProviderId=NULL,selectionScope=NULL WHERE threadId=?').run(threadId)
+  }
+  if(!modelId&&!reasoningEffort&&!providerId) return payload
+  return {
+    ...payload,
+    ...(modelId?{modelId}:{}),
+    ...(reasoningEffort?{reasoningEffort}:{}),
+    ...(providerId?{providerId}:{})
+  }
 }
 function enqueue(db:DatabaseSync,run:any,kind:string,payload:any,status='queued'){
   const key=id()
@@ -667,7 +738,8 @@ export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:strin
       assertNativeBindingScope(db,inst,thread)
       const run=latestRun(db,key)
       if(run&&(!run.modelSetup||!terminal.has(run.status)))fail('正在读取此会话的模型，请稍候',409)
-      if(Object.hasOwn(b,'modelId'))selectModel(db,thread,b.modelId)
+      if(Object.hasOwn(b,'modelId')||Object.hasOwn(b,'reasoningEffort')||Object.hasOwn(b,'providerId'))
+        selectModel(db,thread,Object.hasOwn(b,'modelId')?b.modelId:undefined,{reasoningEffort:b.reasoningEffort,providerId:b.providerId,scope:b.selectionScope==='thread'?'thread':'run',allowManual:Boolean(b.allowManualModel)})
       db.prepare('UPDATE threads SET title=? WHERE id=?').run(title,key)
       db.prepare('DELETE FROM task_drafts WHERE threadId=?').run(key)
     }else{
@@ -678,9 +750,10 @@ export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:strin
       const run=latestRun(db,key)
       if(run&&!terminal.has(run.status))fail('目标原生会话仍有运行，不能并行启动另一个任务',409)
       if(run?.status==='uncertain')fail('目标运行送达待核对，不能启动另一个任务',409)
-      if(Object.hasOwn(b,'modelId'))selectModel(db,thread,b.modelId)
+      if(Object.hasOwn(b,'modelId')||Object.hasOwn(b,'reasoningEffort')||Object.hasOwn(b,'providerId'))
+        selectModel(db,thread,Object.hasOwn(b,'modelId')?b.modelId:undefined,{reasoningEffort:b.reasoningEffort,providerId:b.providerId,scope:b.selectionScope==='thread'?'thread':'run',allowManual:Boolean(b.allowManualModel)})
     }
-  }else thread=createThread(db,dir,{instanceId:inst.id,projectId,title,modelId:b.modelId,source:'delegated'})
+  }else thread=createThread(db,dir,{instanceId:inst.id,projectId,title,modelId:b.modelId,reasoningEffort:b.reasoningEffort,providerId:b.providerId,selectionScope:b.selectionScope,allowManualModel:b.allowManualModel,source:'delegated'})
   const lines=(v:any)=>(v==null?[]:Array.isArray(v)?v:[v]).map((s:any)=>required(s,'条件'))
   const scope=origin.instanceId==='main'?coordinationScope(db,projectId,b,sourceMessageId?'notify':'off'):undefined
   const teamId=b.teamId==null||b.teamId===''?null:required(b.teamId,'teamId')
@@ -696,6 +769,7 @@ export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:strin
   const priority=typeof b.priority==='number'&&Number.isSafeInteger(b.priority)?Math.max(-10,Math.min(10,b.priority)):0
   const taskId=id(),brief={goal,constraints:lines(b.constraints),doneWhen:lines(b.doneWhen),materials,attachmentIds,projectId,workspaceRef:inst.workspaceRef,
     ...(teamId?{teamId}:{}),
+    ...(b.modelId||b.reasoningEffort||b.providerId?{runtimeSelection:{modelId:b.modelId??null,reasoningEffort:b.reasoningEffort??null,providerId:b.providerId??null}}:{}),
     ...(specSnap?.specs.length?{
       specVersionDigest:specSnap.versionDigest,
       specVersions:specSnap.versions,
@@ -740,6 +814,14 @@ function continueTask(db:DatabaseSync,dir:string,origin:any,inst:any,projectId:s
   const previous=one(db,'SELECT * FROM runs WHERE taskId=? AND threadId=? ORDER BY rowid DESC LIMIT 1',task.id,thread.id)
   if(previous?.status==='uncertain')fail('目标任务送达待核对，不能重复运行',409)
   checkManualRetry(db,previous,b)
+  if(Object.hasOwn(b,'modelId')||Object.hasOwn(b,'reasoningEffort')||Object.hasOwn(b,'providerId')){
+    selectModel(db,thread,Object.hasOwn(b,'modelId')?b.modelId:undefined,{
+      reasoningEffort:b.reasoningEffort,
+      providerId:b.providerId,
+      scope:b.selectionScope==='thread'?'thread':'run',
+      allowManual:Boolean(b.allowManualModel)
+    })
+  }
   const {attachmentIds,materials}=makeInput(db,dir,b,projectId,inst,thread.id)
   const run=startRun(db,{...thread,taskId:task.id})
   const communication:Communication={sender:sourceMessageId?mainBot:user,recipient:botAudience(inst.id),type:'task_continue',
@@ -1015,9 +1097,13 @@ export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
   if(kind==='model_state'){
     if(latestRun(db,thread.id)?.id!==run.id)return
     const current=typeof data.current==='string'?data.current:null
+    const currentEffort=typeof data.currentEffort==='string'?data.currentEffort:null
+    const effectiveSource=data.rerouted===true?'rerouted':data.confirmed===true?'native_confirmed':'reported'
     const options=Array.isArray(data.options)?data.options.slice(0,200).filter((m:any)=>m && typeof m.id==='string'&&typeof m.label==='string'):null
-    db.prepare('INSERT INTO thread_models(threadId,current,options) VALUES(?,?,?) ON CONFLICT(threadId) DO UPDATE SET current=excluded.current,options=excluded.options').run(thread.id,current,options?JSON.stringify(options):null)
-    changed(db,'model',{threadId:thread.id,runId:run.id,current})
+    db.prepare(`INSERT INTO thread_models(threadId,current,currentEffort,effectiveSource,options,updatedAt) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(threadId) DO UPDATE SET current=excluded.current,currentEffort=COALESCE(excluded.currentEffort,thread_models.currentEffort),effectiveSource=excluded.effectiveSource,options=COALESCE(excluded.options,thread_models.options),updatedAt=excluded.updatedAt`)
+      .run(thread.id,current,currentEffort,effectiveSource,options?JSON.stringify(options):null,now())
+    changed(db,'model',{threadId:thread.id,runId:run.id,current,currentEffort,effectiveSource})
     return
   }
   if(run.commandKind==='prepare'){

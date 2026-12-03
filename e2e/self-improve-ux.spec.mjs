@@ -182,8 +182,11 @@ test('自动化动态触发字段与桌面端分段 Agent 设置中心及主题�
   await page.locator('#session').getByRole('button', { name: 'Agent 设置', exact: true }).click();
   await expect(dialog).toBeVisible();
   await expect(dialog.locator('.agent-hub-hero')).toBeVisible();
-  await expect(dialog.getByRole('button', { name: '概览与管理' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '实例与模型' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '供应商目录' })).toBeVisible();
   await expect(dialog.getByRole('button', { name: '用量与统计' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '诊断与迁移' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '打开管理窗口' })).toHaveCount(0);
 
   await dialog.getByRole('button', { name: '用量与统计' }).click();
   await expect(dialog.locator('.kpi-strip')).toBeVisible();

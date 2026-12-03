@@ -1,7 +1,7 @@
 const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, session, shell, utilityProcess } = require('electron')
 const { once } = require('node:events')
 const { randomUUID } = require('node:crypto')
-const { existsSync, mkdirSync, readdirSync, readFileSync, statSync } = require('node:fs')
+const { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } = require('node:fs')
 const { delimiter, dirname, join, resolve } = require('node:path')
 const { DatabaseSync } = require('node:sqlite')
 const { pathToFileURL } = require('node:url')
@@ -164,6 +164,28 @@ async function start() {
     },
     save: saveConnectorInstance,
     openAgentManager: instanceId => agentManager.open(instanceId),
+    legacyAgentManagerRoots: () => agentManager?.legacyRoots?.() ?? [],
+    syncInstanceMode: async ({ instanceId, adapterKey, codexProviderMode }) => {
+      if (adapterKey !== 'codex' || !['official', 'native'].includes(codexProviderMode)) return { ok: true }
+      const current = settings()
+      if (!current.editable) return { ok: true }
+      const raw = JSON.parse(readFileSync(current.file, 'utf8'))
+      if (!Array.isArray(raw.instances)) return { ok: false, error: '连接器配置无效' }
+      let found = false
+      raw.instances = raw.instances.map(item => {
+        if (item.id !== instanceId) return item
+        found = true
+        const next = { ...item }
+        if (codexProviderMode === 'native') next.codexProviderMode = 'native'
+        else delete next.codexProviderMode
+        return next
+      })
+      if (!found) return { ok: false, error: '找不到目标本机 Codex 实例' }
+      const tmp = current.file + '.tmp'
+      writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { mode: 0o600 })
+      renameSync(tmp, current.file)
+      return { ok: true }
+    },
     worktreeSource: instance => worktreeSource(settings(), instance),
     restart: async () => { await restartConnector(); return {connectorRunning:!!connector} },
     openPath: path => shell.openPath(path),
@@ -247,35 +269,6 @@ async function start() {
     launchConnector(paths, config.file, port)
     workbench.pauseLocalDispatch(false)
   }
-  async function resumeConnectorAfterManager() {
-    if (closing || connector) return
-    const config = settings()
-    if (config.editable) {
-      for (const instance of settingsView(config).instances) {
-        if (closing) return
-        if (instance.adapterKey !== 'codex' || !registeredScope(instance.id)) continue
-        try {
-          const scope = await probeCodexScope(config, instance.id, instance.codexProviderMode)
-          const input = { instanceId: instance.id, codexProviderMode: instance.codexProviderMode }
-          const preview = previewCodexProviderSwitch(config, workbench.db, input, scope)
-          if (preview.noChange) {
-            codexIdentityChanges.delete(instance.id)
-            continue
-          }
-          codexIdentityChanges.add(instance.id)
-          if (!preview.boundThreads) {
-            assertConnectorIdle(false)
-            const result = switchCodexProviderMode(config, workbench.db, { ...input, confirmationToken: preview.confirmationToken }, scope)
-            if (result.applied) codexIdentityChanges.delete(instance.id)
-          }
-        } catch (error) {
-          // Keeping the old expected scope lets other instances resume and prevents unverified Codex dispatch.
-          connectorExit = error.message
-        }
-      }
-    }
-    resumeConnector()
-  }
   function registeredScope(instanceId) {
     return workbench.db.prepare("SELECT runtimeScopeId FROM instances WHERE id=? AND nodeId='local' AND adapterKey='codex'").get(instanceId)?.runtimeScopeId
   }
@@ -289,26 +282,18 @@ async function start() {
       connectorExit = '旧连接器未确认退出，已暂停本机派发。'
       const old = connector
       old?.once('exit', () => setImmediate(() => {
-        if (closing || connector || restarting || agentManager.status().active) return
+        if (closing || connector || restarting) return
         try { resumeConnector() }
         catch (error) { connectorExit = error.message }
       }))
     }
   }
   agentManager = createAgentManager({
-    root: paths.root, resourcesPath: process.resourcesPath, packaged: app.isPackaged,
-    userData: app.getPath('userData'),
-    stopConnector: () => maintainConnector(lifecycle, { keepPaused: true }),
-    resumeConnector: resumeConnectorAfterManager,
-    instanceHomes: instanceId => resolveInstanceHomes(instanceId),
-    assertIdle: () => {
-      if (closing || restarting || recoveryError) throw Error(recoveryError ?? '连接器正在切换或退出，请稍后打开外接 Agent 管理')
-    }
+    userData: app.getPath('userData')
   })
   function assertSettingsAvailable({ recovery = false } = {}) {
     if (closing) throw Error('工作台正在退出')
     if (restarting) throw Error('连接器操作正在进行，请稍后再试')
-    if (agentManager.status().active) throw Error('请先关闭外接 Agent 管理窗口，等待连接器恢复后再试')
     if (!recovery && recoveryError) throw Error(recoveryError)
   }
   /**

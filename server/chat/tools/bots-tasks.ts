@@ -226,11 +226,22 @@ export const botsTasksTools: Tool[] = [
       }
     }
   ),
-  define('bot_thread_model', '选择当前工作话题下一轮使用的原生模型', { threadId: 'string', modelId: 'string' }, ['threadId', 'modelId'], {
-    group: 'task',
-    confirm: true,
-    execute: (c, a) => selectModel(c.db, workThread(c, a.threadId), a.modelId)
-  }),
+  define(
+    'bot_thread_model',
+    '选择当前工作话题下一轮或本话题使用的原生模型与推理强度',
+    { threadId: 'string', modelId: 'string', reasoningEffort: 'string', scope: 'string' },
+    ['threadId'],
+    {
+      group: 'task',
+      confirm: false,
+      execute: (c, a) =>
+        selectModel(c.db, workThread(c, a.threadId), a.modelId !== undefined ? a.modelId : undefined, {
+          reasoningEffort: a.reasoningEffort !== undefined ? a.reasoningEffort : undefined,
+          scope: a.scope === 'thread' ? 'thread' : 'run',
+          allowManual: true
+        })
+    }
+  ),
   define(
     'bot_workspaces',
     '查看、绑定或解除当前项目的执行工作区及资料授权',
@@ -432,12 +443,17 @@ export const botsTasksTools: Tool[] = [
   }),
   define(
     'task_delegate',
-    '创建工作任务。可指定 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；同项目小毛球获预授权后可用 assist 自动答复已确认事实，其它 assist 或 handoff 须用户确认。',
+    '创建工作任务。可指定 modelId、reasoningEffort、providerId 控制本次执行模型/推理强度，指定 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；同项目小毛球获预授权后可用 assist 自动答复已确认事实，其它 assist 或 handoff 须用户确认。',
     {
       instanceId: 'string',
       goal: 'string',
       workThreadId: 'string',
       taskId: 'string',
+      modelId: 'string',
+      reasoningEffort: 'string',
+      providerId: 'string',
+      selectionScope: 'string',
+      allowManualModel: 'boolean',
       routeReason: 'string',
       constraints: 'array',
       doneWhen: 'array',

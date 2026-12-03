@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { closeSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync } from 'node:fs'
+import { closeSync, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { packager } from '@electron/packager'
@@ -7,7 +7,6 @@ import { packager } from '@electron/packager'
 const root = realpathSync(fileURLToPath(new URL('../', import.meta.url)))
 const name = 'Xiaomaoqiu'
 const packageDirName = name + '-win32-x64'
-const requiredManagerFiles = ['agent-manager.exe', 'LICENSE-CC-Switch.txt', 'THIRD_PARTY_NOTICES-agent-manager.txt']
 const runtimeDirectories = new Set(['desktop', 'server', 'connector', 'contracts', 'web-demo', 'plugins'])
 const sourceDirectories = [...runtimeDirectories, '.git', '.github', 'node_modules', 'data', 'docs', 'test', 'e2e', 'vendor', 'scripts']
 const runtimeFiles = new Set([
@@ -26,9 +25,13 @@ const runtimeFiles = new Set([
 const requiredAppFiles = [
   ...runtimeFiles, 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs',
   'desktop/agent-manager.cjs', 'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs',
-  'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs', 'server/index.ts', 'server/db/index.ts',
+  'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs',
+  'server/index.ts', 'server/db/index.ts',
+  'server/agent-models/index.ts', 'server/agent-models/store.ts', 'server/agent-models/native-config.ts',
+  'server/agent-models/resolver.ts', 'server/agent-models/migration.ts',
   'server/plugins/sandbox-worker.ts', 'server/plugins/sandbox-client.ts', 'connector/index.ts', 'connector/store.ts', 'connector/win-launcher.ts',
-  'contracts/agent-runtime.ts', 'web-demo/index.html', 'web-demo/app.js', 'web-demo/connector-connection.js', 'web-demo/html-sanitize.js',
+  'contracts/agent-runtime.ts', 'web-demo/index.html', 'web-demo/app.js', 'web-demo/agent-management.js',
+  'web-demo/connector-connection.js', 'web-demo/html-sanitize.js',
   'plugins/web/plugin.json', 'plugins/web/index.ts'
 ]
 const testPaths = /(?:^|\/)(?:__tests__|__fixtures__|tests?|fixtures?|test-results|playwright-report)(?:\/|$)|(?:^|[/.])(?:test|spec)[.-][^/]+$/i
@@ -179,14 +182,6 @@ function nextArchivePath(archiveDir, entryName, keepName, stamp) {
   }
 }
 
-export function resolveAgentManagerDir(projectRoot = root) {
-  const preferred = join(projectRoot, 'build', 'agent-manager')
-  const legacy = join(projectRoot, 'dist', 'agent-manager')
-  if (lstatSync(join(preferred, 'agent-manager.exe'), { throwIfNoEntry: false })?.isFile()) return preferred
-  if (lstatSync(join(legacy, 'agent-manager.exe'), { throwIfNoEntry: false })?.isFile()) return legacy
-  return preferred
-}
-
 function restoreArchived(moved, failure, operations) {
   const errors = []
   for (const item of [...moved].reverse()) {
@@ -202,12 +197,12 @@ function restoreArchived(moved, failure, operations) {
 
 function assertWindowsPackageIdle(entries) {
   if (process.platform !== 'win32') return
-  const query = `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -in '${name}', 'agent-manager' } | ForEach-Object { if ($_.Path) { $_.Path } else { '?' } }`
+  const query = `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -eq '${name}' } | ForEach-Object { if ($_.Path) { $_.Path } else { '?' } }`
   const running = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8', windowsHide: true, timeout: 15_000 })
   for (const path of running.trim().split(/\r?\n/).filter(Boolean)) {
     const executable = pathExists(path) ? realpathSync(path) : path
     if (path === '?' || entries.some(entry => containsPath(entry, executable))) {
-      throw Error('检测到正在运行且可能使用旧包的工作台或 Agent 管理窗口，请从托盘退出该工作台并关闭管理窗口后重试。')
+      throw Error('检测到正在运行且可能使用旧包的工作台，请从托盘退出该工作台后重试。')
     }
   }
 }
@@ -238,16 +233,6 @@ export function archiveExistingDist({ distDir, archiveDir, keepName = packageDir
     restoreArchived(moved, error, operations)
   }
   return moved
-}
-
-function assertAgentManagerReady(directory) {
-  checkedDirectory(directory)
-  try {
-    assertExecutable(join(directory, requiredManagerFiles[0]))
-    for (const file of requiredManagerFiles.slice(1)) assertFile(join(directory, file))
-  } catch (error) {
-    throw Error(`${error.message}。请先运行 npm run build:agent-manager。`, { cause: error })
-  }
 }
 
 function assertFile(file) {
@@ -282,7 +267,6 @@ function assertDesktopPackage(release, runtimePackages) {
   if (manifest.name !== 'xiaomaoqiu-workbench' || manifest.main !== 'desktop/main.cjs') throw Error('打包应用入口配置无效')
   const requiredDependencies = new Set([...runtimePackages, ...Object.keys(manifest.dependencies ?? {}).map(dep => `node_modules/${dep}`)])
   for (const pkg of requiredDependencies) assertFile(join(checkedDirectory(join(app, pkg)), 'package.json'))
-  assertAgentManagerReady(join(release, 'resources', 'agent-manager'))
 }
 
 export function publishDesktopPackage({ stagedRelease, out, archiveDir, archiveAll, runtimePackages = [], operations = moveOperations }) {
@@ -349,9 +333,6 @@ async function runCli() {
     }
   }
 
-  const agentManager = resolveAgentManagerDir(root)
-  assertAgentManagerReady(agentManager)
-
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
   const lockfile = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'))
   const checksums = JSON.parse(readFileSync(join(root, 'node_modules/electron/checksums.json'), 'utf8'))
@@ -363,16 +344,13 @@ async function runCli() {
   try {
     checkedDirectory(stageDir)
     assertDisjointPaths(out, archiveDir, stageDir)
-    const stageManager = join(stageDir, 'agent-manager')
-    mkdirSync(stageManager)
-    for (const file of requiredManagerFiles) copyFileSync(join(agentManager, file), join(stageManager, file))
     const [stagedRelease] = await packager({
       dir: root, name, out: stageDir, platform: 'win32', arch: 'x64',
       electronVersion: manifest.devDependencies.electron,
       download: { checksums },
       icon: join(root, 'desktop', 'icon.ico'),
       win32metadata: { ProductName: '小毛球工作台', FileDescription: '小毛球工作台' },
-      extraResource: [stageManager], asar: false, prune: false,
+      asar: false, prune: false,
       ignore: createExclude(production.map(([path]) => path), privateLocations)
     })
     const { target, archived } = publishDesktopPackage({

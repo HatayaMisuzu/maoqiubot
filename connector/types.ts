@@ -21,7 +21,7 @@ export interface Run {
   nativeRunId?: string
   emit: Emit
 }
-export type Capabilities = {availableActions: string[], version?: string, history: boolean, resume: boolean, sessionList?:boolean, sessionImport?:boolean, nativeHistory?:boolean, nativeActions?:NativeAction[], models?:ModelOption[], usage?:boolean}
+export type Capabilities = {availableActions: string[], version?: string, history: boolean, resume: boolean, sessionList?:boolean, sessionImport?:boolean, nativeHistory?:boolean, nativeActions?:NativeAction[], models?:ModelOption[], modelListError?:string, effortOptions?:string[], usage?:boolean}
 export interface Adapter {
   onDisconnect(handler:(error:Error)=>void):void
   probe(): Promise<Capabilities>

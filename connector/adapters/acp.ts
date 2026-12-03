@@ -5,7 +5,7 @@ import {Native} from './base.ts'
 import type {Run,Input,Adapter} from '../types.ts'
 import type {ModelOption,ModelState,NativeAction,NativeSession} from '../../contracts/node.ts'
 
-type AcpModelState=ModelState & {configId?:string}
+type AcpModelState=ModelState & {configId?:string;effortConfigId?:string}
 
 function modelOption(id:string,name:unknown,group?:string):ModelOption {
   // DSH uses a JSON tuple for provider-qualified models. Keep its wire value intact.
@@ -28,17 +28,32 @@ function choices(options:any[],group?:string):ModelOption[]{
     typeof item?.value==='string'&&item.value?[modelOption(item.value,item.name,group)]:[])
 }
 
+function readEffortOption(configOptions:unknown):{effortConfigId?:string;currentEffort?:string|null;effortOptions?:string[]}{
+  if(!Array.isArray(configOptions))return {}
+  const opt=configOptions.find((v:any)=>
+    v?.type==='select' && typeof v.id==='string' &&
+    (v.category==='reasoning' || v.category==='effort' || ['reasoning_effort','effort','reasoning','thinking_effort'].includes(v.id)))
+  if(!opt)return {}
+  const opts=Array.isArray(opt.options)?choices(opt.options).map(c=>c.id):[]
+  return {
+    effortConfigId:opt.id,
+    currentEffort:typeof opt.currentValue==='string'?opt.currentValue:null,
+    effortOptions:opts
+  }
+}
+
 function readModels(result:any):AcpModelState|undefined {
   const configOptions=result?.configOptions
+  const effort=readEffortOption(configOptions)
   const option=Array.isArray(configOptions)?configOptions.find((v:any)=>
     v?.type==='select' && typeof v.id==='string' && (v.category==='model'||v.id==='model')):undefined
   if(option)return {configId:option.id,current:typeof option.currentValue==='string'?option.currentValue:null,
-    options:Array.isArray(option.options)?choices(option.options):[]}
+    options:Array.isArray(option.options)?choices(option.options):[],...effort}
   const legacy=result?.models
   if(Array.isArray(legacy?.availableModels))return {current:typeof legacy.currentModelId==='string'?legacy.currentModelId:null,
-    options:legacy.availableModels.flatMap((m:any)=>typeof m?.modelId==='string'&&m.modelId?[modelOption(m.modelId,m.name)]:[])}
+    options:legacy.availableModels.flatMap((m:any)=>typeof m?.modelId==='string'&&m.modelId?[modelOption(m.modelId,m.name)]:[]),...effort}
   // An explicitly replaced config with no model selector clears the cached options.
-  if(Array.isArray(configOptions))return {current:null,options:[]}
+  if(Array.isArray(configOptions))return {current:null,options:[],...effort}
 }
 
 export class Acp extends Native implements Adapter {
@@ -68,7 +83,12 @@ export class Acp extends Native implements Adapter {
   }
   describeModels(sessionId:string):ModelState{
     const model=this.modelState.get(sessionId)
-    return {current:model?.current??null,options:model?.options??[]}
+    return {
+      current:model?.current??null,
+      currentEffort:model?.currentEffort??null,
+      options:model?.options??[],
+      effortOptions:model?.effortOptions??[]
+    }
   }
   flush(run:Run) {
     const text=this.messages.get(run.command.runId)
@@ -180,19 +200,37 @@ export class Acp extends Native implements Adapter {
       this.modelState.set(sessionId,{...model,current:selected})
     }
   }
+  async setEffort(sessionId:string,selectedEffort:string) {
+    const model=this.modelState.get(sessionId)
+    if(selectedEffort===model?.currentEffort)return
+    if(!model?.effortConfigId||!model.effortOptions?.length)throw Error('当前 ACP 会话未声明推理强度选项，无法应用推理强度')
+    if(!model.effortOptions.includes(selectedEffort))throw Error('当前 ACP 会话不支持所选推理强度：'+selectedEffort)
+    const timeout=this.selectingModel.has(sessionId)?120_000:30_000
+    const result=await this.rpc.request('session/set_config_option',{sessionId,configId:model.effortConfigId,value:selectedEffort},timeout)
+    const state=readModels(result)
+    if(state)this.cacheModels(sessionId,state)
+    if(this.modelState.get(sessionId)?.currentEffort!==selectedEffort)throw Error('原生 Agent 未确认推理强度选择')
+  }
   async run(run:Run,input:Input) {
     this.reportModels(run)
     try {
       const selected=run.command.payload.modelId
-      if(selected&&!this.cancelBeforePrompt.has(run.command.runId)){
+      const selectedEffort=run.command.payload.reasoningEffort
+      if((selected||selectedEffort)&&!this.cancelBeforePrompt.has(run.command.runId)){
         this.selectingModel.set(run.sessionId,run)
         try{
-          await this.setModel(run.sessionId,selected)
-          if(this.describeModels(run.sessionId).current!==selected)throw Error('原生会话已更新模型')
+          if(selected){
+            await this.setModel(run.sessionId,selected)
+            if(this.describeModels(run.sessionId).current!==selected)throw Error('原生会话已更新模型')
+          }
+          if(selectedEffort){
+            await this.setEffort(run.sessionId,selectedEffort)
+            if(this.describeModels(run.sessionId).currentEffort!==selectedEffort)throw Error('原生会话已更新推理强度')
+          }
         }catch(err){
           this.reportModels(run)
           if(!this.cancelBeforePrompt.has(run.command.runId))
-            throw Object.assign(new Error('未开始运行，模型切换失败：'+(err as Error).message),{code:-32602})
+            throw Object.assign(new Error('未开始运行，模型或推理强度切换失败：'+(err as Error).message),{code:-32602})
         }finally{
           this.selectingModel.delete(run.sessionId)
           if(this.modelPermissions.has(run.sessionId))void this.dismissModelPermission(run.sessionId).catch(()=>{})

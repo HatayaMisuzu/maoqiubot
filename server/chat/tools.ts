@@ -133,7 +133,8 @@ const coreDiscoveryToolNames = new Set([
   'bot_memory_manage', 'project_spec_manage', 'bot_message_send', 'bot_messages_list',
   'task_list', 'task_progress', 'task_delegate', 'task_control', 'subbot_manage', 'team_manage',
   'supervision_overview', 'home_search', 'home_get', 'home_collection_entries', 'home_dynamic_space_setup',
-  'project_work_context', 'automation_manage', 'goal_manage', 'experience_manage', 'deliverable_create', 'deliverable_verify', 'document_read'
+  'project_work_context', 'automation_manage', 'goal_manage', 'experience_manage', 'deliverable_create', 'deliverable_verify', 'document_read',
+  'agent_model_manage'
 ])
 
 export function selectActiveTools(c: Core, maxDirect = 28): ChatToolDefinition[] {

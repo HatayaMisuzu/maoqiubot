@@ -373,6 +373,56 @@ export function initV18AutonomousSchema(db: DatabaseSync) {
     );
     CREATE INDEX IF NOT EXISTS experience_records_scope ON experience_records(scope, stage, updatedAt DESC);
     CREATE INDEX IF NOT EXISTS experience_records_fp ON experience_records(scope, fingerprint);
+
+    CREATE TABLE IF NOT EXISTS agent_providers(
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      adapterKey TEXT NOT NULL CHECK(adapterKey IN ('codex','dsh','hermes')),
+      protocol TEXT NOT NULL DEFAULT 'native',
+      authMode TEXT NOT NULL DEFAULT 'native' CHECK(authMode IN ('official','api_key','env_key','native')),
+      baseUrl TEXT,
+      wireApi TEXT,
+      envKeyName TEXT,
+      credentialRef TEXT,
+      credentialOrigin TEXT,
+      modelsJson TEXT NOT NULL DEFAULT '[]',
+      cachedModelsJson TEXT NOT NULL DEFAULT '[]',
+      cachedAt TEXT,
+      lastDiscoveryError TEXT,
+      defaultModel TEXT,
+      defaultEffort TEXT,
+      supportedEffortsJson TEXT NOT NULL DEFAULT '[]',
+      headersJson TEXT NOT NULL DEFAULT '{}',
+      extraConfigJson TEXT NOT NULL DEFAULT '{}',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      source TEXT NOT NULL DEFAULT 'user',
+      sourceFingerprint TEXT,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS agent_providers_adapter ON agent_providers(adapterKey, enabled, updatedAt DESC);
+    CREATE INDEX IF NOT EXISTS agent_providers_fp ON agent_providers(adapterKey, sourceFingerprint);
+
+    CREATE TABLE IF NOT EXISTS agent_instance_bindings(
+      instanceId TEXT PRIMARY KEY,
+      adapterKey TEXT NOT NULL CHECK(adapterKey IN ('codex','dsh','hermes')),
+      providerId TEXT REFERENCES agent_providers(id) ON DELETE SET NULL,
+      defaultModel TEXT,
+      defaultEffort TEXT,
+      configVersion INTEGER NOT NULL DEFAULT 1,
+      appliedVersion INTEGER NOT NULL DEFAULT 0,
+      applyState TEXT NOT NULL DEFAULT 'saved' CHECK(applyState IN ('unconfigured','saved','pending_apply','applied','verified','failed')),
+      effectiveJson TEXT NOT NULL DEFAULT '{}',
+      lastTestJson TEXT,
+      previousBindingJson TEXT,
+      updatedAt TEXT NOT NULL
+    );
   `)
   addColumnIfMissing(db, 'automation_event_inbox', 'handoffRef', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'selectedProviderId', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'selectedEffort', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'currentEffort', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'selectionScope', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'effectiveSource', 'TEXT')
+  addColumnIfMissing(db, 'thread_models', 'updatedAt', 'TEXT')
 }

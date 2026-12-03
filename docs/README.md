@@ -15,8 +15,7 @@
 | [扩展使用与插件 SDK](../plugins/README.md) | Playwright、GitHub、Context7 和自配 MCP、工具授权、插件与 Skill 清单及声明式 API |
 | [网页插件说明](../plugins/web/README.md) | Brave / SearXNG 搜索配置、公开网页读取与代理设置 |
 | [本机文档工具指南](../plugins/document-tools/README.md) | MarkItDown、ripgrep、Pandoc、LibreOffice 依赖与交付物历史版本操作 |
-| [外接 Agent 管理组件](../vendor/cc-switch/README.md) | CC Switch v4.0.43 上游固定版本、补丁范围与 Windows 构建方式 |
-| [第三方许可证声明](../THIRD_PARTY_NOTICES.md) | 运行时依赖、Electron、Orca 复用代码与 CC Switch 管理组件许可信息 |
+| [第三方许可证声明](../THIRD_PARTY_NOTICES.md) | 运行时依赖、Electron、Orca 复用代码与历史 CC Switch 归属许可信息 |
 
 ## 历史验收快照
 
@@ -32,18 +31,19 @@
 - [多 Bot 体系、协作与工具能力升级验收报告](multibot-upgrade-report.md)
 - [多 Bot 安全、协作与工具能力收尾验收报告](multibot-closeout-report.md)
 
-## 运行架构（四进程协同）
+## 运行架构（三进程协同 + 原生内置 Agent 模型管理）
 
 ```text
 +-----------------------------------+      HTTP / SSE / /login (本机 127.0.0.1)
 |  desktop/main.cjs (Electron 45)   | -------------------------------------------+
 |  系统托盘 · Worktree · IPC 桥接    |                                            v
-+-----------------+-----------------+                           +-------------------------------+
-                  | 可选管理窗口 (stdio / 独立数据目录)          |  server/index.ts (Node 22)    |
-                  v                                             |  HTTP/SSE · web-demo 静态 UI   |
-+-----------------------------------+                           |  SQLite workbench.sqlite v16  |
-|  agent-manager.exe (CC Switch)    |                           +---------------+---------------+
-+-----------------------------------+                                           ^
++-----------------------------------+                           +-------------------------------+
+                                                                |  server/index.ts (Node 22)    |
+                                                                |  HTTP/SSE · web-demo 静态 UI   |
+                                                                |  server/agent-models/ 原生管理 |
+                                                                |  SQLite workbench.sqlite v16  |
+                                                                +---------------+---------------+
+                                                                                ^
                                                                                 | WebSocket (/api/v1/node)
                                                                 +---------------+---------------+
                                                                 |  connector/index.ts (Node)    |
@@ -52,7 +52,7 @@
                                                                 +-------------------------------+
 ```
 
-- **桌面宿主 (`desktop/`)**：Electron 主进程托管内嵌服务端与本机连接器；打包分发时附带 `agent-manager.exe` 供「Agent 设置 → 外接 Agent 管理」调用。`dist/` 目录仅保留最新完整包 `dist/Xiaomaoqiu-win32-x64/`，旧发行包归档至 `backups/desktop-packages/`，预编译与编译缓存位于 `build/`。直接通过浏览器访问 `npm.cmd run local` / `npm.cmd start` 时，无 Electron IPC，UI 自动降级为「Bot 监控」对话视图。
+- **桌面宿主 (`desktop/`)**：Electron 主进程托管内嵌服务端与本机连接器；外接 Agent（Codex / DSH / Hermes）的供应商目录、模型发现、推理强度、局部安全应用与历史 CC Switch 数据迁移均原生内置在 `server/agent-models/` 与 `web-demo/agent-management.js` 中，不再附带或依赖独立的 `agent-manager.exe`。`dist/` 目录仅保留最新完整包 `dist/Xiaomaoqiu-win32-x64/`，旧发行包归档至 `backups/desktop-packages/`，打包暂存位于 `build/`。直接通过浏览器访问 `npm.cmd run local` / `npm.cmd start` 时，同样可通过「Bot 监控」弹窗管理已接入实例的模型与供应商。
 - **数据与状态**：主库为 `<data>/workbench.sqlite`（当前 `PRAGMA user_version = 16`，包含多 Bot、共享项目规范、隔离工作记忆、协作与交付物历史版本）。连接器状态与本地命令映射保存在 `<data>/node-local`（`PRAGMA user_version = 2`），桌面连接器配置保存在 `<data>/desktop-connector.json`（可用 `MAOQIU_CONNECTOR_CONFIG` 覆盖）。上下文参数保存在 `<data>/context-settings.json`，MCP 连接与工具授权保存在 `<data>/plugins.json`。
 
 ## 常用环境变量速查

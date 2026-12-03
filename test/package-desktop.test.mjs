@@ -5,7 +5,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { archiveExistingDist, publishDesktopPackage, resolveAgentManagerDir } from '../scripts/package-desktop.mjs'
+import { archiveExistingDist, publishDesktopPackage } from '../scripts/package-desktop.mjs'
 
 const packageName = 'Xiaomaoqiu-win32-x64'
 const operations = { cpSync, renameSync, rmSync }
@@ -24,22 +24,24 @@ function write(path, content = 'fixture') {
 function stageRelease(path) {
   for (const file of [
     'ffmpeg.dll', 'icudtl.dat', 'resources.pak', 'snapshot_blob.bin', 'v8_context_snapshot.bin',
-    'locales/en-US.pak', 'LICENSE', 'LICENSES.chromium.html',
-    'resources/agent-manager/LICENSE-CC-Switch.txt', 'resources/agent-manager/THIRD_PARTY_NOTICES-agent-manager.txt'
+    'locales/en-US.pak', 'LICENSE', 'LICENSES.chromium.html'
   ]) write(join(path, file))
   for (const file of [
     'THIRD_PARTY_NOTICES.md', 'connector/config.example.json', 'server/chat/decision.json', 'server/chat/goal-decision.json', 'scripts/project-api.ts',
     'scripts/backup.ts', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs', 'desktop/agent-manager.cjs',
     'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs', 'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs',
-    'server/index.ts', 'server/db/index.ts', 'server/plugins/sandbox-worker.ts', 'server/plugins/sandbox-client.ts',
+    'server/index.ts', 'server/db/index.ts',
+    'server/agent-models/index.ts', 'server/agent-models/store.ts', 'server/agent-models/native-config.ts',
+    'server/agent-models/resolver.ts', 'server/agent-models/migration.ts',
+    'server/plugins/sandbox-worker.ts', 'server/plugins/sandbox-client.ts',
     'connector/index.ts', 'connector/store.ts', 'connector/win-launcher.ts', 'contracts/agent-runtime.ts',
-    'web-demo/index.html', 'web-demo/app.js', 'web-demo/connector-connection.js', 'web-demo/html-sanitize.js', 'plugins/web/plugin.json', 'plugins/web/index.ts',
+    'web-demo/index.html', 'web-demo/app.js', 'web-demo/agent-management.js', 'web-demo/connector-connection.js', 'web-demo/html-sanitize.js',
+    'plugins/web/plugin.json', 'plugins/web/index.ts',
     'server/deliverables/markitdown-reader.py', 'plugins/document-tools/install.ps1',
     'plugins/document-tools/requirements-windows.txt', 'plugins/document-tools/README.md', 'node_modules/ws/package.json'
   ]) write(join(path, 'resources/app', file))
   write(join(path, 'resources/app/package.json'), JSON.stringify({ name: 'xiaomaoqiu-workbench', main: 'desktop/main.cjs', dependencies: { ws: 'test' } }))
   write(join(path, 'Xiaomaoqiu.exe'), executableFixture)
-  write(join(path, 'resources/agent-manager/agent-manager.exe'), executableFixture)
 }
 
 function setup(t) {
@@ -73,12 +75,6 @@ test('默认发布只留完整新包，自定义输出保留其他内容', t => 
 
   const root = mkdtempSync(join(tmpdir(), 'maoqiu-am-dir-'))
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
-  const legacyDir = join(root, 'dist', 'agent-manager')
-  write(join(legacyDir, 'agent-manager.exe'), 'legacy')
-  assert.equal(resolveAgentManagerDir(root), legacyDir)
-  const preferredDir = join(root, 'build', 'agent-manager')
-  write(join(preferredDir, 'agent-manager.exe'), 'preferred')
-  assert.equal(resolveAgentManagerDir(root), preferredDir)
 
   const distDir = join(root, 'dist-stage')
   const archiveDir = join(root, 'archive-stage')
@@ -102,11 +98,11 @@ test('构建路径相互重叠或经过联接时不移动旧包', t => {
   assert.equal(readFileSync(join(paths.target, 'marker'), 'utf8'), marker)
 })
 
-test('运行资源、依赖及组件许可缺失时保留原有包', t => {
+test('运行资源、依赖及原生 Agent 模型模块缺失时保留原有包', t => {
   const paths = setup(t)
   for (const missing of ['resources/app/web-demo/index.html', 'resources/app/node_modules/ws/package.json',
     'resources/app/plugins/document-tools/install.ps1', 'resources/app/server/deliverables/markitdown-reader.py',
-    'resources/agent-manager/LICENSE-CC-Switch.txt']) {
+    'resources/app/server/agent-models/index.ts', 'resources/app/web-demo/agent-management.js']) {
     stageRelease(paths.stagedRelease)
     rmSync(join(paths.stagedRelease, missing))
     assert.throws(() => publishDesktopPackage(paths), /缺少有效资源/)

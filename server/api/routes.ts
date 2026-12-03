@@ -461,7 +461,14 @@ export function route(db:DatabaseSync,ctx:any){
     if(sub==='messages'&&method==='POST'){executionAccess(thread.instanceId);return sendInput(db,dataDir,thread,b)}
     if(sub==='model'&&method==='POST'){
       executionAccess(thread.instanceId)
-      return b.prepare===true?prepareModels(db,thread):selectModel(db,thread,b.modelId)
+      return b.prepare===true
+        ? prepareModels(db,thread)
+        : selectModel(db,thread,Object.hasOwn(b,'modelId')?b.modelId:undefined,{
+            reasoningEffort:Object.hasOwn(b,'reasoningEffort')?b.reasoningEffort:undefined,
+            providerId:Object.hasOwn(b,'providerId')?b.providerId:undefined,
+            scope:b.scope==='thread'?'thread':b.scope==='run'?'run':undefined,
+            allowManual:Boolean(b.allowManual)
+          })
     }
   }
   if(path==='/tasks/draft'&&method==='POST'){executionAccess(required(b.instanceId,'instanceId'));return draftDelegate(db,dataDir,b)}

@@ -29,7 +29,18 @@ import {
   recordExperience,
   revertExperienceSkill
 } from '../../self-improve/experience.ts'
-import { chatPolicy, define, desktop, saveChatPolicy, type Tool } from './shared.ts'
+import {
+  applyInstanceBinding,
+  discoverAgentModels,
+  listAgentInstancesOverview,
+  resetAgentSelectionOrBinding,
+  resolveAgentExecutionPlan,
+  rollbackInstanceBinding,
+  selectThreadOrRunModel,
+  testAgentInstance,
+  updateInstanceDefaults
+} from '../../agent-models/index.ts'
+import { chatPolicy, define, saveChatPolicy, type Tool } from './shared.ts'
 
 export const workbenchTools: Tool[] = [
   define(
@@ -194,23 +205,130 @@ export const workbenchTools: Tool[] = [
     }
   ),
   define(
+    'agent_model_manage',
+    '毛球原生外接 Agent（Codex / DSH / Hermes）模型与供应商管理工具：list 列出已授权实例与供应商目录；inspect 查看实例绑定、原生配置、模型目录、冲突与状态；discover 发现/刷新可用模型；resolve 预演本次执行的供应商/模型/推理强度解析结果；select 设置本次或本话题的模型/供应商/推理强度（不影响长期默认）；apply 对目标实例执行局部安全应用（空闲时局部重载，忙碌时挂起 pending_apply，失败自动回滚）；rollback 回滚至上一份已应用配置；test 分层验证（config/handshake/discover/inference）；reset 重置话题选择或实例默认；update_defaults 修改实例长期默认供应商/模型/推理强度（需用户确认）。绝不读取或暴露任何 API 密钥或 auth.json 原文。',
+    {
+      action: 'string',
+      instanceId: 'string',
+      providerId: 'string',
+      threadId: 'string',
+      modelId: 'string',
+      reasoningEffort: 'string',
+      scope: 'string',
+      testKind: 'string'
+    },
+    ['action'],
+    {
+      public: true,
+      allowed: c => c.actor === 'user' || c.actor === 'system',
+      async: true,
+      confirm: a => String(a.action) === 'update_defaults' || (String(a.action) === 'reset' && String(a.scope) === 'instance'),
+      execute: async (c, a) => {
+        const action = String(a.action)
+        const allowedIds = new Set(c.allowedInstances.map(i => i.id))
+        const assertAuthorizedInstance = (rawId: unknown) => {
+          const id = required(rawId, 'instanceId')
+          if (!allowedIds.has(id)) fail('目标外接 Agent 实例不在当前授权范围', 403)
+          return id
+        }
+        if (action === 'list') {
+          const overview = listAgentInstancesOverview(c.db, c.dir)
+          return {
+            providers: overview.providers,
+            instances: overview.instances.filter(inst => allowedIds.has(inst.instanceId))
+          }
+        }
+        if (action === 'discover') {
+          const instanceId = typeof a.instanceId === 'string' && a.instanceId ? assertAuthorizedInstance(a.instanceId) : undefined
+          const providerId = typeof a.providerId === 'string' && a.providerId ? a.providerId : undefined
+          if (!instanceId && !providerId) fail('discover 需要提供 instanceId 或 providerId')
+          return await discoverAgentModels(c.db, c.dir, { instanceId, providerId }, c.agentModelHooks)
+        }
+        const instanceId = assertAuthorizedInstance(a.instanceId)
+        const threadId = typeof a.threadId === 'string' && a.threadId ? a.threadId : null
+        if (action === 'inspect') {
+          return resolveAgentExecutionPlan(c.db, c.dir, { instanceId, threadId })
+        }
+        if (action === 'resolve') {
+          return resolveAgentExecutionPlan(c.db, c.dir, {
+            instanceId,
+            threadId,
+            requestedProviderId: typeof a.providerId === 'string' && a.providerId ? a.providerId : null,
+            requestedModelId: typeof a.modelId === 'string' && a.modelId ? a.modelId : null,
+            requestedEffort: typeof a.reasoningEffort === 'string' && a.reasoningEffort ? a.reasoningEffort : null
+          })
+        }
+        if (action === 'select') {
+          const scope = a.scope === 'thread' ? 'thread' : 'run'
+          return selectThreadOrRunModel(c.db, c.dir, {
+            instanceId,
+            threadId,
+            providerId: a.providerId !== undefined ? (a.providerId ? String(a.providerId) : null) : undefined,
+            modelId: a.modelId !== undefined ? (a.modelId ? String(a.modelId) : null) : undefined,
+            reasoningEffort: a.reasoningEffort !== undefined ? (a.reasoningEffort ? String(a.reasoningEffort) : null) : undefined,
+            scope
+          })
+        }
+        if (action === 'update_defaults') {
+          return updateInstanceDefaults(c.db, c.dir, {
+            instanceId,
+            providerId: a.providerId !== undefined ? (a.providerId ? String(a.providerId) : null) : undefined,
+            defaultModel: a.modelId !== undefined ? (a.modelId ? String(a.modelId) : null) : undefined,
+            defaultEffort: a.reasoningEffort !== undefined ? (a.reasoningEffort ? String(a.reasoningEffort) : null) : undefined
+          })
+        }
+        if (action === 'apply') {
+          return await applyInstanceBinding(c.db, c.dir, instanceId, c.agentModelHooks)
+        }
+        if (action === 'rollback') {
+          return await rollbackInstanceBinding(c.db, c.dir, instanceId, c.agentModelHooks)
+        }
+        if (action === 'test') {
+          const kind = ['config', 'handshake', 'discover', 'inference'].includes(String(a.testKind))
+            ? (String(a.testKind) as 'config' | 'handshake' | 'discover' | 'inference')
+            : 'config'
+          return await testAgentInstance(
+            c.db,
+            c.dir,
+            {
+              instanceId,
+              kind,
+              threadId,
+              modelId: typeof a.modelId === 'string' && a.modelId ? a.modelId : null,
+              reasoningEffort: typeof a.reasoningEffort === 'string' && a.reasoningEffort ? a.reasoningEffort : null
+            },
+            c.agentModelHooks
+          )
+        }
+        if (action === 'reset') {
+          const scope = a.scope === 'instance' ? 'instance' : 'thread'
+          return resetAgentSelectionOrBinding(c.db, c.dir, { instanceId, threadId, scope })
+        }
+        fail('不支持的 agent_model_manage 操作')
+      }
+    }
+  ),
+  define(
     'workbench_bot_configure',
-    '查看或配置工作 Bot 策略与运行监控：list 列出全部工作 Bot；get 读取单个 Bot 设置；monitor 读取健康状态与用量汇总；update 修改 Bot 名称、擅长用途、启用状态、直聊/委派策略或项目白名单（需确认）；open_agent_manager 在桌面端唤起外接 Agent 管理窗口（需确认）。',
+    '查看或配置工作 Bot 策略与运行监控：list 列出全部工作 Bot；get 读取单个 Bot 设置；monitor 读取健康状态与用量汇总；update 修改 Bot 名称、擅长用途、启用状态、直聊/委派策略或项目白名单（需确认）；open_agent_manager 引导至小毛球内置 Agent 模型管理。',
     { action: 'string', instanceId: 'string', days: 'integer', settings: 'object' },
     ['action'],
     {
       public: true,
       allowed: c => c.actor === 'user',
       async: true,
-      confirm: a => ['update', 'open_agent_manager'].includes(String(a.action)),
+      confirm: a => String(a.action) === 'update',
       execute: async (c, a) => {
         const action = String(a.action)
         if (action === 'list') return unifiedWorkbenchConfig(c.db, c.dir, { scope: 'bots' }).bots
         if (action === 'monitor') return agentMonitor(c.db, c.dir, { days: typeof a.days === 'number' ? a.days : 14 }, [])
         if (action === 'open_agent_manager') {
-          const d = desktop(c)
-          if (!d.openAgentManager) fail('当前环境不支持唤起外接 Agent 管理窗口', 409)
-          return await d.openAgentManager(typeof a.instanceId === 'string' && a.instanceId ? a.instanceId : undefined)
+          return {
+            native: true,
+            opened: false,
+            message:
+              '外接 Agent 模型与供应商已原生集成在小毛球「Agent 管理」面板中，请直接使用 agent_model_manage 工具或打开界面中的「Agent 管理」。'
+          }
         }
         const instanceId = required(a.instanceId, 'instanceId')
         if (instanceId === 'main') fail('请使用主聊配置工具调整小毛球自身设置')

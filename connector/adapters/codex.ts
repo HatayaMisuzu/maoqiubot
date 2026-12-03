@@ -56,7 +56,10 @@ function orderedJson(value:unknown){
 export class Codex extends Native implements Adapter {
   turnStartTimeoutMs=30000
   models:ModelOption[]=[]
+  modelListError?:string
+  effortOptions:string[]=['low','medium','high','xhigh']
   sessionModels=new Map<string,string>()
+  sessionEfforts=new Map<string,string>()
   private providerId?:string
   private defaultModel?:string
   private officialQuota=true
@@ -126,11 +129,38 @@ export class Codex extends Native implements Adapter {
   async probe() {
     const hello=await this.initialize()
     await this.identity()
+    this.modelListError=undefined
     try{
-      const result=await this.rpc.request('model/list',{limit:100,includeHidden:false,
-        ...(this.providerId?{modelProvider:this.providerId}:{})},5000)
-      this.models=result.data.filter((m:any)=>typeof m.model==='string' && !m.hidden).map((m:any)=>({id:m.model,label:m.displayName||m.model}))
-    }catch{this.models=[]}
+      const collected:ModelOption[]=[]
+      const seenIds=new Set<string>()
+      const seenCursors=new Set<string>()
+      let cursor:string|undefined
+      for(let page=0;page<10&&collected.length<200;page++){
+        const result=await this.rpc.request('model/list',{limit:100,includeHidden:false,
+          ...(this.providerId?{modelProvider:this.providerId}:{}),
+          ...(cursor?{cursor}:{})},5000)
+        const list=Array.isArray(result?.data)?result.data:[]
+        for(const m of list){
+          if(collected.length>=200)break
+          if(typeof m?.model!=='string'||m.hidden||seenIds.has(m.model))continue
+          seenIds.add(m.model)
+          const rawEfforts=Array.isArray(m.supportedReasoningEfforts)?m.supportedReasoningEfforts
+            :Array.isArray(m.reasoningEfforts)?m.reasoningEfforts
+            :Array.isArray(m.effortOptions)?m.effortOptions:undefined
+          const supportedEfforts=rawEfforts?.map((item:any)=>typeof item==='string'?item:typeof item?.reasoningEffort==='string'?item.reasoningEffort:typeof item?.effort==='string'?item.effort:null)
+            .filter((v:unknown):v is string=>typeof v==='string'&&v.length>0)
+          collected.push({id:m.model,label:m.displayName||m.model,...(supportedEfforts?.length?{supportedEfforts}:{})})
+        }
+        const next=typeof result?.nextCursor==='string'&&result.nextCursor?result.nextCursor:undefined
+        if(!next||seenCursors.has(next))break
+        seenCursors.add(next)
+        cursor=next
+      }
+      this.models=collected
+    }catch(error){
+      this.models=[]
+      this.modelListError=String((error as Error)?.message||'model/list 请求失败').slice(0,400)
+    }
     if(this.defaultModel&&!this.models.some(model=>model.id===this.defaultModel))
       this.models.unshift({id:this.defaultModel,label:this.defaultModel})
     // Invalid empty parameters can only validate a method; no session or turn is addressed.
@@ -148,6 +178,8 @@ export class Codex extends Native implements Adapter {
     if(history&&(!this.providerId||this.officialQuota))try{await this.catalog({limit:1});sessionList=true}catch{}
     return {availableActions:['run','prepare','answer',...(steer?['steer']:[]),...(cancel?['cancel']:[])],
       version:hello.userAgent,resume:true,history,sessionList,sessionImport:sessionList,nativeHistory,nativeActions,models:this.models,
+      ...(this.modelListError?{modelListError:this.modelListError}:{}),
+      effortOptions:this.effortOptions,
       usage:this.officialQuota}
   }
   private async catalog(options:object){
@@ -231,12 +263,19 @@ export class Codex extends Native implements Adapter {
     return thread.id as string
   }
   describeModels(sessionId:string):ModelState{
-    return {current:this.sessionModels.get(sessionId)??null,options:this.models}
+    return {
+      current:this.sessionModels.get(sessionId)??null,
+      currentEffort:this.sessionEfforts.get(sessionId)??null,
+      options:this.models,
+      effortOptions:this.effortOptions
+    }
   }
   async run(run:Run,input:Input) {
-    const model=run.command.payload.modelId
-    if(model && !this.models.some(m=>m.id===model))throw Object.assign(Error('Codex 当前账号未提供所选模型'),{code:-32602})
-    run.emit('model_state',{sessionId:run.sessionId,...this.describeModels(run.sessionId)})
+    const model=typeof run.command.payload.modelId==='string'&&run.command.payload.modelId.trim()?run.command.payload.modelId.trim():undefined
+    const effort=typeof run.command.payload.reasoningEffort==='string'&&run.command.payload.reasoningEffort.trim()?run.command.payload.reasoningEffort.trim():undefined
+    if(model && (model.length>256||/[\r\n\0]/.test(model)))throw Object.assign(Error('所选模型 ID 格式无效'),{code:-32602})
+    if(effort && !/^[A-Za-z0-9_.-]{1,32}$/.test(effort))throw Object.assign(Error('推理强度参数格式无效'),{code:-32602})
+    run.emit('model_state',{sessionId:run.sessionId,...this.describeModels(run.sessionId),requestedModel:model??null,requestedEffort:effort??null,confirmed:false})
     this.active.set(run.sessionId,run)
     const end=Promise.withResolvers<void>()
     // A child exit can race turn/start acknowledgement.
@@ -244,7 +283,7 @@ export class Codex extends Native implements Adapter {
     this.endings.set(run.sessionId,{finish:end.resolve,fail:end.reject})
     this.rpc.once('closed',end.reject)
     try {
-      const start=this.rpc.request('turn/start',{threadId:run.sessionId,input:inputs(input),...(model?{model}:{})},this.turnStartTimeoutMs)
+      const start=this.rpc.request('turn/start',{threadId:run.sessionId,input:inputs(input),...(model?{model}:{}),...(effort?{effort}:{})},this.turnStartTimeoutMs)
       this.starts.set(run,start)
       try {
         const result=await Promise.race([
@@ -255,9 +294,19 @@ export class Codex extends Native implements Adapter {
           const {turn}=result
           if(run.nativeRunId && run.nativeRunId!==turn.id) throw new Error('原生回执运行 ID 不一致')
           if(!run.nativeRunId) {run.nativeRunId=turn.id;run.emit('accepted',{sessionId:run.sessionId,nativeRunId:turn.id})}
-          if(model){
-            this.sessionModels.set(run.sessionId,model)
-            run.emit('model_state',{sessionId:run.sessionId,current:model,options:this.models})
+          if(model)this.sessionModels.set(run.sessionId,model)
+          if(effort)this.sessionEfforts.set(run.sessionId,effort)
+          if(model||effort){
+            run.emit('model_state',{
+              sessionId:run.sessionId,
+              current:this.sessionModels.get(run.sessionId)??null,
+              currentEffort:this.sessionEfforts.get(run.sessionId)??null,
+              requestedModel:model??null,
+              requestedEffort:effort??null,
+              confirmed:true,
+              options:this.models,
+              effortOptions:this.effortOptions
+            })
           }
         }
       } catch(error) {
@@ -305,6 +354,18 @@ export class Codex extends Native implements Adapter {
       }else this.turnUsage.set(run,{turnId:p.turnId,total,used:{...latest,model:currentModel}})
     } else if(msg.method==='model/rerouted' && typeof p.toModel==='string') {
       this.reroutedModel.set(run,p.toModel)
+      this.sessionModels.set(run.sessionId,p.toModel)
+      run.emit('model_state',{
+        sessionId:run.sessionId,
+        current:p.toModel,
+        currentEffort:this.sessionEfforts.get(run.sessionId)??null,
+        requestedModel:run.command.payload.modelId??p.fromModel??null,
+        requestedEffort:run.command.payload.reasoningEffort??null,
+        confirmed:true,
+        rerouted:true,
+        options:this.models,
+        effortOptions:this.effortOptions
+      })
       run.emit('activity',{text:'本轮原生路由使用 '+p.toModel,fromModel:p.fromModel,toModel:p.toModel,reason:p.reason})
     } else if(msg.method==='item/completed' || msg.method==='item/started') {
       const i=p.item

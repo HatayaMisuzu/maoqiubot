@@ -63,7 +63,10 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
                   sessionImport:i.sessionList===true&&i.sessionImport!==false,nativeBindingRelease:i.nativeBindingRelease===true,
                   usage:i.adapterKey==='codex'&&i.usage===true,
                   nativeActions:['fork','archive','unarchive','delete'].filter(action=>Array.isArray(i.nativeActions)&&i.nativeActions.includes(action)),
-                  error:blocked?'个人 Codex 登录限本机':i.error||(unverified?'Codex 原生账号和供应商尚未核对':undefined),models:Array.isArray(i.models)?i.models.slice(0,200):[]}
+                  error:blocked?'个人 Codex 登录限本机':i.error||(unverified?'Codex 原生账号和供应商尚未核对':undefined),
+                  ...(typeof i.modelListError==='string'&&i.modelListError?{modelListError:i.modelListError}:{}),
+                  ...(Array.isArray(i.effortOptions)?{effortOptions:i.effortOptions.slice(0,12)}:{}),
+                  models:Array.isArray(i.models)?i.models.slice(0,200):[]}
                 db.prepare(`INSERT INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId,runtimeScopeId)
                   VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,availableActions=excluded.availableActions,
                   lastSeen=excluded.lastSeen,online=excluded.online,capabilities=excluded.capabilities,
@@ -118,7 +121,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
           }else if(m.type==='event'){
             transaction(db,()=>applyEvent(db,nodeId,m.event))
             ws.send(JSON.stringify({type:'ack',key:m.event.key}))
-          }else if(m.type==='sessions'||m.type==='history'||m.type==='usage'){
+          }else if(m.type==='sessions'||m.type==='history'||m.type==='usage'||m.type==='instance_reloaded'){
             const request=catalogs.get(m.id)
             if(request?.ws===ws&&request.type===m.type)request.respond(m)
           }else if(m.type==='receipt_missing'){
@@ -187,7 +190,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
     changed(db,'receipt',{threadId:c.threadId,runId:c.runId,commandId:c.id,status:uncertain?'uncertain':'failed'})
   }
   function freeze(c:any,scopedCommands:boolean):NodeCommand{
-    const {dispatch:previous,attachmentIds,modelId,requestId,choice,text,inputText,communication,importSessionId,...rest}=JSON.parse(c.payload)
+    const {dispatch:previous,attachmentIds,modelId,reasoningEffort,providerId,requestId,choice,text,inputText,communication,importSessionId,...rest}=JSON.parse(c.payload)
     const input=['run','steer','prepare'].includes(c.kind)
     const projectRun=c.kind==='run'&&c.projectId
     const binding=projectRun?one(db,'SELECT agentPermission FROM project_workspaces WHERE projectId=? AND instanceId=? AND allowAgentAccess=1',c.projectId,c.instanceId)?.agentPermission??null:null
@@ -223,7 +226,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
       .run(JSON.stringify(dispatch),c.id)
     return {id:c.id,threadId:c.threadId,runId:c.runId,taskId:c.taskId,instanceId:c.instanceId,projectId:c.projectId,
       profileId:c.profileId,workspaceRef:c.workspaceRef,runtimeScopeId:dispatch.runtimeScopeId,kind:c.kind,payload:{text:dispatch.text,sessionId:dispatch.sessionId,nativeRunId:dispatch.nativeRunId,
-        attachmentIds,modelId,requestId,choice,inputText,materials:rest.materials,nativeOperation:rest.nativeOperation,communication,importSessionId,
+        attachmentIds,modelId,...(reasoningEffort?{reasoningEffort}:{}),...(providerId?{providerId}:{}),requestId,choice,inputText,materials:rest.materials,nativeOperation:rest.nativeOperation,communication,importSessionId,
         ...(grant?{homeAccess:grant}:{}),...(communicationAccess?{communicationAccess}:{})}}
   }
   function flush(){
@@ -356,7 +359,66 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
       return {source:'codex_app_server',fetchedAt:now(),windows}
     }catch{return unknown}
   }
-  return {flush,listSessions,readHistory,readUsage,
+  async function reloadInstance(instanceId:string):Promise<{ok:boolean;error?:string;models?:any[];effortOptions?:string[];runtimeScopeId?:string|null}>{
+    const inst=one(db,'SELECT * FROM instances WHERE id=?',instanceId)
+    if(!inst)return {ok:false,error:'实例不存在'}
+    if(inst.nodeId==='local'&&localDispatchPaused)return {ok:false,error:'本机连接器正在维护'}
+    const link=online.get(String(inst.nodeId))
+    if(!link||link.ws.readyState!==WebSocket.OPEN)return {ok:false,error:'原生节点离线'}
+    const {ws}=link
+    return await new Promise(resolve=>{
+      const id=secret()
+      let settled=false
+      const finish=(out:{ok:boolean;error?:string;models?:any[];effortOptions?:string[];runtimeScopeId?:string|null})=>{
+        if(settled)return
+        settled=true
+        catalogs.delete(id)
+        clearTimeout(timeout)
+        ws.off('close',disconnected)
+        resolve(out)
+      }
+      const disconnected=()=>finish({ok:false,error:'局部重载期间节点连接断开'})
+      const timeout=setTimeout(()=>finish({ok:false,error:'局部重载等待超时'}),25000)
+      ws.once('close',disconnected)
+      catalogs.set(id,{ws,type:'instance_reloaded',respond(frame){
+        const reg=frame.registration
+        if(reg&&typeof reg==='object'&&reg.id===inst.id){
+          const runtimeScopeId=typeof reg.runtimeScopeId==='string'&&/^[a-f0-9]{64}$/.test(reg.runtimeScopeId)?reg.runtimeScopeId:null
+          const caps={
+            version:reg.version,resume:reg.resume,history:reg.history,sessionList:reg.sessionList===true,
+            nativeHistory:reg.nativeHistory===true,sessionImport:reg.sessionList===true&&reg.sessionImport!==false,
+            nativeBindingRelease:reg.nativeBindingRelease===true,usage:reg.adapterKey==='codex'&&reg.usage===true,
+            nativeActions:['fork','archive','unarchive','delete'].filter(action=>Array.isArray(reg.nativeActions)&&reg.nativeActions.includes(action)),
+            error:reg.error||undefined,
+            ...(typeof reg.modelListError==='string'&&reg.modelListError?{modelListError:reg.modelListError}:{}),
+            ...(Array.isArray(reg.effortOptions)?{effortOptions:reg.effortOptions.slice(0,12)}:{}),
+            models:Array.isArray(reg.models)?reg.models.slice(0,200):[]
+          }
+          const isOnline=Boolean(frame.ok&&reg.online===true&&!reg.error)
+          transaction(db,()=>{
+            db.prepare(`UPDATE instances SET availableActions=?,lastSeen=?,online=?,capabilities=?,runtimeScopeId=COALESCE(?,runtimeScopeId) WHERE id=?`)
+              .run(JSON.stringify(Array.isArray(reg.availableActions)?reg.availableActions:[]),now(),isOnline?1:0,JSON.stringify(caps),runtimeScopeId,inst.id)
+            if(isOnline)link.instances.add(String(inst.id))
+            else link.instances.delete(String(inst.id))
+            changed(db,'presence',{nodeId:inst.nodeId,instanceId:inst.id,online:isOnline})
+          })
+          finish({
+            ok:isOnline,
+            error:frame.error||reg.error,
+            models:caps.models,
+            effortOptions:caps.effortOptions,
+            runtimeScopeId
+          })
+          return
+        }
+        finish({ok:Boolean(frame.ok),error:frame.error||'局部重载失败'})
+      }})
+      ws.send(JSON.stringify({type:'reload_instance',id,instanceId:inst.id}),err=>{
+        if(err)finish({ok:false,error:'未能发送局部重载指令'})
+      })
+    })
+  }
+  return {flush,listSessions,readHistory,readUsage,reloadInstance,
   expectLocalGeneration(generation:string|null){
     expectedLocalGeneration=generation
     const previous=online.get('local')

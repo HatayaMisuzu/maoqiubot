@@ -10,7 +10,8 @@ import {Store,type ReceiptStatus} from './store.ts'
 import {grantFiles} from './grant-files.ts'
 import type {Command,Instance,Adapter,Run,Input,Capabilities} from './types.ts'
 
-const config=JSON.parse(readFileSync(process.argv[2]||'connector/config.example.json','utf8').replace(/^\uFEFF/,''))
+const configPath=process.argv[2]||'connector/config.example.json'
+const config=JSON.parse(readFileSync(configPath,'utf8').replace(/^\uFEFF/,''))
 const expectedScopes=new Map<string,string>(Object.entries(JSON.parse(process.env.MAOQIU_EXPECTED_AGENT_SCOPES||'{}')))
 const token=process.env.NODE_TOKEN
 if(!token) throw new Error('需要设置 NODE_TOKEN')
@@ -339,6 +340,41 @@ for(const instance of config.instances as Instance[]) {
   instance.command=agentCommand(instance.adapterKey,instance.command)
   instances.set(instance.id,{config:instance,caps:offline(),generation:0})
 }
+function buildRegistration(entry:Entry){
+  const {config:i,caps,error,adapter}=entry
+  const runtimeScopeId=adapter&&entry.runtimeScopeId
+  return {id:i.id,name:i.name,workspaceRef:i.workspaceRef,profileId:i.profileId,adapterKey:i.adapterKey,
+    ...(runtimeScopeId?{runtimeScopeId}:{}),...caps,nativeBindingRelease:caps.sessionList===true,
+    usage:typeof entry.adapter?.readUsage==='function'&&caps.usage!==false,error,online:!!runtimeScopeId&&!error}
+}
+async function reloadSingleInstance(instanceId:string){
+  const entry=instances.get(instanceId)
+  if(!entry)return {ok:false,error:'连接器未注册此实例'}
+  const busy=[...running.values()].some(v=>v.run.command.instanceId===instanceId)||
+    [...preparing.values()].some(v=>v.command.instanceId===instanceId)
+  if(busy)return {ok:false,error:'实例正在运行任务，已推迟局部重载'}
+  if(entry.restart){clearTimeout(entry.restart);entry.restart=undefined}
+  try{
+    const freshConfig=JSON.parse(readFileSync(configPath,'utf8').replace(/^\uFEFF/,''))
+    const freshInst=Array.isArray(freshConfig?.instances)?freshConfig.instances.find((x:any)=>x&&x.id===instanceId):null
+    if(freshInst&&freshInst.adapterKey===entry.config.adapterKey){
+      entry.config.codexProviderMode=freshInst.codexProviderMode
+      entry.config.env=freshInst.env
+      if(Array.isArray(freshInst.args))entry.config.args=freshInst.args
+      if(typeof freshInst.command==='string'&&freshInst.command)entry.config.command=agentCommand(entry.config.adapterKey,freshInst.command)
+    }
+  }catch{}
+  const prevAdapter=entry.adapter
+  entry.generation+=1
+  entry.adapter=undefined
+  entry.error=undefined
+  entry.runtimeScopeId=undefined
+  expectedScopes.delete(instanceId)
+  try{prevAdapter?.close()}catch{}
+  await startAdapter(entry,false)
+  const registration=buildRegistration(entry)
+  return {ok:Boolean(registration.online&&!entry.error),error:entry.error,registration}
+}
 function connect(){
   if(stopping) return
   ws=new WebSocket(url,{headers:{Authorization:'Bearer '+token,'X-Node-Id':config.nodeId,
@@ -346,13 +382,7 @@ function connect(){
     maxPayload:4*1024*1024,handshakeTimeout:15000})
   ws.on('open',async()=>{
     const socket=ws
-    const registrations=[...instances.values()].map(entry=>{
-      const {config:i,caps,error,adapter}=entry
-      const runtimeScopeId=adapter&&entry.runtimeScopeId
-      return {id:i.id,name:i.name,workspaceRef:i.workspaceRef,profileId:i.profileId,adapterKey:i.adapterKey,
-        ...(runtimeScopeId?{runtimeScopeId}:{}),...caps,nativeBindingRelease:caps.sessionList===true,
-        usage:typeof entry.adapter?.readUsage==='function'&&caps.usage!==false,error,online:!!runtimeScopeId&&!error}
-    })
+    const registrations=[...instances.values()].map(buildRegistration)
     if(ws!==socket||socket?.readyState!==WebSocket.OPEN)return
     send({type:'hello',nodeId:config.nodeId,receiptLookup:true,cancelBeforeStart:true,scopedCommands:true,nativeBindingProofs:loopback,instances:registrations})
     for(const row of store.db.prepare('SELECT event FROM outbox ORDER BY rowid').iterate()) send({type:'event',event:JSON.parse(String(row.event))})
@@ -405,6 +435,11 @@ function connect(){
           const items=await adapter.readUsage()
           if(ws===socket)send({type:'usage',id:frame.id,items})
         }catch{if(ws===socket)send({type:'usage',id:frame.id,error:true})}
+      }
+      else if(frame.type==='reload_instance'&&typeof frame.id==='string'&&typeof frame.instanceId==='string'){
+        const socket=ws
+        const result=await reloadSingleInstance(frame.instanceId)
+        if(ws===socket)send({type:'instance_reloaded',id:frame.id,...result})
       }
       else if(frame.type==='inspect_command'&&typeof frame.commandId==='string'){
         let saved=store.saved(frame.commandId)

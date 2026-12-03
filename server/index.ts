@@ -38,6 +38,24 @@ import { readDeliverableBinary } from './deliverables/index.ts'
 import { convertDocument, readDocument } from './deliverables/documents.ts'
 import { applyOptimizationProposal } from './self-improve/index.ts'
 import { adoptExperienceToSkill, revertExperienceSkill } from './self-improve/experience.ts'
+import {
+  applyInstanceBinding,
+  deleteAgentProvider,
+  discoverAgentModels,
+  listAgentInstancesOverview,
+  listAgentProviders,
+  manageProviderModels,
+  previewLegacyMigration,
+  resetAgentSelectionOrBinding,
+  resolveAgentExecutionPlan,
+  rollbackInstanceBinding,
+  runLegacyMigration,
+  saveAgentProvider,
+  selectThreadOrRunModel,
+  testAgentInstance,
+  updateInstanceDefaults,
+  type AgentModelRuntimeHooks
+} from './agent-models/index.ts'
 
 const webRoot=fileURLToPath(new URL('../web-demo/',import.meta.url))
 const favicon=fileURLToPath(new URL('../desktop/icon.ico',import.meta.url))
@@ -189,7 +207,12 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
   })
   const ticket=secret(), sessions=new Set<string>();let ticketExpires=Date.now()+5*60000
   const streams=new Map<ServerResponse,number>()
-  const toolServices={desktop:opts.desktop,listSessions:(inst:any,cursor:string|null,projectId:string|null)=>nodes.listSessions(inst,cursor,projectId),
+  const agentModelHooks: AgentModelRuntimeHooks = {
+    reloadInstance: (instanceId: string) => nodes.reloadInstance(instanceId),
+    syncDesktopInstanceMode: opts.desktop?.syncInstanceMode,
+    legacyRoots: opts.desktop?.legacyAgentManagerRoots
+  }
+  const toolServices={desktop:opts.desktop,agentModelHooks,listSessions:(inst:any,cursor:string|null,projectId:string|null)=>nodes.listSessions(inst,cursor,projectId),
     readUsage:(instanceId:string)=>nodes.readUsage(instanceId),
     readNativeHistory:(thread:any,before?:string)=>nodes.readHistory(thread,before),
     compactThread:async(threadId:string,signal?:AbortSignal)=>{
@@ -486,6 +509,126 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         const days=daysParam==null?undefined:Number(daysParam)
         return json(res,200,agentMonitor(db,dataDir,{days:Number.isFinite(days)?days:undefined},[]))
       }
+      if(path.startsWith('/agent-models/')){
+        if(!principal.owner||!isLocal(req))fail('外接 Agent 模型与供应商管理限本机所有者',403)
+        if(method==='GET'&&path==='/agent-models/overview'){
+          return json(res,200,listAgentInstancesOverview(db,dataDir))
+        }
+        if(method==='GET'&&path==='/agent-models/providers'){
+          return json(res,200,{items:listAgentProviders(db,dataDir)})
+        }
+        if(method==='POST'&&path==='/agent-models/providers'){
+          const saved=saveAgentProvider(db,dataDir,b)
+          broadcast()
+          return json(res,200,saved)
+        }
+        const provDeleteMatch=path.match(/^\/agent-models\/providers\/([\w.-]{1,64})$/)
+        if(method==='DELETE'&&provDeleteMatch){
+          const out=deleteAgentProvider(db,dataDir,provDeleteMatch[1])
+          broadcast()
+          return json(res,200,out)
+        }
+        const provModelsMatch=path.match(/^\/agent-models\/providers\/([\w.-]{1,64})\/models$/)
+        if(method==='POST'&&provModelsMatch){
+          const action=String(b.action||'add') as 'add'|'remove'|'disable'|'enable'|'replace'
+          if(!['add','remove','disable','enable','replace'].includes(action))fail('无效的模型列表操作')
+          const out=manageProviderModels(db,dataDir,provModelsMatch[1],action,b)
+          broadcast()
+          return json(res,200,{provider:out})
+        }
+        if(method==='POST'&&path==='/agent-models/discover'){
+          const out=await discoverAgentModels(db,dataDir,{
+            instanceId:typeof b.instanceId==='string'&&b.instanceId?b.instanceId:undefined,
+            providerId:typeof b.providerId==='string'&&b.providerId?b.providerId:undefined
+          },agentModelHooks)
+          broadcast()
+          return json(res,200,out)
+        }
+        if(method==='GET'&&path==='/agent-models/migration/preview'){
+          const custom=url.searchParams.get('root')
+          return json(res,200,previewLegacyMigration(db,dataDir,custom?[custom]:undefined,agentModelHooks))
+        }
+        if(method==='POST'&&path==='/agent-models/migration/import'){
+          const roots=Array.isArray(b.roots)?b.roots.filter((x:unknown):x is string=>typeof x==='string'&&x.trim().length>0):undefined
+          const selectedFingerprints=Array.isArray(b.selectedFingerprints)?b.selectedFingerprints.filter((x:unknown):x is string=>typeof x==='string'):undefined
+          const out=runLegacyMigration(db,dataDir,{roots,selectedFingerprints},agentModelHooks)
+          broadcast()
+          return json(res,200,out)
+        }
+        const instMatch=path.match(/^\/agent-models\/instances\/([\w-]{1,128})(?:\/(resolve|defaults|select|apply|rollback|reset|test))?$/)
+        if(instMatch){
+          const [,instanceId,subAction]=instMatch
+          if(method==='GET'&&!subAction){
+            return json(res,200,resolveAgentExecutionPlan(db,dataDir,{instanceId,threadId:url.searchParams.get('threadId')||null}))
+          }
+          if(method==='POST'&&subAction==='resolve'){
+            return json(res,200,resolveAgentExecutionPlan(db,dataDir,{
+              instanceId,
+              threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
+              requestedProviderId:typeof b.providerId==='string'&&b.providerId?b.providerId:null,
+              requestedModelId:typeof b.modelId==='string'&&b.modelId?b.modelId:null,
+              requestedEffort:typeof b.reasoningEffort==='string'&&b.reasoningEffort?b.reasoningEffort:null
+            }))
+          }
+          if(method==='POST'&&subAction==='defaults'){
+            const out=updateInstanceDefaults(db,dataDir,{
+              instanceId,
+              adapterKey:b.adapterKey,
+              providerId:b.providerId!==undefined?(b.providerId||null):undefined,
+              defaultModel:b.defaultModel!==undefined?(b.defaultModel||null):undefined,
+              defaultEffort:b.defaultEffort!==undefined?(b.defaultEffort||null):undefined
+            })
+            broadcast()
+            return json(res,200,out)
+          }
+          if(method==='POST'&&subAction==='select'){
+            const out=selectThreadOrRunModel(db,dataDir,{
+              instanceId,
+              threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
+              providerId:b.providerId!==undefined?(b.providerId||null):undefined,
+              modelId:b.modelId!==undefined?(b.modelId||null):undefined,
+              reasoningEffort:b.reasoningEffort!==undefined?(b.reasoningEffort||null):undefined,
+              scope:b.scope==='thread'?'thread':'run'
+            })
+            broadcast()
+            return json(res,200,out)
+          }
+          if(method==='POST'&&subAction==='apply'){
+            const out=await applyInstanceBinding(db,dataDir,instanceId,agentModelHooks)
+            broadcast()
+            return json(res,200,out)
+          }
+          if(method==='POST'&&subAction==='rollback'){
+            const out=await rollbackInstanceBinding(db,dataDir,instanceId,agentModelHooks)
+            broadcast()
+            return json(res,200,out)
+          }
+          if(method==='POST'&&subAction==='reset'){
+            const out=resetAgentSelectionOrBinding(db,dataDir,{
+              instanceId,
+              threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
+              scope:b.scope==='instance'?'instance':'thread'
+            })
+            broadcast()
+            return json(res,200,out)
+          }
+          if(method==='POST'&&subAction==='test'){
+            const kind=['config','handshake','discover','inference'].includes(String(b.kind))
+              ? (String(b.kind) as 'config'|'handshake'|'discover'|'inference')
+              : 'config'
+            const out=await testAgentInstance(db,dataDir,{
+              instanceId,
+              kind,
+              threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
+              modelId:typeof b.modelId==='string'&&b.modelId?b.modelId:null,
+              reasoningEffort:typeof b.reasoningEffort==='string'&&b.reasoningEffort?b.reasoningEffort:null
+            },agentModelHooks)
+            broadcast()
+            return json(res,200,out)
+          }
+        }
+        fail('未知的 Agent 模型管理接口',404)
+      }
       if(method==='GET'&&nativeHistory){
         if(!principal.owner||!isLocal(req))fail('原生消息限本机所有者读取',403)
         const thread=one(db,"SELECT * FROM threads WHERE id=? AND state IN ('active','archived')",nativeHistory[1])
@@ -645,7 +788,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
   server.listen(port,host)
   return {server,db,auth,ticket,dataDir,tickAutomation,
     pauseLocalDispatch:nodes.pauseLocalDispatch,localQueriesPending:nodes.localQueriesPending,expectLocalGeneration:nodes.expectLocalGeneration,
-    localConnectorStatus: nodes.localConnectorStatus,
+    localConnectorStatus: nodes.localConnectorStatus,reloadInstance:nodes.reloadInstance,
     agentMonitor: (options?:{days?:number},dshDatabases?:DshMonitorDatabase[])=>agentMonitor(db,dataDir,options,dshDatabases),
     agentQuota: (instanceId:string)=>{
       if(typeof instanceId!=='string'||!one(db,"SELECT 1 FROM instances WHERE id=? AND nodeId='local' AND adapterKey='codex'",instanceId))

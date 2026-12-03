@@ -154,7 +154,8 @@ const toolLabels = {
   deliverable_create: '生成并校验交付物',
   deliverable_update: '更新交付物版本',
   deliverable_verify: '核验交付物完整性',
-  deliverable_list: '查看项目交付物'
+  deliverable_list: '查看项目交付物',
+  agent_model_manage: '管理外接 Agent 模型与供应商'
 };
 const humanToolName = name => toolLabels[name] || name;
 
@@ -172,14 +173,17 @@ function summarizeApprovalArgs(args) {
       reset: '恢复默认', propose_update: '更新权限策略', apply: '应用优化提案',
       revert: '回滚优化', create: '创建', delete: '删除', pause: '暂停', resume: '恢复',
       set_thread_budget: '调整会话工具预算', reset_context: '重置上下文',
-      open_agent_manager: '打开外接 Agent 管理窗口', register_api_bot: '注册为工作 Bot'
+      open_agent_manager: '查看 Agent 模型管理', register_api_bot: '注册为工作 Bot',
+      update_defaults: '修改实例默认模型与供应商', rollback: '回滚上一份配置'
     };
     push('操作', actionMap[args.action] || String(args.action));
   }
   if (args.title) push('标题', String(args.title));
   if (args.goal) push('目标', String(args.goal).slice(0, 140));
   if (args.instanceId) push('工作 Bot', instance(args.instanceId)?.name || String(args.instanceId));
+  if (args.providerId) push('供应商', String(args.providerId));
   if (args.modelId) push('模型', String(args.modelId));
+  if (args.reasoningEffort) push('推理强度', String(args.reasoningEffort));
   if (args.text) push('内容', String(args.text).slice(0, 160));
   if (args.body) push('内容', String(args.body).slice(0, 160));
   if (args.settings && typeof args.settings === 'object') {

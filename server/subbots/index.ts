@@ -36,6 +36,7 @@ export const forbiddenSubbotTools = new Set([
   'team_manage',
   'workbench_policy_manage',
   'workbench_model_manage',
+  'agent_model_manage',
   'workbench_persona_manage',
   'workbench_bot_configure',
   'workbench_context_manage',

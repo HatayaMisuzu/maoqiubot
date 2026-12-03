@@ -6,18 +6,17 @@
 
 ## Windows 桌面版
 
-在项目目录下使用 [Xiaomaoqiu.exe](dist/Xiaomaoqiu-win32-x64/Xiaomaoqiu.exe) 打开桌面窗口。`dist/` 目录仅保留最新且最全的一份成品桌面包（`dist/Xiaomaoqiu-win32-x64`），复制分发包时须保留同目录内的运行库、资源与 `agent-manager` 组件；历史旧包统一归档在 `backups/desktop-packages/`。关闭窗口会收进系统托盘，正在运行的任务会继续执行。从托盘菜单可重新打开窗口、重启连接器或退出工作台。
+在项目目录下使用 [Xiaomaoqiu.exe](dist/Xiaomaoqiu-win32-x64/Xiaomaoqiu.exe) 打开桌面窗口。`dist/` 目录仅保留最新且最全的一份成品桌面包（`dist/Xiaomaoqiu-win32-x64`），复制分发包时须保留同目录内的运行库与资源；历史旧包统一归档在 `backups/desktop-packages/`。关闭窗口会收进系统托盘，正在运行的任务会继续执行。从托盘菜单可重新打开窗口、重启连接器或退出工作台。
 
 分发目录位于项目的 `dist/` 下时，桌面版沿用项目的 `data/` 文件夹和连接器配置；移至别处后，默认使用应用的用户数据目录。可通过 `MAOQIU_DATA` 显式指定数据目录，通过 `MAOQIU_CONNECTOR_CONFIG` 指定连接器 JSON，通过 `MAOQIU_DESKTOP_PROFILE` 隔离 Electron 用户配置目录。切换启动方式前应先退出使用同一数据目录的旧进程。
 
 ### 源码启动、脚本与打包
 
-需要 Node.js 22.18 或更新版本。内置外接 Agent 管理组件（`agent-manager.exe`）的 Windows x64 源码构建还需要 pnpm、Rust MSVC 工具链和 Windows SDK，需在 x64 Native Tools Command Prompt 或已加载同等工具链的 PowerShell 中执行；DSH 桌面版官方启动器使用其自带运行环境。
+需要 Node.js 22.18 或更新版本。外接 Agent（Codex / DSH / Hermes）的供应商、模型目录、推理强度与历史 CC Switch 迁移已原生内置在工作台中，不再需要单独编译 Rust/Tauri 版的 `agent-manager.exe`；DSH 桌面版官方启动器使用其自带运行环境。
 
 ```powershell
 Set-Location E:\xiaomaoqiu
 npm.cmd ci
-npm.cmd run build:agent-manager
 npm.cmd run desktop
 npm.cmd run package:desktop
 ```
@@ -28,7 +27,6 @@ npm.cmd run package:desktop
 | `npm.cmd run local` | 启动本机 HTTP 服务与本地连接器（默认端口 `4317`，浏览器模式访问） |
 | `npm.cmd start` | 仅启动服务端（不启动默认本地连接器） |
 | `npm.cmd run connector` | 独立运行连接器进程（按传入配置或 `MAOQIU_NODE_URL` 连接服务端） |
-| `npm.cmd run build:agent-manager` | 在 `build/.agent-manager-work` 拉取/应用 CC Switch 补丁并编译产出 `build/agent-manager/`（含开源许可声明） |
 | `npm.cmd run package:desktop` | 先在 `build/` 暂存并校验完整桌面包，再归档 `dist/` 的旧包并发布到 `dist/Xiaomaoqiu-win32-x64` |
 | `npm.cmd run backup -- save/restore ...` | 创建或恢复数据库、附件及脱敏连接器配置快照 |
 | `npm.cmd run check` | 运行 TypeScript 类型检查（`tsc --noEmit`） |
@@ -52,13 +50,14 @@ npm.cmd run package:desktop
 
 ### 外接 Agent 管理与执行实例
 
-桌面端侧栏底部的「Agent 设置」打开集中监控与管理弹窗：可查看本机工作 Bot 状态、待核对运行与按天统计的可用量，或点击「打开管理窗口」启动内置 CC Switch 组件，也可以点击「执行实例与工作区」增删改本机实例配置并点「测试连接」验证握手。浏览器模式下对应入口为「Bot 监控」。
+侧栏底部的「Agent 设置」打开原生内置的外接 Agent 模型与供应商管理弹窗（桌面端与浏览器端均可用）：
 
-- 配置窗口打开时，工作台会暂停空闲本机连接器；若有运行仍在进行，会提示等待或先停止。若同一种 Agent 配置了多份独立配置目录，可在「目标配置」切换对应实例。
+- **实例与模型**：统一管理 Codex / DSH / Hermes 各实例的绑定供应商、默认模型（支持自动发现与手动维护自定义模型 ID）、默认推理强度，支持按实例局部安全应用（不中断其他正在运行的实例，忙碌时自动挂起 `pending_apply`，失败自动回滚）、分层测试（配置/握手/发现/推理）与一键回滚/重置。
+- **供应商目录**：独立于目录哈希持久化维护多供应商配置，API 密钥仅保存在本机 `0600` 凭据库且与端点域名绑定，绝不回显明文。
+- **毛球自主调度**：主聊毛球可通过内置 `agent_model_manage` 工具查看状态、按需切换单次/话题级模型与推理强度、做分层验证并在派发任务（`task_delegate`）时精准生效；修改实例长期默认配置仍需用户确认。
+- **诊断与迁移**：支持对历史 CC Switch（`cc-switch.db`）执行只读扫描、先备份后幂等导入，不覆盖或删除原官方登录与原生配置目录。
 - 从仓库根目录配置的实例可在「执行实例与工作区 → 新建 Git 工作树」建立 `maoqiu/<实例 ID>` 独立工作分支及新实例，用于多 Bot 并行修改互不干扰。
-- 在「Agent 设置」可将同一 Codex 实例切换为 `official`（官方 ChatGPT 登录）或 `native`（跟随本机原生配置）。重复应用同一有效配置会直接返回。存在旧原生绑定时须确认影响范围，工作台保留本地消息和来源，并提示通过替代话题继续。保存后，界面会等待本次新连接的握手登记。
-- 在外接管理窗口修改 Codex 账号或供应商后，工作台会重新核对身份。只有空闲且无受影响绑定的实例才会自动接受变化。有绑定时在「Agent 设置」确认后重连。若外部修改后界面还未发现变化，可先点「测试连接」。
-- Hermes 可在「执行实例与工作区」重新扫描。找到启动器后，可先验证 ACP 握手，再手动添加实例。使用独立 JSON 时在原文件管理实例。
+- Hermes 可在「执行实例与工作区」重新扫描，找到启动器后验证 ACP 握手并添加实例。
 
 快捷交互：工作台支持 `Ctrl+K` 打开快速切换与搜索面板（命令面板），`Ctrl+I` 切换右侧上下文面板；在窄屏设备下上下文面板与侧栏抽屉均支持遮罩点击与 `Esc` 收起。
 

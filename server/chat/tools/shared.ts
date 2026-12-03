@@ -21,11 +21,19 @@ import {
 import { getDeliverable } from '../../deliverables/index.ts'
 import { classifyScheduleChange, hydrateSchedule } from '../../automation/index.ts'
 
+import type { AgentModelRuntimeHooks } from '../../agent-models/index.ts'
+
 export type DesktopBridge = {
   status(): unknown
   restart(): Promise<unknown>
   save(settings: unknown): unknown
   openAgentManager?(instanceId?: string): Promise<unknown>
+  syncInstanceMode?(input: {
+    instanceId: string
+    adapterKey: 'codex' | 'dsh' | 'hermes'
+    codexProviderMode?: 'official' | 'native'
+  }): Promise<{ ok: boolean; error?: string }>
+  legacyAgentManagerRoots?(): string[]
   worktreeSource?(instance: { id: string; workspaceRef: string; adapterKey: string }): string | undefined
   openPath(path: string): Promise<string>
   notify?(body: string): void
@@ -33,6 +41,7 @@ export type DesktopBridge = {
 
 export type ToolServices = {
   desktop?: DesktopBridge
+  agentModelHooks?: AgentModelRuntimeHooks
   listSessions?(inst: any, cursor: string | null, projectId: string | null): Promise<{ items: NativeSession[]; nextCursor: string | null }>
   readUsage?(instanceId: string): Promise<NativeUsage>
   readNativeHistory?(thread: any, before?: string): Promise<NativeHistory>

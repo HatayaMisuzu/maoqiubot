@@ -143,7 +143,7 @@ export function mountAgentMonitor(container, { onBotSettings, usageContainer } =
   usageHost.append(
     el('div', 'record-head', el('h3', '', '工作 Bot 用量'), range),
     kpiStrip,
-    el('small', 'muted', '按已绑定的工作台与原生会话统计；全应用明细可在「外接 Agent 管理」中查看。'),
+    el('small', 'muted', '按已绑定的工作台与原生会话统计；模型与供应商配置可在「实例与模型」「供应商目录」中管理。'),
     usageList
   );
   void load();
