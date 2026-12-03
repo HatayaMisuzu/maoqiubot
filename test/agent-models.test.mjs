@@ -14,6 +14,7 @@ import {
   manageProviderModels,
   previewLegacyMigration,
   readCodexNativeConfig,
+  readConnectorInstanceHints,
   resetAgentSelectionOrBinding,
   resolveAgentExecutionPlan,
   rollbackInstanceBinding,
@@ -616,4 +617,25 @@ test('既有 v17 数据库平滑升级至 v18，补齐 agent_providers / agent_i
   assert.equal(overviewRes.status, 200)
   const overview = await overviewRes.json()
   assert.ok(overview.providers.some(p => p.id === 'codex-official'))
+})
+
+test('readConnectorInstanceHints 兼容真实 desktop-connector.json 的 env HOME 与缺省 official 模式', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'maoqiu-am-hints-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+  const codexHome = join(dir, 'custom-codex-home')
+  writeFileSync(join(dir, 'desktop-connector.json'), JSON.stringify({
+    nodeId: 'local',
+    instances: [
+      { id: 'codex-local', name: 'Codex', adapterKey: 'codex', workspaceRef: dir, env: { CODEX_HOME: codexHome } },
+      { id: 'dsh-local', name: 'DSH', adapterKey: 'dsh', workspaceRef: dir, args: ['--profile', 'work'] }
+    ]
+  }), 'utf8')
+  const hints = readConnectorInstanceHints(dir)
+  assert.equal(hints.length, 2)
+  const codex = hints.find(h => h.id === 'codex-local')
+  const dsh = hints.find(h => h.id === 'dsh-local')
+  assert.equal(codex.configurationHome, codexHome)
+  assert.equal(codex.codexProviderMode, 'official')
+  assert.ok(dsh.configurationHome && dsh.configurationHome.length > 0)
+  assert.deepEqual(dsh.args, ['--profile', 'work'])
 })

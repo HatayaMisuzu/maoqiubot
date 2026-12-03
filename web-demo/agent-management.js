@@ -43,6 +43,7 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
   let editingProviderId = null;
   let providerFormDirty = false;
   let migrationPreviewData = null;
+  let customMigrationRoot = '';
 
   const heroStatus = el('small', 'muted', '正在加载外接 Agent 模型与供应商状态…');
   heroStatus.setAttribute('role', 'status');
@@ -343,7 +344,8 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
         ),
         ...infoLines,
         el('label', 'field', el('span', 'field-label', '绑定供应商'), providerSelect),
-        el('label', 'field', el('span', 'field-label', '默认模型（选择或手动输入）'), modelSelect, manualModelInput),
+        el('label', 'field', el('span', 'field-label', '默认模型'), modelSelect),
+        el('label', 'field', el('span', 'field-label', '或手动指定自定义模型 ID（可选）'), manualModelInput),
         el('label', 'field', el('span', 'field-label', '默认推理强度'), effortSelect),
         feedback,
         el('div', 'actions', saveBtn, applyBtn, discoverBtn, testConfigBtn, testHandshakeBtn, testDiscoverBtn, rollbackBtn, resetBtn)
@@ -563,6 +565,10 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
   }
 
   function renderDiagnostics() {
+    // Do not wipe the diagnostics tab while the user is actively typing a migration path
+    if (diagnosticsWrap.contains(document.activeElement) && document.activeElement?.tagName === 'INPUT') {
+      return;
+    }
     const pathItems = [];
     if (desktopInfo?.instances?.length) {
       for (const inst of desktopInfo.instances) {
@@ -575,6 +581,8 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
     const customRootInput = el('input', '');
     customRootInput.type = 'text';
     customRootInput.placeholder = '留空默认扫描本机历史 agent-manager 目录，也可填入自定义 cc-switch.db 所在目录';
+    customRootInput.value = customMigrationRoot;
+    customRootInput.oninput = () => { customMigrationRoot = customRootInput.value; };
 
     const previewBox = el('div', 'settings-list');
     const renderPreviewBox = () => {

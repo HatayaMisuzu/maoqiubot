@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { agentHome, agentHomeVariable } from '../../contracts/agent-runtime.ts'
 import { one } from '../db/index.ts'
 import {
   readCodexNativeConfig,
@@ -97,7 +98,8 @@ function safeJson(raw: unknown): any {
 }
 
 export function readConnectorInstanceHints(dir: string): ConnectorInstanceHint[] {
-  const file = join(dir, 'desktop-connector.json')
+  const configuredPath = process.env.MAOQIU_CONNECTOR_CONFIG?.trim()
+  const file = configuredPath && existsSync(configuredPath) ? configuredPath : join(dir, 'desktop-connector.json')
   if (!existsSync(file)) return []
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8'))
@@ -108,6 +110,13 @@ export function readConnectorInstanceHints(dir: string): ConnectorInstanceHint[]
       if (!item || typeof item !== 'object') continue
       const adapterKey = item.adapterKey
       if (adapterKey !== 'codex' && adapterKey !== 'dsh' && adapterKey !== 'hermes') continue
+      const envObj = item.env && typeof item.env === 'object' && !Array.isArray(item.env)
+        ? (item.env as Record<string, string>)
+        : undefined
+      const envKey = agentHomeVariable(adapterKey)
+      const envConfiguredHome = envKey && typeof envObj?.[envKey] === 'string' && envObj[envKey].trim()
+        ? envObj[envKey].trim()
+        : null
       const defaultHome =
         adapterKey === 'codex'
           ? homes.codexHome
@@ -117,9 +126,11 @@ export function readConnectorInstanceHints(dir: string): ConnectorInstanceHint[]
       const configurationHome =
         typeof item.configurationHome === 'string' && item.configurationHome.trim()
           ? item.configurationHome.trim()
-          : typeof defaultHome === 'string' && defaultHome.trim()
-            ? defaultHome.trim()
-            : null
+          : envConfiguredHome
+            ? resolve(dirname(dir), envConfiguredHome)
+            : typeof defaultHome === 'string' && defaultHome.trim()
+              ? defaultHome.trim()
+              : (agentHome(adapterKey, envObj, dirname(dir)) ?? null)
       out.push({
         id: String(item.id || ''),
         adapterKey,
@@ -127,7 +138,10 @@ export function readConnectorInstanceHints(dir: string): ConnectorInstanceHint[]
         workspaceRef: typeof item.workspaceRef === 'string' ? item.workspaceRef : undefined,
         configurationHome,
         args: Array.isArray(item.args) ? item.args.filter((v: unknown): v is string => typeof v === 'string') : [],
-        codexProviderMode: item.codexProviderMode === 'native' || item.codexProviderMode === 'custom' ? 'native' : item.codexProviderMode === 'official' ? 'official' : null,
+        codexProviderMode:
+          adapterKey === 'codex'
+            ? (item.codexProviderMode === 'native' || item.codexProviderMode === 'custom' ? 'native' : 'official')
+            : null,
         command: typeof item.command === 'string' ? item.command : null
       })
     }
