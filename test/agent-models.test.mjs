@@ -582,3 +582,38 @@ test('HTTP /api/v1/agent-models/* 接口完整可用且绝不泄露凭据', asyn
   assert.ok(overview.data.providers.some(p => p.id === created.data.provider.id))
   assert.equal(JSON.stringify(overview.data).includes('sk-http-secret'), false)
 })
+
+test('既有 v17 数据库平滑升级至 v18，补齐 agent_providers / agent_instance_bindings 与 thread_models 新列不报 500', async t => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'maoqiu-am-v17-upgrade-'))
+  // 1. Seed a database and downgrade it to an exact v17 fixture (missing v18 tables & columns)
+  const seeded = openDatabase(dataDir)
+  seeded.exec(`
+    DROP TABLE agent_instance_bindings;
+    DROP TABLE agent_providers;
+    CREATE TABLE thread_models_v17(threadId TEXT PRIMARY KEY REFERENCES threads(id), selected TEXT, current TEXT, options TEXT);
+    INSERT INTO thread_models_v17(threadId, selected, current, options) SELECT threadId, selected, current, options FROM thread_models;
+    DROP TABLE thread_models;
+    ALTER TABLE thread_models_v17 RENAME TO thread_models;
+    PRAGMA user_version = 17;
+  `)
+  seeded.close()
+
+  // 2. Start server against the v17 DB -> must migrate to v18 and serve both /threads/:id and /agent-models/overview
+  const app = startServer({ dataDir, host: '127.0.0.1', port: 0, chat: false })
+  t.after(async () => {
+    await app.close()
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  })
+  await new Promise(resolve => app.server.once('listening', resolve))
+  assert.equal(app.db.prepare('PRAGMA user_version').get().user_version, 18)
+
+  const port = app.server.address().port
+  const headers = { Authorization: 'Bearer ' + app.auth.cfg.ownerToken }
+  const mainThread = app.db.prepare("SELECT id FROM threads WHERE kind='main' LIMIT 1").get()
+  const threadRes = await fetch(`http://127.0.0.1:${port}/api/v1/threads/${encodeURIComponent(String(mainThread.id))}`, { headers })
+  assert.equal(threadRes.status, 200)
+  const overviewRes = await fetch(`http://127.0.0.1:${port}/api/v1/agent-models/overview`, { headers })
+  assert.equal(overviewRes.status, 200)
+  const overview = await overviewRes.json()
+  assert.ok(overview.providers.some(p => p.id === 'codex-official'))
+})
