@@ -3,7 +3,7 @@
   "properties": {
     "action": {
       "type": "string",
-      "enum": ["reply", "tool", "delegate", "wait", "request_approval", "propose_complete", "block", "schedule_next"]
+      "enum": ["reply", "tool", "delegate", "wait", "request_approval", "propose_complete", "block", "schedule_next", "hibernate"]
     },
     "text": {"type": "string"},
     "summary": {"type": "string"},
@@ -20,7 +20,31 @@
     "progressed": {"type": ["boolean", "null"]},
     "nextStep": {"type": ["string", "null"]},
     "delayMs": {"type": ["number", "null"]},
+    "wakeAt": {"type": ["string", "null"]},
+    "hibernateReason": {"type": ["string", "null"]},
     "handoffRequired": {"type": "boolean"},
+    "experiment": {
+      "type": ["object", "null"],
+      "properties": {
+        "problem": {"type": ["string", "null"]},
+        "hypothesis": {"type": ["string", "null"]},
+        "baselineRef": {"type": "string"},
+        "candidateRef": {"type": ["string", "null"]},
+        "verdict": {"type": "string", "enum": ["keep", "discard", "defer"]},
+        "reason": {"type": "string"},
+        "retryWhen": {"type": ["string", "null"]},
+        "fingerprint": {"type": ["string", "null"]},
+        "criteriaDigest": {"type": ["string", "null"]},
+        "expectedCriteriaDigest": {"type": ["string", "null"]},
+        "complexityDelta": {"type": ["number", "null"]},
+        "newEvidenceRef": {"type": ["string", "null"]}
+      },
+      "required": [
+        "problem", "hypothesis", "baselineRef", "candidateRef", "verdict", "reason",
+        "retryWhen", "fingerprint", "criteriaDigest", "expectedCriteriaDigest", "complexityDelta", "newEvidenceRef"
+      ],
+      "additionalProperties": false
+    },
     "evidence": {
       "type": "array",
       "items": {
@@ -53,7 +77,8 @@
   },
   "required": [
     "action", "text", "summary", "tool", "arguments", "instanceId", "goal", "constraints", "doneWhen",
-    "phase", "hypothesis", "metricsBefore", "metricsAfter", "progressed", "nextStep", "delayMs", "handoffRequired",
+    "phase", "hypothesis", "metricsBefore", "metricsAfter", "progressed", "nextStep", "delayMs",
+    "wakeAt", "hibernateReason", "handoffRequired", "experiment",
     "evidence", "acceptanceAssessments"
   ],
   "additionalProperties": false

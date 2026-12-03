@@ -995,7 +995,7 @@ async function flushRefresh() {
       renderChrome();
     }
     const redraw = full || instances || projects || main || updates.some(event =>
-      (state.view === 'home' && (event.kind === 'home' || event.taskId || ['project_spec', 'team', 'deliverable', 'bot_message'].includes(event.kind))) ||
+      (state.view === 'home' && (event.kind === 'home' || event.kind === 'automation' || event.taskId || ['project_spec', 'team', 'deliverable', 'bot_message'].includes(event.kind))) ||
       (state.view === 'automation' && ['automation', 'goal', 'daily', 'run', 'task', 'subbot'].includes(event.kind)) ||
       (state.view === 'chat' && (event.threadId === state.thread || ['context', 'bot_message'].includes(event.kind))) ||
       (event.taskId && (state.snapshot?.linkedTasks?.[event.taskId] || state.snapshot?.thread?.taskId === event.taskId)));

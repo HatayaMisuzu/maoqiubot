@@ -1,6 +1,6 @@
 import { createServer } from 'node:http'
 import type { IncomingMessage,ServerResponse } from 'node:http'
-import { lstatSync, readFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join,resolve,extname,sep } from 'node:path'
 import { pathToFileURL,fileURLToPath } from 'node:url'
 import { openDatabase, transaction, one, fail, owner } from './db/index.ts'
@@ -37,6 +37,7 @@ import { dispatchPendingBotMessages } from './subbots/teams.ts'
 import { readDeliverableBinary } from './deliverables/index.ts'
 import { convertDocument, readDocument } from './deliverables/documents.ts'
 import { applyOptimizationProposal } from './self-improve/index.ts'
+import { adoptExperienceToSkill, revertExperienceSkill } from './self-improve/experience.ts'
 
 const webRoot=fileURLToPath(new URL('../web-demo/',import.meta.url))
 const favicon=fileURLToPath(new URL('../desktop/icon.ico',import.meta.url))
@@ -62,8 +63,59 @@ function json(res:ServerResponse,status:number,value:any){
   res.end(JSON.stringify(value))
 }
 const stable=(v:any):any=>Array.isArray(v)?v.map(stable):v && typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,stable(v[k])])):v
+const activeHostLocks=new Set<string>()
+function isHostPidAlive(pid:number){
+  if(!Number.isSafeInteger(pid)||pid<=0)return false
+  try{process.kill(pid,0);return true}catch(e:any){return e?.code==='EPERM'}
+}
+export function readHostLock(dataDir:string):{pid:number;host:string;port:number;startedAt:string}|null{
+  try{
+    const parsed=JSON.parse(readFileSync(join(resolve(dataDir),'host.lock'),'utf8'))
+    if(parsed&&typeof parsed.pid==='number'&&isHostPidAlive(parsed.pid))return parsed
+  }catch{}
+  return null
+}
+function acquireHostLock(dataDir:string,host:string,port:number){
+  const key=resolve(dataDir)
+  mkdirSync(key,{recursive:true})
+  if(activeHostLocks.has(key)){
+    fail(`数据目录 ${key} 已有运行中的工作台宿主，禁止启动第二个调度器（请直接连接原宿主或先退出原进程）`,409)
+  }
+  const lockPath=join(key,'host.lock')
+  const payload=()=>JSON.stringify({pid:process.pid,host,port,startedAt:new Date().toISOString()})
+  try{
+    writeFileSync(lockPath,payload(),{flag:'wx',mode:0o600})
+  }catch(e:any){
+    if(e?.code!=='EEXIST')throw e
+    const live=readHostLock(key)
+    if(live){
+      fail(`数据目录 ${key} 已由运行中的宿主占用（PID ${live.pid}，http://${live.host}:${live.port}），禁止启动第二个调度器`,409)
+    }
+    try{unlinkSync(lockPath)}catch{}
+    try{writeFileSync(lockPath,payload(),{flag:'wx',mode:0o600})}catch{fail(`数据目录 ${key} 宿主锁被占用`,409)}
+  }
+  activeHostLocks.add(key)
+  return {
+    updatePort(actualPort:number){
+      try{writeFileSync(lockPath,JSON.stringify({pid:process.pid,host,port:actualPort,startedAt:new Date().toISOString()}),{mode:0o600})}catch{}
+    },
+    release(){
+      activeHostLocks.delete(key)
+      try{
+        const cur=JSON.parse(readFileSync(lockPath,'utf8'))
+        if(cur?.pid===process.pid)unlinkSync(lockPath)
+      }catch{}
+    }
+  }
+}
+
 export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat?:boolean,chatProvider?:ChatProvider,desktop?:DesktopBridge,clock?:()=>number}={}){
-  const dataDir=resolve(opts.dataDir??process.env.MAOQIU_DATA??'data'),db=openDatabase(dataDir),auth=access(dataDir)
+  const dataDir=resolve(opts.dataDir??process.env.MAOQIU_DATA??'data')
+  const port=opts.port??Number(process.env.PORT??4317),host=opts.host??process.env.HOST??'127.0.0.1'
+  const hostLock=acquireHostLock(dataDir,host,port)
+  let db:ReturnType<typeof openDatabase>
+  try{db=openDatabase(dataDir)}catch(e){hostLock.release();throw e}
+  const auth=access(dataDir)
   const clock=opts.clock??(()=>Date.now())
   const plugins=pluginHost(dataDir)
   const apiBots=apiBotWorker(db,dataDir)
@@ -82,7 +134,20 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     notify:opts.desktop?.notify,
     plugins,
     providerOverride:opts.chatProvider,
-    onGoalWake:(goalId,triggerKey,payload)=>Boolean(goals.wakeGoal(goalId,triggerKey,'schedule',payload)),
+    onGoalWake:(goalId,triggerKey,payload)=>{
+      const g=one(db,'SELECT status,maintenancePolicy FROM goals WHERE id=?',goalId)
+      const mp=g?.maintenancePolicy?JSON.parse(String(g.maintenancePolicy)):null
+      if(mp?.enabled||g?.status==='running'){
+        const enq=goals.enqueueGoalEvent(goalId,{
+          source:'schedule',
+          eventType:String((payload?.event as any)?.event?.type||'schedule_wake'),
+          eventId:String((payload?.event as any)?.event?.eventId||triggerKey),
+          payload
+        })
+        return Boolean(enq?.queued)
+      }
+      return Boolean(goals.wakeGoal(goalId,triggerKey,'schedule',payload))
+    },
     onSystemJobQueued:()=>{if(opts.chat!==false)void systemTurns?.tick()}
   })
   const unsubscribeTaskEvents=onTaskLifecycleEvent(db,event=>{
@@ -105,6 +170,22 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       status:event.status,
       summary:event.summary
     })
+    if(event.projectId){
+      const subscribers=db.prepare("SELECT id,maintenancePolicy FROM goals WHERE projectId=? AND maintenancePolicy IS NOT NULL AND status NOT IN ('completed','cancelled','paused','budget_paused')").all(event.projectId) as any[]
+      for(const sub of subscribers){
+        try{
+          const mp=JSON.parse(String(sub.maintenancePolicy))
+          if(mp?.enabled&&Array.isArray(mp.eventSubscriptions)&&mp.eventSubscriptions.includes(event.type)){
+            goals.enqueueGoalEvent(String(sub.id),{
+              source:'host',
+              eventType:event.type,
+              eventId:event.eventKey,
+              payload:{taskId:event.taskId,runId:event.runId,kind:event.kind,status:event.status,summary:event.summary}
+            })
+          }
+        }catch{}
+      }
+    }
   })
   const ticket=secret(), sessions=new Set<string>();let ticketExpires=Date.now()+5*60000
   const streams=new Map<ServerResponse,number>()
@@ -284,6 +365,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       const threadMsgMatch=path.match(/^\/threads\/([\w-]{1,128})\/messages$/)
       const scheduleRunMatch=path.match(/^\/automations\/schedules\/([\w-]{1,128})\/run$/)
       const goalWakeMatch=path.match(/^\/goals\/([\w-]{1,128})\/wake$/)
+      const goalEventMatch=path.match(/^\/goals\/([\w-]{1,128})\/events$/)
       if(method==='POST'&&contextCompactMatch){
         if(!principal.owner||!isLocal(req))fail('上下文压缩限本机所有者',403)
         await plugins.ready
@@ -361,6 +443,24 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         if(opts.chat!==false)void systemTurns.tick()
         return json(res,200,woke)
       }
+      if(method==='POST'&&goalEventMatch){
+        if(!principal.owner||!isLocal(req))fail('提交目标事件限本机所有者',403)
+        const source=typeof b.source==='string'&&b.source.trim()?b.source.trim().slice(0,60):'external'
+        const eventType=typeof b.eventType==='string'&&b.eventType.trim()?b.eventType.trim().slice(0,80):fail('缺少 eventType')
+        const eventId=typeof b.eventId==='string'&&b.eventId.trim()?b.eventId.trim().slice(0,160):fail('缺少 eventId')
+        const enq=goals.enqueueGoalEvent(goalEventMatch[1],{
+          source,
+          eventType,
+          eventId,
+          coalesceKey:typeof b.coalesceKey==='string'?b.coalesceKey.trim().slice(0,120):undefined,
+          replaceable:b.replaceable===true,
+          payload:b.payload&&typeof b.payload==='object'&&!Array.isArray(b.payload)?b.payload:{}
+        })
+        if(!enq)fail('目标不存在或已暂停/结束，未接收事件',409)
+        broadcast()
+        if(opts.chat!==false)void systemTurns.tick()
+        return json(res,200,enq)
+      }
       if(method==='POST'&&threadMsgMatch&&typeof b.text==='string'&&/^\/compact(?:\s|$)/i.test(b.text.trim())){
         const targetThread=one(db,'SELECT * FROM threads WHERE id=?',threadMsgMatch[1])
         if(targetThread&&isInternalBotInstance(db,String(targetThread.instanceId))){
@@ -399,6 +499,25 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         const projectId=url.searchParams.get('projectId')||null
         const inst=nativeSessionCatalogTarget(db,sessionCatalog[1],projectId)
         return json(res,200,await nodes.listSessions(inst,cursor,projectId))
+      }
+      if(method==='POST'&&/^\/workbench\/experiences\/[^/]+\/(?:adopt-skill|revert-skill)$/.test(path)){
+        if(!principal.owner||!isLocal(req))fail('经验技能合并与回退限本机所有者',403)
+        const parts=path.split('/')
+        const expId=parts[3], op=parts[4]
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        const out=op==='adopt-skill'
+          ? await adoptExperienceToSkill(db,plugins,expId,{
+              targetSkillId:typeof b.targetSkillId==='string'?b.targetSkillId:undefined,
+              skillName:typeof b.skillName==='string'?b.skillName:undefined,
+              pluginId:typeof b.pluginId==='string'?b.pluginId:undefined,
+              signal:ctrl.signal
+            })
+          : await revertExperienceSkill(db,plugins,expId,{
+              reason:typeof b.reason==='string'?b.reason:undefined,
+              signal:ctrl.signal
+            })
+        return json(res,200,out)
       }
       if(method==='POST'&&['/chat/models/test','/chat/models/discover','/chat/models/capability'].includes(path)){
         if(!principal.owner||!isLocal(req))fail('模型测试限本机所有者',403)
@@ -518,8 +637,11 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     }
   },500)
   const heartbeat=setInterval(()=>{for(const r of streams.keys())if(!r.writableNeedDrain)r.write(': heartbeat\n\n')},15000)
-  server.on('close',()=>{clearInterval(interval);clearInterval(heartbeat)})
-  const port=opts.port??Number(process.env.PORT??4317),host=opts.host??process.env.HOST??'127.0.0.1'
+  server.on('close',()=>{clearInterval(interval);clearInterval(heartbeat);hostLock.release()})
+  server.once('listening',()=>{
+    const addr=server.address()
+    if(addr&&typeof addr!=='string')hostLock.updatePort(addr.port)
+  })
   server.listen(port,host)
   return {server,db,auth,ticket,dataDir,tickAutomation,
     pauseLocalDispatch:nodes.pauseLocalDispatch,localQueriesPending:nodes.localQueriesPending,expectLocalGeneration:nodes.expectLocalGeneration,
@@ -540,6 +662,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     await new Promise<void>((done)=>server.close(()=>done()))
     await Promise.all([closingAutomation,closingSystemTurns,closingSubbots,closingPlugins])
     db.close()
+    hostLock.release()
   }}
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){

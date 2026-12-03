@@ -137,6 +137,17 @@ function createWindow(root, login, restartConnector) {
 
 async function start() {
   const paths = appPaths()
+  const attachUrl = process.env.MAOQIU_ATTACH_URL?.trim()
+  if (attachUrl) {
+    const target = URL.parse(attachUrl)
+    if (!target || !['http:', 'https:'].includes(target.protocol)) {
+      throw Error('MAOQIU_ATTACH_URL 须为合法的本机或受信任 HTTP(S) 地址')
+    }
+    origin = target.origin
+    Menu.setApplicationMenu(null)
+    await createWindow(paths.root, target.href, async () => ({ lastError: '附着外部独立宿主模式下，请在宿主进程管理连接器' }))
+    return
+  }
   const managedFile = join(paths.dataDir, 'desktop-connector.json')
   const codexIdentityChanges = new Set()
   let recoveryError

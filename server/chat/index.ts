@@ -312,7 +312,8 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             }
             const messageId=message(db,thread.id,'system','tool',tool+' · 已执行',
               {...evidence,ok:true,resultId:result?.id??result?.taskId??result?.task?.id??null,
-                result:smallResult(result),...(web?{webResult:result}:{}),workThreadId:result?.workThreadId??result?.thread?.id})
+                result:smallResult(result),...(web?{webResult:result}:{}),workThreadId:result?.workThreadId??result?.thread?.id,
+                ...(result?.projectId&&result?.spaceId?{projectId:result.projectId,spaceId:result.spaceId,collectionId:result.collectionId??null}:{})})
             plugins?.publish({type:'tool.finished',threadId:thread.id,projectId:thread.projectId,messageId,name:tool,ok:true})
           }
           let result:unknown

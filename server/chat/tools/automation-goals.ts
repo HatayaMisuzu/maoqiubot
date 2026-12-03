@@ -11,7 +11,18 @@ import {
   resumeSchedule,
   updateSchedule
 } from '../../automation/index.ts'
-import { createGoal, deleteGoal, getGoal, listGoals, pauseGoal, resumeGoal, stopGoal, updateGoal } from '../../goals/index.ts'
+import {
+  createGoal,
+  deleteGoal,
+  getGoal,
+  listGoals,
+  pauseGoal,
+  resumeGoal,
+  spawnSubgoalFromMaintenance,
+  stopGoal,
+  updateGoal
+} from '../../goals/index.ts'
+import { one } from '../../db/index.ts'
 import { define, scopeId, type Tool } from './shared.ts'
 
 export const automationGoalsTools: Tool[] = [
@@ -63,6 +74,8 @@ export const automationGoalsTools: Tool[] = [
       modelId: 'string',
       expiresAt: 'string',
       executorBotId: 'string',
+      spaceDelivery: 'object',
+      webSearch: 'object',
       confirm: 'boolean'
     },
     ['action'],
@@ -111,6 +124,7 @@ export const automationGoalsTools: Tool[] = [
       maxNoProgress: 'integer',
       appendInstruction: 'string',
       watchTrigger: 'object',
+      maintenancePolicy: 'object',
       executorBotId: 'string',
       teamId: 'string',
       expectedRevision: 'integer',
@@ -140,6 +154,77 @@ export const automationGoalsTools: Tool[] = [
         if (action === 'stop') return stopGoal(c.db, required(a.id, '目标 ID'), a.expectedRevision)
         if (action === 'delete') return deleteGoal(c.db, required(a.id, '目标 ID'), a.confirm === true)
         fail('不支持的持续目标操作')
+      }
+    }
+  ),
+  define(
+    'goal_maintenance_action',
+    '供已授权长期维护目标在父委托权限子集内派生有限子目标或调整下次复查唤醒时间。禁止扩权、跨项目或创建高频轮询。',
+    {
+      action: 'string',
+      title: 'string',
+      goalText: 'string',
+      acceptanceCriteria: 'array',
+      constraints: 'array',
+      allowedInstances: 'array',
+      allowedTools: 'array',
+      budgetConfig: 'object',
+      wakeAt: 'string',
+      delayMs: 'integer'
+    },
+    ['action'],
+    {
+      allowed: c => c.actor === 'system' && c.principal?.backgroundAuth?.sourceKind === 'goal',
+      confirm: false,
+      execute: (c, a) => {
+        const bg = c.principal?.backgroundAuth
+        if (!bg || bg.sourceKind !== 'goal') fail('仅长期维护目标可在后台执行内部受托操作', 403)
+        const action = String(a.action)
+        const nowMs = c.clock ? c.clock() : Date.now()
+        if (action === 'spawn_subgoal') {
+          return spawnSubgoalFromMaintenance(
+            c.db,
+            c.dir,
+            bg.sourceId,
+            {
+              title: required(a.title, '子目标标题'),
+              goalText: required(a.goalText, '子目标内容'),
+              acceptanceCriteria: Array.isArray(a.acceptanceCriteria) ? (a.acceptanceCriteria as string[]) : undefined,
+              constraints: Array.isArray(a.constraints) ? (a.constraints as string[]) : undefined,
+              allowedInstances: Array.isArray(a.allowedInstances) ? (a.allowedInstances as string[]) : undefined,
+              allowedTools: Array.isArray(a.allowedTools) ? (a.allowedTools as string[]) : undefined,
+              budgetConfig: a.budgetConfig && typeof a.budgetConfig === 'object' ? a.budgetConfig : undefined
+            },
+            { nowMs, plugins: c.plugins }
+          )
+        }
+        if (action === 'schedule_wake') {
+          const live = one(c.db, 'SELECT status, revision, maintenancePolicy FROM goals WHERE id=?', bg.sourceId)
+          if (!live || live.status !== 'running' || Number(live.revision) !== bg.sourceRevision) {
+            fail('父目标状态或版本已变化', 409)
+          }
+          const mp = live.maintenancePolicy ? JSON.parse(String(live.maintenancePolicy)) : null
+          if (!mp?.enabled) fail('当前目标未启用长期维护策略', 403)
+          let targetMs: number
+          if (typeof a.wakeAt === 'string' && a.wakeAt.trim()) {
+            targetMs = Date.parse(a.wakeAt)
+            if (!Number.isFinite(targetMs)) fail('wakeAt 须为合法 ISO 时间')
+          } else if (typeof a.delayMs === 'number' && Number.isFinite(a.delayMs)) {
+            if (a.delayMs < 60_000 || a.delayMs > 30 * 24 * 60 * 60_000) {
+              fail('后台自主复查间隔须在 60 秒到 30 天之间（禁止高频轮询）', 403)
+            }
+            targetMs = nowMs + a.delayMs
+          } else {
+            fail('需要指定 wakeAt 或 delayMs')
+          }
+          const nextIso = new Date(Math.max(nowMs + 60_000, targetMs)).toISOString()
+          mp.nextReviewAt = nextIso
+          c.db
+            .prepare('UPDATE goals SET maintenancePolicy=?, updatedAt=? WHERE id=?')
+            .run(JSON.stringify(mp), new Date(nowMs).toISOString(), bg.sourceId)
+          return { goalId: bg.sourceId, nextReviewAt: nextIso }
+        }
+        fail('不支持的长期维护受托操作')
       }
     }
   )

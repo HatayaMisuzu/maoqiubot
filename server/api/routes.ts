@@ -22,10 +22,11 @@ import { listConditionCheckers } from '../automation/checkers.ts'
 import { createGoal, deleteGoal, getGoal, listGoals, pauseGoal, resumeGoal, stopGoal, updateGoal } from '../goals/index.ts'
 import { listGoalHandoffs } from '../goals/handoff.ts'
 import {
-  applyOptimizationProposal, createOptimizationProposal, diagnoseWorkbench,
+  applyOptimizationProposal, concludeLowRiskTrial, createOptimizationProposal, diagnoseWorkbench,
   dismissOptimizationProposal, latestDiagnostic, listOptimizations,
-  revertOptimizationProposal, unifiedWorkbenchConfig, updateModelSafeParams
+  revertOptimizationProposal, startLowRiskTrial, unifiedWorkbenchConfig, updateModelSafeParams
 } from '../self-improve/index.ts'
+import { advanceExperienceStage, getExperience, listExperiences, recordExperience } from '../self-improve/experience.ts'
 import {
   createSubbot, getSubbot, isInternalBotInstance, isSubbotId, listSubbots,
   onModelConfigChangedForSubbots, subbotImpact, subbotLifecycle, updateSubbot
@@ -177,6 +178,23 @@ export function route(db:DatabaseSync,ctx:any){
       if(tail==='dismiss'&&method==='POST')return dismissOptimizationProposal(db,sub)
       if(tail==='revert'&&method==='POST')return revertOptimizationProposal(db,dataDir,sub,{plugins})
       if(tail==='apply'&&method==='POST')return applyOptimizationProposal(db,dataDir,sub,{plugins})
+      if(tail==='trial-start'&&method==='POST')return startLowRiskTrial(db,dataDir,sub,{baselineMetrics:b.baselineMetrics,plugins})
+      if(tail==='trial-conclude'&&method==='POST'){
+        if(typeof b.improved!=='boolean')fail('请提供试用对比结果 improved')
+        return concludeLowRiskTrial(db,dataDir,sub,{improved:b.improved,afterMetrics:b.afterMetrics,reason:b.reason,plugins})
+      }
+    }
+    if(path==='/workbench/experiences'&&method==='GET'){
+      const pid=query.get('projectId')||null
+      const stages=query.get('stages')?query.get('stages')!.split(',').filter(Boolean) as any:undefined
+      return {items:listExperiences(db,{projectId:pid,includeGlobal:query.get('includeGlobal')!=='0',stages,query:query.get('q')??undefined,limit:Number(query.get('limit')??40)})}
+    }
+    if(path==='/workbench/experiences'&&method==='POST'){
+      return recordExperience(db,{...b})
+    }
+    if(key==='experiences'&&sub){
+      if(!tail&&method==='GET')return getExperience(db,sub)
+      if(tail==='advance'&&method==='POST')return advanceExperienceStage(db,sub,{...b})
     }
   }
   if(area==='automations'){

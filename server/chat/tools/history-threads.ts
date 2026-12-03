@@ -1,8 +1,9 @@
-import { fail, one } from '../../db/index.ts'
-import { createThread, getThread } from '../../tasks/index.ts'
+import { fail, one, required } from '../../db/index.ts'
+import { createThread, getThread, taskView } from '../../tasks/index.ts'
+import { listDeliverables } from '../../deliverables/index.ts'
 import { createExplicitHandoff, historyRead, historySearch, shareThread } from '../../sessions.ts'
 import { continueBudget } from '../budget.ts'
-import { chatPolicy, define, rememberHistorySource, workThread, type Tool } from './shared.ts'
+import { chatPolicy, define, home, idPath, rememberHistorySource, workThread, type Tool } from './shared.ts'
 
 export const historyThreadsTools: Tool[] = [
   define('history_search', '在当前项目或个人范围内搜索小毛球主聊和侧聊历史', { query: 'string', limit: 'integer' }, ['query'], {
@@ -154,6 +155,123 @@ export const historyThreadsTools: Tool[] = [
           ack: res.ack,
           specVersionDigest: res.specVersionDigest,
           evidenceCount: res.evidenceRefs?.length ?? 0
+        }
+      }
+    }
+  ),
+  define(
+    'project_work_context',
+    '按精确 projectId 找回项目工作现场：绑定工作区、活跃与最近任务/运行、原工作话题、长期维护状态与休眠原因、最近交接、交付物与动态空间引用（禁止按名称猜测绑定，不新建重复会话）。',
+    { projectId: 'string' },
+    [],
+    {
+      execute: (c, a) => {
+        const pid = a.projectId ? required(a.projectId, 'projectId') : c.thread.projectId
+        if (!pid) fail('请提供精确的 projectId 或在项目主聊中查询工作现场')
+        if (c.thread.projectId && c.thread.projectId !== pid) fail('当前话题仅可读取所属项目的工作现场', 403)
+        if (c.model && !c.model.shareProject) fail('当前模型未获准读取项目资料', 403)
+        const proj = one(c.db, 'SELECT id, name, space_id, binding, created_at FROM projects WHERE id=?', pid)
+        if (!proj) fail('指定项目不存在', 404)
+        const workspaces = c.db
+          .prepare(
+            `
+          SELECT pw.instanceId, i.workspaceRef, pw.allowAgentAccess, pw.agentPermission, i.name, i.adapterKey, i.online
+          FROM project_workspaces pw LEFT JOIN instances i ON i.id=pw.instanceId
+          WHERE pw.projectId=?
+        `
+          )
+          .all(pid)
+        const recentTasks = c.db
+          .prepare(
+            `
+          SELECT id, instanceId, goal, status, workThreadId, createdAt
+          FROM tasks WHERE projectId=? ORDER BY rowid DESC LIMIT 12
+        `
+          )
+          .all(pid)
+          .map((t: any) => {
+            const view = taskView(c.db, String(t.id))
+            return {
+              id: t.id,
+              instanceId: t.instanceId,
+              goal: t.goal,
+              status: t.status,
+              workThreadId: t.workThreadId,
+              runId: view.run?.id ?? null,
+              runStatus: view.run?.status ?? null,
+              review: view.review ? { decision: view.review.decision, text: view.review.text } : null
+            }
+          })
+        const goals = c.db
+          .prepare(
+            `
+          SELECT id, title, mode, status, currentPhase, iterationCount, workThreadId, nextWakeAt, pauseReason, lastProgress, maintenancePolicy, updatedAt
+          FROM goals WHERE projectId=? ORDER BY updatedAt DESC LIMIT 10
+        `
+          )
+          .all(pid)
+          .map((g: any) => {
+            const mp = g.maintenancePolicy ? JSON.parse(String(g.maintenancePolicy)) : null
+            return {
+              id: g.id,
+              title: g.title,
+              mode: g.mode,
+              status: g.status,
+              currentPhase: g.currentPhase,
+              iterationCount: g.iterationCount,
+              workThreadId: g.workThreadId,
+              nextWakeAt: g.nextWakeAt,
+              pauseReason: g.pauseReason,
+              lastProgress: g.lastProgress,
+              maintenance: mp?.enabled
+                ? { phase: mp.phase, hibernating: mp.hibernating, hibernateReason: mp.hibernateReason, nextReviewAt: mp.nextReviewAt }
+                : null
+            }
+          })
+        const schedules = c.db
+          .prepare(
+            `
+          SELECT id, name, state, triggerKind, nextRunAt, lastRunAt, lastOutcome, lastError, workThreadId, authScope
+          FROM automation_schedules WHERE projectId=? AND state<>'cancelled' ORDER BY updatedAt DESC LIMIT 10
+        `
+          )
+          .all(pid)
+          .map((s: any) => {
+            const scope = s.authScope ? JSON.parse(String(s.authScope)) : {}
+            return {
+              id: s.id,
+              name: s.name,
+              state: s.state,
+              triggerKind: s.triggerKind,
+              nextRunAt: s.nextRunAt,
+              lastRunAt: s.lastRunAt,
+              lastOutcome: s.lastOutcome,
+              lastError: s.lastError,
+              workThreadId: s.workThreadId,
+              hasSpaceDelivery: Boolean(scope?.spaceDelivery)
+            }
+          })
+        const brief = home(c, 'GET', '/projects/' + idPath(pid) + '/brief', {}, {}, c.actor === 'user')
+        const deliverables = listDeliverables(c.db, { projectId: pid, hasProjectFilter: true, limit: 10 }).map((d: any) => ({
+          id: d.id,
+          title: d.title,
+          format: d.format,
+          version: d.version,
+          verified: d.verified
+        }))
+        return {
+          projectId: proj.id,
+          projectName: proj.name,
+          spaceId: proj.space_id,
+          workspaces,
+          tasks: recentTasks,
+          goals,
+          schedules,
+          handoffs: (brief?.handoffs ?? [])
+            .slice(0, 6)
+            .map((h: any) => ({ id: h.id, author: h.author, body: String(h.body).slice(0, 300), createdAt: h.createdAt })),
+          deliverables,
+          workThreadId: recentTasks[0]?.workThreadId ?? goals[0]?.workThreadId ?? schedules[0]?.workThreadId ?? null
         }
       }
     }

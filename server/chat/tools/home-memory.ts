@@ -1,6 +1,96 @@
-import { fail, one } from '../../db/index.ts'
+import { fail, one, required } from '../../db/index.ts'
 import { offerMemory, saveUserMemory } from '../memory.ts'
-import { chatPolicy, define, home, idPath, isSubbot, recordForScope, scopeQuery, trail, type Tool } from './shared.ts'
+import { createSchedule, hydrateSchedule, listSchedules, updateSchedule } from '../../automation/index.ts'
+import { homeApi } from '../../home/index.ts'
+import { owner } from '../../db/index.ts'
+import { chatPolicy, define, home, idPath, isSubbot, recordForScope, scopeQuery, trail, type Core, type Tool } from './shared.ts'
+
+const DEFAULT_PROTECTED_SPACE_FIELDS = ['favorite', 'hidden', 'userNote', 'notes']
+
+function verifyLiveBackgroundSpaceWrite(c: Core, collectionId: string, values: Record<string, unknown>) {
+  const bg = c.principal?.backgroundAuth
+  if (!bg || !bg.spaceDelivery) fail('后台任务未获准写入项目空间集合', 403)
+  let liveSpaceDelivery = bg.spaceDelivery
+  if (bg.sourceKind === 'schedule') {
+    const row = one(c.db, 'SELECT * FROM automation_schedules WHERE id=?', bg.sourceId)
+    const live = hydrateSchedule(row)
+    if (!live || live.state !== 'active') fail('自动任务计划已暂停、取消或不存在，已拦截空间写入', 403)
+    if (Number(live.revision) !== bg.sourceRevision || Number(live.authScope?.authVersion ?? 1) !== bg.authVersion) {
+      fail('自动任务计划授权版本已变更，已拦截旧轮次空间写入', 403)
+    }
+    if (live.authScope?.expiresAt && Date.parse(String(live.authScope.expiresAt)) <= Date.now()) {
+      fail('自动任务计划授权已到期，已拦截空间写入', 403)
+    }
+    if ((live.projectId ?? null) !== (c.thread.projectId ?? null)) fail('计划所属项目与当前范围不一致', 403)
+    if (!live.authScope?.spaceDelivery) fail('该计划未授权写入空间集合', 403)
+    liveSpaceDelivery = live.authScope.spaceDelivery
+  } else if (bg.sourceKind === 'goal') {
+    const liveGoal = one(c.db, 'SELECT status, revision, projectId FROM goals WHERE id=?', bg.sourceId)
+    if (!liveGoal || liveGoal.status !== 'running' || Number(liveGoal.revision) !== bg.sourceRevision) {
+      fail('持续目标状态或版本已变更，已拦截空间写入', 403)
+    }
+    if ((liveGoal.projectId ?? null) !== (c.thread.projectId ?? null)) fail('目标所属项目与当前范围不一致', 403)
+  }
+
+  const allowedCollections = new Set<string>([
+    liveSpaceDelivery.collectionId,
+    ...(liveSpaceDelivery.issueCollectionId ? [liveSpaceDelivery.issueCollectionId] : [])
+  ])
+  if (!allowedCollections.has(collectionId)) {
+    fail('目标集合不在当前后台计划授权范围内', 403)
+  }
+  const isIssueCollection = liveSpaceDelivery.issueCollectionId && collectionId === liveSpaceDelivery.issueCollectionId
+  const allowedFields = isIssueCollection ? undefined : liveSpaceDelivery.allowedFields
+  const protectedFields = isIssueCollection ? [] : (liveSpaceDelivery.protectedFields ?? DEFAULT_PROTECTED_SPACE_FIELDS)
+
+  if (allowedFields?.length) {
+    const allowSet = new Set(allowedFields)
+    for (const k of Object.keys(values)) {
+      if (!allowSet.has(k)) fail(`字段 ${k} 不在计划授权可写字段范围内`, 403)
+    }
+  }
+  const protSet = new Set(protectedFields)
+  for (const k of Object.keys(values)) {
+    if (protSet.has(k)) fail(`字段 ${k} 为用户保留字段，后台刷新禁止覆写`, 403)
+  }
+  return { allowedFields, protectedFields }
+}
+
+const DEFAULT_DYNAMIC_ITEM_FIELDS = [
+  { id: 'title', name: '标题', type: 'text' },
+  { id: 'category', name: '类别', type: 'select', options: ['AI额度', '云服务器', '开发工具', '综合优惠', '其他'] },
+  { id: 'sourceUrl', name: '来源链接', type: 'text' },
+  { id: 'eligibility', name: '资格/地区', type: 'text' },
+  { id: 'costAndLimits', name: '费用与限制', type: 'text' },
+  { id: 'status', name: '有效状态', type: 'select', options: ['有效', '即将截止', '已失效', '待核实'] },
+  { id: 'deadline', name: '截止时间', type: 'text' },
+  { id: 'verifiedAt', name: '核实时间', type: 'text' },
+  { id: 'issueDate', name: '本期日期', type: 'date' },
+  { id: 'favorite', name: '收藏', type: 'select', options: ['否', '是'] },
+  { id: 'hidden', name: '忽略', type: 'select', options: ['否', '是'] },
+  { id: 'userNote', name: '我的备注', type: 'text' }
+]
+
+const DEFAULT_DYNAMIC_ITEM_WRITABLE_FIELDS = [
+  'title',
+  'category',
+  'sourceUrl',
+  'eligibility',
+  'costAndLimits',
+  'status',
+  'deadline',
+  'verifiedAt',
+  'issueDate'
+]
+
+const DEFAULT_ISSUE_LOG_FIELDS = [
+  { id: 'issueDate', name: '期次日期', type: 'date' },
+  { id: 'status', name: '交付状态', type: 'select', options: ['已交付', '零新增', '部分失败', '失败'] },
+  { id: 'itemCount', name: '本期条目数', type: 'number' },
+  { id: 'sourceSummary', name: '来源检查', type: 'text' },
+  { id: 'summary', name: '本期摘要', type: 'text' },
+  { id: 'entryRefs', name: '条目引用', type: 'text' }
+]
 
 export const homeMemoryTools: Tool[] = [
   define('home_search', '按关键词查当前范围的来源、笔记、交接和记录', { query: 'string', kind: 'string' }, ['query'], {
@@ -119,11 +209,12 @@ export const homeMemoryTools: Tool[] = [
   ),
   define(
     'home_collection_entries',
-    '查看当前项目集合条目，或按本轮指令新增、更新条目',
+    '查看当前项目集合条目，或按授权新增、更新、按稳定键 upsert 条目（后台更新自动保留用户收藏/忽略/备注与手改字段）',
     {
       id: 'string',
       action: 'string',
       entryId: 'string',
+      sourceKey: 'string',
       expectedRevision: 'integer',
       values: 'object'
     },
@@ -140,14 +231,357 @@ export const homeMemoryTools: Tool[] = [
         if (a.action === 'list') {
           if (isSubbot(c) && !c.principal?.subbotPermissions?.allowHomeRead) fail('此小毛球未获准读取项目集合', 403)
           const result = home(c, 'GET', path)
-          return { ...result, items: result.items.slice(0, 25) }
+          return { ...result, items: result.items.slice(0, 50) }
+        }
+        const isBackgroundSpaceWrite = c.actor === 'system' && Boolean(c.principal?.backgroundAuth?.spaceDelivery)
+        if (isBackgroundSpaceWrite) {
+          if (isSubbot(c) && !c.principal?.subbotPermissions?.allowHomeWrite) fail('此小毛球未获准写入项目集合', 403)
+          const vals =
+            a.values && typeof a.values === 'object' && !Array.isArray(a.values)
+              ? (a.values as Record<string, unknown>)
+              : fail('values 须为对象')
+          const { allowedFields, protectedFields } = verifyLiveBackgroundSpaceWrite(c, String(a.id), vals)
+          if (a.action === 'upsert' || (a.action === 'create' && a.sourceKey)) {
+            if (!a.sourceKey) fail('upsert 操作需要提供稳定的 sourceKey（官方活动 ID 或规范链接）')
+            return home(c, 'POST', path + '/upsert', {
+              values: vals,
+              sourceKey: a.sourceKey,
+              upsert: true,
+              preserveUserFields: true,
+              allowedFields,
+              protectedFields
+            })
+          }
+          if (a.action === 'create') {
+            return home(c, 'POST', path, {
+              values: vals,
+              preserveUserFields: true,
+              allowedFields,
+              protectedFields
+            })
+          }
+          if (a.action === 'update') {
+            return home(c, 'PATCH', path + '/' + idPath(a.entryId), {
+              expectedRevision: a.expectedRevision,
+              values: vals,
+              preserveUserFields: true,
+              allowedFields,
+              protectedFields
+            })
+          }
+          fail('集合操作无效')
         }
         if (!chatPolicy(c.dir).homeContent || (isSubbot(c) && !c.principal?.subbotPermissions?.allowHomeWrite))
           fail('当前未授权修改集合内容', 403)
-        if (a.action === 'create') return home(c, 'POST', path, { values: a.values })
+        const recordUserEdits = c.actor === 'user'
+        if (a.action === 'upsert') {
+          return home(c, 'POST', path + '/upsert', { values: a.values, sourceKey: a.sourceKey, upsert: true, recordUserEdits })
+        }
+        if (a.action === 'create') return home(c, 'POST', path, { values: a.values, sourceKey: a.sourceKey, recordUserEdits })
         if (a.action === 'update')
-          return home(c, 'PATCH', path + '/' + idPath(a.entryId), { expectedRevision: a.expectedRevision, values: a.values })
+          return home(c, 'PATCH', path + '/' + idPath(a.entryId), {
+            expectedRevision: a.expectedRevision,
+            values: a.values,
+            recordUserEdits
+          })
         fail('集合操作无效')
+      }
+    }
+  ),
+  define(
+    'home_dynamic_space_setup',
+    '在主聊中一次性创建或更新可持续自动更新的动态空间（复用或新建项目、配置通用集合与视图、绑定定时/搜索/空间交付计划）。action=setup/update 需一次确认，action=status 只读查询。',
+    {
+      action: 'string',
+      projectId: 'string',
+      projectName: 'string',
+      topic: 'string',
+      collectionName: 'string',
+      issueCollectionName: 'string',
+      scheduleId: 'string',
+      scheduleName: 'string',
+      instruction: 'string',
+      triggerKind: 'string',
+      triggerConfig: 'object',
+      timezone: 'string',
+      notifyPolicy: 'string',
+      executorBotId: 'string',
+      allowedDomains: 'array',
+      seedUrls: 'array',
+      budgetConfig: 'object',
+      budgetPreset: 'string'
+    },
+    ['action'],
+    {
+      allowed: c => c.actor === 'user',
+      confirm: a => String(a.action) !== 'status',
+      execute: (c, a) => {
+        const action = String(a.action)
+        if (!['setup', 'update', 'status'].includes(action)) fail('action 须为 setup、update 或 status')
+        const callOwnerHome = (method: string, path: string, body: object = {}, query: Record<string, string> = {}) => {
+          const res = homeApi(c.db, { method, path, body, dataDir: c.dir, principal: owner, query: new URLSearchParams(query) })
+          if (res === undefined) fail('空间接口不存在', 404)
+          return res
+        }
+
+        // Resolve existing project by explicit projectId, current thread projectId, or exact projectName
+        let projectRow: any = null
+        if (a.projectId) {
+          projectRow = one(c.db, 'SELECT * FROM projects WHERE id=?', required(a.projectId, 'projectId'))
+          if (!projectRow) fail('指定项目不存在', 404)
+        } else if (c.thread.projectId) {
+          projectRow = one(c.db, 'SELECT * FROM projects WHERE id=?', c.thread.projectId)
+        } else if (typeof a.projectName === 'string' && a.projectName.trim()) {
+          projectRow = one(c.db, 'SELECT * FROM projects WHERE name=? LIMIT 1', a.projectName.trim())
+        }
+
+        if (action === 'status') {
+          if (!projectRow) return { found: false, message: '尚未建立对应的动态空间项目' }
+          const space = callOwnerHome('GET', '/spaces/' + idPath(projectRow.space_id))
+          const schedules = listSchedules(c.db, { projectId: projectRow.id, hasProjectFilter: true }).filter((s: any) =>
+            Boolean(s.authScope?.spaceDelivery)
+          )
+          return {
+            found: true,
+            projectId: projectRow.id,
+            projectName: projectRow.name,
+            spaceId: space.id,
+            pageId: space.structure.pages[0]?.id ?? null,
+            collections: space.structure.collections.map((col: any) => ({
+              id: col.id,
+              name: col.name,
+              entryCount: Number(one(c.db, 'SELECT count(*) AS n FROM collection_entries WHERE collection_id=?', col.id)?.n ?? 0)
+            })),
+            schedules: schedules.map((s: any) => ({
+              id: s.id,
+              name: s.name,
+              state: s.state,
+              triggerKind: s.triggerKind,
+              triggerConfig: s.triggerConfig,
+              timezone: s.timezone,
+              nextRunAt: s.nextRunAt,
+              lastRunAt: s.lastRunAt,
+              lastOutcome: s.lastOutcome,
+              lastError: s.lastError,
+              spaceDelivery: s.authScope?.spaceDelivery ?? null,
+              webSearch: s.authScope?.webSearch ?? null
+            }))
+          }
+        }
+
+        const projectName =
+          typeof a.projectName === 'string' && a.projectName.trim() ? a.projectName.trim().slice(0, 80) : (projectRow?.name ?? '动态空间')
+        const topic =
+          typeof a.topic === 'string' && a.topic.trim()
+            ? a.topic.trim().slice(0, 400)
+            : typeof a.instruction === 'string' && a.instruction.trim()
+              ? a.instruction.trim().slice(0, 400)
+              : projectName
+        const collectionName =
+          typeof a.collectionName === 'string' && a.collectionName.trim() ? a.collectionName.trim().slice(0, 60) : '条目列表'
+        const issueCollectionName =
+          typeof a.issueCollectionName === 'string' && a.issueCollectionName.trim() ? a.issueCollectionName.trim().slice(0, 60) : '期次记录'
+
+        let reusedProject = Boolean(projectRow)
+        if (!projectRow) {
+          const created = callOwnerHome('POST', '/projects', { name: projectName })
+          projectRow = one(c.db, 'SELECT * FROM projects WHERE id=?', created.id)
+        }
+        const projectId = String(projectRow.id)
+        const spaceId = String(projectRow.space_id)
+        let space = callOwnerHome('GET', '/spaces/' + idPath(spaceId))
+
+        // Reuse existing spaceDelivery schedule if present for this project
+        const existingSchedules = listSchedules(c.db, { projectId, hasProjectFilter: true }).filter(
+          (s: any) => s.state !== 'cancelled' && Boolean(s.authScope?.spaceDelivery)
+        )
+        const existingSchedule = a.scheduleId ? existingSchedules.find((s: any) => s.id === a.scheduleId) : (existingSchedules[0] ?? null)
+
+        let itemCol = existingSchedule?.authScope?.spaceDelivery?.collectionId
+          ? space.structure.collections.find((col: any) => col.id === existingSchedule.authScope.spaceDelivery.collectionId)
+          : space.structure.collections.find((col: any) => col.name === collectionName)
+        let issueCol = existingSchedule?.authScope?.spaceDelivery?.issueCollectionId
+          ? space.structure.collections.find((col: any) => col.id === existingSchedule.authScope.spaceDelivery.issueCollectionId)
+          : space.structure.collections.find((col: any) => col.name === issueCollectionName)
+
+        const reusedCollection = Boolean(itemCol)
+        const ops: any[] = []
+        const firstPageId = space.structure.pages[0]?.id
+        const itemColId = itemCol?.id ?? 'items_' + projectId.slice(0, 8)
+        const issueColId = issueCol?.id ?? 'issues_' + projectId.slice(0, 8)
+
+        if (!itemCol) {
+          ops.push({
+            op: 'createCollection',
+            collection: { id: itemColId, name: collectionName, fields: DEFAULT_DYNAMIC_ITEM_FIELDS }
+          })
+          if (firstPageId) {
+            ops.push({
+              op: 'addBlock',
+              pageId: firstPageId,
+              block: {
+                title: `${collectionName}（全部与筛选）`,
+                type: 'collection',
+                config: { collectionId: itemColId, view: 'table', sort: { fieldId: 'issueDate', direction: 'desc' } }
+              }
+            })
+            ops.push({
+              op: 'addBlock',
+              pageId: firstPageId,
+              block: {
+                title: '已收藏',
+                type: 'collection',
+                config: { collectionId: itemColId, view: 'list', filter: { fieldId: 'favorite', value: '是' } }
+              }
+            })
+          }
+        }
+        if (!issueCol) {
+          ops.push({
+            op: 'createCollection',
+            collection: { id: issueColId, name: issueCollectionName, fields: DEFAULT_ISSUE_LOG_FIELDS }
+          })
+          if (firstPageId) {
+            ops.push({
+              op: 'addBlock',
+              pageId: firstPageId,
+              block: {
+                title: '往期记录',
+                type: 'collection',
+                config: { collectionId: issueColId, view: 'list', sort: { fieldId: 'issueDate', direction: 'desc' } }
+              }
+            })
+          }
+        }
+        if (ops.length) {
+          space = callOwnerHome('POST', '/spaces/' + idPath(spaceId) + '/changes', {
+            mode: 'apply',
+            expectedRevision: space.revision,
+            operations: ops
+          })
+          itemCol = space.structure.collections.find((col: any) => col.id === itemColId)
+          issueCol = space.structure.collections.find((col: any) => col.id === issueColId)
+        }
+
+        // Only allow writing fields that actually exist on the collection and are not protected user fields
+        const protectedFields = DEFAULT_PROTECTED_SPACE_FIELDS
+        const itemFieldIds = (itemCol?.fields ?? []).map((f: any) => String(f.id))
+        const allowedFields = itemFieldIds.filter((fid: string) => !protectedFields.includes(fid))
+        const effectiveAllowedFields = allowedFields.length ? allowedFields : DEFAULT_DYNAMIC_ITEM_WRITABLE_FIELDS
+
+        const spaceDelivery = {
+          projectId,
+          spaceId,
+          collectionId: String(itemCol.id),
+          issueCollectionId: issueCol ? String(issueCol.id) : null,
+          allowedFields: effectiveAllowedFields,
+          protectedFields,
+          requireDeliveryCheck: true
+        }
+        const existingWeb = existingSchedule?.authScope?.webSearch ?? null
+        const effectiveTopic = typeof a.topic === 'string' && a.topic.trim() ? a.topic.trim().slice(0, 400) : (existingWeb?.topic ?? topic)
+        const effectiveAllowedDomains =
+          a.allowedDomains !== undefined
+            ? Array.isArray(a.allowedDomains) && a.allowedDomains.length
+              ? a.allowedDomains
+              : undefined
+            : existingWeb?.allowedDomains
+        const effectiveSeedUrls =
+          a.seedUrls !== undefined ? (Array.isArray(a.seedUrls) && a.seedUrls.length ? a.seedUrls : undefined) : existingWeb?.seedUrls
+        const webSearch = {
+          enabled: true,
+          topic: effectiveTopic,
+          ...(effectiveAllowedDomains?.length ? { allowedDomains: effectiveAllowedDomains } : {}),
+          ...(effectiveSeedUrls?.length ? { seedUrls: effectiveSeedUrls } : {})
+        }
+        const defaultInstruction = `围绕主题「${effectiveTopic}」检索最新公开信息并核实有效性与条件，使用 home_collection_entries(action="upsert", id="${itemCol.id}", sourceKey=官方ID或规范链接) 将核实后的条目写入空间集合（未知限制明确写“未知”，不覆盖用户收藏/忽略/备注），最后简明汇报本期新增、更新与来源检查结果。`
+        const scheduleInstruction = typeof a.instruction === 'string' && a.instruction.trim() ? a.instruction.trim() : defaultInstruction
+        const scheduleName =
+          typeof a.scheduleName === 'string' && a.scheduleName.trim() ? a.scheduleName.trim() : `${projectName} · 自动更新`
+        const allowedTools = ['home_get', 'home_collection_entries', 'web__search', 'web__read', 'web__read_many', 'utility_clock']
+
+        let schedule: any
+        let reusedSchedule = false
+        if (existingSchedule) {
+          reusedSchedule = true
+          schedule = updateSchedule(
+            c.db,
+            existingSchedule.id,
+            {
+              ...(a.scheduleName !== undefined ? { name: scheduleName } : {}),
+              ...(a.instruction !== undefined || a.topic !== undefined ? { instruction: scheduleInstruction } : {}),
+              ...(a.triggerKind !== undefined ? { triggerKind: a.triggerKind } : {}),
+              ...(a.triggerConfig !== undefined ? { triggerConfig: a.triggerConfig } : {}),
+              ...(a.timezone !== undefined ? { timezone: a.timezone } : {}),
+              ...(a.notifyPolicy !== undefined ? { notifyPolicy: a.notifyPolicy } : {}),
+              ...(a.executorBotId !== undefined ? { executorBotId: a.executorBotId } : {}),
+              ...(a.budgetConfig !== undefined ? { budgetConfig: a.budgetConfig } : {}),
+              ...(a.budgetPreset !== undefined ? { budgetPreset: a.budgetPreset } : {}),
+              allowedTools,
+              spaceDelivery,
+              webSearch
+            },
+            { dir: c.dir, plugins: c.plugins }
+          )
+        } else {
+          const triggerKind = typeof a.triggerKind === 'string' && a.triggerKind.trim() ? a.triggerKind.trim() : 'cron'
+          const triggerConfig =
+            a.triggerConfig && typeof a.triggerConfig === 'object'
+              ? a.triggerConfig
+              : triggerKind === 'cron'
+                ? { cron: '0 8 * * *' }
+                : triggerKind === 'interval'
+                  ? { intervalMs: 86_400_000 }
+                  : {}
+          schedule = createSchedule(
+            c.db,
+            c.dir,
+            {
+              name: scheduleName,
+              projectId,
+              originThreadId: c.thread.id,
+              sourceMessageId: c.current.id,
+              executorBotId: a.executorBotId ?? 'main',
+              actionKind: 'agent_turn',
+              instruction: scheduleInstruction,
+              triggerKind,
+              triggerConfig,
+              timezone: a.timezone ?? 'Asia/Shanghai',
+              misfirePolicy: 'coalesce',
+              overlapPolicy: 'skip',
+              notifyPolicy: a.notifyPolicy ?? 'on_change',
+              ...(a.budgetConfig !== undefined ? { budgetConfig: a.budgetConfig } : {}),
+              ...(a.budgetPreset !== undefined ? { budgetPreset: a.budgetPreset } : {}),
+              allowedTools,
+              spaceDelivery,
+              webSearch
+            },
+            { actor: 'user', plugins: c.plugins }
+          )
+        }
+
+        return {
+          projectId,
+          projectName: projectRow.name,
+          spaceId,
+          pageId: space.structure.pages[0]?.id ?? null,
+          collectionId: String(itemCol.id),
+          issueCollectionId: issueCol ? String(issueCol.id) : null,
+          scheduleId: schedule.id,
+          schedule: {
+            id: schedule.id,
+            name: schedule.name,
+            state: schedule.state,
+            triggerKind: schedule.triggerKind,
+            triggerConfig: schedule.triggerConfig,
+            timezone: schedule.timezone,
+            nextRunAt: schedule.nextRunAt,
+            executorBotId: schedule.executorBotId
+          },
+          reusedProject,
+          reusedCollection,
+          reusedSchedule
+        }
       }
     }
   ),

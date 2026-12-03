@@ -189,6 +189,7 @@ export type Core = {
   plugins?: PluginHost
   webDestinations?: Set<string>
   webSources?: Map<string, { url: string; title: string; retrievedAt: string; body?: string }>
+  clock?: () => number
 } & ToolServices
 
 export const projectRouteTools = new Set([
@@ -432,7 +433,7 @@ export function routineWrite(c: Core, name: string, args: Record<string, unknown
       c.thread.projectId
     )
   }
-  if (name === 'home_collection_entries') return args.action === 'create'
+  if (name === 'home_collection_entries') return args.action === 'create' || args.action === 'upsert'
   if (name === 'thread_share' || name === 'thread_handoff') return c.thread.projectId != null
   if (name === 'project_spec_manage') {
     const mgmt = policy.subbotManagement

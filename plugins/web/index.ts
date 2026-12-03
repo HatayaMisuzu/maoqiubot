@@ -43,9 +43,16 @@ function containsCredential(value:string){
 const asString=(a:Record<string,unknown>,key:string)=>typeof a[key]==='string'?a[key] as string:undefined
 const proxyOptions=(config:Config)=>({proxy:config.proxy??'environment',proxyUrl:config.proxyUrl})
 
+function domainMatches(hostname:string,allowed:readonly string[]){
+  const host=hostname.toLowerCase()
+  return allowed.some(d=>{const clean=d.toLowerCase();return host===clean||host.endsWith('.'+clean)})
+}
+
 export async function search(config:Config,a:Record<string,unknown>,ctx:ToolContext){
   const query=asString(a,'query')?.trim()
-  if(!['user','subbot'].includes(ctx.actor)||!query||!ctx.requestText?.trim())fail('公开搜索需要真实用户或已授权小毛球请求',403)
+  const systemAuthorized=ctx.actor==='system'&&ctx.backgroundWebAuth?.enabled===true&&Boolean(ctx.backgroundWebAuth.topic?.trim())
+  const interactiveAuthorized=['user','subbot'].includes(ctx.actor)&&Boolean(ctx.requestText?.trim())
+  if(!query||(!interactiveAuthorized&&!systemAuthorized))fail('公开搜索需要真实用户、已授权小毛球或宿主核验的后台计划授权',403)
   if(containsCredential(query))
     fail('公开检索词中疑似包含凭据，请删去后重试',403)
   const provider=config.provider
@@ -57,7 +64,15 @@ export async function search(config:Config,a:Record<string,unknown>,ctx:ToolCont
   if(brave&&!key)fail('Brave Search API 密钥未配置',409)
   if(key&&query.includes(key))fail('公开检索词中包含凭据',403)
   const limit=Math.min(Number(a.limit??8),config.maxResults??20)
-  const domains=Array.isArray(a.domains)?a.domains as string[]:[]
+  let domains=Array.isArray(a.domains)?(a.domains as string[]).map(d=>d.trim().toLowerCase()).filter(Boolean):[]
+  const allowedDomains=ctx.backgroundWebAuth?.allowedDomains
+  if(systemAuthorized&&allowedDomains?.length){
+    if(domains.length){
+      if(domains.some(d=>!domainMatches(d,allowedDomains)))fail('后台搜索域名超出计划授权范围',403)
+    }else{
+      domains=allowedDomains.slice(0,5)
+    }
+  }
   url.searchParams.set('q',query+(domains.length?' ('+domains.map(d=>'site:'+d).join(' OR ')+')':''))
   const language=asString(a,'language')??config.language
   const region=asString(a,'region')??config.region
@@ -119,14 +134,23 @@ export function extractHtml(html:string,url:string){
 export async function readPage(config:Config,value:string,maxChars:number,ctx:ToolContext,explicit=false){
   const url=networkUrl(value,'public')
   if(containsCredential(url.href))fail('网页地址中的凭据不可发送',403)
-  if(!explicit&&!ctx.authorizedDestinations.includes(url.href)&&!ctx.requestText?.includes(value))
-    fail('只读取用户提供或当前研究已发现的公开网页',403)
+  const bgWeb=ctx.actor==='system'&&ctx.backgroundWebAuth?.enabled===true?ctx.backgroundWebAuth:null
+  if(bgWeb?.allowedDomains?.length&&!domainMatches(url.hostname,bgWeb.allowedDomains)){
+    const seedMatch=bgWeb.seedUrls?.includes(url.href)
+    if(!seedMatch)fail('后台读取的网页域名超出计划授权范围',403)
+  }
+  const bgAllowed=Boolean(bgWeb&&(bgWeb.seedUrls?.includes(url.href)||(bgWeb.allowedDomains?.length&&domainMatches(url.hostname,bgWeb.allowedDomains))))
+  if(!explicit&&!ctx.authorizedDestinations.includes(url.href)&&!ctx.requestText?.includes(value)&&!bgAllowed)
+    fail('只读取用户提供、计划授权或当前研究已发现的公开网页',403)
   const started=Date.now()
   const signal=AbortSignal.any([ctx.signal,AbortSignal.timeout(config.timeoutMs??12000)])
   await checkRobots(url,signal,config)
   const res=await readHttp(url.href,{network:'public',signal,...proxyOptions(config),redirects:4,maxBytes:2*1024*1024,
     beforeRedirect:async(target,redirectSignal)=>{
       if(containsCredential(target.href))fail('重定向地址中的凭据不可发送',403)
+      if(bgWeb?.allowedDomains?.length&&!domainMatches(target.hostname,bgWeb.allowedDomains)){
+        fail('重定向目标超出后台计划授权域名范围',403)
+      }
       await checkRobots(target,redirectSignal,config)
     },
     headers:{accept:'text/html,text/plain,application/json;q=0.8'}})

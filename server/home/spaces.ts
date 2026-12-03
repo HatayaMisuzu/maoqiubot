@@ -19,14 +19,68 @@ const moduleTypes=[
   {type:'reference',name:'来源引用',config:{sourceId:'source'},actions:['openSource']},
   {type:'source-card',name:'资料出处',config:{sourceId:'source'},actions:['openSource'],fallback:'reference'}
 ].map(m=>({...m,version:1,renderer:m.type}));
+const TRACKING_PARAM_PREFIXES = ['utm_', 'hsa_', 'mc_', 'pk_', 'mtm_', 'vero_', '_hs']
+const TRACKING_PARAMS = new Set([
+  'fbclid', 'gclid', 'gclsrc', 'dclid', 'msclkid', 'yclid', 'twclid', 'li_fat_id', 'igshid',
+  'spm', 'scm', 'from', 'isappinstalled', 'share_source', 'share_medium', 'share_token',
+  'ref_src', 'ref_url', 'si', 'feature', 'mkt_tok', 'oly_anon_id', 'oly_enc_id'
+])
+
+export function canonicalizeOfferUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  let parsed: URL
+  try { parsed = new URL(trimmed) } catch { fail(400, '无效活动链接') }
+  if (!['http:', 'https:'].includes(parsed.protocol)) fail(400, '活动链接须为 HTTP(S) 地址')
+  parsed.hash = ''
+  parsed.hostname = parsed.hostname.toLowerCase()
+  if ((parsed.protocol === 'https:' && parsed.port === '443') || (parsed.protocol === 'http:' && parsed.port === '80')) {
+    parsed.port = ''
+  }
+  const kept: [string, string][] = []
+  for (const [k, v] of parsed.searchParams.entries()) {
+    const low = k.toLowerCase()
+    if (TRACKING_PARAMS.has(low) || TRACKING_PARAM_PREFIXES.some(prefix => low.startsWith(prefix))) continue
+    kept.push([k, v])
+  }
+  kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+  parsed.search = ''
+  for (const [k, v] of kept) parsed.searchParams.append(k, v)
+  if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+    parsed.pathname = parsed.pathname.slice(0, -1)
+  }
+  return parsed.href
+}
+
+export function normalizeSourceKey(raw: unknown): string {
+  const s = str(raw, 'sourceKey').trim()
+  if (!s || s.length > 320) fail(400, 'sourceKey 长度须在 1 到 320 字符之间')
+  if (/^https?:\/\//i.test(s)) return 'url:' + canonicalizeOfferUrl(s)
+  return s
+}
+
+export function buildOfferSourceKey(input: { officialId?: string; url?: string; period?: string }): string {
+  const period = typeof input.period === 'string' && input.period.trim() ? `#${input.period.trim()}` : ''
+  if (typeof input.officialId === 'string' && input.officialId.trim()) {
+    return `id:${input.officialId.trim()}${period}`
+  }
+  if (typeof input.url === 'string' && input.url.trim()) {
+    return `url:${canonicalizeOfferUrl(input.url)}${period}`
+  }
+  fail(400, '生成活动稳定键需要 officialId 或 url')
+}
+
 export function initSpaces(db:DB) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS spaces (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id), revision INTEGER NOT NULL, structure TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS space_revisions (space_id TEXT NOT NULL REFERENCES spaces(id), revision INTEGER NOT NULL, structure TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(space_id,revision));
     CREATE TABLE IF NOT EXISTS space_collections (id TEXT PRIMARY KEY, space_id TEXT NOT NULL REFERENCES spaces(id));
-    CREATE TABLE IF NOT EXISTS collection_entries (id TEXT PRIMARY KEY, collection_id TEXT NOT NULL REFERENCES space_collections(id), value_json TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS collection_entries (id TEXT PRIMARY KEY, collection_id TEXT NOT NULL REFERENCES space_collections(id), value_json TEXT NOT NULL, revision INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, source_key TEXT, user_edited_fields TEXT NOT NULL DEFAULT '[]');
     CREATE INDEX IF NOT EXISTS entries_collection ON collection_entries(collection_id,created_at);
   `);
+  const cols = new Set(rows(db, 'PRAGMA table_info(collection_entries)').map((c: any) => String(c.name)));
+  if (!cols.has('source_key')) db.exec('ALTER TABLE collection_entries ADD COLUMN source_key TEXT');
+  if (!cols.has('user_edited_fields')) db.exec("ALTER TABLE collection_entries ADD COLUMN user_edited_fields TEXT NOT NULL DEFAULT '[]'");
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS entries_collection_source_key ON collection_entries(collection_id, source_key) WHERE source_key IS NOT NULL');
   if(!one(db,'SELECT 1 FROM spaces WHERE id=?','personal')) {
     const s=defaultStructure('个人空间');
     saveNew(db,'personal',null,s);
@@ -116,7 +170,18 @@ function columns(n:any) {
   if(!Number.isInteger(n) || n<1 || n>4) fail(400,'页面列数应为 1 至 4');
   return n;
 }
-function entry(row:any) { return {id:row.id,collectionId:row.collection_id,revision:row.revision,values:parse(row.value_json),createdAt:row.created_at,updatedAt:row.updated_at}; }
+function entry(row:any) {
+  let userEditedFields: string[] = [];
+  if (typeof row.user_edited_fields === 'string' && row.user_edited_fields) {
+    try { const parsed = JSON.parse(row.user_edited_fields); if (Array.isArray(parsed)) userEditedFields = parsed.filter((x: unknown): x is string => typeof x === 'string'); } catch {}
+  }
+  return {
+    id:row.id, collectionId:row.collection_id, revision:row.revision, values:parse(row.value_json),
+    createdAt:row.created_at, updatedAt:row.updated_at,
+    ...(row.source_key != null ? { sourceKey: String(row.source_key) } : {}),
+    ...(userEditedFields.length ? { userEditedFields } : {})
+  };
+}
 function readEntries(db:DB,id:string) { return rows(db,'SELECT * FROM collection_entries WHERE collection_id=? ORDER BY created_at,id',id).map(entry); }
 function requireReference(h:Hooks|undefined,kind:RefKind,id:string) {
   if (h && !h.canReference(kind,id)) fail(403,'引用不适用于此空间');
@@ -166,19 +231,82 @@ function collectionFor(db:DB,p:Principal,id:string,allowArchived=false) {
 }
 function putEntry(db:DB,space:Space,c:Collection,b:any,h:Hooks,id?:string) {
   const edits=obj(b.values,'values');
+  const sourceKey = b.sourceKey != null && String(b.sourceKey).trim() !== '' ? normalizeSourceKey(b.sourceKey) : null;
+  const isUpsert = b.upsert === true;
+  const preserveUserFields = b.preserveUserFields === true;
+  const recordUserEdits = b.recordUserEdits === true;
+  const allowedFields = Array.isArray(b.allowedFields) && b.allowedFields.length
+    ? new Set<string>(b.allowedFields.filter((x: unknown): x is string => typeof x === 'string'))
+    : null;
+  const protectedFields = new Set<string>(
+    Array.isArray(b.protectedFields)
+      ? b.protectedFields.filter((x: unknown): x is string => typeof x === 'string')
+      : []
+  );
+
+  for (const key of Object.keys(edits)) {
+    if (allowedFields && !allowedFields.has(key)) fail(403, `字段 ${key} 不在当前授权可写范围内`);
+    if (protectedFields.has(key) && !recordUserEdits) fail(403, `字段 ${key} 为用户保留字段，后台不能覆写`);
+  }
+
   let existing:any=null;
+  let existingUserEdited:string[]=[];
   if(id) {
     const r=one(db,'SELECT * FROM collection_entries WHERE id=? AND collection_id=?',id,c.id);
     if(!r) fail(404,'条目不存在');
     existing=entry(r);
+    existingUserEdited = existing.userEditedFields ?? [];
     revision(existing.revision,b.expectedRevision,visibleEntry(existing,entryFields(db,space,c,[existing]),h));
+  } else if (sourceKey) {
+    const r = one(db, 'SELECT * FROM collection_entries WHERE collection_id=? AND source_key=?', c.id, sourceKey);
+    if (r) {
+      if (!isUpsert) fail(409, '相同 sourceKey 的条目已存在');
+      existing = entry(r);
+      existingUserEdited = existing.userEditedFields ?? [];
+    }
   }
+
   for(const [key,v] of Object.entries(edits)) valueOk(v,byId(c.fields,key,'字段'),h);
-  const merged={...existing?.values,...edits},at=now(),eid=id??uid();
-  if(existing) run(db,'UPDATE collection_entries SET value_json=?,revision=revision+1,updated_at=? WHERE id=?',JSON.stringify(merged),at,eid);
-  else run(db,'INSERT INTO collection_entries VALUES(?,?,?,1,?,?)',eid,c.id,JSON.stringify(merged),at,at);
+
+  const userEditedSet = new Set<string>(existingUserEdited);
+  const effectiveEdits: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(edits)) {
+    if (existing && preserveUserFields && (userEditedSet.has(key) || protectedFields.has(key))) {
+      continue;
+    }
+    effectiveEdits[key] = value;
+  }
+  if (recordUserEdits) {
+    for (const key of Object.keys(edits)) userEditedSet.add(key);
+  }
+  const nextUserEditedJson = JSON.stringify([...userEditedSet]);
+  const merged = { ...existing?.values, ...effectiveEdits };
+  const at = now();
+  const eid = existing?.id ?? id ?? uid();
+  let upsertOutcome: 'created' | 'updated' | 'unchanged' = existing ? 'updated' : 'created';
+
+  if (existing) {
+    const valuesChanged = JSON.stringify(merged) !== JSON.stringify(existing.values);
+    const metaChanged = nextUserEditedJson !== JSON.stringify(existingUserEdited) || (sourceKey && sourceKey !== existing.sourceKey);
+    if (!valuesChanged && !metaChanged) {
+      upsertOutcome = 'unchanged';
+    } else {
+      run(
+        db,
+        'UPDATE collection_entries SET value_json=?,revision=revision+1,updated_at=?,source_key=COALESCE(?,source_key),user_edited_fields=? WHERE id=?',
+        JSON.stringify(merged), at, sourceKey, nextUserEditedJson, eid
+      );
+    }
+  } else {
+    run(
+      db,
+      'INSERT INTO collection_entries(id,collection_id,value_json,revision,created_at,updated_at,source_key,user_edited_fields) VALUES(?,?,?,1,?,?,?,?)',
+      eid, c.id, JSON.stringify(merged), at, at, sourceKey, nextUserEditedJson
+    );
+  }
   const saved=entry(one(db,'SELECT * FROM collection_entries WHERE id=?',eid));
-  return visibleEntry(saved,entryFields(db,space,c,[saved]),h);
+  const out = visibleEntry(saved,entryFields(db,space,c,[saved]),h);
+  return isUpsert ? { ...out, upsertOutcome } : out;
 }
 type Migration={id:string,values:any};
 function editStructure(db:DB,space:Space,ops:any[],h:Hooks) {
@@ -320,11 +448,25 @@ function visibleSpace(s:Space,h:Hooks) {
   const pages=structure.pages.map(p=>({...p,blocks:p.blocks.map(b=>visibleBlock(b,structure.collections,h))}));
   return {...s,structure:{...structure,pages}};
 }
-function entriesView(db:DB,space:Space,c:Collection,config:any,h:Hooks) {
+function entriesView(db:DB,space:Space,c:Collection,config:any,h:Hooks,q?:URLSearchParams) {
   validateView(c,config);
   const entries=readEntries(db,c.id),types=entryFields(db,space,c,entries);
   let items=entries.map(e=>visibleEntry(e,types,h));
   if(config.filter) items=items.filter(e=>e.values[config.filter.fieldId]===config.filter.value);
+  if (q) {
+    const filterField = q.get('filterField')?.trim();
+    const filterValue = q.get('filterValue');
+    if (filterField && filterValue != null && filterValue !== '') {
+      items = items.filter(e => String(e.values[filterField] ?? '') === filterValue);
+    }
+    if (q.get('excludeHidden') === '1') {
+      items = items.filter(e => !['是', 'true', '1', '已隐藏', '忽略', 'hidden'].includes(String(e.values.hidden ?? '').toLowerCase()));
+    }
+    const searchQ = q.get('search')?.trim().toLowerCase();
+    if (searchQ) {
+      items = items.filter(e => Object.values(e.values).some(v => v != null && String(v).toLowerCase().includes(searchQ)));
+    }
+  }
   if(config.sort) {
     const k=config.sort.fieldId,sign=config.sort.direction==='desc'?-1:1;
     items.sort((a,b)=>{const l=a.values[k]??'',r=b.values[k]??'';return sign*(typeof l==='number' && typeof r==='number'?l-r:String(l).localeCompare(String(r),'zh-Hans'));});
@@ -452,8 +594,9 @@ export function spaceApi(db:DB,ctx:Context,scope:(projectId:string|null)=>Hooks)
       const block=blockId?byId(space.structure.pages.flatMap(p=>p.blocks),blockId,'块'):null;
       const view=block?visibleBlock(block,space.structure.collections,h).config:{};
       if(blockId && view.collectionId!==id) fail(400,'视图绑定了不同集合');
-      return entriesView(db,space,c,view,h);
+      return entriesView(db,space,c,view,h,q);
     }
+    if(method==='POST' && itemId==='upsert') return putEntry(db,space,c,{...b,upsert:true},h);
     if(method==='POST' && !itemId || method==='PATCH' && itemId) return putEntry(db,space,c,b,h,itemId);
   }
 }

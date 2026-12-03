@@ -1,5 +1,9 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { basename } from 'node:path'
 import { fail, required } from '../../db/index.ts'
+
+const execFileAsync = promisify(execFile)
 import { allowedRoot, localFiles } from '../files.ts'
 import { localFilesEdit, localFilesSearch, processStructuredData } from '../data-tools.ts'
 import { createDeliverable, listDeliverables, updateDeliverable, verifyDeliverableOnDisk } from '../../deliverables/index.ts'
@@ -47,6 +51,61 @@ export const filesDataTools: Tool[] = [
       const error = await d.openPath(found.localPath!)
       if (error) fail('桌面系统无法打开目标文件', 409)
       return { opened: true, path: a.path ?? '' }
+    }
+  }),
+  define(
+    'local_files_reveal',
+    '在资源管理器中定位并高亮显示已授权目录中的目标文件或文件夹（不执行文件）',
+    { root: 'integer', path: 'string' },
+    ['root'],
+    {
+      file: 'read',
+      group: 'desktop',
+      confirm: true,
+      async: true,
+      execute: async (c, a) => {
+        const found = file(c, a, 'open')
+        const localPath = found.localPath!
+        if (process.platform === 'win32') {
+          try {
+            await execFileAsync('explorer.exe', ['/select,' + localPath], { timeout: 5000, windowsHide: true })
+          } catch (e: any) {
+            // explorer.exe often exits with code 1 even on success; only fail on ENOENT
+            if (e?.code === 'ENOENT') fail('无法调用 Windows 资源管理器', 409)
+          }
+          return { revealed: true, path: a.path ?? '', platform: 'win32' }
+        }
+        const d = desktop(c)
+        const error = await d.openPath(localPath)
+        if (error) fail('桌面系统无法定位目标路径', 409)
+        return { revealed: true, path: a.path ?? '', platform: process.platform }
+      }
+    }
+  ),
+  define('desktop_windows_list', '只读查询当前本机可见应用窗口标题与进程名，用于定位工作现场（不具备执行命令或键鼠控制权限）', {}, [], {
+    group: 'desktop',
+    allowed: c => c.actor === 'user',
+    async: true,
+    execute: async () => {
+      if (process.platform !== 'win32') return { platform: process.platform, windows: [], note: '仅在 Windows 桌面环境支持窗口列表查询' }
+      const psScript =
+        "Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -First 40 Id, ProcessName, MainWindowTitle | ConvertTo-Json -Compress"
+      const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+        timeout: 6000,
+        windowsHide: true
+      })
+      const trimmed = stdout.trim()
+      if (!trimmed) return { platform: 'win32', windows: [] }
+      const parsed = JSON.parse(trimmed)
+      const arr = Array.isArray(parsed) ? parsed : [parsed]
+      return {
+        platform: 'win32',
+        windows: arr.map((w: any) => ({
+          pid: Number(w.Id),
+          processName: String(w.ProcessName || ''),
+          title: String(w.MainWindowTitle || '')
+        }))
+      }
     }
   }),
   define('local_files_archive', '把已授权文本归档成毛球之家附件和来源', { root: 'integer', path: 'string' }, ['root', 'path'], {

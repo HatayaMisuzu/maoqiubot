@@ -29,6 +29,37 @@ export type SubbotPermissions = {
   explicitLimits?: ExplicitSubbotLimitKey[]
 }
 
+export type SpaceDeliveryAuth = {
+  projectId: string
+  spaceId: string
+  collectionId: string
+  issueCollectionId?: string | null
+  allowedFields?: string[]
+  protectedFields?: string[]
+  requireDeliveryCheck?: boolean
+  issueDateField?: string
+  entriesRefField?: string
+}
+
+export type WebSearchAuth = {
+  enabled: boolean
+  topic: string
+  allowedDomains?: string[]
+  seedUrls?: string[]
+}
+
+export type BackgroundAuthorization = {
+  sourceKind: 'schedule' | 'goal'
+  sourceId: string
+  sourceRevision: number
+  authVersion: number
+  projectId: string | null
+  allowDelegate?: boolean
+  allowedTools?: readonly string[]
+  spaceDelivery?: SpaceDeliveryAuth | null
+  webSearch?: WebSearchAuth | null
+}
+
 export type ExecutionPrincipal = {
   initiator: InitiatorKind
   executorKind: ExecutorKind
@@ -42,6 +73,7 @@ export type ExecutionPrincipal = {
   subbotPermissions?: SubbotPermissions | null
   allowedToolsOverride?: ReadonlySet<string> | null
   allowedInstanceIds?: ReadonlySet<string> | null
+  backgroundAuth?: BackgroundAuthorization | null
 }
 
 export type DataSharing = { shareProject: boolean; sharePersonal: boolean; shareAttachments: boolean }
@@ -87,6 +119,7 @@ export function subbotPrincipal(opts: {
   teamId?: string | null
   allowedToolsOverride?: ReadonlySet<string> | null
   allowedInstanceIds?: ReadonlySet<string> | null
+  backgroundAuth?: BackgroundAuthorization | null
 }): ExecutionPrincipal {
   return {
     initiator: opts.initiator,
@@ -100,6 +133,26 @@ export function subbotPrincipal(opts: {
     subbotRevision: opts.subbotRevision,
     subbotPermissions: opts.permissions,
     allowedToolsOverride: opts.allowedToolsOverride ?? null,
-    allowedInstanceIds: opts.allowedInstanceIds ?? null
+    allowedInstanceIds: opts.allowedInstanceIds ?? null,
+    backgroundAuth: opts.backgroundAuth ?? null
+  }
+}
+
+export function systemMainPrincipal(opts: {
+  instructionOrigin: 'schedule' | 'goal'
+  projectId: string | null
+  allowedToolsOverride?: ReadonlySet<string> | null
+  allowedInstanceIds?: ReadonlySet<string> | null
+  backgroundAuth: BackgroundAuthorization
+}): ExecutionPrincipal {
+  return {
+    initiator: 'system',
+    executorKind: 'main_bot',
+    executorId: 'main',
+    instructionOrigin: opts.instructionOrigin,
+    projectId: opts.projectId,
+    allowedToolsOverride: opts.allowedToolsOverride ?? null,
+    allowedInstanceIds: opts.allowedInstanceIds ?? null,
+    backgroundAuth: opts.backgroundAuth
   }
 }

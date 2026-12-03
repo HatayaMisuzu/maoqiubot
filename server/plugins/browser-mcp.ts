@@ -1,10 +1,10 @@
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
 import { createRequire } from 'node:module'
 import { connect, isIP, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { InMemoryTransport } from '@modelcontextprotocol/client'
 import { createConnection } from '@playwright/mcp'
 import type { LaunchOptions } from 'playwright'
@@ -14,10 +14,57 @@ import { addressAllowed, checkedAddresses, networkUrl } from './http.ts'
 type BrowserContext=Awaited<ReturnType<NonNullable<Parameters<typeof createConnection>[1]>>>
 type Browser=NonNullable<ReturnType<BrowserContext['browser']>>
 const {chromium}=createRequire(import.meta.resolve('@playwright/mcp'))('playwright') as {
-  chromium:{executablePath():string;launch(options:LaunchOptions):Promise<Browser>}
+  chromium:{
+    executablePath():string
+    launch(options:LaunchOptions):Promise<Browser>
+    launchPersistentContext(userDataDir:string,options:LaunchOptions&Record<string,unknown>):Promise<BrowserContext>
+  }
 }
 const prefix='maoqiu-browser-'
 export const browserVersion='0.0.86'
+
+export type PersistentBrowserOptions={
+  profileDir:string
+  downloadDir?:string
+}
+
+function isPidAlive(pid:number){
+  if(!Number.isSafeInteger(pid)||pid<=0)return false
+  try{process.kill(pid,0);return true}catch(e:any){return e?.code==='EPERM'}
+}
+
+function acquireProfileLock(profileDir:string){
+  mkdirSync(profileDir,{recursive:true,mode:0o700})
+  const lockFile=join(profileDir,'.maoqiu-profile.lock')
+  const writeLock=()=>writeFileSync(lockFile,JSON.stringify({pid:process.pid,at:new Date().toISOString()}),{flag:'wx',mode:0o600})
+  try{writeLock()}catch(e:any){
+    if(e?.code!=='EEXIST')throw e
+    let ownerPid=0
+    try{ownerPid=Number(JSON.parse(readFileSync(lockFile,'utf8')).pid)}catch{}
+    if(ownerPid&&ownerPid!==process.pid&&isPidAlive(ownerPid)){
+      fail(`持久化浏览器配置目录正被进程 PID ${ownerPid} 占用，请关闭另一会话或使用独立 profile`,409)
+    }
+    try{unlinkSync(lockFile)}catch{}
+    try{writeLock()}catch{fail('持久化浏览器配置目录正在被占用，请稍后重试',409)}
+  }
+  return ()=>{try{unlinkSync(lockFile)}catch{}}
+}
+
+export async function resetPersistentBrowserProfile(profileDir:string,allowedBaseDir:string){
+  const resolvedBase=resolve(allowedBaseDir),resolvedTarget=resolve(profileDir)
+  if(!resolvedTarget.startsWith(resolvedBase+join('a','b').slice(1,2))||resolvedTarget===resolvedBase){
+    fail('浏览器配置目录不在隔离目录范围内',403)
+  }
+  if(!existsSync(resolvedTarget))return {removed:false,profileDir:resolvedTarget}
+  const lockFile=join(resolvedTarget,'.maoqiu-profile.lock')
+  if(existsSync(lockFile)){
+    let ownerPid=0
+    try{ownerPid=Number(JSON.parse(readFileSync(lockFile,'utf8')).pid)}catch{}
+    if(ownerPid&&isPidAlive(ownerPid))fail(`持久化浏览器配置正被进程 PID ${ownerPid} 使用，请先停用再清除`,409)
+  }
+  await rm(resolvedTarget,{recursive:true,force:true,maxRetries:3})
+  return {removed:true,profileDir:resolvedTarget}
+}
 
 export const browserTools=new Set([
   'browser_navigate','browser_snapshot','browser_click','browser_type','browser_fill_form','browser_press_key',
@@ -115,22 +162,16 @@ async function browserProxy(origins:ReadonlySet<string>,testOrigin?:string){
   }}
 }
 
-export async function openBrowserMcp(origins:ReadonlySet<string>,writeOrigin?:string,testOrigin?:string){
+export async function openBrowserMcp(origins:ReadonlySet<string>,writeOrigin?:string,testOrigin?:string,persistent?:PersistentBrowserOptions){
   const launch=browserLaunchOptions(),[transport,peer]=InMemoryTransport.createLinkedPair()
-  const profile=await mkdtemp(join(tmpdir(),prefix))
-  let browser:Browser|undefined,context:Promise<BrowserContext>|undefined,closing=false,write=false
+  const isPersistent=Boolean(persistent?.profileDir)
+  const releaseLock=isPersistent?acquireProfileLock(persistent!.profileDir):null
+  const profile=isPersistent?persistent!.profileDir:await mkdtemp(join(tmpdir(),prefix))
+  const downloadsPath=persistent?.downloadDir?resolve(persistent.downloadDir):profile
+  if(persistent?.downloadDir)mkdirSync(downloadsPath,{recursive:true,mode:0o700})
+  let browser:Browser|undefined,persistentCtx:BrowserContext|undefined,context:Promise<BrowserContext>|undefined,closing=false,write=false
   let proxy:Awaited<ReturnType<typeof browserProxy>>|undefined
-  async function startContext(){
-    proxy=await browserProxy(origins,testOrigin)
-    const env=Object.fromEntries(Object.entries(process.env).filter(([key,value])=>value!==undefined&&
-      /^(?:PATH|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|LANG|DISPLAY|XAUTHORITY)$/i.test(key)))
-    browser=await chromium.launch({...launch,headless:true,chromiumSandbox:true,timeout:12_000,env,
-      downloadsPath:profile,proxy:{server:proxy.url,bypass:'<-loopback>'},args:[
-        '--disable-quic','--dns-prefetch-disable','--disable-background-networking','--no-pings',
-        '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--force-webrtc-ip-handling-policy=disable_non_proxied_udp'
-      ]})
-    if(closing)throw Error('浏览器会话已关闭')
-    const opened=await browser.newContext({acceptDownloads:false,serviceWorkers:'block',viewport:{width:1100,height:768}})
+  async function attachGuards(opened:BrowserContext){
     await opened.routeWebSocket('**/*',route=>route.close())
     await opened.route('**/*',route=>{
       const req=route.request(),url=URL.parse(req.url())
@@ -143,16 +184,43 @@ export async function openBrowserMcp(origins:ReadonlySet<string>,writeOrigin?:st
     })
     return opened
   }
-  const server=await createConnection({outputDir:profile,ignoreRoots:true,webmcp:false,capabilities:['core'],
+  async function startContext(){
+    proxy=await browserProxy(origins,testOrigin)
+    const env=Object.fromEntries(Object.entries(process.env).filter(([key,value])=>value!==undefined&&
+      /^(?:PATH|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|LANG|DISPLAY|XAUTHORITY)$/i.test(key)))
+    const commonArgs=[
+      '--disable-quic','--dns-prefetch-disable','--disable-background-networking','--no-pings',
+      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--force-webrtc-ip-handling-policy=disable_non_proxied_udp'
+    ]
+    if(isPersistent){
+      persistentCtx=await chromium.launchPersistentContext(profile,{...launch,headless:true,chromiumSandbox:true,timeout:12_000,env,
+        downloadsPath,acceptDownloads:Boolean(persistent?.downloadDir),serviceWorkers:'block',viewport:{width:1100,height:768},
+        proxy:{server:proxy.url,bypass:'<-loopback>'},args:commonArgs})
+      if(closing){await persistentCtx.close().catch(()=>{});throw Error('浏览器会话已关闭')}
+      return attachGuards(persistentCtx)
+    }
+    browser=await chromium.launch({...launch,headless:true,chromiumSandbox:true,timeout:12_000,env,
+      downloadsPath,proxy:{server:proxy.url,bypass:'<-loopback>'},args:commonArgs})
+    if(closing)throw Error('浏览器会话已关闭')
+    const opened=await browser.newContext({acceptDownloads:false,serviceWorkers:'block',viewport:{width:1100,height:768}})
+    return attachGuards(opened)
+  }
+  const server=await createConnection({outputDir:downloadsPath,ignoreRoots:true,webmcp:false,capabilities:['core'],
     timeouts:{action:7000,navigation:12000}},()=>context??=(startContext()))
   try{await server.connect(peer as Parameters<typeof server.connect>[0])}
-  catch(e){if(dirname(profile)===tmpdir())await rm(profile,{recursive:true,force:true}).catch(()=>{});throw e}
-  return {transport,allowWrite(value:boolean){write=value},async close(){
+  catch(e){
+    releaseLock?.()
+    if(!isPersistent&&dirname(profile)===tmpdir())await rm(profile,{recursive:true,force:true}).catch(()=>{})
+    throw e
+  }
+  return {transport,persistent:isPersistent,profileDir:profile,allowWrite(value:boolean){write=value},async close(){
     closing=true
     await server.close().catch(()=>{})
     await context?.catch(()=>{})
+    await persistentCtx?.close().catch(()=>{})
     await browser?.close().catch(()=>{})
     await proxy?.close()
-    if(dirname(profile)===tmpdir())await rm(profile,{recursive:true,force:true,maxRetries:2}).catch(()=>{})
+    releaseLock?.()
+    if(!isPersistent&&dirname(profile)===tmpdir())await rm(profile,{recursive:true,force:true,maxRetries:2}).catch(()=>{})
   }}
 }

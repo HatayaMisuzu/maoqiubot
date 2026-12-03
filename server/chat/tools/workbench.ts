@@ -11,14 +11,24 @@ import { contextStatus } from '../../context/compaction.ts'
 import { dreamingStatus } from '../../context/dreaming.ts'
 import {
   applyOptimizationProposal,
+  concludeLowRiskTrial,
   createOptimizationProposal,
   diagnoseWorkbench,
   dismissOptimizationProposal,
   listOptimizations,
   revertOptimizationProposal,
+  startLowRiskTrial,
   unifiedWorkbenchConfig,
   updateModelSafeParams
 } from '../../self-improve/index.ts'
+import {
+  adoptExperienceToSkill,
+  advanceExperienceStage,
+  getExperience,
+  listExperiences,
+  recordExperience,
+  revertExperienceSkill
+} from '../../self-improve/experience.ts'
 import { chatPolicy, define, desktop, saveChatPolicy, type Tool } from './shared.ts'
 
 export const workbenchTools: Tool[] = [
@@ -253,7 +263,7 @@ export const workbenchTools: Tool[] = [
   ),
   define(
     'workbench_optimization_manage',
-    '管理工作台自改进提案：list 查看提案；propose 基于真实观察提交新的可回滚优化建议（不直接改动配置）；apply 应用某条待处理提案并保存回滚快照（需确认）；dismiss 忽略提案；revert 一键回滚已应用的优化（需确认）。',
+    '管理工作台自改进提案：list 查看提案；propose 基于真实观察提交新的可回滚优化建议（不直接改动配置）；trial_start 对已授权的低影响可回退参数提案开启试用（严禁修改人格、权限或硬预算）；trial_conclude 根据真实对比结果保留或自动回滚试用；apply 应用某条待处理提案并保存回滚快照（需确认）；dismiss 忽略提案；revert 一键回滚已应用的优化（需确认）。',
     {
       action: 'string',
       id: 'string',
@@ -263,7 +273,11 @@ export const workbenchTools: Tool[] = [
       rationale: 'string',
       impact: 'string',
       actionKind: 'string',
-      payload: 'object'
+      payload: 'object',
+      baselineMetrics: 'object',
+      afterMetrics: 'object',
+      improved: 'boolean',
+      reason: 'string'
     },
     ['action'],
     {
@@ -283,6 +297,24 @@ export const workbenchTools: Tool[] = [
             impact: (a.impact as any) || 'low',
             actionKind: a.actionKind as any,
             payload: (a.payload as Record<string, unknown>) || {}
+          })
+        }
+        if (action === 'trial_start') {
+          const proposalId = required(a.id, 'id')
+          return startLowRiskTrial(c.db, c.dir, proposalId, {
+            baselineMetrics:
+              a.baselineMetrics && typeof a.baselineMetrics === 'object' ? (a.baselineMetrics as Record<string, unknown>) : undefined,
+            plugins: c.plugins
+          })
+        }
+        if (action === 'trial_conclude') {
+          const proposalId = required(a.id, 'id')
+          if (typeof a.improved !== 'boolean') fail('请提供试用对比结果 improved（true 保留 / false 自动回滚）')
+          return concludeLowRiskTrial(c.db, c.dir, proposalId, {
+            improved: a.improved,
+            afterMetrics: a.afterMetrics && typeof a.afterMetrics === 'object' ? (a.afterMetrics as Record<string, unknown>) : undefined,
+            reason: typeof a.reason === 'string' ? a.reason : undefined,
+            plugins: c.plugins
           })
         }
         if (c.actor !== 'user' || c.backgroundProjectId !== undefined)
@@ -308,6 +340,104 @@ export const workbenchTools: Tool[] = [
         }
         if (action === 'revert') return revertOptimizationProposal(c.db, c.dir, proposalId, { plugins: c.plugins })
         fail('不支持的优化提案操作')
+      }
+    }
+  ),
+  define(
+    'experience_manage',
+    '管理可复用经验的成长回路（线索→候选→试用→合并 Skill→回退）：list 检索当前范围经验（严格隔离不同项目）；record 记录可复用经验；advance 推进阶段与记录对照指标；adopt_skill 优先合并既有 Skill 或生成纯 Skill 扩展（不提升工具权限）；revert_skill 回退已合并或创建的 Skill。',
+    {
+      action: 'string',
+      id: 'string',
+      query: 'string',
+      scope: 'string',
+      projectId: 'string',
+      includeGlobal: 'boolean',
+      fingerprint: 'string',
+      title: 'string',
+      summary: 'string',
+      condition: 'string',
+      outcome: 'string',
+      stage: 'string',
+      sourceRef: 'string',
+      beforeMetrics: 'object',
+      afterMetrics: 'object',
+      improved: 'boolean',
+      reason: 'string',
+      promoteToGlobal: 'boolean',
+      targetSkillId: 'string',
+      skillName: 'string',
+      pluginId: 'string'
+    },
+    ['action'],
+    {
+      public: true,
+      allowed: c => c.actor === 'user' || c.actor === 'system',
+      async: true,
+      execute: async (c, a) => {
+        const action = String(a.action)
+        // Strict scope enforcement: project threads and background project turns cannot read/write another project's experiences.
+        const fixedProjectId = c.backgroundProjectId ?? c.thread.projectId ?? null
+        const requestedProjectId = typeof a.projectId === 'string' && a.projectId.trim() ? a.projectId.trim() : null
+        if (fixedProjectId && requestedProjectId && requestedProjectId !== fixedProjectId) {
+          fail('禁止跨项目访问或写入其他项目的专用经验', 403)
+        }
+        const effectiveProjectId = fixedProjectId ?? requestedProjectId
+
+        if (action === 'list') {
+          return {
+            items: listExperiences(c.db, {
+              projectId: effectiveProjectId,
+              includeGlobal: a.includeGlobal !== false,
+              query: typeof a.query === 'string' ? a.query : undefined
+            })
+          }
+        }
+        if (action === 'record') {
+          return recordExperience(c.db, {
+            scope: effectiveProjectId ? `project:${effectiveProjectId}` : typeof a.scope === 'string' ? a.scope : 'global',
+            projectId: effectiveProjectId,
+            fingerprint: typeof a.fingerprint === 'string' ? a.fingerprint : undefined,
+            title: required(a.title, 'title'),
+            summary: required(a.summary, 'summary'),
+            condition: typeof a.condition === 'string' ? a.condition : undefined,
+            outcome: a.outcome as any,
+            stage: a.stage as any,
+            sourceRef: typeof a.sourceRef === 'string' ? a.sourceRef : undefined
+          })
+        }
+        const expId = required(a.id, 'id')
+        const targetExp = getExperience(c.db, expId)
+        if (fixedProjectId && targetExp.projectId !== fixedProjectId) {
+          fail('项目上下文禁止修改其他项目或全局经验记录', 403)
+        }
+        if (action === 'advance') {
+          return advanceExperienceStage(c.db, expId, {
+            stage: required(a.stage, 'stage') as any,
+            beforeMetrics: a.beforeMetrics as any,
+            afterMetrics: a.afterMetrics as any,
+            improved: typeof a.improved === 'boolean' ? a.improved : undefined,
+            reason: typeof a.reason === 'string' ? a.reason : undefined,
+            promoteToGlobal: a.promoteToGlobal === true
+          })
+        }
+        if (action === 'adopt_skill') {
+          if (!c.plugins) fail('插件/Skill 宿主不可用', 409)
+          return await adoptExperienceToSkill(c.db, c.plugins, expId, {
+            targetSkillId: typeof a.targetSkillId === 'string' ? a.targetSkillId : undefined,
+            skillName: typeof a.skillName === 'string' ? a.skillName : undefined,
+            pluginId: typeof a.pluginId === 'string' ? a.pluginId : undefined,
+            signal: c.signal
+          })
+        }
+        if (action === 'revert_skill') {
+          if (!c.plugins) fail('插件/Skill 宿主不可用', 409)
+          return await revertExperienceSkill(c.db, c.plugins, expId, {
+            reason: typeof a.reason === 'string' ? a.reason : undefined,
+            signal: c.signal
+          })
+        }
+        fail('不支持的经验管理操作')
       }
     }
   )

@@ -108,15 +108,16 @@ function pinnedLookup(addresses:Address[]):LookupFunction{
 }
 async function once(url:URL,addresses:Address[],options:Options,signal:AbortSignal,proxy?:URL){
   const socket=proxy?await tunnel(url,addresses.find(a=>a.family===4)??addresses[0],proxy,signal):undefined
-  try{return await new Promise<{status:number;location?:string;type:string;bytes:Buffer}>((resolve,reject)=>{
+  try{return await new Promise<{status:number;location?:string;type:string;etag?:string;bytes:Buffer}>((resolve,reject)=>{
     const transport=url.protocol==='https:'?https:http
     const req=transport(url,{method:options.method??'GET',signal,
       ...(socket?{createConnection:()=>socket}:{agent:false,lookup:pinnedLookup(addresses)}),
       headers:{'user-agent':networkAgent,'accept-encoding':'identity',...(socket?{host:url.host}:{}),...options.headers}},res=>{
       const status=res.statusCode??502
       const location=res.headers.location,type=res.headers['content-type']??''
+      const etag=typeof res.headers.etag==='string'?res.headers.etag:undefined
       if(status>=300&&status<400){
-        resolve({status,location,type,bytes:Buffer.alloc(0)});res.destroy();return
+        resolve({status,location,type,etag,bytes:Buffer.alloc(0)});res.destroy();return
       }
       // Request an identity encoding and reject it if the remote ignores that preference.
       const limit=options.maxBytes??2*1024*1024
@@ -132,7 +133,7 @@ async function once(url:URL,addresses:Address[],options:Options,signal:AbortSign
         }
         chunks.push(chunk)
       })
-      res.once('end',()=>resolve({status,location,type,bytes:Buffer.concat(chunks)}))
+      res.once('end',()=>resolve({status,location,type,etag,bytes:Buffer.concat(chunks)}))
       res.once('error',reject)
     })
     req.once('error',reject)

@@ -25,6 +25,16 @@ export type OptimizationActionKind =
   | 'advisory'
 export type OptimizationStatus = 'pending' | 'applied' | 'dismissed' | 'reverted'
 
+export type OptimizationTrialState = {
+  status: 'active' | 'kept' | 'reverted'
+  baselineMetrics?: Record<string, unknown>
+  afterMetrics?: Record<string, unknown>
+  improved?: boolean
+  reason?: string
+  startedAt: string
+  concludedAt?: string | null
+}
+
 export type OptimizationProposal = {
   id: string
   fingerprint: string | null
@@ -37,6 +47,7 @@ export type OptimizationProposal = {
   payload: Record<string, unknown>
   status: OptimizationStatus
   rollbackSnapshot: Record<string, unknown> | null
+  trialState: OptimizationTrialState | null
   appliedAt: string | null
   revertedAt: string | null
   createdAt: string
@@ -99,6 +110,7 @@ function hydrateProposal(row: any): OptimizationProposal {
     payload: row.payload ? JSON.parse(String(row.payload)) : {},
     status: row.status as OptimizationStatus,
     rollbackSnapshot: row.rollbackSnapshot ? JSON.parse(String(row.rollbackSnapshot)) : null,
+    trialState: row.trialState ? JSON.parse(String(row.trialState)) : null,
     appliedAt: row.appliedAt ? String(row.appliedAt) : null,
     revertedAt: row.revertedAt ? String(row.revertedAt) : null,
     createdAt: String(row.createdAt),
@@ -320,6 +332,110 @@ export function revertOptimizationProposal(db: DatabaseSync, dir: string, propos
   db.prepare(`UPDATE optimization_proposals SET status='reverted', revertedAt=?, updatedAt=? WHERE id=?`).run(ts, ts, proposalId)
   changed(db, 'optimization', { id: proposalId, action: 'reverted' })
   return { proposal: getOptimization(db, proposalId), result }
+}
+
+const autonomousTrialActionKinds = new Set<OptimizationActionKind>(['context_settings', 'model_params', 'bot_settings'])
+const forbiddenTrialModelKeys = new Set(['shareProject', 'sharePersonal', 'shareAttachments', 'allowLanHttp', 'baseUrl', 'keyEnv', 'headers'])
+const forbiddenTrialBotKeys = new Set(['allowedProjects', 'allowExternalShare', 'directChat', 'canDelegate', 'allowedPlugins', 'permissions'])
+
+/**
+ * Validates whether an optimization proposal is eligible for autonomous low-risk reversible trial:
+ * strictly blocks persona edits, chat_policy (permissions/hard budgets), non-low impact changes,
+ * and model/bot permission or data-sharing flags.
+ */
+export function assertLowRiskTrialEligible(proposal: OptimizationProposal) {
+  if (proposal.impact !== 'low') {
+    fail('仅低影响（impact=low）的可回退参数优化允许低风险试用，高/中影响变更须人工确认', 403)
+  }
+  if (!autonomousTrialActionKinds.has(proposal.actionKind)) {
+    fail(`优化类型「${proposal.actionKind}」涉及人格、权限策略或非可回退动作，禁止自动试用`, 403)
+  }
+  const payload = proposal.payload || {}
+  if (proposal.actionKind === 'model_params') {
+    const patch = (payload.params && typeof payload.params === 'object' ? payload.params : payload) as Record<string, unknown>
+    const forbidden = Object.keys(patch).filter(k => forbiddenTrialModelKeys.has(k))
+    if (forbidden.length) {
+      fail(`自动试用禁止修改模型数据共享或连接边界字段：${forbidden.join(', ')}`, 403)
+    }
+  }
+  if (proposal.actionKind === 'bot_settings') {
+    const settings = (payload.settings && typeof payload.settings === 'object' ? payload.settings : payload) as Record<string, unknown>
+    const forbidden = Object.keys(settings).filter(k => forbiddenTrialBotKeys.has(k))
+    if (forbidden.length) {
+      fail(`自动试用禁止修改 Bot 授权与外部分享边界字段：${forbidden.join(', ')}`, 403)
+    }
+  }
+}
+
+export function startLowRiskTrial(
+  db: DatabaseSync,
+  dir: string,
+  proposalId: string,
+  opts: { baselineMetrics?: Record<string, unknown>; plugins?: PluginHost } = {}
+): { proposal: OptimizationProposal; result: unknown } {
+  const proposal = getOptimization(db, proposalId)
+  assertLowRiskTrialEligible(proposal)
+  if (proposal.status !== 'pending') fail('仅待处理提案可进入低风险试用', 409)
+  const applied = applyOptimizationProposal(db, dir, proposalId, { plugins: opts.plugins })
+  if (!applied.proposal.rollbackSnapshot) {
+    fail('该提案缺少配置快照，无法作为可回退试用运行', 409)
+  }
+  const ts = now()
+  const trialState: OptimizationTrialState = {
+    status: 'active',
+    ...(opts.baselineMetrics ? { baselineMetrics: opts.baselineMetrics } : {}),
+    startedAt: ts,
+    concludedAt: null
+  }
+  db.prepare(`UPDATE optimization_proposals SET trialState=?, updatedAt=? WHERE id=?`)
+    .run(JSON.stringify(trialState), ts, proposalId)
+  changed(db, 'optimization', { id: proposalId, action: 'trial_started' })
+  return { proposal: getOptimization(db, proposalId), result: applied.result }
+}
+
+export function concludeLowRiskTrial(
+  db: DatabaseSync,
+  dir: string,
+  proposalId: string,
+  opts: {
+    improved: boolean
+    afterMetrics?: Record<string, unknown>
+    reason?: string
+    plugins?: PluginHost
+  }
+): { proposal: OptimizationProposal; outcome: 'kept' | 'reverted'; result: unknown } {
+  const proposal = getOptimization(db, proposalId)
+  if (proposal.status !== 'applied' || proposal.trialState?.status !== 'active') {
+    fail('该优化提案当前不在活跃试用状态', 409)
+  }
+  const ts = now()
+  if (opts.improved) {
+    const nextTrial: OptimizationTrialState = {
+      ...proposal.trialState,
+      status: 'kept',
+      ...(opts.afterMetrics ? { afterMetrics: opts.afterMetrics } : {}),
+      improved: true,
+      ...(opts.reason ? { reason: opts.reason.trim().slice(0, 600) } : {}),
+      concludedAt: ts
+    }
+    db.prepare(`UPDATE optimization_proposals SET trialState=?, updatedAt=? WHERE id=?`)
+      .run(JSON.stringify(nextTrial), ts, proposalId)
+    changed(db, 'optimization', { id: proposalId, action: 'trial_kept' })
+    return { proposal: getOptimization(db, proposalId), outcome: 'kept', result: null }
+  }
+  const reverted = revertOptimizationProposal(db, dir, proposalId, { plugins: opts.plugins })
+  const nextTrial: OptimizationTrialState = {
+    ...proposal.trialState,
+    status: 'reverted',
+    ...(opts.afterMetrics ? { afterMetrics: opts.afterMetrics } : {}),
+    improved: false,
+    reason: opts.reason?.trim().slice(0, 600) || '试用未产生可验证改善或发生退化，已自动恢复配置快照。',
+    concludedAt: ts
+  }
+  db.prepare(`UPDATE optimization_proposals SET trialState=?, updatedAt=? WHERE id=?`)
+    .run(JSON.stringify(nextTrial), ts, proposalId)
+  changed(db, 'optimization', { id: proposalId, action: 'trial_reverted' })
+  return { proposal: getOptimization(db, proposalId), outcome: 'reverted', result: reverted.result }
 }
 
 export function unifiedWorkbenchConfig(db: DatabaseSync, dir: string, opts: {

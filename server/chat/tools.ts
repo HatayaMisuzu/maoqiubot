@@ -109,7 +109,15 @@ const coordinationTools = new Set(['task_progress', 'task_communications', 'task
 
 const available = (c: Core, entry: RegisteredTool<Core>): boolean => {
   if (isSubbot(c)) {
+    if (c.actor === 'system' && c.principal?.backgroundAuth) {
+      if (c.principal.allowedToolsOverride && !c.principal.allowedToolsOverride.has(entry.name)) return false
+      return subbotLiveAuthorized(c, false) && subbotEntryAuthorized(c, entry) && entry.allowed?.(c) !== false
+    }
     return subbotLiveAuthorized(c, false) && subbotEntryAuthorized(c, entry) && entry.allowed?.(c) !== false
+  }
+  if (c.actor === 'system' && c.principal?.backgroundAuth) {
+    if (!c.principal.allowedToolsOverride || !c.principal.allowedToolsOverride.has(entry.name)) return false
+    return entry.allowed?.(c) !== false
   }
   return (c.actor === 'user' || !!c.coordination && coordinationTools.has(entry.name)) && entry.allowed?.(c) !== false
 }
@@ -124,7 +132,8 @@ const coreDiscoveryToolNames = new Set([
   'tool_catalog_search', 'tool_schema_read', 'utility_clock', 'utility_calculate',
   'bot_memory_manage', 'project_spec_manage', 'bot_message_send', 'bot_messages_list',
   'task_list', 'task_progress', 'task_delegate', 'task_control', 'subbot_manage', 'team_manage',
-  'supervision_overview', 'home_search', 'home_get', 'deliverable_create', 'deliverable_verify', 'document_read'
+  'supervision_overview', 'home_search', 'home_get', 'home_collection_entries', 'home_dynamic_space_setup',
+  'project_work_context', 'automation_manage', 'goal_manage', 'experience_manage', 'deliverable_create', 'deliverable_verify', 'document_read'
 ])
 
 export function selectActiveTools(c: Core, maxDirect = 28): ChatToolDefinition[] {
@@ -193,6 +202,15 @@ export function toolCall(c: Core, name: string, raw: string, pluginAuthorization
       confirm = false
     } else if (confirm && c.principal?.instructionOrigin !== 'user_direct') {
       fail('这项操作超出小毛球自主授权范围，须由所有者或毛球明确确认', 403)
+    }
+  } else if (c.actor === 'system' && c.principal?.backgroundAuth) {
+    const bg = c.principal.backgroundAuth
+    if (name === 'home_collection_entries' && bg.spaceDelivery && ['create', 'update', 'upsert'].includes(String(args.action))) {
+      confirm = false
+    } else if (name === 'task_delegate' && bg.allowDelegate) {
+      confirm = false
+    } else if (bg.sourceKind === 'goal' && ['task_delegate', 'task_control', 'home_record_save', 'bot_message_send', 'document_convert'].includes(name)) {
+      confirm = false
     }
   } else if (c.actor === 'system' && c.principal?.executorKind === 'subbot') {
     // Allow background system turns executed by a subbot to inspect confirm and apply their explicit allowlist without spoofing actor='user'.

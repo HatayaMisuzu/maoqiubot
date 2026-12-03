@@ -120,6 +120,8 @@ const toolLabels = {
   home_record_save: '保存项目记录',
   home_record_update: '更新项目记录',
   home_space_change: '调整空间布局',
+  home_collection_entries: '读写空间集合条目',
+  home_dynamic_space_setup: '建立或更新动态空间',
   automation_manage: '管理自动任务计划',
   goal_manage: '管理持续推进目标',
   bot_native_import: '导入原生会话',
@@ -130,6 +132,9 @@ const toolLabels = {
   local_files_read: '读取授权文件',
   local_files_write: '写入授权文件',
   local_files_open: '打开本机文件',
+  local_files_reveal: '在资源管理器中定位文件',
+  desktop_windows_list: '查看当前桌面应用窗口',
+  project_work_context: '找回项目工作现场',
   plugin_activate: '启用插件扩展',
   plugin_switch: '切换插件状态',
   plugin_scaffold: '生成插件草稿',
@@ -1696,6 +1701,12 @@ export const chat = actions => {
 
       if (m.kind === 'tool' && m.data?.workThreadId) {
         article.append(btn('打开工作话题', () => actions.openThread(m.data.workThreadId), 'task-card', 'task'));
+      }
+
+      const spaceProjectId = m.data?.projectId || m.data?.result?.projectId;
+      const hasSpaceRef = Boolean(spaceProjectId && (m.data?.spaceId || m.data?.result?.spaceId || m.data?.delivery));
+      if (hasSpaceRef) {
+        article.append(btn('打开动态空间', () => actions.openHome(spaceProjectId), 'task-card', 'folder'));
       }
 
       if (m.data?.communicationId && m.data?.workThreadId &&

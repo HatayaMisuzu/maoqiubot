@@ -7,12 +7,21 @@ export type PluginManifest={
   entry?:string; skills?:string[]; requires?:string[]; capabilities:PluginCapability[];
   configSchema?:object; httpTools?:DeclarativeTool[];
 }
+export type BackgroundWebAuth={
+  enabled:boolean
+  sourceKind:'schedule'|'goal'
+  sourceId:string
+  topic:string
+  allowedDomains?:readonly string[]
+  seedUrls?:readonly string[]
+}
 export type ToolContext={
   actor:'user'|'work_bot'|'system'|'subbot'
   executorId?:string
   threadId:string; messageId:string; projectId:string|null; taskId?:string; runId?:string
   requestText?:string; signal:AbortSignal; maxResultBytes:number
   authorizedDestinations:readonly string[]
+  backgroundWebAuth?:BackgroundWebAuth
 }
 export type ToolDefinition={
   name:string; description:string; parameters:object; risk:'read'|'confirm';

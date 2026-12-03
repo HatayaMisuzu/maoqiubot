@@ -395,8 +395,8 @@ export const home = actions => {
             : val;
       }
       if (!Object.keys(values).length) throw new Error('请至少填写一项内容。');
-      if (entry) await api(path + '/' + url(entry.id), { values, expectedRevision: entry.revision }, 'PATCH');
-      else await api(path, { values });
+      if (entry) await api(path + '/' + url(entry.id), { values, expectedRevision: entry.revision, recordUserEdits: true }, 'PATCH');
+      else await api(path, { values, recordUserEdits: true });
       await actions.refresh();
     });
     if (entry) {
@@ -415,7 +415,18 @@ export const home = actions => {
     }
   }
 
-  function entriesTable(c, entries, view, route) {
+  function entriesTable(c, entries, view, route, emptyReason = '还没有条目。') {
+    const hasFavorite = c.fields.some(f => f.id === 'favorite');
+    const hasHidden = c.fields.some(f => f.id === 'hidden');
+    const isYes = v => ['是', 'true', '1', '已收藏', '已隐藏', '忽略'].includes(String(v ?? '').toLowerCase());
+    const toggleField = async (e, fieldId, nextVal) => {
+      await api(route + '/' + url(e.id), {
+        values: { [fieldId]: nextVal },
+        expectedRevision: e.revision,
+        recordUserEdits: true
+      }, 'PATCH');
+      await actions.refresh();
+    };
     const cell = (f, e) => {
       const value = e.values[f.id];
       if (f.type === 'attachment' && value) {
@@ -424,23 +435,46 @@ export const home = actions => {
       if (f.type === 'record' && value) {
         return btn('打开记录', async () => display('记录', recordRow(await api('/records/' + url(value)))), 'ghost btn-xs');
       }
+      if (typeof value === 'string' && /^https?:\/\//i.test(value.trim())) {
+        try {
+          const parsed = new URL(value.trim());
+          if (['http:', 'https:'].includes(parsed.protocol)) {
+            const a = el('a', '', parsed.hostname + (parsed.pathname.length > 1 ? parsed.pathname.slice(0, 28) : ''));
+            a.href = parsed.href;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            return a;
+          }
+        } catch {}
+      }
       return value == null ? '—' : String(value);
     };
-    if (!entries.length) return empty('还没有条目。');
-    const edit = e => btn('编辑条目', () => entryForm(c, route, e), 'ghost btn-xs');
+    if (!entries.length) return empty(emptyReason);
+    const rowOps = e => {
+      const ops = [btn('编辑条目', () => entryForm(c, route, e), 'ghost btn-xs')];
+      if (hasFavorite) {
+        const fav = isYes(e.values.favorite);
+        ops.push(btn(fav ? '取消收藏' : '收藏', () => toggleField(e, 'favorite', fav ? '否' : '是'), fav ? 'secondary btn-xs' : 'ghost btn-xs'));
+      }
+      if (hasHidden) {
+        const hid = isYes(e.values.hidden);
+        ops.push(btn(hid ? '恢复显示' : '忽略', () => toggleField(e, 'hidden', hid ? '否' : '是'), 'ghost btn-xs'));
+      }
+      return el('div', 'actions', ...ops);
+    };
     if (view === 'list') {
       return el('div', '', ...entries.map(e => el('article', 'record',
         ...c.fields.map(f => el('p', '', el('small', '', f.name + '　'), cell(f, e))),
-        edit(e)
+        rowOps(e)
       )));
     }
     return el('div', 'table-scroll', el('table', '',
       el('thead', '', el('tr', '', ...c.fields.map(f => el('th', '', f.name)), el('th', '', '操作'))),
-      el('tbody', '', ...entries.map(e => el('tr', '', ...c.fields.map(f => el('td', '', cell(f, e))), el('td', '', edit(e)))))
+      el('tbody', '', ...entries.map(e => el('tr', '', ...c.fields.map(f => el('td', '', cell(f, e))), el('td', '', rowOps(e)))))
     ));
   }
 
-  async function section(block, space, brief, timeline) {
+  async function section(block, space, brief, timeline, dynamicMeta = null) {
     const config = block.config || {};
     const sectionEl = el('section', '', el('h3', '', block.title || ({
       brief: '当前要求', timeline: '最近进度', collection: '资料', text: '正文', 'source-card': '资料出处', reference: '来源引用'
@@ -482,11 +516,72 @@ export const home = actions => {
       if (!c) return sectionEl;
       const route = '/collections/' + url(c.id) + '/entries';
       const data = await api(route + '?blockId=' + url(block.id));
-      sectionEl.append(btn('添加条目', () => entryForm(c, route), 'secondary btn-xs', 'plus'));
-      if (data.groups?.length) {
-        for (const g of data.groups) sectionEl.append(el('h4', '', g.value || '未分组'), entriesTable(c, g.items, config.view, route));
+      const rawItems = items(data);
+      const hasRichFilters = !config.filter && (c.fields.some(f => f.id === 'category' || f.id === 'status' || f.id === 'favorite' || f.id === 'hidden'));
+      const emptyReason = dynamicMeta?.emptyReason || '还没有条目。';
+      const toolbar = el('div', 'actions', btn('添加条目', () => entryForm(c, route), 'secondary btn-xs', 'plus'));
+      sectionEl.append(toolbar);
+      if (hasRichFilters && !data.groups?.length) {
+        const host = el('div');
+        const categoryField = c.fields.find(f => f.id === 'category');
+        const statusField = c.fields.find(f => f.id === 'status');
+        const hasIssueDate = c.fields.some(f => f.id === 'issueDate');
+        const filterState = { tab: 'active', category: '', status: '', q: '' };
+        const isYes = v => ['是', 'true', '1'].includes(String(v ?? '').toLowerCase());
+        const latestDate = hasIssueDate
+          ? rawItems.map(e => String(e.values.issueDate || '')).filter(Boolean).sort().at(-1) || ''
+          : '';
+        const renderFiltered = () => {
+          const list = rawItems.filter(e => {
+            if (filterState.tab === 'active' && isYes(e.values.hidden)) return false;
+            if (filterState.tab === 'today' && (isYes(e.values.hidden) || (latestDate && e.values.issueDate !== latestDate))) return false;
+            if (filterState.tab === 'favorite' && !isYes(e.values.favorite)) return false;
+            if (filterState.tab === 'hidden' && !isYes(e.values.hidden)) return false;
+            if (filterState.category && String(e.values.category ?? '') !== filterState.category) return false;
+            if (filterState.status && String(e.values.status ?? '') !== filterState.status) return false;
+            if (filterState.q && !Object.values(e.values).some(v => v != null && String(v).toLowerCase().includes(filterState.q))) return false;
+            return true;
+          });
+          host.replaceChildren(entriesTable(c, list, config.view, route, rawItems.length ? '当前筛选条件下没有匹配条目。' : emptyReason));
+        };
+        const tabs = [
+          ['active', '可见全部'],
+          ...(hasIssueDate ? [['today', latestDate ? '本期 (' + latestDate + ')' : '今日']] : []),
+          ...(c.fields.some(f => f.id === 'favorite') ? [['favorite', '收藏']] : []),
+          ...(c.fields.some(f => f.id === 'hidden') ? [['hidden', '已忽略']] : [])
+        ];
+        const tabButtons = tabs.map(([id, label]) => {
+          const b = btn(label, () => {
+            filterState.tab = id;
+            tabButtons.forEach((tb, idx) => { tb.className = tabs[idx][0] === id ? 'secondary btn-xs' : 'ghost btn-xs'; });
+            renderFiltered();
+          }, id === 'active' ? 'secondary btn-xs' : 'ghost btn-xs');
+          return b;
+        });
+        toolbar.append(...tabButtons);
+        if (categoryField?.options?.length) {
+          const sel = el('select');
+          sel.append(Object.assign(el('option', '', '全部类别'), { value: '' }), ...categoryField.options.map(o => Object.assign(el('option', '', o), { value: o })));
+          sel.onchange = () => { filterState.category = sel.value; renderFiltered(); };
+          toolbar.append(sel);
+        }
+        if (statusField?.options?.length) {
+          const sel = el('select');
+          sel.append(Object.assign(el('option', '', '全部状态'), { value: '' }), ...statusField.options.map(o => Object.assign(el('option', '', o), { value: o })));
+          sel.onchange = () => { filterState.status = sel.value; renderFiltered(); };
+          toolbar.append(sel);
+        }
+        const searchBox = el('input');
+        searchBox.type = 'search';
+        searchBox.placeholder = '按关键词筛选…';
+        searchBox.oninput = () => { filterState.q = searchBox.value.trim().toLowerCase(); renderFiltered(); };
+        toolbar.append(searchBox);
+        renderFiltered();
+        sectionEl.append(host);
+      } else if (data.groups?.length) {
+        for (const g of data.groups) sectionEl.append(el('h4', '', g.value || '未分组'), entriesTable(c, g.items, config.view, route, emptyReason));
       } else {
-        sectionEl.append(entriesTable(c, items(data), config.view, route));
+        sectionEl.append(entriesTable(c, rawItems, config.view, route, emptyReason));
       }
     }
 
@@ -545,17 +640,34 @@ export const home = actions => {
     }
 
     if (!project) throw new Error('找不到此项目。');
-    const [space, brief, timeline, workspaces, specsRes, teamsRes, delivsRes] = await Promise.all([
+    const [space, brief, timeline, workspaces, specsRes, teamsRes, delivsRes, schedsRes] = await Promise.all([
       api('/spaces/' + url(project.spaceId)),
       personal ? null : api('/projects/' + url(pid) + '/brief'),
       personal ? [] : api('/projects/' + url(pid) + '/timeline'),
       personal ? null : api('/projects/' + url(pid) + '/workspaces'),
       personal ? null : api('/projects/' + url(pid) + '/specs').catch(() => ({ items: [] })),
       personal ? null : api('/teams?projectId=' + url(pid)).catch(() => ({ items: [] })),
-      personal ? null : api('/deliverables?projectId=' + url(pid)).catch(() => ({ items: [] }))
+      personal ? null : api('/deliverables?projectId=' + url(pid)).catch(() => ({ items: [] })),
+      personal ? null : api('/automations/schedules?projectId=' + url(pid)).catch(() => ({ items: [] }))
     ]);
+    const dynamicSchedules = items(schedsRes).filter(s => s.state !== 'cancelled' && s.authScope?.spaceDelivery);
+    const primarySchedule = dynamicSchedules[0] || null;
+    const latestOcc = primarySchedule
+      ? items(await api('/automations/schedules/' + url(primarySchedule.id) + '/occurrences?limit=1').catch(() => ({ items: [] })))[0] || null
+      : null;
+    const dynamicMeta = primarySchedule ? {
+      schedule: primarySchedule,
+      latestOcc,
+      emptyReason: primarySchedule.lastError
+        ? '最近一次更新失败：' + primarySchedule.lastError
+        : !primarySchedule.lastRunAt
+          ? '该动态空间已绑定自动更新计划（' + primarySchedule.name + '），尚未执行首次更新，可点击上方“立即刷新”运行。'
+          : latestOcc?.deliveryJson?.status === 'delivered_empty'
+            ? '最近一次来源核验正常（' + at(primarySchedule.lastRunAt) + '），本期无新增条目。'
+            : '当前暂无条目，最近运行：' + at(primarySchedule.lastRunAt)
+    } : null;
     const page = space.structure.pages.find(p => p.id === state.page) || space.structure.pages[0];
-    const blocks = await Promise.all(page.blocks.map(b => section(b, space, brief, items(timeline))));
+    const blocks = await Promise.all(page.blocks.map(b => section(b, space, brief, items(timeline), dynamicMeta)));
     if (!actions.current(serial)) return;
 
     const specCount = items(specsRes).length;
@@ -619,9 +731,41 @@ export const home = actions => {
       );
     }
 
+    let dynamicBar = null;
+    if (primarySchedule) {
+      const delivery = latestOcc?.deliveryJson || null;
+      const statusText = [
+        '动态更新：' + primarySchedule.name,
+        primarySchedule.state === 'active' ? '运行中' : primarySchedule.state,
+        primarySchedule.lastRunAt ? '最近更新 ' + at(primarySchedule.lastRunAt) : '尚未运行',
+        delivery?.summary ? delivery.summary : (primarySchedule.lastError ? '错误：' + primarySchedule.lastError : '')
+      ].filter(Boolean).join(' · ');
+      const showHistory = async () => {
+        const occs = items(await api('/automations/schedules/' + url(primarySchedule.id) + '/occurrences?limit=15'));
+        display('动态空间运行与来源核验记录', ...(occs.length ? occs.map(o => el('div', 'record',
+          el('strong', '', [o.status, at(o.startedAt || o.plannedAt)].filter(Boolean).join(' · ')),
+          o.deliveryJson?.summary ? el('p', 'text', o.deliveryJson.summary) : null,
+          o.resultSummary ? el('p', 'text', o.resultSummary) : null,
+          o.error ? el('small', 'muted', '原因：' + o.error) : null
+        )) : [empty('尚无运行记录。')]));
+      };
+      dynamicBar = el('div', 'project-chat-bar',
+        el('span', 'project-chat-bar-title', statusText),
+        el('div', 'actions',
+          btn('立即刷新', async () => {
+            await api('/automations/schedules/' + url(primarySchedule.id) + '/run', {});
+            notice('已触发本期刷新，完成后页面会自动更新。');
+            await actions.refresh();
+          }, 'primary btn-xs'),
+          btn('运行与来源记录', showHistory, 'ghost btn-xs')
+        )
+      );
+    }
+
     const useTheme = space.structure.theme;
     const holder = el('div', 'page',
       pages,
+      dynamicBar,
       projectChatBar,
       el('div', 'space-actions actions',
         btn('写记录', () => newRecord(personal ? null : pid), 'primary btn-sm', 'edit'),

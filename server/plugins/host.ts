@@ -92,7 +92,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     const next={...state,mcp,revision:state.revision+1}
     writeLocal(dir,stateFile,next)
     state=next
-  },snapshot,safe,options)
+  },snapshot,safe,{...options,dataDir:dir})
   function save(name:string,value:Entry|undefined,changed=false){
     if(configurationError)fail(configurationError,409)
     const entries={...state.entries}
@@ -160,6 +160,14 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
               const grants=c.principal?.subbotPermissions
               if(!grants?.allowedPlugins.includes(manifest.id))return false
               if(tool.network&&(!grants.allowExternalShare||!c.model||!(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)))return false
+            }else if(c.actor==='system'){
+              // Only built-in public web tools are allowed in verified background turns, never arbitrary external JS plugins.
+              const bgWeb=c.principal?.backgroundAuth?.webSearch
+              if(pkg.source!=='bundled'||manifest.id!=='web'||!bgWeb?.enabled)return false
+              if(c.principal?.executorKind==='subbot'){
+                const grants=c.principal.subbotPermissions
+                if(!grants?.allowedPlugins.includes('web')||!grants.allowExternalShare)return false
+              }
             }else if(c.actor!=='user')return false
             return (!pkg.projectId||pkg.projectId===c.thread.projectId)&&
               (!c.model||tool.network==='network.public'||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal))
@@ -167,7 +175,15 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
           execute:async(c,args)=>withLiveCall(()=>tool.execute(args,{actor:c.actor,executorId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
             threadId:c.thread.id,messageId:c.current.id,projectId:c.thread.projectId,
             taskId:c.coordination?.taskId??c.thread.taskId??undefined,runId:c.coordination?.runId,
-            signal:c.signal,maxResultBytes:7500,requestText:c.current.text,authorizedDestinations:[...(c.webDestinations??[])]}))}),{pluginId:manifest.id}))
+            signal:c.signal,maxResultBytes:7500,requestText:c.current.text,authorizedDestinations:[...(c.webDestinations??[])],
+            ...(c.actor==='system'&&c.principal?.backgroundAuth?.webSearch?.enabled?{backgroundWebAuth:{
+              enabled:true,
+              sourceKind:c.principal.backgroundAuth.sourceKind,
+              sourceId:c.principal.backgroundAuth.sourceId,
+              topic:c.principal.backgroundAuth.webSearch.topic,
+              allowedDomains:c.principal.backgroundAuth.webSearch.allowedDomains,
+              seedUrls:c.principal.backgroundAuth.webSearch.seedUrls
+            }}:{})}))}),{pluginId:manifest.id}))
       },
       registerProvider(provider){
         permitted('providers')

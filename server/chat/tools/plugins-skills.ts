@@ -29,7 +29,7 @@ export const pluginsSkillsTools: Tool[] = [
     }
   }),
   define('skill_read', '按 ID 读取 Skill 正文或 references/、assets/ 中的文本', { id: 'string', path: 'string' }, ['id'], {
-    allowed: c => (c.actor === 'user' || isSubbot(c)) && canShareScope(c),
+    allowed: c => (c.actor === 'user' || isSubbot(c) || c.actor === 'system') && canShareScope(c),
     execute: (c, a) => {
       const skill = c.plugins?.skills(c.thread.projectId).find(s => s.id === a.id)
       if (!skill) fail('当前范围内没有该 Skill', 404)

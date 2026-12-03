@@ -8,15 +8,16 @@ import { Agent } from 'undici'
 import type { Core } from '../chat/tools.ts'
 import { fail, required } from '../db/index.ts'
 import { homeApi } from '../home/index.ts'
-import { browserLaunchOptions, browserOrigin, browserTools, browserVersion, browserWrites, checkBrowserArgs, openBrowserMcp } from './browser-mcp.ts'
+import { browserLaunchOptions, browserOrigin, browserTools, browserVersion, browserWrites, checkBrowserArgs, openBrowserMcp, resetPersistentBrowserProfile } from './browser-mcp.ts'
 import { addressAllowed, checkedAddresses, networkUrl } from './http.ts'
 import { parseTool, toolEntry, type RegisteredTool } from './registry.ts'
 
 type Kind='browser'|'github'|'context7'|'stdio'|'http'
 type Profile={id:string;kind:Kind;enabled:boolean;tools:string[];projectId?:string;keyEnv?:string;
-  endpoint?:string;command?:string;args?:string[];origins?:string[];writeOrigin?:string;repositories?:string[]}
+  endpoint?:string;command?:string;args?:string[];origins?:string[];writeOrigin?:string;repositories?:string[];
+  persistent?:boolean;profileName?:string;downloadDir?:string}
 export type McpProfiles=Record<string,Profile>
-type Options={testOrigin?:string}
+type Options={testOrigin?:string;dataDir?:string}
 type Session={client:Client;browser?:Awaited<ReturnType<typeof openBrowserMcp>>;
   closed:boolean;lastUse:number;busy:boolean;ready:Promise<void>;close():Promise<void>}
 type Catalog={tools:Tool[];version?:string;name?:string}
@@ -251,10 +252,21 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
     onChange()
   }
 
+  const browserProfilesBase=options.dataDir?join(options.dataDir,'browser-profiles'):join(tmpdir(),'maoqiu-browser-profiles')
+  const persistentProfileDir=(profile:Profile)=>{
+    const clean=(profile.profileName||profile.id).replace(/[^a-zA-Z0-9_-]/g,'-').slice(0,48)||'default'
+    return join(browserProfilesBase,clean)
+  }
+
   async function connectSession(profile:Profile,key:string,signal:AbortSignal):Promise<Session>{
     signal.throwIfAborted()
     const browser=profile.kind==='browser'?
-      await openBrowserMcp(new Set(profile.origins),profile.writeOrigin,options.testOrigin):undefined
+      await openBrowserMcp(
+        new Set(profile.origins),
+        profile.writeOrigin,
+        options.testOrigin,
+        profile.persistent?{profileDir:persistentProfileDir(profile),downloadDir:profile.downloadDir}:undefined
+      ):undefined
     const pipe=browser??(profile.kind==='stdio'?await stdioTransport(profile):await httpTransport(profile,options))
     const client=new Client({name:'maoqiu-workbench',version:'1.0.0'},{listChanged:{tools:{onChanged(error,definitions){
       if(!error&&definitions&&profile.kind!=='browser')updateCatalog(profile,{tools:definitions,version:client.getServerVersion()?.version,
@@ -311,7 +323,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
   async function invoke(profile:Profile,tool:Tool,args:Record<string,unknown>,caller:AbortSignal,c?:Core){
     checkedArgs(profile,tool,args)
     const started=Date.now(),revokeSignal=profileSignal(profile.id),signal=AbortSignal.any([caller,revokeSignal,AbortSignal.timeout(25_000)])
-    const key=profile.id+':'+(profile.kind==='browser'?(c?JSON.stringify([c.principal?.executorId??'main',c.thread.projectId??null,c.thread.id]):'test'):'service')
+    const key=profile.id+':'+(profile.kind==='browser'?(profile.persistent?'persistent':(c?JSON.stringify([c.principal?.executorId??'main',c.thread.projectId??null,c.thread.id]):'test')):'service')
     let session:Session|undefined,reserved=false
     try{
       session=await sessionFor(profile,key,revokeSignal)
@@ -376,11 +388,24 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         config.writeOrigin=browserOrigin(required(body.writeOrigin,'表单写入站点'),options.testOrigin)
         if(!config.origins.includes(config.writeOrigin))fail('表单写入站点须包含在允许的站点中')
       }
+      if(body.persistent===true){
+        config.persistent=true
+        if(typeof body.profileName==='string'&&body.profileName.trim()){
+          const pn=body.profileName.trim()
+          if(!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,40}$/.test(pn))fail('浏览器持久化 profileName 仅支持字母、数字、下划线和短横线')
+          config.profileName=pn
+        }
+        if(typeof body.downloadDir==='string'&&body.downloadDir.trim()){
+          const dd=body.downloadDir.trim()
+          if(!isAbsolute(dd)||isUnc(dd)||/[\r\n\0]/.test(dd))fail('下载目录须为本机绝对路径')
+          config.downloadDir=dd
+        }
+      }
     }
     return config
   }
   async function inspect(profile:Profile,signal:AbortSignal){
-    const key=profile.id+':'+(profile.kind==='browser'?'test':'service')
+    const key=profile.id+':'+(profile.kind==='browser'?(profile.persistent?'persistent':'test'):'service')
     const lifetime=profileSignal(profile.id)
     try{
       signal.throwIfAborted()
@@ -439,9 +464,16 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
           const args=parseTool(entry,JSON.stringify(body.arguments??{}))
           return {...await invoke(current,tool,args,signal),called:true}
         }finally{
-          if(current.kind==='browser')await closeKey(id+':test')
+          if(current.kind==='browser')await closeKey(id+':'+(current.persistent?'persistent':'test'))
           else if(!current.enabled)await revoke(id)
         }
+      }
+      if(body.action==='mcp_browser_reset_profile'){
+        if(current.kind!=='browser')fail('仅浏览器 MCP 支持重置持久化配置',409)
+        await revoke(id)
+        const dir=persistentProfileDir(current)
+        const res=await resetPersistentBrowserProfile(dir,browserProfilesBase)
+        return {id,reset:true,...res}
       }
       if(!['mcp_enable','mcp_disable','mcp_uninstall'].includes(body.action))fail('未知 MCP 管理操作')
       const profiles={...read()}
@@ -455,7 +487,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
       save(profiles)
       refreshTools()
       if(body.action!=='mcp_enable')await revoke(id)
-      else if(current.kind==='browser')await closeKey(id+':test')
+      else if(current.kind==='browser')await closeKey(id+':'+(current.persistent?'persistent':'test'))
       return {id,enabled:profiles[id]?.enabled??false,installed:!!profiles[id]}
     },
     start(){

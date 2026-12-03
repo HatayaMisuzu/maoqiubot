@@ -14,7 +14,19 @@ import { advanceScheduleTimes, assertValidTimeZone, computeInitialNextRun } from
 import { runConditionChecker } from './checkers.ts'
 import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
 import { BUDGET_PRESETS } from '../chat/subbot-execution.ts'
-import type { BudgetPresetId } from '../chat/principal.ts'
+import type { BudgetPresetId, SpaceDeliveryAuth, WebSearchAuth } from '../chat/principal.ts'
+import { networkUrl } from '../plugins/http.ts'
+
+export function localDateInTimeZone(ms: number, timeZone = 'Asia/Shanghai'): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date(ms))
+  const get = (type: string) => parts.find(p => p.type === type)?.value ?? '00'
+  return `${get('year')}-${get('month')}-${get('day')}`
+}
 
 export type ScheduleBudgetConfig = {
   maxStepsPerRun: number
@@ -273,8 +285,89 @@ function validatedWorkThread(db: DatabaseSync, value: unknown, projectId: string
   return String(thread.id)
 }
 
-function scheduleAuthorization(b: any) {
-  const scope: { allowDelegate?: boolean; allowedTools?: string[]; modelId?: string; expiresAt?: string | null } = {}
+function parseSpaceDelivery(db: DatabaseSync, raw: unknown, projectId: string | null): SpaceDeliveryAuth | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  const cfg = configObject(raw, '空间交付配置 spaceDelivery')
+  if (!projectId) fail('空间交付计划必须归属一个具体项目', 403)
+  const targetProjectId = cfg.projectId === undefined ? projectId : required(cfg.projectId, 'spaceDelivery.projectId')
+  if (targetProjectId !== projectId) fail('空间交付配置不能跨项目授权', 403)
+  const projectRow = one(db, 'SELECT id, space_id FROM projects WHERE id=?', projectId)
+  if (!projectRow?.space_id) fail('项目默认空间不存在', 404)
+  const spaceId = cfg.spaceId === undefined ? String(projectRow.space_id) : required(cfg.spaceId, 'spaceDelivery.spaceId')
+  if (spaceId !== String(projectRow.space_id)) fail('空间交付配置必须指向当前项目默认空间', 403)
+  const collectionId = required(cfg.collectionId, 'spaceDelivery.collectionId')
+  if (!one(db, 'SELECT 1 FROM space_collections WHERE id=? AND space_id=?', collectionId, spaceId)) {
+    fail('目标集合不在当前项目空间内', 403)
+  }
+  let issueCollectionId: string | null = null
+  if (cfg.issueCollectionId !== undefined && cfg.issueCollectionId !== null && cfg.issueCollectionId !== '') {
+    issueCollectionId = required(cfg.issueCollectionId, 'spaceDelivery.issueCollectionId')
+    if (!one(db, 'SELECT 1 FROM space_collections WHERE id=? AND space_id=?', issueCollectionId, spaceId)) {
+      fail('本期记录集合不在当前项目空间内', 403)
+    }
+  }
+  const cleanFieldList = (val: unknown, label: string): string[] | undefined => {
+    if (val === undefined || val === null) return undefined
+    if (!Array.isArray(val) || val.length > 40 || !val.every(x => typeof x === 'string' && x.trim().length > 0 && x.trim().length <= 80)) {
+      fail(`${label}须为至多 40 个字段 ID`)
+    }
+    return [...new Set(val.map((x: string) => x.trim()))]
+  }
+  const allowedFields = cleanFieldList(cfg.allowedFields, 'spaceDelivery.allowedFields')
+  const protectedFields = cleanFieldList(cfg.protectedFields, 'spaceDelivery.protectedFields')
+    ?? ['favorite', 'hidden', 'userNote', 'notes']
+  return {
+    projectId,
+    spaceId,
+    collectionId,
+    ...(issueCollectionId ? { issueCollectionId } : {}),
+    ...(allowedFields ? { allowedFields } : {}),
+    protectedFields,
+    requireDeliveryCheck: cfg.requireDeliveryCheck !== false,
+    ...(typeof cfg.issueDateField === 'string' && cfg.issueDateField.trim() ? { issueDateField: cfg.issueDateField.trim() } : {}),
+    ...(typeof cfg.entriesRefField === 'string' && cfg.entriesRefField.trim() ? { entriesRefField: cfg.entriesRefField.trim() } : {})
+  }
+}
+
+function parseWebSearch(raw: unknown): WebSearchAuth | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  const cfg = configObject(raw, '公开搜索授权 webSearch')
+  const enabled = cfg.enabled !== false
+  const topic = enabled ? required(cfg.topic, 'webSearch.topic').slice(0, 400) : String(cfg.topic ?? '').trim().slice(0, 400)
+  let allowedDomains: string[] | undefined
+  if (cfg.allowedDomains !== undefined && cfg.allowedDomains !== null) {
+    if (!Array.isArray(cfg.allowedDomains) || cfg.allowedDomains.length > 20 || !cfg.allowedDomains.every(d => typeof d === 'string' && /^[a-zA-Z0-9.-]{3,120}$/.test(d.trim()))) {
+      fail('webSearch.allowedDomains 须为至多 20 个合法域名')
+    }
+    allowedDomains = [...new Set(cfg.allowedDomains.map((d: string) => d.trim().toLowerCase()))]
+  }
+  let seedUrls: string[] | undefined
+  if (cfg.seedUrls !== undefined && cfg.seedUrls !== null) {
+    if (!Array.isArray(cfg.seedUrls) || cfg.seedUrls.length > 20) fail('webSearch.seedUrls 最多 20 个公开网址')
+    seedUrls = [...new Set(cfg.seedUrls.map((u: unknown) => {
+      const s = required(u, 'webSearch.seedUrl')
+      return networkUrl(s, 'public').href
+    }))]
+  }
+  return {
+    enabled,
+    topic,
+    ...(allowedDomains?.length ? { allowedDomains } : {}),
+    ...(seedUrls?.length ? { seedUrls } : {})
+  }
+}
+
+function scheduleAuthorization(db: DatabaseSync, b: any, projectId: string | null) {
+  const scope: {
+    allowDelegate?: boolean
+    allowedTools?: string[]
+    modelId?: string
+    expiresAt?: string | null
+    spaceDelivery?: SpaceDeliveryAuth | null
+    webSearch?: WebSearchAuth | null
+  } = {}
   if (b.allowDelegate !== undefined) {
     if (typeof b.allowDelegate !== 'boolean') fail('允许委派选项须为布尔值')
     scope.allowDelegate = b.allowDelegate
@@ -301,6 +394,10 @@ function scheduleAuthorization(b: any) {
       scope.expiresAt = new Date(parsed).toISOString()
     }
   }
+  const spaceDelivery = parseSpaceDelivery(db, b.spaceDelivery, projectId)
+  if (spaceDelivery !== undefined) scope.spaceDelivery = spaceDelivery
+  const webSearch = parseWebSearch(b.webSearch)
+  if (webSearch !== undefined) scope.webSearch = webSearch
   return scope
 }
 
@@ -351,6 +448,38 @@ export function classifyScheduleChange(current: any, next: {
   if (prevAuth.expiresAt && (!nextAuth.expiresAt || Date.parse(nextAuth.expiresAt) > Date.parse(prevAuth.expiresAt))) {
     reasons.push('延长计划授权有效期')
   }
+
+  const prevSpace = prevAuth.spaceDelivery ?? null
+  const nextSpace = nextAuth.spaceDelivery ?? null
+  if (!prevSpace && nextSpace) {
+    reasons.push('开启空间集合写入权限')
+  } else if (prevSpace && nextSpace) {
+    if (prevSpace.collectionId !== nextSpace.collectionId || (nextSpace.issueCollectionId ?? null) !== (prevSpace.issueCollectionId ?? null)) {
+      reasons.push('变更空间目标写入集合')
+    }
+    const prevFields = Array.isArray(prevSpace.allowedFields) ? new Set<string>(prevSpace.allowedFields) : null
+    const nextFields = Array.isArray(nextSpace.allowedFields) ? nextSpace.allowedFields : null
+    if (prevFields && (!nextFields || nextFields.some((f: string) => !prevFields.has(f)))) {
+      reasons.push('扩大空间集合可写字段')
+    }
+  }
+
+  const prevWeb = prevAuth.webSearch ?? null
+  const nextWeb = nextAuth.webSearch ?? null
+  if ((!prevWeb || !prevWeb.enabled) && nextWeb?.enabled) {
+    reasons.push('开启后台公开网页检索权限')
+  } else if (prevWeb?.enabled && nextWeb?.enabled) {
+    const prevDomains = Array.isArray(prevWeb.allowedDomains) && prevWeb.allowedDomains.length ? new Set<string>(prevWeb.allowedDomains) : null
+    const nextDomains = Array.isArray(nextWeb.allowedDomains) && nextWeb.allowedDomains.length ? nextWeb.allowedDomains : null
+    if (prevDomains && (!nextDomains || nextDomains.some((d: string) => !prevDomains.has(d)))) {
+      reasons.push('放宽公开网页检索域名范围')
+    }
+    const prevSeeds = new Set<string>(Array.isArray(prevWeb.seedUrls) ? prevWeb.seedUrls : [])
+    const nextSeeds = Array.isArray(nextWeb.seedUrls) ? nextWeb.seedUrls : []
+    if (nextSeeds.some((u: string) => !prevSeeds.has(u))) {
+      reasons.push('新增后台直接读取网页来源')
+    }
+  }
   return { expanded: reasons.length > 0, reasons }
 }
 
@@ -393,7 +522,7 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
   const executorBotId = validateScheduleExecutor(db, dir, requestedExecutor, projectId, opts.plugins, actionKind)
 
   const nextRunAt = computeInitialNextRun(triggerKind, triggerConfig, timezone, nowMs, b.allowPastOnce === true)
-  const authorization = scheduleAuthorization(b)
+  const authorization = scheduleAuthorization(db, b, projectId)
   const sourceMessageId = b.sourceMessageId == null ? null : required(b.sourceMessageId, '来源消息 ID')
   if (sourceMessageId) {
     const srcMsg = one(db, "SELECT id FROM messages WHERE id=? AND threadId=? AND role='user'", sourceMessageId, originThread.id)
@@ -513,7 +642,7 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
   if (editsExecutor && actionKind === 'goal_wake') fail('不能更改目标唤醒计划的执行 Bot', 403)
   const baseAuthScope = {
     ...current.authScope,
-    ...scheduleAuthorization(b),
+    ...scheduleAuthorization(db, b, current.projectId),
     executorBotId,
     actionKind,
     triggerKind,
@@ -688,7 +817,7 @@ export function listOccurrences(db: DatabaseSync, scheduleId: string, limit = 30
   const items = db.prepare(`
     SELECT * FROM automation_occurrences
     WHERE scheduleId=? ORDER BY createdAt DESC, rowid DESC LIMIT ? OFFSET ?
-  `).all(scheduleId, boundedLimit, boundedOffset).map((row: any) => unpack(row, ['eventPayload', 'usageJson']))
+  `).all(scheduleId, boundedLimit, boundedOffset).map((row: any) => unpack(row, ['eventPayload', 'usageJson', 'deliveryJson']))
   return { items }
 }
 
@@ -716,9 +845,11 @@ export function listUnifiedAutomations(db: DatabaseSync, projectId?: string | nu
 export function notifyAutomationOutcome(
   db: DatabaseSync,
   schedule: any,
-  occurrence: { id: string; status: string; resultSummary: string; resultDigest?: string | null; error?: string | null },
+  occurrence: { id: string; status: string; resultSummary: string; resultDigest?: string | null; error?: string | null; delivery?: Record<string, unknown> | null },
   notify?: (body: string) => void
 ) {
+  const existingOcc = one(db, 'SELECT notified FROM automation_occurrences WHERE id=?', occurrence.id)
+  if (existingOcc && Number(existingOcc.notified) === 1) return false
   const policy = String(schedule.notifyPolicy ?? 'on_change')
   if (policy === 'silent') return false
   const isError = ['failed', 'budget_paused', 'uncertain', 'awaiting_approval'].includes(occurrence.status)
@@ -737,6 +868,7 @@ export function notifyAutomationOutcome(
   if (!shouldNotify) return false
   const prefix = schedule.actionKind === 'reminder' ? '定时提醒' : '自动任务'
   const text = `${prefix}「${schedule.name}」· ${occurrence.status === 'completed' ? '已执行' : occurrence.status}${occurrence.resultSummary ? '\n' + occurrence.resultSummary : ''}${occurrence.error ? '\n原因：' + occurrence.error : ''}`
+  const spaceDelivery = schedule.authScope?.spaceDelivery ?? null
   message(
     db,
     String(schedule.originThreadId),
@@ -748,7 +880,10 @@ export function notifyAutomationOutcome(
       occurrenceId: occurrence.id,
       workThreadId: schedule.workThreadId,
       status: occurrence.status,
-      automation: true
+      automation: true,
+      ...(schedule.projectId ? { projectId: schedule.projectId } : {}),
+      ...(spaceDelivery ? { spaceId: spaceDelivery.spaceId, collectionId: spaceDelivery.collectionId } : {}),
+      ...(occurrence.delivery ? { delivery: occurrence.delivery } : {})
     },
     [],
     null,

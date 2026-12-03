@@ -305,3 +305,73 @@ export function initNextGenSchema(db: DatabaseSync) {
     if (!/no such module: fts5|no such tokenizer: trigram/i.test((e as Error).message)) throw e
   }
 }
+
+function addColumnIfMissing(db: DatabaseSync, table: string, column: string, definition: string) {
+  const cols = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c: any) => String(c.name)))
+  if (!cols.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+}
+
+export function initV18AutonomousSchema(db: DatabaseSync) {
+  // Stage 01: Collection stable key upsert & user-edited field ownership
+  addColumnIfMissing(db, 'collection_entries', 'source_key', 'TEXT')
+  addColumnIfMissing(db, 'collection_entries', 'user_edited_fields', "TEXT NOT NULL DEFAULT '[]'")
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS entries_collection_source_key
+    ON collection_entries(collection_id, source_key) WHERE source_key IS NOT NULL;
+  `)
+
+  // Stage 01 & 02: Occurrence delivery verification receipt & rolling call count
+  addColumnIfMissing(db, 'automation_occurrences', 'deliveryJson', 'TEXT')
+  addColumnIfMissing(db, 'automation_occurrences', 'modelCallsUsed', 'INTEGER NOT NULL DEFAULT 0')
+
+  // Stage 02: Long-term maintenance policy, subgoal parent delegation, and transactional event inbox
+  addColumnIfMissing(db, 'goals', 'maintenancePolicy', 'TEXT')
+  addColumnIfMissing(db, 'goals', 'parentGoalId', 'TEXT')
+  addColumnIfMissing(db, 'goals', 'rollingUsageJson', "TEXT NOT NULL DEFAULT '[]'")
+  addColumnIfMissing(db, 'goal_iterations', 'experimentJson', 'TEXT')
+  addColumnIfMissing(db, 'goal_iterations', 'modelCallsUsed', 'INTEGER NOT NULL DEFAULT 0')
+  addColumnIfMissing(db, 'optimization_proposals', 'trialState', 'TEXT')
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS automation_event_inbox(
+      id TEXT PRIMARY KEY,
+      scopeKind TEXT NOT NULL CHECK(scopeKind IN ('schedule','goal')),
+      scopeId TEXT NOT NULL,
+      source TEXT NOT NULL,
+      eventType TEXT NOT NULL,
+      eventId TEXT NOT NULL,
+      eventKey TEXT NOT NULL,
+      projectId TEXT REFERENCES projects(id),
+      payload TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','acked','discarded')),
+      claimedBy TEXT,
+      claimedAt TEXT,
+      settledAt TEXT,
+      settleReason TEXT,
+      createdAt TEXT NOT NULL,
+      UNIQUE(scopeKind, scopeId, source, eventKey)
+    );
+    CREATE INDEX IF NOT EXISTS automation_event_inbox_scope ON automation_event_inbox(scopeKind, scopeId, status, createdAt);
+
+    CREATE TABLE IF NOT EXISTS experience_records(
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      projectId TEXT REFERENCES projects(id),
+      fingerprint TEXT,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      condition TEXT NOT NULL DEFAULT '',
+      outcome TEXT NOT NULL DEFAULT 'success' CHECK(outcome IN ('success','failure','mixed')),
+      stage TEXT NOT NULL DEFAULT 'clue' CHECK(stage IN ('clue','candidate','trial','adopted','reverted','archived')),
+      sourceRef TEXT,
+      skillId TEXT,
+      trialMetricsJson TEXT NOT NULL DEFAULT '{}',
+      usageCount INTEGER NOT NULL DEFAULT 0,
+      verifiedCount INTEGER NOT NULL DEFAULT 0,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS experience_records_scope ON experience_records(scope, stage, updatedAt DESC);
+    CREATE INDEX IF NOT EXISTS experience_records_fp ON experience_records(scope, fingerprint);
+  `)
+}
