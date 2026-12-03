@@ -90,5 +90,39 @@
 
 以下能力已通过自动化单元/集成测试与本地隔离进程验证，但**尚未**在真实外部线上环境运行验收：
 1. **真实第三方大模型 API 与外部公网搜索源**：动态空间搜索与日报生成测试使用本地可控测试站点/模拟模型验证；接入真实 Brave/SearXNG 与外部 API 密钥后的实际抓取效果与配额消耗需用户配置凭据后实测。
-2. **真实跨夜/多天连续墙钟运行**：模拟时钟已验证滚动窗口重置、健康休眠零调用与自唤醒逻辑，但真实跨夜/多天常驻运行及系统睡眠恢复需在实际主机上持续观察。
-3. **外部真实 GitHub 仓库 Webhook/线上 CI 联调**：ETag 304 条件轮询已在本地 HTTP 桩验证，真实 GitHub 仓库权限令牌与在线仓库维护需由用户在授权项目中配置后启用。
+2. **真实跨夜/多天连续墙钟运行与关机后云端执行**：模拟时钟已验证滚动窗口重置、健康休眠零调用与自唤醒逻辑，但真实跨夜/多天常驻运行及系统睡眠恢复需在实际主机上持续观察（本机宿主设计不支持本机关机后云端代跑）。
+3. **外部真实 GitHub 仓库 Webhook/线上 CI 联调与生产实例自动升级**：ETag 304 条件轮询已在本地 HTTP 桩验证，真实 GitHub 仓库令牌联调需由用户在授权项目中配置后启用；生产桌面包不自动覆盖，由用户按需切换。
+
+---
+
+## 五、v18 收尾修复与运行验收记录（2026-12-03）
+
+### 1. 本轮实际修复与关键路径
+- **P0 · CI 基线修复**（`test/v18-stage2-maintenance-entry.test.mjs`）：清理未使用的 `releaseBusyTurn`、`parentGoalId` 声明，并为 `beforeRoll` 补足滚动窗口恢复前后的用量增长断言。
+- **P0 · 自主实验证据绑定与择优闭环**（`server/self-improve/experiments.ts`、`server/goals/index.ts`、`server/chat/system-turn.ts`、`server/self-improve/index.ts`、`server/chat/tools/workbench.ts`）：
+  - 宿主根据目标配置与权威 `project_specs` 独立计算权威 `hostExpectedCriteriaDigest`（模型不能通过篡改、替换或省略 `criteriaDigest` 绕过固定标准）。
+  - 实际运行路径接入 `evaluateCandidateExperiment` 与 `canRetryRejectedHypothesis`：要求候选结论绑定属于本项目/本目标的宿主实质证据（原生命令 `test_exit` / 交付核验 `delivery_check` 等）；无实质证据或仅读文件/写报告时降级为 `defer` + `adoptionStatus: 'unverified'`；区分评价结论与采用状态（无发布授权时最高标 `candidate_ready`，不覆盖稳定分支）；已否决假设仅在存在宿主可定位的新证据（真实事件、任务、规范变更等）时允许重评。
+  - 低风险配置试用（`startLowRiskTrial` / `concludeLowRiskTrial`）：禁止后台仅凭裸 `improved: true` 无前后观察指标自动保留；记录 `appliedValues` 并在重启后可通过 `activeTrials` 找回；回滚时逐字段比对，**绝不覆盖用户在试用期间手动修改的配置**。
+- **P0 · 长期维护预算语义与共享父额度**（`server/goals/index.ts`、`server/chat/system-turn.ts`）：
+  - 区分长期维护未显式设定的累计限额（`cumulativeLimitsExplicit`）与用户显式硬限及旧数据兼容（无标记旧目标不静默放宽）；无累计硬限的长期维护突破原默认 30 轮/400 次/500 步上限，仅受周期滚动预算与单轮分段约束；显式累计硬限达到后不可由周期窗口重置解锁。
+  - 新增 `evaluateGoalEffectiveBudget`、`recordGoalIncrementalUsage` 与同根 `rootBudgetLedgerKey` 局部串行调度：逐次调用实时校验与入账、结算只补差额（零双重记账/零漏记），共享剩余额度为 0 时直接拒绝 `spawnSubgoalFromMaintenance`（移除 `Math.max(1, ...)` 兜底）。
+- **P1 · 动态空间部分交付与重启恢复区分**（`server/chat/system-turn.ts`）：
+  - 修复正常路径「部分来源失败且零新增」被误标 `delivered_empty` 的缺陷，改为明确 `partial`；增加预期 `seedUrls` 未检查检测与执行期增量进度持久化（`phase: 'in_progress' | 'verified'`）。
+  - 重启恢复严格区分三类场景：① 全部写入且宿主已核验、通知前崩溃 → 补完 `completed` 并仅补发一次通知；② 仅部分写入/来源未查完崩溃 → 标 `uncertain` + `partial`（`verifiedByHost: false`），通知明确告知未确认完整交付且支持幂等重跑补齐并保留用户收藏；③ 计划已暂停/修改 → 直接 `cancelled`，绝不以旧授权补写。
+- **P1 · 事件部分消费与长期任务接续**（`server/db/nextgen.ts`、`server/automation/event-inbox.ts`、`server/goals/index.ts`）：
+  - 为 `automation_event_inbox` 补充 `handoffRef` 字段并支持按 `eventIds` 部分确认；进入 `waiting_approval`、`budget_paused`、`blocked`、滚动预算冷却或失败时不再整批误 `ack`，未处理事件释放回 `pending`；防滚动冷却期无限自唤醒。
+- **P1 · 经验学习日常召回闭环**（`server/self-improve/experience.ts`、`server/context/builder.ts`、`server/chat/index.ts`、`server/chat/subbot-runtime.ts`、`server/chat/system-turn.ts`、`server/chat/tools/workbench.ts`）：
+  - 新增轻量 `recallExperiencesForTask`（支持中文 2-gram 相关性检索、严格项目隔离、区分未验证候选与已验证经验、防重复标题堆积与疑似密钥写入拦截），并接入主聊、小毛球与后台目标/自动任务上下文。
+
+### 2. 本地验证结果
+- `npm.cmd run check`：通过（0 错误）
+- `npm.cmd run check:unused`：通过（85 个 JS/CJS/MJS 文件 + TypeScript 源码 0 告警）
+- `npm.cmd run format:check`：通过
+- `node --test test/v18-stage1-dynamic-space.test.mjs test/v18-stage2-maintenance-entry.test.mjs test/v18-stage3-iteration-growth.test.mjs`：14/14 通过
+- `npm.cmd test`：200/201 通过（0 失败，1 跳过）
+- `npm.cmd run test:e2e`：37/37 通过（Playwright Chromium）
+- Windows 桌面独立候选包打包与隔离烟测：`MAOQIU_PACKAGE_OUT=E:\xiaomaoqiu-v18-candidate npm.cmd run package:desktop` 成功构建 `Xiaomaoqiu-win32-x64`（含 `agent-manager.exe` 与许可文件），隔离临时数据目录启动核验主聊/空间/自动化/经验/配置/连接器端点均通过，未覆盖现有 `dist/Xiaomaoqiu-win32-x64` 与生产 `data/`。
+
+### 3. 可投入使用结论与切换/回退路径
+- **结论**：本轮已闭合所有 P0/P1 运行缺口，核心代码与回归测试全部绿灯，**可投入日常实际使用**（真实外部模型 API、Brave/SearXNG 搜索源及 GitHub 仓库凭据需用户按需配置）。
+- **候选包与回退**：临时候选包位于 `E:\xiaomaoqiu-v18-candidate\Xiaomaoqiu-win32-x64\Xiaomaoqiu.exe`。如需更新默认 `dist/Xiaomaoqiu-win32-x64`，先从系统托盘退出旧版工作台，运行 `npm.cmd run package:desktop`（会自动将旧包归档至 `backups/desktop-packages/` 以便随时回退，数据备份可用 `npm.cmd run backup` 或 `scripts/self-update.mjs`）。

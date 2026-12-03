@@ -24,6 +24,7 @@ import { buildContext, recordReportedUsage } from '../context/builder.ts'
 import { isContextLengthError, normalizeUsage } from '../context/budget.ts'
 import { queueCompaction, runCompactionOnce } from '../context/compaction.ts'
 import { contextReset } from './context-boundary.ts'
+import { recallExperiencesForTask } from '../self-improve/experience.ts'
 
 const actions=['reply','delegate','progress','steer','cancel','tool'] as const
 type Decision={action:typeof actions[number],text:string,instanceId:string,taskId:string,goal:string,constraints:string[],doneWhen:string[],summary?:string,tool?:string,arguments?:string,nativeCall?:ToolCall,memoryCandidate?:unknown}
@@ -450,7 +451,11 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           explicitMaterials:meta.explicitMaterials,sharedMaterialIds:meta.sharedMaterialIds,
           attachments:meta.attachments,rawAttachments:attachments,
           tasks:meta.tasks,activeGoals:meta.activeGoals,instances:meta.instances,
-          recentWeb:meta.recentWeb,skills:meta.skills,fileRoots:meta.fileRoots,
+          recentWeb:meta.recentWeb,skills:meta.skills,
+          experiences:(thread.projectId?mayShareProject:maySharePersonal)
+            ?recallExperiencesForTask(db,{projectId:thread.projectId??null,query:String(current.text??''),includeGlobal:maySharePersonal,limit:5})
+            :[],
+          fileRoots:meta.fileRoots,
           budgetPausedJobs:meta.budgetPausedJobs,
           resetSequence,resetVersion:authorizedContext,plugins,
           lastReportedUsage,signal:abort.signal,skipAutoRecall,emergencyTighten

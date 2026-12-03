@@ -196,6 +196,14 @@ test('Stage 01: 主聊一键建立动态空间、后台搜索/写入/宿主交�
         res.writeHead(502).end('partial failure')
         return
       }
+      if (searchMode === 'partial_empty') {
+        if (q.includes('云')) {
+          res.writeHead(502).end('partial failure')
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ results: [] }))
+        return
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ results }))
     })
     mockSearch.listen(0, '0.0.0.0')
@@ -287,6 +295,15 @@ test('Stage 01: 主聊一键建立动态空间、后台搜索/写入/宿主交�
           }
         }
         return { action: 'reply', text: '拦截测试结果：' + JSON.stringify(results.map(r => r.error)) }
+      }
+      if (scenario === 'partial_empty') {
+        if (results.length === 0) {
+          return { action: 'tool', tool: 'web__search', arguments: JSON.stringify({ query: 'AI 免费额度' }) }
+        }
+        if (results.length === 1) {
+          return { action: 'tool', tool: 'web__search', arguments: JSON.stringify({ query: '云服务器优惠' }) }
+        }
+        return { action: 'reply', text: '来源 A 暂无新增，来源 B 查询失败。' }
       }
       if (scenario === 'partial_and_write') {
         if (results.length === 0) {
@@ -466,51 +483,193 @@ test('Stage 01: 主聊一键建立动态空间、后台搜索/写入/宿主交�
     const occPartial = await eventually(async () => (await api('/automations/schedules/' + scheduleId + '/occurrences')).items.find(o => o.id === runPartial.occurrenceId && o.status === 'completed'), 'partial')
     assert.equal(occPartial.deliveryJson.status, 'partial')
     assert.equal(occPartial.deliveryJson.failedSources.length, 1)
+
+    // 9b. Partial source failure + zero new items -> MUST be 'partial', NEVER 'delivered_empty'!
+    searchMode = 'partial_empty'
+    scenario = 'partial_empty'
+    const runPartialEmpty = await api('/automations/schedules/' + scheduleId + '/run', {})
+    const occPartialEmpty = await eventually(async () => (await api('/automations/schedules/' + scheduleId + '/occurrences')).items.find(o => o.id === runPartialEmpty.occurrenceId && o.status === 'completed'), 'partial_empty')
+    assert.equal(occPartialEmpty.deliveryJson.status, 'partial', '部分来源失败且零新增绝不能标成 delivered_empty')
+    assert.equal(occPartialEmpty.deliveryJson.failedSources.length, 1)
+    assert.equal(occPartialEmpty.deliveryJson.writtenEntryIds.length, 0)
+    const issueAfterPartialEmpty = (await api('/collections/' + issueCollectionId + '/entries')).items.find(e => e.sourceKey === `issue:${scheduleId}:2026-12-03`)
+    assert.equal(issueAfterPartialEmpty.values.status, '部分失败')
   }
 
-  // 10. Crash after writing entries, before reporting -> restart reconciles receipt once without duplicating
-  const crashOccId = 'crash-occ-1'
-  const crashDate = '2026-12-05'
+  // 10a. Crash AFTER host verified full delivery, right BEFORE sending notification -> completes & notifies once without duplicating
+  const crashVerifiedOccId = 'crash-occ-verified'
+  const crashDateVerified = '2026-12-05'
   nowMs = Date.parse('2026-12-05T01:00:00.000Z') // 09:00 Asia/Shanghai
-  const startedAt = new Date(nowMs - 5000).toISOString()
-  // Simulate entry already written to collection during an interrupted run
-  await api('/collections/' + collectionId + '/entries/upsert', {
-    sourceKey: 'id:crash-recovered-offer',
-    values: { title: '崩溃前已落盘的活动', category: '开发工具', issueDate: crashDate }
+  const startedVerifiedAt = new Date(nowMs - 5000).toISOString()
+  const verifiedEntry = await api('/collections/' + collectionId + '/entries/upsert', {
+    sourceKey: 'id:crash-verified-offer',
+    values: { title: '核验完成后通知前崩溃的活动', category: '开发工具', issueDate: crashDateVerified }
   })
-  const liveSched = await api('/automations/schedules/' + scheduleId)
-  const triggerMsgId = 'crash-trigger-msg'
-  f.app.db.prepare("INSERT INTO messages(id,threadId,role,kind,text,createdAt) VALUES(?,?,'system','automation_trigger','crash test',?)")
-    .run(triggerMsgId, liveSched.workThreadId, startedAt)
-  const jobRes = f.app.db.prepare("INSERT INTO chat_jobs(threadId,messageId,status,kind,payload) VALUES(?,?,'working','automation_turn',?)")
-    .run(liveSched.workThreadId, triggerMsgId, JSON.stringify({
+  const liveSched1 = await api('/automations/schedules/' + scheduleId)
+  const verifiedDeliveryReceipt = {
+    issueKey: `issue:${scheduleId}:${crashDateVerified}`,
+    projectLocalDate: crashDateVerified,
+    status: 'delivered',
+    phase: 'verified',
+    incomplete: false,
+    occurrenceId: crashVerifiedOccId,
+    verifiedByHost: true,
+    verifiedAt: startedVerifiedAt,
+    projectId,
+    spaceId,
+    collectionId,
+    issueCollectionId,
+    issueEntryId: null,
+    writtenEntryIds: [verifiedEntry.id],
+    createdCount: 1,
+    updatedCount: 0,
+    sourcesChecked: [{ tool: 'web__search', query: 'AI 免费额度', ok: true, count: 1 }],
+    failedSources: [],
+    summary: `${crashDateVerified} 已核验写入 1 条（检查 1 项来源）`
+  }
+  const triggerVerifiedMsgId = 'crash-trigger-verified'
+  f.app.db.prepare("INSERT INTO messages(id,threadId,role,kind,text,createdAt) VALUES(?,?,'system','automation_trigger','crash verified test',?)")
+    .run(triggerVerifiedMsgId, liveSched1.workThreadId, startedVerifiedAt)
+  const jobVerifiedRes = f.app.db.prepare("INSERT INTO chat_jobs(threadId,messageId,status,kind,payload) VALUES(?,?,'working','automation_turn',?)")
+    .run(liveSched1.workThreadId, triggerVerifiedMsgId, JSON.stringify({
       scheduleId,
-      scheduleRevision: liveSched.revision,
+      scheduleRevision: liveSched1.revision,
       executorBotId: 'main',
-      occurrenceId: crashOccId,
+      occurrenceId: crashVerifiedOccId,
       plannedAt: new Date(nowMs).toISOString(),
-      authScope: liveSched.authScope
+      authScope: liveSched1.authScope
     }))
-  f.app.db.prepare(`INSERT INTO automation_occurrences(id,scheduleId,triggerKey,plannedAt,startedAt,status,chatJobId,notified,createdAt)
-    VALUES(?,?,?, ?,?,'running',?,0,?)`).run(crashOccId, scheduleId, 'time:crash-test', new Date(nowMs).toISOString(), startedAt, Number(jobRes.lastInsertRowid), startedAt)
+  f.app.db.prepare(`INSERT INTO automation_occurrences(id,scheduleId,triggerKey,plannedAt,startedAt,status,chatJobId,deliveryJson,notified,createdAt)
+    VALUES(?,?,?, ?,?,'running',?,?,0,?)`).run(
+    crashVerifiedOccId, scheduleId, 'time:crash-verified', new Date(nowMs).toISOString(), startedVerifiedAt,
+    Number(jobVerifiedRes.lastInsertRowid), JSON.stringify(verifiedDeliveryReceipt), startedVerifiedAt
+  )
 
-  const noticesBefore = (await api('/threads/' + mainThread.id)).messages.filter(m => m.data?.occurrenceId === crashOccId).length
-  assert.equal(noticesBefore, 0)
+  const noticesBeforeVerified = (await api('/threads/' + mainThread.id)).messages.filter(m => m.data?.occurrenceId === crashVerifiedOccId).length
+  assert.equal(noticesBeforeVerified, 0)
 
   await f.reopen({ chat: true, chatProvider: provider, clock: () => nowMs })
-  const recoveredOcc = (await api('/automations/schedules/' + scheduleId + '/occurrences')).items.find(o => o.id === crashOccId)
-  assert.equal(recoveredOcc.status, 'completed')
-  assert.equal(recoveredOcc.deliveryJson.verifiedByHost, true)
-  assert.equal(recoveredOcc.notified, 1)
-  const noticesAfter = (await api('/threads/' + mainThread.id)).messages.filter(m => m.data?.occurrenceId === crashOccId).length
-  assert.equal(noticesAfter, 1)
-  // Schedule remains active (not wrongly paused)
+  const recoveredVerified = (await api('/automations/schedules/' + scheduleId + '/occurrences')).items.find(o => o.id === crashVerifiedOccId)
+  assert.equal(recoveredVerified.status, 'completed')
+  assert.equal(recoveredVerified.deliveryJson.verifiedByHost, true)
+  assert.equal(recoveredVerified.deliveryJson.status, 'delivered')
+  assert.equal(recoveredVerified.notified, 1)
+  const noticesAfterVerified = (await api('/threads/' + mainThread.id)).messages.filter(m => m.data?.occurrenceId === crashVerifiedOccId).length
+  assert.equal(noticesAfterVerified, 1)
   assert.equal((await api('/automations/schedules/' + scheduleId)).state, 'active')
-  // Entry not duplicated
-  assert.equal((await api('/collections/' + collectionId + '/entries')).items.filter(e => e.sourceKey === 'id:crash-recovered-offer').length, 1)
+  assert.equal((await api('/collections/' + collectionId + '/entries')).items.filter(e => e.sourceKey === 'id:crash-verified-offer').length, 1)
 
-  // 11. Paused schedule rejects manual/queued writes & legacy reminder still works cleanly
+  // 10b. Crash when Source A wrote an entry but Source B was NOT checked (phase: 'in_progress') ->
+  //      MUST NOT be disguised as 'delivered' or 'completed'; marks uncertain/partial, preserves user favorite, and allows idempotent rerun!
+  const crashPartialOccId = 'crash-occ-partial'
+  const crashDatePartial = '2026-12-06'
+  nowMs = Date.parse('2026-12-06T01:00:00.000Z')
+  const startedPartialAt = new Date(nowMs - 5000).toISOString()
+  const partialEntry = await api('/collections/' + collectionId + '/entries/upsert', {
+    sourceKey: 'https://cloud.example.org/free-ai?promo=dec2026',
+    values: { title: '来源 A 写入后崩溃', category: 'AI额度', issueDate: crashDatePartial }
+  })
+  // User favorites the entry before restart
+  await api('/collections/' + collectionId + '/entries/' + partialEntry.id, {
+    expectedRevision: partialEntry.revision,
+    recordUserEdits: true,
+    values: { favorite: '是', userNote: '崩溃期间收藏保留' }
+  }, { method: 'PATCH' })
+  const liveSched2 = await api('/automations/schedules/' + scheduleId)
+  const inProgressReceipt = {
+    issueKey: `issue:${scheduleId}:${crashDatePartial}`,
+    projectLocalDate: crashDatePartial,
+    status: 'partial',
+    phase: 'in_progress',
+    incomplete: true,
+    occurrenceId: crashPartialOccId,
+    verifiedByHost: false,
+    verifiedAt: startedPartialAt,
+    projectId,
+    spaceId,
+    collectionId,
+    issueCollectionId,
+    issueEntryId: null,
+    writtenEntryIds: [partialEntry.id],
+    createdCount: 1,
+    updatedCount: 0,
+    sourcesChecked: [{ tool: 'web__read', url: 'https://cloud.example.org/source-a', ok: true, count: 1 }],
+    failedSources: [],
+    expectedSeedUrls: ['https://cloud.example.org/source-a', 'https://cloud.example.org/source-b'],
+    uncheckedSeedUrls: ['https://cloud.example.org/source-b'],
+    summary: `${crashDatePartial} 执行中`
+  }
+  const triggerPartialMsgId = 'crash-trigger-partial'
+  f.app.db.prepare("INSERT INTO messages(id,threadId,role,kind,text,createdAt) VALUES(?,?,'system','automation_trigger','crash partial test',?)")
+    .run(triggerPartialMsgId, liveSched2.workThreadId, startedPartialAt)
+  const jobPartialRes = f.app.db.prepare("INSERT INTO chat_jobs(threadId,messageId,status,kind,payload) VALUES(?,?,'working','automation_turn',?)")
+    .run(liveSched2.workThreadId, triggerPartialMsgId, JSON.stringify({
+      scheduleId,
+      scheduleRevision: liveSched2.revision,
+      executorBotId: 'main',
+      occurrenceId: crashPartialOccId,
+      plannedAt: new Date(nowMs).toISOString(),
+      authScope: liveSched2.authScope
+    }))
+  f.app.db.prepare(`INSERT INTO automation_occurrences(id,scheduleId,triggerKey,plannedAt,startedAt,status,chatJobId,deliveryJson,notified,createdAt)
+    VALUES(?,?,?, ?,?,'running',?,?,0,?)`).run(
+    crashPartialOccId, scheduleId, 'time:crash-partial', new Date(nowMs).toISOString(), startedPartialAt,
+    Number(jobPartialRes.lastInsertRowid), JSON.stringify(inProgressReceipt), startedPartialAt
+  )
+
+  await f.reopen({ chat: true, chatProvider: provider, clock: () => nowMs })
+  const recoveredPartial = (await api('/automations/schedules/' + scheduleId + '/occurrences')).items.find(o => o.id === crashPartialOccId)
+  assert.equal(recoveredPartial.status, 'uncertain', '部分写入未核验崩溃不得伪装为 completed')
+  assert.equal(recoveredPartial.deliveryJson.status, 'partial')
+  assert.equal(recoveredPartial.deliveryJson.verifiedByHost, false)
+  assert.equal(recoveredPartial.deliveryJson.incomplete, true)
+  assert.deepEqual(recoveredPartial.deliveryJson.uncheckedSeedUrls, ['https://cloud.example.org/source-b'])
+  const partialNotice = (await api('/threads/' + mainThread.id)).messages.find(m => m.data?.occurrenceId === crashPartialOccId)
+  assert.ok(partialNotice && /部分|未确认完整/.test(partialNotice.text), '恢复后的通知不得把不确定结果描述成完整成功')
+  // Schedule remains active so idempotent rerun can complete the issue while preserving user favorite without duplicating
+  assert.equal((await api('/automations/schedules/' + scheduleId)).state, 'active')
+  searchMode = 'normal'
+  scenario = 'normal'
+  const rerunAfterPartial = await api('/automations/schedules/' + scheduleId + '/run', {})
+  await eventually(async () => (await api('/automations/schedules/' + scheduleId + '/occurrences')).items.find(o => o.id === rerunAfterPartial.occurrenceId && o.status === 'completed'), 'idempotent rerun after partial crash')
+  const entriesAfterIdempotentRerun = (await api('/collections/' + collectionId + '/entries')).items
+  const favEntry = entriesAfterIdempotentRerun.find(e => e.id === partialEntry.id)
+  assert.equal(favEntry.values.favorite, '是', '幂等重跑后必须保留用户收藏')
+  assert.equal(favEntry.values.userNote, '崩溃期间收藏保留')
+  assert.equal(entriesAfterIdempotentRerun.filter(e => e.sourceKey === 'url:https://cloud.example.org/free-ai?promo=dec2026').length, 1, '幂等重跑不得产生重复条目')
+
+  // 10c. User pauses schedule before crash recovery -> restart MUST NOT write or notify completion under stale auth!
+  const crashPausedOccId = 'crash-occ-paused'
+  const crashDatePaused = '2026-12-07'
+  nowMs = Date.parse('2026-12-07T01:00:00.000Z')
+  const startedPausedAt = new Date(nowMs - 5000).toISOString()
+  const liveSchedBeforePause = await api('/automations/schedules/' + scheduleId)
+  const triggerPausedMsgId = 'crash-trigger-paused'
+  f.app.db.prepare("INSERT INTO messages(id,threadId,role,kind,text,createdAt) VALUES(?,?,'system','automation_trigger','crash paused test',?)")
+    .run(triggerPausedMsgId, liveSchedBeforePause.workThreadId, startedPausedAt)
+  const jobPausedRes = f.app.db.prepare("INSERT INTO chat_jobs(threadId,messageId,status,kind,payload) VALUES(?,?,'working','automation_turn',?)")
+    .run(liveSchedBeforePause.workThreadId, triggerPausedMsgId, JSON.stringify({
+      scheduleId,
+      scheduleRevision: liveSchedBeforePause.revision,
+      executorBotId: 'main',
+      occurrenceId: crashPausedOccId,
+      plannedAt: new Date(nowMs).toISOString(),
+      authScope: liveSchedBeforePause.authScope
+    }))
+  f.app.db.prepare(`INSERT INTO automation_occurrences(id,scheduleId,triggerKey,plannedAt,startedAt,status,chatJobId,deliveryJson,notified,createdAt)
+    VALUES(?,?,?, ?,?,'running',?,?,0,?)`).run(
+    crashPausedOccId, scheduleId, 'time:crash-paused', new Date(nowMs).toISOString(), startedPausedAt,
+    Number(jobPausedRes.lastInsertRowid), JSON.stringify({ ...verifiedDeliveryReceipt, issueKey: `issue:${scheduleId}:${crashDatePaused}`, occurrenceId: crashPausedOccId }), startedPausedAt
+  )
+  // User pauses schedule before restart
   await api('/automations/schedules/' + scheduleId + '/pause', {})
+  assert.equal((await api('/automations/schedules/' + scheduleId)).state, 'paused')
+  await f.reopen({ chat: true, chatProvider: provider, clock: () => nowMs })
+  const recoveredPaused = (await api('/automations/schedules/' + scheduleId + '/occurrences')).items.find(o => o.id === crashPausedOccId)
+  assert.equal(recoveredPaused.status, 'cancelled', '计划已暂停时重启恢复不得以旧授权完成或补写')
+  assert.equal((await api('/threads/' + mainThread.id)).messages.filter(m => m.data?.occurrenceId === crashPausedOccId).length, 0)
+
+  // 11. Paused schedule stays paused & legacy reminder still works cleanly
   assert.equal((await api('/automations/schedules/' + scheduleId)).state, 'paused')
   const reminder = await api('/automations/schedules', {
     name: '普通提醒回归测试',

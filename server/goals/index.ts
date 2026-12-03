@@ -19,7 +19,13 @@ import {
   settleInboxEvents,
   type InboxEventRecord
 } from '../automation/event-inbox.ts'
-import { normalizeHypothesisFingerprint } from '../self-improve/experiments.ts'
+import {
+  computeCriteriaDigest,
+  evaluateCandidateExperiment,
+  normalizeHypothesisFingerprint,
+  type ExperimentAdoptionStatus
+} from '../self-improve/experiments.ts'
+import { authoritativeProjectSpecs } from '../subbots/specs.ts'
 
 export type GoalMode = 'goal' | 'iteration' | 'watch'
 export type GoalStatus =
@@ -74,16 +80,25 @@ export type GoalExperimentRecord = {
   baselineRef: string
   candidateRef?: string
   verdict: 'keep' | 'discard' | 'defer'
+  adoptionStatus?: ExperimentAdoptionStatus
+  hostVerified?: boolean
   reason: string
   retryWhen?: string
   evidenceRefs?: string[]
+  verifiedEvidenceRefs?: string[]
   fingerprint?: string
   criteriaDigest?: string
   expectedCriteriaDigest?: string
   complexityDelta?: number
   simplified?: boolean
   tampered?: boolean
+  blockedByRejectedHistory?: boolean
   newEvidenceRef?: string
+  invariantsPassed?: boolean
+  regressionDetected?: boolean
+  improvementMeasured?: boolean
+  equivalentOutcome?: boolean
+  uncertain?: boolean
 }
 
 export type GoalBudgetConfig = {
@@ -95,6 +110,12 @@ export type GoalBudgetConfig = {
   maxTotalTokens: number | null
   maxDurationMsPerIteration: number
   maxWaitMs?: number | null
+  cumulativeLimitsExplicit?: {
+    maxIterations?: boolean
+    maxTotalModelCalls?: boolean
+    maxTotalSteps?: boolean
+    maxTotalTokens?: boolean
+  }
 }
 
 export type GoalBudgetUsed = {
@@ -302,9 +323,16 @@ function propagateUsageToParent(
   }
 }
 
-function parseGoalBudget(raw: any, ceiling?: GoalBudgetConfig, presetId?: BudgetPresetId): GoalBudgetConfig {
+function parseGoalBudget(
+  raw: any,
+  ceiling?: GoalBudgetConfig,
+  presetId?: BudgetPresetId,
+  opts: { isMaintenance?: boolean; existing?: GoalBudgetConfig | null } = {}
+): GoalBudgetConfig {
   const b = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const preset = presetId ? BUDGET_PRESETS[presetId] : null
+  const existing = opts.existing ?? null
+  const isMaintenance = Boolean(opts.isMaintenance)
   const int = (v: unknown, def: number, min: number, max: number) => {
     if (v === undefined || v === null || v === '') return def
     const n = Number(v)
@@ -318,15 +346,55 @@ function parseGoalBudget(raw: any, ceiling?: GoalBudgetConfig, presetId?: Budget
     if (!Number.isSafeInteger(n) || n < min || n > max) fail(`目标令牌上限须为 ${min} 到 ${max} 的整数`)
     return n
   }
+  const isProvided = (v: unknown) => v !== undefined && v !== null && v !== ''
+  const resolveExplicit = (
+    field: 'maxIterations' | 'maxTotalModelCalls' | 'maxTotalSteps' | 'maxTotalTokens',
+    hasValue: boolean
+  ): boolean => {
+    if (b[field] !== undefined) {
+      if (b[field] === null || b[field] === '') return false
+      return hasValue
+    }
+    if (existing) {
+      // Legacy goals without cumulativeLimitsExplicit keep their existing hard limits (never silently loosen).
+      if (existing.cumulativeLimitsExplicit && existing.cumulativeLimitsExplicit[field] !== undefined) {
+        return Boolean(existing.cumulativeLimitsExplicit[field])
+      }
+      return field === 'maxTotalTokens' ? existing.maxTotalTokens != null : true
+    }
+    if (isMaintenance) {
+      // New long-term maintenance goals only enforce cumulative hard limits when explicitly configured.
+      return false
+    }
+    return field === 'maxTotalTokens' ? hasValue : true
+  }
+
+  const maxTotalTokens = optInt(b.maxTotalTokens, existing?.maxTotalTokens ?? defaultGoalBudget.maxTotalTokens, 100, 100_000_000)
   const parsed: GoalBudgetConfig = {
-    maxIterations: int(b.maxIterations, preset?.maxIterations ?? defaultGoalBudget.maxIterations, 1, 500),
-    maxModelCallsPerIteration: int(b.maxModelCallsPerIteration, preset ? Math.min(100, preset.maxModelCalls) : defaultGoalBudget.maxModelCallsPerIteration, 1, 100),
-    maxStepsPerIteration: int(b.maxStepsPerIteration, preset?.maxSteps ?? defaultGoalBudget.maxStepsPerIteration, 1, 150),
-    maxTotalModelCalls: int(b.maxTotalModelCalls, preset?.maxTotalModelCalls ?? defaultGoalBudget.maxTotalModelCalls, 1, 50_000),
-    maxTotalSteps: int(b.maxTotalSteps, preset?.maxTotalSteps ?? defaultGoalBudget.maxTotalSteps, 1, 50_000),
-    maxTotalTokens: optInt(b.maxTotalTokens, defaultGoalBudget.maxTotalTokens, 100, 100_000_000),
-    maxDurationMsPerIteration: int(b.maxDurationMsPerIteration, preset?.maxDurationMs ?? defaultGoalBudget.maxDurationMsPerIteration, 5000, 3_600_000),
-    maxWaitMs: optInt(b.maxWaitMs, 24 * 60 * 60_000, 60_000, 7 * 24 * 60 * 60_000)
+    maxIterations: int(b.maxIterations, existing?.maxIterations ?? preset?.maxIterations ?? defaultGoalBudget.maxIterations, 1, 500),
+    maxModelCallsPerIteration: int(
+      b.maxModelCallsPerIteration,
+      existing?.maxModelCallsPerIteration ?? (preset ? Math.min(100, preset.maxModelCalls) : defaultGoalBudget.maxModelCallsPerIteration),
+      1,
+      100
+    ),
+    maxStepsPerIteration: int(b.maxStepsPerIteration, existing?.maxStepsPerIteration ?? preset?.maxSteps ?? defaultGoalBudget.maxStepsPerIteration, 1, 150),
+    maxTotalModelCalls: int(b.maxTotalModelCalls, existing?.maxTotalModelCalls ?? preset?.maxTotalModelCalls ?? defaultGoalBudget.maxTotalModelCalls, 1, 50_000),
+    maxTotalSteps: int(b.maxTotalSteps, existing?.maxTotalSteps ?? preset?.maxTotalSteps ?? defaultGoalBudget.maxTotalSteps, 1, 50_000),
+    maxTotalTokens,
+    maxDurationMsPerIteration: int(
+      b.maxDurationMsPerIteration,
+      existing?.maxDurationMsPerIteration ?? preset?.maxDurationMs ?? defaultGoalBudget.maxDurationMsPerIteration,
+      5000,
+      3_600_000
+    ),
+    maxWaitMs: optInt(b.maxWaitMs, existing?.maxWaitMs ?? 24 * 60 * 60_000, 60_000, 7 * 24 * 60 * 60_000),
+    cumulativeLimitsExplicit: {
+      maxIterations: resolveExplicit('maxIterations', isProvided(b.maxIterations)),
+      maxTotalModelCalls: resolveExplicit('maxTotalModelCalls', isProvided(b.maxTotalModelCalls)),
+      maxTotalSteps: resolveExplicit('maxTotalSteps', isProvided(b.maxTotalSteps)),
+      maxTotalTokens: resolveExplicit('maxTotalTokens', maxTotalTokens != null)
+    }
   }
   if (ceiling) {
     if (parsed.maxIterations > ceiling.maxIterations || parsed.maxTotalModelCalls > ceiling.maxTotalModelCalls ||
@@ -337,17 +405,241 @@ function parseGoalBudget(raw: any, ceiling?: GoalBudgetConfig, presetId?: Budget
   return parsed
 }
 
-export function isGoalBudgetExceeded(config: GoalBudgetConfig, used: GoalBudgetUsed): string | null {
-  if (used.iterations >= config.maxIterations) return `已达到目标迭代次数上限（${used.iterations}/${config.maxIterations}）`
-  if (used.modelCalls >= config.maxTotalModelCalls) return `已达到累计模型调用上限（${used.modelCalls}/${config.maxTotalModelCalls}）`
-  if (used.toolSteps >= config.maxTotalSteps) return `已达到累计工具步数上限（${used.toolSteps}/${config.maxTotalSteps}）`
-  if (config.maxTotalTokens != null) {
+export function isGoalBudgetExceeded(
+  config: GoalBudgetConfig,
+  used: GoalBudgetUsed,
+  opts: { isMaintenance?: boolean } = {}
+): string | null {
+  const explicit = config.cumulativeLimitsExplicit
+  const checkCumulative = (field: 'maxIterations' | 'maxTotalModelCalls' | 'maxTotalSteps' | 'maxTotalTokens') => {
+    if (!opts.isMaintenance) return true
+    // Legacy maintenance goals created before cumulativeLimitsExplicit retain original limits (never silently widen).
+    if (!explicit) return true
+    return explicit[field] === true
+  }
+  if (checkCumulative('maxIterations') && used.iterations >= config.maxIterations) {
+    return `已达到目标迭代次数上限（${used.iterations}/${config.maxIterations}）`
+  }
+  if (checkCumulative('maxTotalModelCalls') && used.modelCalls >= config.maxTotalModelCalls) {
+    return `已达到累计模型调用上限（${used.modelCalls}/${config.maxTotalModelCalls}）`
+  }
+  if (checkCumulative('maxTotalSteps') && used.toolSteps >= config.maxTotalSteps) {
+    return `已达到累计工具步数上限（${used.toolSteps}/${config.maxTotalSteps}）`
+  }
+  if (checkCumulative('maxTotalTokens') && config.maxTotalTokens != null) {
     if (used.totalTokens >= config.maxTotalTokens) return `已达到累计令牌上限（${used.totalTokens}/${config.maxTotalTokens}）`
     if (used.unknownUsageCalls > 0 && used.unknownUsageCalls * 2000 + used.totalTokens >= config.maxTotalTokens) {
       return `存在 ${used.unknownUsageCalls} 次未报告用量的调用，按保守上限已触及目标令牌限额`
     }
   }
   return null
+}
+
+export function rootBudgetLedgerKey(db: DatabaseSync, goalId: string): string {
+  let currentId = goalId
+  const seen = new Set<string>([currentId])
+  for (let i = 0; i < 6; i++) {
+    const row = one(db, 'SELECT parentGoalId FROM goals WHERE id=?', currentId)
+    const parentId = row?.parentGoalId ? String(row.parentGoalId) : null
+    if (!parentId || seen.has(parentId)) break
+    seen.add(parentId)
+    currentId = parentId
+  }
+  return currentId
+}
+
+export function computeGoalCriteriaDigest(db: DatabaseSync, goal: any): string {
+  const specSnapshot = goal?.projectId ? authoritativeProjectSpecs(db, String(goal.projectId)) : null
+  const criteria = Array.isArray(goal?.acceptanceCriteria) ? goal.acceptanceCriteria.map(String) : []
+  const checks = Array.isArray(goal?.acceptanceChecks)
+    ? goal.acceptanceChecks.map((c: any) => JSON.stringify(c))
+    : []
+  const constraints = Array.isArray(goal?.constraints) ? goal.constraints.map(String) : []
+  return computeCriteriaDigest({
+    objective: String(goal?.goalText || goal?.title || ''),
+    checks: [...criteria, ...checks],
+    invariants: constraints,
+    directionDigest: specSnapshot?.versionDigest ?? null
+  })
+}
+
+export function evaluateGoalEffectiveBudget(
+  db: DatabaseSync,
+  goalId: string,
+  nowMs: number,
+  extraDelta: Partial<{ iterations: number; modelCalls: number; toolSteps: number; totalTokens: number; unknownUsageCalls: number }> = {}
+): {
+  blockedByParent: string | null
+  cumulativeExceeded: string | null
+  rollingExceeded: string | null
+  nextAvailableAt: string | null
+  ownerGoalId: string | null
+  remaining: { modelCalls: number | null; toolSteps: number | null; tokens: number | null }
+} {
+  const chain: any[] = []
+  let curId: string | null = goalId
+  const seen = new Set<string>()
+  for (let i = 0; i < 6 && curId && !seen.has(curId); i++) {
+    seen.add(curId)
+    const g = hydrateGoal(one(db, 'SELECT * FROM goals WHERE id=?', curId))
+    if (!g) break
+    chain.push(g)
+    curId = g.parentGoalId ? String(g.parentGoalId) : null
+  }
+  if (!chain.length) {
+    return {
+      blockedByParent: null,
+      cumulativeExceeded: null,
+      rollingExceeded: null,
+      nextAvailableAt: null,
+      ownerGoalId: null,
+      remaining: { modelCalls: null, toolSteps: null, tokens: null }
+    }
+  }
+
+  let remCalls: number | null = null
+  let remSteps: number | null = null
+  let remTokens: number | null = null
+  const minNullable = (cur: number | null, next: number) => (cur === null ? next : Math.min(cur, next))
+
+  for (let idx = 0; idx < chain.length; idx++) {
+    const g = chain[idx]
+    const isSelf = idx === 0
+    const isMaint = Boolean(g.maintenancePolicy?.enabled)
+    if (!isSelf && ['paused', 'cancelled', 'budget_paused', 'completed', 'failed'].includes(String(g.status))) {
+      return {
+        blockedByParent: `父长期维护委托「${g.title}」当前状态为 ${g.status}，已停止共享额度与子目标执行`,
+        cumulativeExceeded: g.status === 'budget_paused' ? (g.pauseReason || '父目标已触发累计硬预算暂停') : null,
+        rollingExceeded: null,
+        nextAvailableAt: null,
+        ownerGoalId: g.id,
+        remaining: { modelCalls: 0, toolSteps: 0, tokens: 0 }
+      }
+    }
+    const baseUsed: GoalBudgetUsed = { ...emptyGoalBudgetUsed(), ...g.budgetUsed }
+    const projectedUsed: GoalBudgetUsed = {
+      ...baseUsed,
+      iterations: baseUsed.iterations + (isSelf ? Number(extraDelta.iterations || 0) : 0),
+      modelCalls: baseUsed.modelCalls + Number(extraDelta.modelCalls || 0),
+      toolSteps: baseUsed.toolSteps + Number(extraDelta.toolSteps || 0),
+      totalTokens: baseUsed.totalTokens + Number(extraDelta.totalTokens || 0),
+      unknownUsageCalls: baseUsed.unknownUsageCalls + Number(extraDelta.unknownUsageCalls || 0)
+    }
+    const cumLimit = isGoalBudgetExceeded(g.budgetConfig, projectedUsed, { isMaintenance: isMaint })
+    if (cumLimit) {
+      return {
+        blockedByParent: null,
+        cumulativeExceeded: isSelf ? cumLimit : `共享父目标「${g.title}」${cumLimit}`,
+        rollingExceeded: null,
+        nextAvailableAt: null,
+        ownerGoalId: g.id,
+        remaining: { modelCalls: 0, toolSteps: 0, tokens: 0 }
+      }
+    }
+
+    const explicit = g.budgetConfig?.cumulativeLimitsExplicit
+    const hasExplicitCalls = !isMaint || !explicit || explicit.maxTotalModelCalls === true
+    const hasExplicitSteps = !isMaint || !explicit || explicit.maxTotalSteps === true
+    const hasExplicitTokens = (!isMaint || !explicit || explicit.maxTotalTokens === true) && g.budgetConfig?.maxTotalTokens != null
+    if (hasExplicitCalls) remCalls = minNullable(remCalls, Math.max(0, Number(g.budgetConfig.maxTotalModelCalls) - projectedUsed.modelCalls))
+    if (hasExplicitSteps) remSteps = minNullable(remSteps, Math.max(0, Number(g.budgetConfig.maxTotalSteps) - projectedUsed.toolSteps))
+    if (hasExplicitTokens) {
+      const effectiveTok = projectedUsed.totalTokens + projectedUsed.unknownUsageCalls * 2000
+      remTokens = minNullable(remTokens, Math.max(0, Number(g.budgetConfig.maxTotalTokens) - effectiveTok))
+    }
+
+    const extraRolling: RollingUsageEntry[] =
+      (extraDelta.modelCalls || extraDelta.toolSteps || extraDelta.totalTokens || extraDelta.unknownUsageCalls)
+        ? [
+            ...(Array.isArray(g.rollingUsageJson) ? g.rollingUsageJson : []),
+            {
+              at: nowMs,
+              modelCalls: Number(extraDelta.modelCalls || 0),
+              toolSteps: Number(extraDelta.toolSteps || 0),
+              totalTokens: Number(extraDelta.totalTokens || 0),
+              unknownUsageCalls: Number(extraDelta.unknownUsageCalls || 0)
+            }
+          ]
+        : (Array.isArray(g.rollingUsageJson) ? g.rollingUsageJson : [])
+    const rollingCheck = evaluateGoalRollingBudget({ maintenancePolicy: g.maintenancePolicy, rollingUsageJson: extraRolling }, nowMs)
+    if (rollingCheck.exceeded) {
+      return {
+        blockedByParent: null,
+        cumulativeExceeded: null,
+        rollingExceeded: isSelf ? rollingCheck.reason : `共享父目标「${g.title}」${rollingCheck.reason}`,
+        nextAvailableAt: rollingCheck.nextAvailableAt,
+        ownerGoalId: g.id,
+        remaining: { modelCalls: 0, toolSteps: 0, tokens: 0 }
+      }
+    }
+    const rb = g.maintenancePolicy?.rollingBudget
+    if (rb) {
+      if (rb.maxModelCalls != null) remCalls = minNullable(remCalls, Math.max(0, rb.maxModelCalls - rollingCheck.windowUsed.modelCalls))
+      if (rb.maxToolSteps != null) remSteps = minNullable(remSteps, Math.max(0, rb.maxToolSteps - rollingCheck.windowUsed.toolSteps))
+      if (rb.maxTokens != null) remTokens = minNullable(remTokens, Math.max(0, rb.maxTokens - rollingCheck.windowUsed.totalTokens))
+    }
+  }
+
+  return {
+    blockedByParent: null,
+    cumulativeExceeded: null,
+    rollingExceeded: null,
+    nextAvailableAt: null,
+    ownerGoalId: null,
+    remaining: { modelCalls: remCalls, toolSteps: remSteps, tokens: remTokens }
+  }
+}
+
+export function recordGoalIncrementalUsage(
+  db: DatabaseSync,
+  goalId: string,
+  delta: {
+    modelCalls: number
+    toolSteps: number
+    inputTokens: number
+    outputTokens: number
+    totalTokens: number
+    unknownUsageCalls: number
+  },
+  nowMs: number
+) {
+  if (
+    delta.modelCalls <= 0 &&
+    delta.toolSteps <= 0 &&
+    delta.inputTokens <= 0 &&
+    delta.outputTokens <= 0 &&
+    delta.totalTokens <= 0 &&
+    delta.unknownUsageCalls <= 0
+  ) {
+    return
+  }
+  inTransaction(db, () => {
+    const goal = hydrateGoal(one(db, 'SELECT * FROM goals WHERE id=?', goalId))
+    if (!goal) return
+    const used: GoalBudgetUsed = { ...emptyGoalBudgetUsed(), ...goal.budgetUsed }
+    used.modelCalls += delta.modelCalls
+    used.toolSteps += delta.toolSteps
+    used.inputTokens += delta.inputTokens
+    used.outputTokens += delta.outputTokens
+    used.totalTokens += delta.totalTokens
+    used.unknownUsageCalls += delta.unknownUsageCalls
+    const nextRolling = appendRollingUsage(
+      goal.rollingUsageJson,
+      {
+        at: nowMs,
+        modelCalls: delta.modelCalls,
+        toolSteps: delta.toolSteps,
+        totalTokens: delta.totalTokens,
+        unknownUsageCalls: delta.unknownUsageCalls
+      },
+      goal.maintenancePolicy?.rollingBudget?.windowMs
+    )
+    db.prepare('UPDATE goals SET budgetUsed=?, rollingUsageJson=?, updatedAt=? WHERE id=?')
+      .run(JSON.stringify(used), JSON.stringify(nextRolling), new Date(nowMs).toISOString(), goal.id)
+    if (goal.parentGoalId) {
+      propagateUsageToParent(db, goal.parentGoalId, delta, goal.id, nowMs)
+    }
+  })
 }
 
 function cleanList(v: unknown, maxItems = 20, maxLen = 600): string[] {
@@ -405,8 +697,8 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
   const maxNoProgress = Math.max(1, Math.min(20, Number(b.maxNoProgress ?? defaultNoProg) || defaultNoProg))
   const notifyPolicy = String(b.notifyPolicy ?? 'on_change')
   if (!['always', 'on_complete', 'on_change', 'on_error', 'silent'].includes(notifyPolicy)) fail('通知策略无效')
-  const budgetConfig = parseGoalBudget(b.budgetConfig, undefined, presetId)
   const maintenancePolicy = parseMaintenancePolicy(b.maintenancePolicy, null)
+  const budgetConfig = parseGoalBudget(b.budgetConfig, undefined, presetId, { isMaintenance: Boolean(maintenancePolicy?.enabled) })
   const parentGoalId = typeof b.parentGoalId === 'string' && b.parentGoalId.trim() ? b.parentGoalId.trim() : null
 
   // Dedicated isolated execution thread for this Goal so main chat stays clean
@@ -543,21 +835,46 @@ export function spawnSubgoalFromMaintenance(
     if (parentTools && (!requestedTools || requestedTools.some(t => !parentTools.includes(t)))) {
       fail('派生子目标的工具超出父目标授权范围', 403)
     }
-    const remModelCalls = Math.max(1, Number(parent.budgetConfig.maxTotalModelCalls) - Number(parent.budgetUsed.modelCalls))
-    const remSteps = Math.max(1, Number(parent.budgetConfig.maxTotalSteps) - Number(parent.budgetUsed.toolSteps))
-    const remTokens = parent.budgetConfig.maxTotalTokens != null
-      ? Math.max(100, Number(parent.budgetConfig.maxTotalTokens) - Number(parent.budgetUsed.totalTokens))
-      : null
+    const parentBudgetCheck = evaluateGoalEffectiveBudget(db, parent.id, nowMs)
+    if (parentBudgetCheck.blockedByParent) fail(parentBudgetCheck.blockedByParent, 409)
+    if (parentBudgetCheck.cumulativeExceeded) fail(`无法派生子目标：${parentBudgetCheck.cumulativeExceeded}`, 409)
+    if (parentBudgetCheck.rollingExceeded) fail(`无法派生子目标：${parentBudgetCheck.rollingExceeded}`, 409)
+    const { modelCalls: remModelCalls, toolSteps: remSteps, tokens: remTokens } = parentBudgetCheck.remaining
+    if (remModelCalls !== null && remModelCalls <= 0) fail('父目标共享模型调用剩余额度为 0，无法派生可消费任务', 409)
+    if (remSteps !== null && remSteps <= 0) fail('父目标共享工具步数剩余额度为 0，无法派生可消费任务', 409)
+    if (remTokens !== null && remTokens < 100) fail('父目标共享令牌剩余额度不足，无法派生可消费任务', 409)
+
     const reqBudget = input.budgetConfig ?? {}
+    const parentHasExplicitIter = !parent.maintenancePolicy?.enabled ||
+      !parent.budgetConfig.cumulativeLimitsExplicit ||
+      parent.budgetConfig.cumulativeLimitsExplicit.maxIterations === true
+    const maxChildIter = parentHasExplicitIter
+      ? Math.max(1, Number(parent.budgetConfig.maxIterations) - Number(parent.budgetUsed.iterations))
+      : 30
+    const boundCalls = remModelCalls !== null
+      ? Math.min(reqBudget.maxTotalModelCalls ?? Math.min(40, remModelCalls), remModelCalls)
+      : (reqBudget.maxTotalModelCalls ?? 40)
+    const boundSteps = remSteps !== null
+      ? Math.min(reqBudget.maxTotalSteps ?? Math.min(60, remSteps), remSteps)
+      : (reqBudget.maxTotalSteps ?? 60)
+    const boundTokens = remTokens !== null
+      ? Math.min(reqBudget.maxTotalTokens ?? remTokens, remTokens)
+      : (reqBudget.maxTotalTokens ?? null)
     const childBudget: Partial<GoalBudgetConfig> = {
-      maxIterations: Math.min(reqBudget.maxIterations ?? 10, Math.max(1, Number(parent.budgetConfig.maxIterations))),
-      maxModelCallsPerIteration: Math.min(reqBudget.maxModelCallsPerIteration ?? parent.budgetConfig.maxModelCallsPerIteration, parent.budgetConfig.maxModelCallsPerIteration),
-      maxStepsPerIteration: Math.min(reqBudget.maxStepsPerIteration ?? parent.budgetConfig.maxStepsPerIteration, parent.budgetConfig.maxStepsPerIteration),
-      maxTotalModelCalls: Math.min(reqBudget.maxTotalModelCalls ?? Math.min(40, remModelCalls), remModelCalls),
-      maxTotalSteps: Math.min(reqBudget.maxTotalSteps ?? Math.min(60, remSteps), remSteps),
-      maxTotalTokens: remTokens != null
-        ? Math.min(reqBudget.maxTotalTokens ?? remTokens, remTokens)
-        : (reqBudget.maxTotalTokens ?? null),
+      maxIterations: Math.min(reqBudget.maxIterations ?? 10, maxChildIter),
+      maxModelCallsPerIteration: Math.min(
+        reqBudget.maxModelCallsPerIteration ?? parent.budgetConfig.maxModelCallsPerIteration,
+        parent.budgetConfig.maxModelCallsPerIteration,
+        boundCalls
+      ),
+      maxStepsPerIteration: Math.min(
+        reqBudget.maxStepsPerIteration ?? parent.budgetConfig.maxStepsPerIteration,
+        parent.budgetConfig.maxStepsPerIteration,
+        boundSteps
+      ),
+      maxTotalModelCalls: boundCalls,
+      maxTotalSteps: boundSteps,
+      maxTotalTokens: boundTokens,
       maxDurationMsPerIteration: Math.min(reqBudget.maxDurationMsPerIteration ?? parent.budgetConfig.maxDurationMsPerIteration, parent.budgetConfig.maxDurationMsPerIteration)
     }
 
@@ -598,6 +915,12 @@ export function listGoals(db: DatabaseSync, filter: { projectId?: string | null;
 }
 
 function cancelUnstartedGoalTurns(db: DatabaseSync, goalId: string, at: string, reason: string) {
+  const unstarted = db.prepare(`
+    SELECT id FROM goal_iterations WHERE goalId=? AND status='queued' AND startedAt IS NULL
+  `).all(goalId) as { id: string }[]
+  for (const iter of unstarted) {
+    releaseClaimedInboxEvents(db, iter.id)
+  }
   db.prepare(`
     UPDATE chat_jobs SET status='cancelled', operation=NULL
     WHERE kind='goal_turn' AND status IN ('queued','working') AND id IN (
@@ -655,10 +978,15 @@ export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { act
     const notifyPolicy = b.notifyPolicy !== undefined ? String(b.notifyPolicy) : current.notifyPolicy
     if (!['always', 'on_complete', 'on_change', 'on_error', 'silent'].includes(notifyPolicy)) fail('通知策略无效')
     const maxNoProgress = b.maxNoProgress !== undefined ? Math.max(1, Math.min(20, Number(b.maxNoProgress) || 3)) : current.maxNoProgress
-    const budgetConfig = b.budgetConfig !== undefined ? parseGoalBudget({ ...current.budgetConfig, ...b.budgetConfig }) : current.budgetConfig
     const maintenancePolicy = b.maintenancePolicy !== undefined
       ? parseMaintenancePolicy(b.maintenancePolicy, current.maintenancePolicy)
       : current.maintenancePolicy
+    const budgetConfig = b.budgetConfig !== undefined
+      ? parseGoalBudget(b.budgetConfig, undefined, undefined, {
+          isMaintenance: Boolean(maintenancePolicy?.enabled),
+          existing: current.budgetConfig
+        })
+      : current.budgetConfig
     const userNotes = [...(Array.isArray(current.userNotes) ? current.userNotes : [])]
     if (typeof b.appendInstruction === 'string' && b.appendInstruction.trim()) {
       const noteText = b.appendInstruction.trim().slice(0, 2000)
@@ -668,7 +996,7 @@ export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { act
     let status: GoalStatus = current.status
     let pauseReason: string | null = current.pauseReason
     let nextWakeAt: string | null = current.nextWakeAt
-    if (status === 'running' || (status === 'budget_paused' && !isGoalBudgetExceeded(budgetConfig, current.budgetUsed))) {
+    if (status === 'running' || (status === 'budget_paused' && !isGoalBudgetExceeded(budgetConfig, current.budgetUsed, { isMaintenance: Boolean(maintenancePolicy?.enabled) }))) {
       status = current.mode === 'watch' ? 'waiting_schedule' : 'ready'
       pauseReason = null
       if (status === 'ready') nextWakeAt = nowIso
@@ -728,8 +1056,9 @@ export function resumeGoal(db: DatabaseSync, goalId: string, expectedRevision?: 
     if (current.teamId) {
       validateGoalTeam(db, String(current.teamId), current.projectId ?? null)
     }
-    const exceeded = isGoalBudgetExceeded(current.budgetConfig, current.budgetUsed)
-    if (exceeded) fail('无法恢复目标：' + exceeded + '，请先在允许范围内调整预算', 409)
+    const effBudget = evaluateGoalEffectiveBudget(db, goalId, nowMs)
+    if (effBudget.blockedByParent) fail('无法恢复目标：' + effBudget.blockedByParent, 409)
+    if (effBudget.cumulativeExceeded) fail('无法恢复目标：' + effBudget.cumulativeExceeded + '，请先在允许范围内调整预算', 409)
     const at = new Date(nowMs).toISOString()
     repairCancelledGoalTurns(db, at, goalId)
     const dependencyRun = goalDependencyRun(db, current, current.waitingDependency)
@@ -804,6 +1133,13 @@ export function deleteGoal(db: DatabaseSync, goalId: string, confirm = false) {
   return { id: goalId, status: 'deleted' }
 }
 
+export type GoalEventDisposition = {
+  eventId: string
+  status: 'acked' | 'discarded' | 'pending' | 'handed_off'
+  reason?: string
+  handoffRef?: string
+}
+
 export type GoalTurnOutcome = {
   action: 'reply' | 'wait' | 'delegate' | 'request_approval' | 'propose_complete' | 'block' | 'schedule_next' | 'hibernate'
   summary: string
@@ -822,6 +1158,9 @@ export type GoalTurnOutcome = {
   wakeAt?: string
   hibernateReason?: string
   experiment?: GoalExperimentRecord | null
+  handledEventIds?: string[]
+  eventDispositions?: GoalEventDisposition[]
+  spawnedSubgoalIds?: string[]
   waitingDependency?: { kind: 'task' | 'run' | 'event' | 'schedule'; taskId?: string; runId?: string; workThreadId?: string; reason?: string }
   handoffRequired?: boolean
   handoffReason?: 'phase_boundary' | 'context_limit' | 'model_switch' | 'bot_handoff'
@@ -830,6 +1169,15 @@ export type GoalTurnOutcome = {
   usage?: NormalizedUsage | null
   /** Number of provider calls with missing or incomplete usage metadata. */
   unknownUsageCalls?: number
+  /** Usage already incrementally flushed into the goal & parent ledgers during execution. */
+  alreadySettledUsage?: {
+    modelCalls: number
+    toolSteps: number
+    inputTokens: number
+    outputTokens: number
+    totalTokens: number
+    unknownUsageCalls: number
+  }
   taskId?: string | null
   runId?: string | null
   error?: string
@@ -984,20 +1332,24 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         }
       }
 
-      const exceeded = isGoalBudgetExceeded(goal.budgetConfig, goal.budgetUsed)
-      if (exceeded) {
-        db.prepare("UPDATE goals SET status='budget_paused', pauseReason=?, nextWakeAt=NULL, updatedAt=? WHERE id=?")
-          .run(exceeded, nowIso, goal.id)
-        notifyGoalUpdate(db, { ...goal, status: 'budget_paused' }, exceeded, 'paused', opts.notify)
-        changed(db, 'goal', { goalId: goal.id, status: 'budget_paused', reason: exceeded })
+      const budgetCheck = evaluateGoalEffectiveBudget(db, goal.id, clock())
+      if (budgetCheck.blockedByParent) {
+        db.prepare("UPDATE goals SET status='paused', pauseReason=?, nextWakeAt=NULL, updatedAt=? WHERE id=?")
+          .run(budgetCheck.blockedByParent, nowIso, goal.id)
+        changed(db, 'goal', { goalId: goal.id, status: 'paused', reason: budgetCheck.blockedByParent })
         return null
       }
-
-      const rollingCheck = evaluateGoalRollingBudget(goal, clock())
-      if (rollingCheck.exceeded) {
+      if (budgetCheck.cumulativeExceeded) {
+        db.prepare("UPDATE goals SET status='budget_paused', pauseReason=?, nextWakeAt=NULL, updatedAt=? WHERE id=?")
+          .run(budgetCheck.cumulativeExceeded, nowIso, goal.id)
+        notifyGoalUpdate(db, { ...goal, status: 'budget_paused' }, budgetCheck.cumulativeExceeded, 'paused', opts.notify)
+        changed(db, 'goal', { goalId: goal.id, status: 'budget_paused', reason: budgetCheck.cumulativeExceeded })
+        return null
+      }
+      if (budgetCheck.rollingExceeded) {
         db.prepare("UPDATE goals SET status='waiting_schedule', pauseReason=?, nextWakeAt=?, updatedAt=? WHERE id=?")
-          .run(rollingCheck.reason, rollingCheck.nextAvailableAt, nowIso, goal.id)
-        changed(db, 'goal', { goalId: goal.id, status: 'waiting_schedule', reason: rollingCheck.reason, nextWakeAt: rollingCheck.nextAvailableAt })
+          .run(budgetCheck.rollingExceeded, budgetCheck.nextAvailableAt, nowIso, goal.id)
+        changed(db, 'goal', { goalId: goal.id, status: 'waiting_schedule', reason: budgetCheck.rollingExceeded, nextWakeAt: budgetCheck.nextAvailableAt })
         return null
       }
 
@@ -1008,6 +1360,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       const nextIterNum = Math.max(Number(lastIteration?.value ?? 0), Number(goal.iterationCount ?? 0)) + 1
       const latestHandoff = latestValidGoalHandoff(db, goal.id)
       const contextEpoch = latestHandoff ? latestHandoff.contextEpoch : 1
+      const hostCriteriaDigest = computeGoalCriteriaDigest(db, goal)
       const iterId = id()
       const inserted = db.prepare(`
         INSERT OR IGNORE INTO goal_iterations(
@@ -1025,7 +1378,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         'system',
         'goal_trigger',
         `[目标推进第 ${nextIterNum} 轮] ${goal.title}（触发：${triggerKind}${claimedEvents.length ? `，待处理事件 ${claimedEvents.length} 条` : ''}）`,
-        { goalId: goal.id, iterationId: iterId, iterationNumber: nextIterNum, triggerKind, triggerKey, eventData, inboxEvents: claimedEvents, goalRevision: goal.revision },
+        { goalId: goal.id, iterationId: iterId, iterationNumber: nextIterNum, triggerKind, triggerKey, eventData, inboxEvents: claimedEvents, goalRevision: goal.revision, hostCriteriaDigest },
         [],
         null,
         { sender: { kind: 'system', id: 'goal_engine' }, type: 'goal_trigger' }
@@ -1042,7 +1395,8 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         triggerKind,
         triggerKey,
         eventData,
-        inboxEvents: claimedEvents
+        inboxEvents: claimedEvents,
+        hostCriteriaDigest
       }
       const jobRes = db.prepare(`
         INSERT INTO chat_jobs(threadId, messageId, status, kind, payload)
@@ -1070,35 +1424,41 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       if (!goal || !iter || Number(iter.goalRevision) !== expectedRevision || !['queued', 'running'].includes(iter.status)) return
       const started = iter.status === 'running'
 
-      // Always record real usage even if goal was paused/revised mid-flight
-      const used: GoalBudgetUsed = { ...emptyGoalBudgetUsed(), ...goal.budgetUsed }
-      used.iterations += Number(started)
-      used.modelCalls += outcome.modelCallsUsed
-      used.toolSteps += outcome.toolStepsUsed
-      if (outcome.usage?.reported) {
-        used.inputTokens += outcome.usage.inputTokens ?? 0
-        used.outputTokens += outcome.usage.outputTokens ?? 0
-        used.totalTokens += outcome.usage.totalTokens ?? ((outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0))
-      }
-      const deltaInputTokens = outcome.usage?.reported ? (outcome.usage.inputTokens ?? 0) : 0
-      const deltaOutputTokens = outcome.usage?.reported ? (outcome.usage.outputTokens ?? 0) : 0
-      const deltaTotalTokens = outcome.usage?.reported ? (outcome.usage.totalTokens ?? (deltaInputTokens + deltaOutputTokens)) : 0
+      // Always record only the unsettled delta so incremental ledger writes and final settlement never double-count.
+      const totalInputTokens = outcome.usage?.reported ? (outcome.usage.inputTokens ?? 0) : 0
+      const totalOutputTokens = outcome.usage?.reported ? (outcome.usage.outputTokens ?? 0) : 0
+      const totalTokens = outcome.usage?.reported ? (outcome.usage.totalTokens ?? (totalInputTokens + totalOutputTokens)) : 0
       const partialUsage = outcome.usage?.reported &&
         (outcome.usage.inputTokens == null || outcome.usage.outputTokens == null || outcome.usage.totalTokens == null)
-      const deltaUnknownCalls = outcome.unknownUsageCalls ?? ((partialUsage || !outcome.usage?.reported) && outcome.modelCallsUsed > 0
+      const totalUnknownCalls = outcome.unknownUsageCalls ?? ((partialUsage || !outcome.usage?.reported) && outcome.modelCallsUsed > 0
         ? outcome.modelCallsUsed : 0)
+      const already = outcome.alreadySettledUsage
+      const deltaModelCalls = Math.max(0, outcome.modelCallsUsed - Number(already?.modelCalls ?? 0))
+      const deltaToolSteps = Math.max(0, outcome.toolStepsUsed - Number(already?.toolSteps ?? 0))
+      const deltaInputTokens = Math.max(0, totalInputTokens - Number(already?.inputTokens ?? 0))
+      const deltaOutputTokens = Math.max(0, totalOutputTokens - Number(already?.outputTokens ?? 0))
+      const deltaTotalTokens = Math.max(0, totalTokens - Number(already?.totalTokens ?? 0))
+      const deltaUnknownCalls = Math.max(0, totalUnknownCalls - Number(already?.unknownUsageCalls ?? 0))
+
+      const used: GoalBudgetUsed = { ...emptyGoalBudgetUsed(), ...goal.budgetUsed }
+      used.iterations += Number(started)
+      used.modelCalls += deltaModelCalls
+      used.toolSteps += deltaToolSteps
+      used.inputTokens += deltaInputTokens
+      used.outputTokens += deltaOutputTokens
+      used.totalTokens += deltaTotalTokens
       used.unknownUsageCalls += deltaUnknownCalls
       const nextRollingUsage = appendRollingUsage(goal.rollingUsageJson, {
         at: nowMs,
-        modelCalls: outcome.modelCallsUsed,
-        toolSteps: outcome.toolStepsUsed,
+        modelCalls: deltaModelCalls,
+        toolSteps: deltaToolSteps,
         totalTokens: deltaTotalTokens,
         unknownUsageCalls: deltaUnknownCalls
       }, goal.maintenancePolicy?.rollingBudget?.windowMs)
-      if (goal.parentGoalId) {
+      if (goal.parentGoalId && (deltaModelCalls > 0 || deltaToolSteps > 0 || deltaTotalTokens > 0 || deltaUnknownCalls > 0)) {
         propagateUsageToParent(db, goal.parentGoalId, {
-          modelCalls: outcome.modelCallsUsed,
-          toolSteps: outcome.toolStepsUsed,
+          modelCalls: deltaModelCalls,
+          toolSteps: deltaToolSteps,
           inputTokens: deltaInputTokens,
           outputTokens: deltaOutputTokens,
           totalTokens: deltaTotalTokens,
@@ -1127,10 +1487,21 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
 
       const previous = (Array.isArray(goal.evidenceRefs) ? goal.evidenceRefs : []) as VerifiedAchievement[]
       const runEvidence = outcome.taskId ? collectGoalRunEvidence(db, goal, outcome.taskId, outcome.runId ?? undefined) : []
+      const expEvidenceKinds = new Set(['task_receipt', 'delivery_check', 'test_exit', 'home_record', 'file_read', 'tool_receipt'])
+      const experimentCandidates: EvidenceCandidate[] = (Array.isArray(outcome.experiment?.evidenceRefs) ? outcome.experiment!.evidenceRefs : [])
+        .flatMap((raw: string) => {
+          const ref = String(raw || '').trim()
+          const sep = ref.indexOf(':')
+          if (sep <= 0) return []
+          const kind = ref.slice(0, sep)
+          const refId = ref.slice(sep + 1).trim()
+          if (!expEvidenceKinds.has(kind) || !refId) return []
+          return [{ evidenceKind: kind as VerifiedAchievement['evidenceKind'], refId }]
+        })
       const verification = verifyGoalEvidence(db, dir, goal, [
         ...previous,
         ...previous.filter(e => e.evidenceKind === 'task_receipt').map(e => ({ evidenceKind: 'delivery_check' as const, refId: e.refId })),
-        ...(outcome.evidence ?? []), ...runEvidence
+        ...(outcome.evidence ?? []), ...runEvidence, ...experimentCandidates
       ], { iterationId })
       unverifiedClaims.push(...verification.unverified)
       const refOf = (e: VerifiedAchievement) => `${e.evidenceKind}:${e.refId}`
@@ -1189,38 +1560,122 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         ? activeGoalDependency(db, goal, outcome.waitingDependency ?? (outcome.taskId
           ? { kind: 'task', taskId: outcome.taskId, runId: outcome.runId ?? undefined } : undefined)) : null
       const nextNoProgress = progressed ? 0 : priorNoProgress + Number(!canExplore && !(activeDependency && outcome.action === 'wait'))
-      const budgetExceeded = isGoalBudgetExceeded(goal.budgetConfig, used)
-      const rollingBudgetAfter = evaluateGoalRollingBudget({
+      const isMaintenance = Boolean(goal.maintenancePolicy?.enabled)
+      const selfBudgetExceeded = isGoalBudgetExceeded(goal.budgetConfig, used, { isMaintenance })
+      const parentBudgetAfter = goal.parentGoalId ? evaluateGoalEffectiveBudget(db, goal.parentGoalId, nowMs) : null
+      const budgetExceeded = selfBudgetExceeded ?? parentBudgetAfter?.cumulativeExceeded ?? null
+      const selfRollingAfter = evaluateGoalRollingBudget({
         maintenancePolicy: goal.maintenancePolicy,
         rollingUsageJson: nextRollingUsage
       }, nowMs)
+      const rollingBudgetAfter = selfRollingAfter.exceeded
+        ? selfRollingAfter
+        : parentBudgetAfter?.rollingExceeded
+          ? {
+              exceeded: true,
+              reason: parentBudgetAfter.rollingExceeded,
+              nextAvailableAt: parentBudgetAfter.nextAvailableAt,
+              windowUsed: selfRollingAfter.windowUsed
+            }
+          : selfRollingAfter
       const acceptance = evaluateGoalAcceptance(goal, verification, outcome.acceptanceAssessments, { observation })
-      const isMaintenance = Boolean(goal.maintenancePolicy?.enabled)
       let nextMaintenance: MaintenancePolicy | null = goal.maintenancePolicy ? { ...goal.maintenancePolicy, lastEvaluatedAt: nowIso } : null
-      let settledExperiment: GoalExperimentRecord | null = outcome.experiment ? { ...outcome.experiment } : null
-      if (settledExperiment) {
-        settledExperiment.fingerprint = normalizeHypothesisFingerprint({
-          baselineRef: settledExperiment.baselineRef,
-          problem: settledExperiment.problem,
-          hypothesis: settledExperiment.hypothesis,
-          reason: settledExperiment.reason,
-          fingerprint: settledExperiment.fingerprint
-        })
-        if (
-          settledExperiment.expectedCriteriaDigest &&
-          settledExperiment.criteriaDigest &&
-          settledExperiment.criteriaDigest !== settledExperiment.expectedCriteriaDigest
-        ) {
-          settledExperiment.verdict = 'discard'
-          settledExperiment.tampered = true
-          settledExperiment.reason = '候选改动偏离或篡改了固定评价标准，宿主已拒绝采用。'
-          settledExperiment.retryWhen = settledExperiment.retryWhen || '恢复或独立对齐评价标准后用统一基线重新比较'
+      let settledExperiment: GoalExperimentRecord | null = null
+      if (outcome.experiment) {
+        const rawExp = outcome.experiment
+        const hostExpectedDigest = computeGoalCriteriaDigest(db, goal)
+        const submittedRefs = Array.isArray(rawExp.evidenceRefs)
+          ? rawExp.evidenceRefs.map(x => String(x || '').trim()).filter(Boolean)
+          : []
+        const isSubstantiveDetail = (d: (typeof verification.details)[number]) => {
+          const kind = d.evidence.evidenceKind
+          if (kind === 'test_exit') return d.evidence.exitCode === 0
+          if (kind === 'delivery_check') return true
+          if (kind === 'task_receipt') return true
+          if (kind === 'file_read') {
+            return acceptance.results.some(r => r.status === 'verified' && r.met && r.refId === d.evidence.refId)
+          }
+          return false
         }
-        if (typeof settledExperiment.complexityDelta === 'number' && settledExperiment.complexityDelta < 0 && settledExperiment.verdict === 'keep') {
-          settledExperiment.simplified = true
+        const matchDetail = (ref: string) =>
+          verification.details.find(d =>
+            d.evidence.refId === ref || `${d.evidence.evidenceKind}:${d.evidence.refId}` === ref
+          )
+        const matchedDetails = submittedRefs.length
+          ? submittedRefs.map(matchDetail).filter((d): d is NonNullable<typeof d> => Boolean(d))
+          : verification.details.filter(d => isSubstantiveDetail(d))
+        // Check for failed test commands (group by command/progressKey and check latest result).
+        const latestTestByKey = new Map<string, (typeof verification.details)[number]>()
+        for (const d of (submittedRefs.length ? matchedDetails : verification.details)) {
+          if (d.evidence.evidenceKind !== 'test_exit') continue
+          const k = d.evidence.progressKey || d.evidence.refId
+          const prev = latestTestByKey.get(k)
+          if (!prev || (d.details.sequence ?? 0) >= (prev.details.sequence ?? 0)) latestTestByKey.set(k, d)
+        }
+        const failedTestDetected = [...latestTestByKey.values()].some(d => d.evidence.exitCode !== undefined && d.evidence.exitCode !== 0)
+        const failedAcceptanceCheck = acceptance.results.some(r => r.status === 'verified' && !r.met)
+        const unmetExplicitChecks = Array.isArray(goal.acceptanceChecks) && goal.acceptanceChecks.length > 0 && !acceptance.passed
+        const substantiveDetails = matchedDetails.filter(d => isSubstantiveDetail(d))
+        const verifiedEvidenceRefs = substantiveDetails.map(d => `${d.evidence.evidenceKind}:${d.evidence.refId}`)
+        const hasSubstantiveEvidence = verifiedEvidenceRefs.length > 0 && !failedTestDetected && !failedAcceptanceCheck && !unmetExplicitChecks
+
+        const verifyNewEvidenceRef = (ref: string): boolean => {
+          if (verification.verified.some(e => e.refId === ref || `${e.evidenceKind}:${e.refId}` === ref)) return true
+          const clean = ref.includes(':') ? ref.slice(ref.indexOf(':') + 1) : ref
+          if (one(db, "SELECT 1 FROM automation_event_inbox WHERE scopeKind='goal' AND scopeId=? AND (id=? OR eventId=? OR eventKey=?)", goal.id, ref, ref, ref)) return true
+          if (one(db, "SELECT 1 FROM automation_event_inbox WHERE scopeKind='goal' AND scopeId=? AND (id=? OR eventId=?)", goal.id, clean, clean)) return true
+          if (Array.isArray(goal.userNotes) && goal.userNotes.some((n: any) => ref === `note:${n.revision}` || ref === `user_note:${n.revision}`)) return true
+          if (goal.projectId) {
+            const spec = authoritativeProjectSpecs(db, String(goal.projectId))
+            if (spec?.versionDigest && (ref === `spec:${spec.versionDigest}` || ref === spec.versionDigest)) return true
+            if (one(db, 'SELECT 1 FROM tasks WHERE id=? AND projectId=?', clean, goal.projectId)) return true
+            if (one(db, 'SELECT 1 FROM runs r JOIN tasks t ON t.id=r.taskId WHERE r.id=? AND t.projectId=?', clean, goal.projectId)) return true
+            if (one(db, 'SELECT 1 FROM records WHERE id=? AND project_id=? AND forgotten=0', clean, goal.projectId)) return true
+            if (one(db, 'SELECT 1 FROM deliverables WHERE id=? AND projectId=?', clean, goal.projectId)) return true
+          }
+          return false
+        }
+
+        const modelWantsKeep = rawExp.verdict === 'keep'
+        const isSimplifyClaim = typeof rawExp.complexityDelta === 'number' && rawExp.complexityDelta < 0 && (rawExp.equivalentOutcome === true || modelWantsKeep)
+        const evaluated = evaluateCandidateExperiment({
+          problem: rawExp.problem || rawExp.hypothesis || goal.title,
+          hypothesis: rawExp.hypothesis,
+          baselineRef: rawExp.baselineRef,
+          candidateRef: rawExp.candidateRef,
+          hostExpectedCriteriaDigest: hostExpectedDigest,
+          expectedCriteriaDigest: rawExp.expectedCriteriaDigest,
+          candidateCriteriaDigest: rawExp.criteriaDigest,
+          invariantsPassed: rawExp.invariantsPassed === false || failedAcceptanceCheck ? false : true,
+          regressionDetected: rawExp.regressionDetected === true || failedTestDetected,
+          improvementMeasured: rawExp.improvementMeasured !== undefined
+            ? rawExp.improvementMeasured
+            : (modelWantsKeep && !isSimplifyClaim),
+          equivalentOutcome: rawExp.equivalentOutcome !== undefined
+            ? rawExp.equivalentOutcome
+            : isSimplifyClaim,
+          complexityDelta: rawExp.complexityDelta,
+          uncertain: rawExp.uncertain === true || rawExp.verdict === 'defer',
+          evidenceRefs: submittedRefs,
+          verifiedEvidenceRefs,
+          requireHostEvidence: true,
+          hasSubstantiveEvidence,
+          canAdoptDirectly: false,
+          rejectedHypotheses: goal.maintenancePolicy?.rejectedHypotheses ?? [],
+          verifyNewEvidenceRef,
+          reason: rawExp.reason,
+          retryWhen: rawExp.retryWhen,
+          newEvidenceRef: rawExp.newEvidenceRef
+        })
+        settledExperiment = {
+          ...rawExp,
+          ...evaluated,
+          fingerprint: rawExp.fingerprint
+            ? normalizeHypothesisFingerprint({ fingerprint: rawExp.fingerprint })
+            : evaluated.fingerprint
         }
       }
-      if (nextMaintenance && settledExperiment && settledExperiment.verdict === 'discard') {
+      if (nextMaintenance && settledExperiment && settledExperiment.verdict === 'discard' && !settledExperiment.blockedByRejectedHistory) {
         const fp = settledExperiment.fingerprint!
         const existingRej = Array.isArray(nextMaintenance.rejectedHypotheses) ? nextMaintenance.rejectedHypotheses : []
         if (!existingRej.some(r => r.fingerprint === fp)) {
@@ -1363,26 +1818,10 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         }
       }
 
-      // Settle claimed inbox events: ack on clean completion, release back to pending on failure/uncertainty so events are never lost!
-      if (['failed', 'cancelled'].includes(iterStatus) || outcome.uncertain) {
-        releaseClaimedInboxEvents(db, iterationId)
-      } else {
-        settleInboxEvents(db, iterationId, 'acked', outcome.summary.slice(0, 200), nowIso)
-      }
-
-      // If new inbox events arrived while this turn was busy and we are going to sleep (and not paused/budget-limited), wake immediately to consume the next batch!
-      const pendingInbox = countPendingInboxEvents(db, 'goal', goal.id)
-      if (pendingInbox > 0 && nextStatus === 'waiting_schedule' && !rollingBudgetAfter.exceeded && !budgetExceeded) {
-        nextWakeAt = nowIso
-        if (nextMaintenance) {
-          nextMaintenance.hibernating = false
-          nextMaintenance.hibernateReason = `有 ${pendingInbox} 条忙时到达的新事件待处理`
-        }
-      }
-
       // Create persistent Handoff at phase boundaries, context pressure, or iteration transitions
       const prevHandoff = latestValidGoalHandoff(db, goal.id)
       const currentEpoch = prevHandoff ? prevHandoff.contextEpoch : 1
+      let createdHandoffId: string | null = null
       if (phaseChanged || outcome.handoffRequired || goal.mode === 'iteration' || nextStatus === 'completed') {
         const linkedTaskRows = db.prepare(`
           SELECT t.id, t.workThreadId, th.sessionId,
@@ -1392,7 +1831,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
           ORDER BY t.rowid DESC LIMIT 10
         `).all(goal.id) as any[]
         const nextEpoch = (outcome.handoffRequired || phaseChanged || goal.mode === 'iteration') ? currentEpoch + 1 : currentEpoch
-        createGoalHandoff(db, {
+        const ho = createGoalHandoff(db, {
           goalId: goal.id,
           goalRevision: goal.revision,
           iterationNumber: Number(iter.iterationNumber),
@@ -1413,6 +1852,106 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
           blockers: pauseReason ? [pauseReason] : [],
           nextStep: outcome.nextStep ?? null
         })
+        createdHandoffId = ho.id
+      }
+
+      // Settle claimed inbox events with accurate per-event semantics:
+      // - Never blindly ack events when paused/blocked/waiting_approval/budget-exhausted/failed.
+      // - Support per-event partial settlement and verified handoff references (task/subgoal/handoff).
+      const verifyHandoffRef = (ref: string | undefined): string | null => {
+        if (!ref || typeof ref !== 'string') return null
+        const trimmed = ref.trim()
+        if (!trimmed) return null
+        const [prefix, rawId] = trimmed.includes(':') ? [trimmed.slice(0, trimmed.indexOf(':')), trimmed.slice(trimmed.indexOf(':') + 1)] : ['', trimmed]
+        if (prefix === 'task' && rawId) {
+          return one(db, "SELECT id FROM tasks WHERE id=? AND (projectId IS ? OR json_extract(brief,'$.goalId')=?)", rawId, goal.projectId ?? null, goal.id)
+            ? `task:${rawId}` : null
+        }
+        if ((prefix === 'goal' || prefix === 'subgoal') && rawId) {
+          return one(db, 'SELECT id FROM goals WHERE id=? AND (parentGoalId=? OR id=?)', rawId, goal.id, goal.id)
+            ? `goal:${rawId}` : null
+        }
+        if (prefix === 'handoff' && rawId) {
+          return (createdHandoffId && rawId === createdHandoffId) || one(db, 'SELECT id FROM goal_handoffs WHERE id=? AND goalId=?', rawId, goal.id)
+            ? `handoff:${rawId}` : null
+        }
+        if (outcome.spawnedSubgoalIds?.includes(trimmed)) return `goal:${trimmed}`
+        return null
+      }
+
+      const unresolvedTurnState =
+        ['failed', 'cancelled', 'budget_paused', 'waiting_approval', 'blocked', 'no_progress'].includes(iterStatus) ||
+        outcome.uncertain === true ||
+        Boolean(budgetExceeded) ||
+        rollingBudgetAfter.exceeded
+
+      const dispositions = Array.isArray(outcome.eventDispositions) ? outcome.eventDispositions : []
+      const handledIds = Array.isArray(outcome.handledEventIds) ? outcome.handledEventIds.filter(Boolean) : []
+      const defaultHandoffRef = activeDependency?.taskId
+        ? `task:${activeDependency.taskId}`
+        : outcome.spawnedSubgoalIds?.length
+          ? `goal:${outcome.spawnedSubgoalIds[0]}`
+          : null
+
+      if (dispositions.length > 0 || handledIds.length > 0) {
+        for (const disp of dispositions) {
+          if (!disp?.eventId) continue
+          if (disp.status === 'acked') {
+            settleInboxEvents(db, iterationId, 'acked', disp.reason || outcome.summary.slice(0, 200), nowIso, {
+              eventIds: [disp.eventId],
+              handoffRef: verifyHandoffRef(disp.handoffRef)
+            })
+          } else if (disp.status === 'discarded') {
+            settleInboxEvents(db, iterationId, 'discarded', disp.reason || '无需处理', nowIso, {
+              eventIds: [disp.eventId]
+            })
+          } else if (disp.status === 'handed_off') {
+            const validRef = verifyHandoffRef(disp.handoffRef) ?? defaultHandoffRef
+            if (validRef) {
+              settleInboxEvents(db, iterationId, 'acked', disp.reason || `已可靠转交至 ${validRef}`, nowIso, {
+                eventIds: [disp.eventId],
+                handoffRef: validRef
+              })
+            }
+          }
+          // status === 'pending' or unverified handoff stays claimed and will be released back to pending below
+        }
+        if (handledIds.length > 0) {
+          settleInboxEvents(db, iterationId, 'acked', outcome.summary.slice(0, 200), nowIso, {
+            eventIds: handledIds,
+            handoffRef: defaultHandoffRef
+          })
+        }
+        // Any remaining claimed events in this batch were not completed or handed off -> release back to pending!
+        releaseClaimedInboxEvents(db, iterationId)
+      } else if (unresolvedTurnState) {
+        // Turn stopped due to approval wait, budget limit, failure, or block -> release unhandled events back to pending!
+        releaseClaimedInboxEvents(db, iterationId)
+      } else if (outcome.action === 'delegate') {
+        if (activeDependency?.taskId) {
+          settleInboxEvents(db, iterationId, 'acked', `已委派工作任务 task:${activeDependency.taskId}`, nowIso, {
+            handoffRef: `task:${activeDependency.taskId}`
+          })
+        } else {
+          releaseClaimedInboxEvents(db, iterationId)
+        }
+      } else if (outcome.action === 'wait' && !activeDependency) {
+        // Waiting without an active delegated task or verified handoff does not count as consumed.
+        releaseClaimedInboxEvents(db, iterationId)
+      } else {
+        settleInboxEvents(db, iterationId, 'acked', outcome.summary.slice(0, 200), nowIso, {
+          handoffRef: defaultHandoffRef
+        })
+      }
+
+      // If new inbox events arrived while this turn was busy and we are going to sleep (and not paused/budget-limited), wake immediately to consume the next batch!
+      const pendingInbox = countPendingInboxEvents(db, 'goal', goal.id)
+      if (pendingInbox > 0 && nextStatus === 'waiting_schedule' && !rollingBudgetAfter.exceeded && !budgetExceeded) {
+        nextWakeAt = nowIso
+        if (nextMaintenance) {
+          nextMaintenance.hibernating = false
+          nextMaintenance.hibernateReason = `有 ${pendingInbox} 条忙时到达的新事件待处理`
+        }
       }
 
       db.prepare(`
@@ -1531,13 +2070,15 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         ? { taskId: run.taskId, runId: run.id, kind: run.status, status: run.status } : undefined
       wakeGoal(goal.id, `${triggerKind}:${goal.revision}:${goal.iterationCount + 1}:${nowIso}`, triggerKind, event)
     }
-    // Wake sleeping goals that have pending inbox events (e.g. after busy turn or restart)
+    // Wake sleeping goals that have pending inbox events (e.g. after busy turn or restart),
+    // but never spin-wake goals currently cooling down in a rolling-budget window until nextWakeAt arrives.
     const inboxGoals = db.prepare(`
       SELECT DISTINCT g.* FROM goals g
       JOIN automation_event_inbox e ON e.scopeKind='goal' AND e.scopeId=g.id AND e.status='pending'
       WHERE g.status IN ('ready','waiting_schedule')
+        AND (g.nextWakeAt IS NULL OR g.nextWakeAt<=? OR g.pauseReason IS NULL OR g.pauseReason NOT LIKE '%滚动窗口%')
       LIMIT 10
-    `).all()
+    `).all(nowIso)
     for (const row of inboxGoals) {
       const goal = hydrateGoal(row)
       wakeGoal(goal.id, `inbox-flush:${goal.revision}:${goal.iterationCount + 1}:${nowIso}`, 'schedule', { inboxFlush: true })

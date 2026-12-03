@@ -15,7 +15,17 @@ import { normalizeUsage, specBudgetChars, type NormalizedUsage } from '../contex
 import { contextSettings } from '../context/settings.ts'
 import { defaultScheduleBudget, hydrateSchedule, isScheduleBudgetExceeded, localDateInTimeZone, notifyAutomationOutcome, recordScheduleUsage } from '../automation/index.ts'
 import { computeInitialNextRun } from '../automation/schedule-time.ts'
-import { defaultGoalBudget, hydrateGoal, isGoalBudgetExceeded, type GoalTurnOutcome } from '../goals/index.ts'
+import {
+  computeGoalCriteriaDigest,
+  defaultGoalBudget,
+  evaluateGoalEffectiveBudget,
+  hydrateGoal,
+  recordGoalIncrementalUsage,
+  rootBudgetLedgerKey,
+  type GoalTurnOutcome
+} from '../goals/index.ts'
+import { recallExperiencesForTask } from '../self-improve/experience.ts'
+import { canonicalizeOfferUrl } from '../home/spaces.ts'
 import { collectGoalRunEvidence, goalFileSnapshot } from '../goals/evidence.ts'
 import { latestValidGoalHandoff } from '../goals/handoff.ts'
 import { contextReset } from './context-boundary.ts'
@@ -49,6 +59,9 @@ type SpaceDeliveryReport = {
   issueKey: string
   projectLocalDate: string
   status: 'delivered' | 'delivered_empty' | 'partial' | 'failed'
+  phase?: 'in_progress' | 'verified'
+  incomplete?: boolean
+  occurrenceId?: string
   verifiedByHost: boolean
   verifiedAt: string
   projectId: string
@@ -61,6 +74,8 @@ type SpaceDeliveryReport = {
   updatedCount: number
   sourcesChecked: SourceCheckRecord[]
   failedSources: SourceCheckRecord[]
+  expectedSeedUrls?: string[]
+  uncheckedSeedUrls?: string[]
   summary: string
 }
 
@@ -128,6 +143,57 @@ function modelFalselyClaimsWrite(text: string): boolean {
   return /(?:已(?:成功)?(?:写入|添加|更新|收录|录入|保存|整理并写入)|共(?:写入|新增|更新|收录)\s*[1-9]\d*\s*条)/i.test(text)
 }
 
+function computeUncheckedSeedUrls(expectedSeedUrls: string[], sourcesChecked: SourceCheckRecord[]): string[] {
+  if (!expectedSeedUrls.length) return []
+  const checkedNorm = new Set<string>()
+  for (const s of sourcesChecked) {
+    if (s.url) checkedNorm.add(canonicalizeOfferUrl(s.url))
+    if (s.query && /^https?:\/\//i.test(s.query)) checkedNorm.add(canonicalizeOfferUrl(s.query))
+  }
+  return expectedSeedUrls.filter(u => !checkedNorm.has(canonicalizeOfferUrl(u)))
+}
+
+function persistSpaceDeliveryProgress(
+  db: DatabaseSync,
+  occId: string,
+  scheduleId: string,
+  spaceDelivery: SpaceDeliveryAuth,
+  projectLocalDate: string,
+  writtenEntries: WrittenEntryRecord[],
+  sourcesChecked: SourceCheckRecord[],
+  expectedSeedUrls: string[],
+  atIso: string
+) {
+  const issueKey = `issue:${scheduleId}:${projectLocalDate}`
+  const targetEntries = writtenEntries.filter(w => w.collectionId === spaceDelivery.collectionId)
+  const writtenIds = [...new Set(targetEntries.map(w => w.entryId).filter(Boolean))]
+  const failedSources = sourcesChecked.filter(s => !s.ok)
+  const uncheckedSeedUrls = computeUncheckedSeedUrls(expectedSeedUrls, sourcesChecked)
+  const progress: SpaceDeliveryReport = {
+    issueKey,
+    projectLocalDate,
+    status: 'partial',
+    phase: 'in_progress',
+    incomplete: true,
+    occurrenceId: occId,
+    verifiedByHost: false,
+    verifiedAt: atIso,
+    projectId: spaceDelivery.projectId,
+    spaceId: spaceDelivery.spaceId,
+    collectionId: spaceDelivery.collectionId,
+    issueCollectionId: spaceDelivery.issueCollectionId ?? null,
+    issueEntryId: null,
+    writtenEntryIds: writtenIds,
+    createdCount: targetEntries.filter(w => w.outcome === 'created').length,
+    updatedCount: targetEntries.filter(w => w.outcome === 'updated').length,
+    sourcesChecked,
+    failedSources,
+    ...(expectedSeedUrls.length ? { expectedSeedUrls, uncheckedSeedUrls } : {}),
+    summary: `${projectLocalDate} 执行中：已检查 ${sourcesChecked.length} 项来源，暂存 ${writtenIds.length} 条写入（尚未完成最终核验）`
+  }
+  db.prepare('UPDATE automation_occurrences SET deliveryJson=? WHERE id=?').run(JSON.stringify(progress), occId)
+}
+
 function verifySpaceDelivery(
   db: DatabaseSync,
   dir: string,
@@ -137,7 +203,9 @@ function verifySpaceDelivery(
   writtenEntries: WrittenEntryRecord[],
   sourcesChecked: SourceCheckRecord[],
   finalText: string,
-  verifiedAt: string
+  verifiedAt: string,
+  occurrenceId: string,
+  expectedSeedUrls: string[] = []
 ): { report: SpaceDeliveryReport; failedReason: string | null } {
   const issueKey = `issue:${schedule.id}:${projectLocalDate}`
   const targetEntries = writtenEntries.filter(w => w.collectionId === spaceDelivery.collectionId)
@@ -159,8 +227,9 @@ function verifySpaceDelivery(
 
   const okSources = sourcesChecked.filter(s => s.ok)
   const failedSources = sourcesChecked.filter(s => !s.ok)
+  const uncheckedSeedUrls = computeUncheckedSeedUrls(expectedSeedUrls, sourcesChecked)
   const sourceSummary = sourcesChecked.length
-    ? `检查 ${sourcesChecked.length} 项来源（成功 ${okSources.length}，失败 ${failedSources.length}）` +
+    ? `检查 ${sourcesChecked.length} 项来源（成功 ${okSources.length}，失败 ${failedSources.length}${uncheckedSeedUrls.length ? `，未检查 ${uncheckedSeedUrls.length}` : ''}）` +
       (failedSources.length ? `；失败：${failedSources.map(s => s.url || s.query || s.tool).slice(0, 3).join('、')}` : '')
     : '未调用外部来源检索'
 
@@ -168,7 +237,7 @@ function verifySpaceDelivery(
   let failedReason: string | null = null
 
   if (verifiedIds.length > 0) {
-    status = failedSources.length > 0 ? 'partial' : 'delivered'
+    status = failedSources.length > 0 || uncheckedSeedUrls.length > 0 ? 'partial' : 'delivered'
   } else {
     if (failedSources.length > 0 && okSources.length === 0) {
       status = 'failed'
@@ -181,6 +250,9 @@ function verifySpaceDelivery(
     } else if (modelFalselyClaimsWrite(finalText)) {
       status = 'failed'
       failedReason = '宿主回读核验失败：模型自述已写入，但目标空间集合实际写入为 0 条'
+    } else if (failedSources.length > 0 || uncheckedSeedUrls.length > 0) {
+      // Partial source failures or unchecked expected sources with zero new items MUST NOT be marked delivered_empty.
+      status = 'partial'
     } else {
       status = 'delivered_empty'
     }
@@ -192,7 +264,9 @@ function verifySpaceDelivery(
         status,
         itemCount: verifiedIds.length,
         sourceSummary,
-        summary: finalText.slice(0, 600),
+        summary: status === 'partial' && verifiedIds.length === 0
+          ? `部分来源检查失败或未完成（${sourceSummary}），本期暂未发现可写入条目，未确认全量无新增。`
+          : finalText.slice(0, 600),
         entryRefs: verifiedIds.join(', ')
       })
 
@@ -200,6 +274,9 @@ function verifySpaceDelivery(
     issueKey,
     projectLocalDate,
     status,
+    phase: 'verified',
+    incomplete: status === 'partial',
+    occurrenceId,
     verifiedByHost: true,
     verifiedAt,
     projectId: spaceDelivery.projectId,
@@ -212,7 +289,16 @@ function verifySpaceDelivery(
     updatedCount,
     sourcesChecked,
     failedSources,
-    summary: failedReason ?? `${projectLocalDate} ${status === 'delivered_empty' ? '来源核验正常，本期无新增' : `已核验写入 ${verifiedIds.length} 条`}（${sourceSummary}）`
+    ...(expectedSeedUrls.length ? { expectedSeedUrls, uncheckedSeedUrls } : {}),
+    summary: failedReason ?? (
+      status === 'delivered_empty'
+        ? `${projectLocalDate} 来源核验正常，本期无新增（${sourceSummary}）`
+        : status === 'partial' && verifiedIds.length === 0
+          ? `${projectLocalDate} 部分来源失败或未检查完整，暂未写入新条目，未确认全量无新增（${sourceSummary}）`
+          : status === 'partial'
+            ? `${projectLocalDate} 部分交付：已核验写入 ${verifiedIds.length} 条，存在失败或未完成来源（${sourceSummary}）`
+            : `${projectLocalDate} 已核验写入 ${verifiedIds.length} 条（${sourceSummary}）`
+    )
   }
   return { report, failedReason }
 }
@@ -367,6 +453,14 @@ type ActiveTurn = {
   toolSteps: number
   usage: NormalizedUsage | null
   unknownUsageCalls: number
+  alreadySettledUsage?: {
+    modelCalls: number
+    toolSteps: number
+    inputTokens: number
+    outputTokens: number
+    totalTokens: number
+    unknownUsageCalls: number
+  }
   taskId?: string | null
   runId?: string | null
   evidence?: GoalTurnOutcome['evidence']
@@ -385,7 +479,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
   const clock = opts.clock ?? (() => Date.now())
   const maxConcurrent = Math.max(1, Math.min(6, opts.maxConcurrent ?? 3))
   let closing = false
-  const activeTurns = new Map<number, { turn: ActiveTurn; threadId: string; executorId: string; promise: Promise<void> }>()
+  const activeTurns = new Map<number, { turn: ActiveTurn; threadId: string; executorId: string; budgetLedgerKey: string | null; promise: Promise<void> }>()
   const pendingOperations = new Set<string>()
   const runOperation = <T>(turn: ActiveTurn, key: string, operation: () => T | Promise<T>, mayHaveSideEffects = false) => {
     if (pendingOperations.has(key)) {
@@ -435,69 +529,135 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         const occRow = one(db, 'SELECT * FROM automation_occurrences WHERE id=? AND chatJobId=?', payload.occurrenceId, stale.id)
         const schedRow = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', payload.scheduleId))
         const spaceDelivery: SpaceDeliveryAuth | null = schedRow?.authScope?.spaceDelivery ?? null
-        let recoveredDelivery: SpaceDeliveryReport | null = null
+        const scheduleStillAuthorized = Boolean(
+          schedRow &&
+          schedRow.state === 'active' &&
+          Number(schedRow.revision) === Number(payload.scheduleRevision)
+        )
+        let savedDelivery: SpaceDeliveryReport | null = null
+        if (occRow?.deliveryJson) {
+          try { savedDelivery = JSON.parse(String(occRow.deliveryJson)) } catch {}
+        }
+
         if (occRow && occRow.status === 'running' && schedRow && spaceDelivery) {
           const projectLocalDate = localDateInTimeZone(Date.parse(String(payload.plannedAt || occRow.plannedAt)) || clock(), schedRow.timezone || 'Asia/Shanghai')
           const issueKey = `issue:${schedRow.id}:${projectLocalDate}`
-          const issueRow = spaceDelivery.issueCollectionId
-            ? one(db, 'SELECT id FROM collection_entries WHERE collection_id=? AND source_key=?', spaceDelivery.issueCollectionId, issueKey)
-            : null
+
+          // 1. User paused/cancelled/edited the schedule before recovery: NEVER write or notify success under stale auth!
+          if (!scheduleStillAuthorized) {
+            const stopMsg = '计划已暂停、取消或修改，重启恢复不再以旧授权补写本期记录。'
+            db.prepare(`UPDATE automation_occurrences
+              SET status='cancelled', finishedAt=COALESCE(finishedAt,?), error=COALESCE(error,?)
+              WHERE id=? AND chatJobId=? AND status='running'`).run(ended, stopMsg, payload.occurrenceId, stale.id)
+            db.prepare("UPDATE chat_jobs SET status='cancelled' WHERE id=?").run(stale.id)
+            changed(db, 'automation', { scheduleId: schedRow.id, occurrenceId: payload.occurrenceId, status: 'cancelled', recovered: true })
+            continue
+          }
+
+          // 2. Host had ALREADY verified complete delivery before crash (e.g., crash right before final status/notification):
+          //    Only finalize occurrence state and deliver any pending notification once without duplicating entries.
+          if (
+            savedDelivery &&
+            savedDelivery.verifiedByHost === true &&
+            savedDelivery.phase === 'verified' &&
+            savedDelivery.issueKey === issueKey &&
+            (!savedDelivery.occurrenceId || savedDelivery.occurrenceId === String(payload.occurrenceId))
+          ) {
+            const verifiedExistingIds = (Array.isArray(savedDelivery.writtenEntryIds) ? savedDelivery.writtenEntryIds : []).filter(
+              entryId => Boolean(one(db, 'SELECT id FROM collection_entries WHERE id=? AND collection_id=?', entryId, spaceDelivery.collectionId))
+            )
+            const finalReport: SpaceDeliveryReport = {
+              ...savedDelivery,
+              writtenEntryIds: verifiedExistingIds,
+              verifiedAt: savedDelivery.verifiedAt || ended
+            }
+            const occFinalStatus = finalReport.status === 'failed' ? 'failed' : 'completed'
+            const summary = finalReport.summary || `${projectLocalDate} 重启核对：确认已完成宿主核验并补发通知。`
+            const digest = createHash('sha256').update(summary).digest('hex').slice(0, 16)
+            db.prepare(`UPDATE automation_occurrences
+              SET status=?, finishedAt=COALESCE(finishedAt,?), resultSummary=?, resultDigest=?, deliveryJson=?, error=?
+              WHERE id=? AND chatJobId=? AND status='running'`).run(
+              occFinalStatus, ended, summary, digest, JSON.stringify(finalReport), occFinalStatus === 'failed' ? summary : null, payload.occurrenceId, stale.id
+            )
+            db.prepare('UPDATE automation_schedules SET lastRunAt=?, lastOutcome=?, lastError=?, updatedAt=? WHERE id=? AND revision=?')
+              .run(ended, summary, occFinalStatus === 'failed' ? summary : null, ended, schedRow.id, payload.scheduleRevision)
+            db.prepare("UPDATE chat_jobs SET status='done' WHERE id=?").run(stale.id)
+            notifyAutomationOutcome(db, schedRow, {
+              id: String(payload.occurrenceId),
+              status: occFinalStatus,
+              resultSummary: summary,
+              resultDigest: digest,
+              error: occFinalStatus === 'failed' ? summary : null,
+              delivery: finalReport
+            }, opts.notify)
+            changed(db, 'automation', { scheduleId: schedRow.id, occurrenceId: payload.occurrenceId, status: occFinalStatus, recovered: true })
+            continue
+          }
+
+          // 3. Partial / unverified crash: entries or source checks may be incomplete.
+          //    NEVER disguise partial writes as full 'delivered'! Record honest partial/incomplete status and keep schedule resumable.
+          const progressIds = savedDelivery && Array.isArray(savedDelivery.writtenEntryIds)
+            ? savedDelivery.writtenEntryIds.filter(entryId =>
+                Boolean(one(db, 'SELECT id FROM collection_entries WHERE id=? AND collection_id=?', entryId, spaceDelivery.collectionId))
+              )
+            : []
+          const sourcesChecked = savedDelivery && Array.isArray(savedDelivery.sourcesChecked) ? savedDelivery.sourcesChecked : []
+          const failedSources = savedDelivery && Array.isArray(savedDelivery.failedSources) ? savedDelivery.failedSources : sourcesChecked.filter(s => !s.ok)
+          const expectedSeeds = savedDelivery?.expectedSeedUrls ?? schedRow.authScope?.webSearch?.seedUrls ?? []
+          const uncheckedSeedUrls = computeUncheckedSeedUrls(expectedSeeds, sourcesChecked)
           const sinceIso = String(occRow.startedAt || occRow.createdAt)
           const issueDateField = spaceDelivery.issueDateField || 'issueDate'
-          const recentItems = db.prepare(
-            `SELECT id FROM collection_entries WHERE collection_id=? AND (updated_at>=? OR json_extract(value_json, ?) = ?) ORDER BY updated_at ASC`
-          ).all(spaceDelivery.collectionId, sinceIso, '$.' + issueDateField, projectLocalDate) as any[]
-          if (issueRow || recentItems.length > 0) {
-            const ids = recentItems.map(r => String(r.id))
-            const summary = `${projectLocalDate} 重启核对：确认目标空间已写入 ${ids.length} 条记录，已补全交付回执。`
-            const ensuredIssueId = issueRow?.id
-              ? String(issueRow.id)
-              : upsertIssueSummaryEntry(db, dir, spaceDelivery, issueKey, projectLocalDate, {
-                  status: 'delivered',
-                  itemCount: ids.length,
-                  sourceSummary: '重启回读确认已落盘',
-                  summary,
-                  entryRefs: ids.join(', ')
-                })
-            recoveredDelivery = {
+          const fallbackItems = progressIds.length
+            ? []
+            : (db.prepare(
+                `SELECT id FROM collection_entries WHERE collection_id=? AND updated_at>=? AND json_extract(value_json, ?) = ? ORDER BY updated_at ASC`
+              ).all(spaceDelivery.collectionId, sinceIso, '$.' + issueDateField, projectLocalDate) as any[]).map(r => String(r.id))
+          const observedIds = progressIds.length ? progressIds : fallbackItems
+
+          if (savedDelivery || observedIds.length > 0) {
+            const partialSummary = `${projectLocalDate} 重启核对（部分/未核验）：执行中途中断，仅确认到 ${observedIds.length} 条已落盘条目、已检查 ${sourcesChecked.length} 项来源${uncheckedSeedUrls.length ? `（另有 ${uncheckedSeedUrls.length} 项预期来源未检查）` : ''}，未确认完整交付，可安全按本期稳定键幂等重跑补齐。`
+            const partialReport: SpaceDeliveryReport = {
               issueKey,
               projectLocalDate,
-              status: 'delivered',
-              verifiedByHost: true,
+              status: 'partial',
+              phase: 'in_progress',
+              incomplete: true,
+              occurrenceId: String(payload.occurrenceId),
+              verifiedByHost: false,
               verifiedAt: ended,
               projectId: spaceDelivery.projectId,
               spaceId: spaceDelivery.spaceId,
               collectionId: spaceDelivery.collectionId,
               issueCollectionId: spaceDelivery.issueCollectionId ?? null,
-              issueEntryId: ensuredIssueId,
-              writtenEntryIds: ids,
-              createdCount: ids.length,
-              updatedCount: 0,
-              sourcesChecked: [],
-              failedSources: [],
-              summary
+              issueEntryId: null,
+              writtenEntryIds: observedIds,
+              createdCount: savedDelivery?.createdCount ?? observedIds.length,
+              updatedCount: savedDelivery?.updatedCount ?? 0,
+              sourcesChecked,
+              failedSources,
+              ...(expectedSeeds.length ? { expectedSeedUrls: expectedSeeds, uncheckedSeedUrls } : {}),
+              summary: partialSummary
             }
+            const digest = createHash('sha256').update(partialSummary).digest('hex').slice(0, 16)
+            db.prepare(`UPDATE automation_occurrences
+              SET status='uncertain', finishedAt=COALESCE(finishedAt,?), resultSummary=?, resultDigest=?, deliveryJson=?, error=?
+              WHERE id=? AND chatJobId=? AND status='running'`).run(
+              ended, partialSummary, digest, JSON.stringify(partialReport), partialSummary, payload.occurrenceId, stale.id
+            )
+            db.prepare('UPDATE automation_schedules SET lastRunAt=?, lastOutcome=?, lastError=?, updatedAt=? WHERE id=? AND revision=?')
+              .run(ended, partialSummary, partialSummary, ended, schedRow.id, payload.scheduleRevision)
+            db.prepare("UPDATE chat_jobs SET status='failed' WHERE id=?").run(stale.id)
+            notifyAutomationOutcome(db, schedRow, {
+              id: String(payload.occurrenceId),
+              status: 'uncertain',
+              resultSummary: partialSummary,
+              resultDigest: digest,
+              error: '执行中途中断，仅完成部分写入或来源检查，未确认完整交付',
+              delivery: partialReport
+            }, opts.notify)
+            changed(db, 'automation', { scheduleId: schedRow.id, occurrenceId: payload.occurrenceId, status: 'uncertain', deliveryStatus: 'partial', recovered: true })
+            continue
           }
-        }
-        if (recoveredDelivery) {
-          const digest = createHash('sha256').update(recoveredDelivery.summary).digest('hex').slice(0, 16)
-          db.prepare(`UPDATE automation_occurrences
-            SET status='completed', finishedAt=COALESCE(finishedAt,?), resultSummary=?, resultDigest=?, deliveryJson=?, error=NULL
-            WHERE id=? AND chatJobId=? AND status='running'`).run(
-            ended, recoveredDelivery.summary, digest, JSON.stringify(recoveredDelivery), payload.occurrenceId, stale.id
-          )
-          db.prepare('UPDATE automation_schedules SET lastRunAt=?, lastOutcome=?, lastError=NULL, updatedAt=? WHERE id=? AND revision=?')
-            .run(ended, recoveredDelivery.summary, ended, schedRow.id, payload.scheduleRevision)
-          db.prepare("UPDATE chat_jobs SET status='done' WHERE id=?").run(stale.id)
-          notifyAutomationOutcome(db, schedRow, {
-            id: String(payload.occurrenceId),
-            status: 'completed',
-            resultSummary: recoveredDelivery.summary,
-            resultDigest: digest,
-            delivery: recoveredDelivery
-          }, opts.notify)
-          changed(db, 'automation', { scheduleId: schedRow.id, occurrenceId: payload.occurrenceId, status: 'completed', recovered: true })
-          continue
         }
         const occurrence = one(db, `UPDATE automation_occurrences
           SET status=CASE WHEN status='running' THEN 'uncertain' ELSE 'cancelled' END,
@@ -774,6 +934,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         toolResults, exchanges, project, memory,
         explicitMaterials: [], sharedMaterialIds: [], attachments: [], rawAttachments: [],
         tasks, instances, recentWeb: [],
+        experiences: (thread.projectId ? mayShareProject && (!subbot || subbot.permissions.allowHomeRead) : maySharePersonal)
+          ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, query: schedule.instruction, includeGlobal: maySharePersonal, limit: 5 })
+          : [],
         resetSequence: resetBoundary.sequence, resetVersion: resetBoundary.version, plugins: opts.plugins, signal: abort.signal, skipAutoRecall: true
       }))
       // Context construction is asynchronous. Re-check revocation and sharing
@@ -866,6 +1029,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
               count: Array.isArray(res?.results) ? res.results.length : 1
             })
           }
+          if (spaceDelivery) {
+            const pDate = localDateInTimeZone(Date.parse(String(payload.plannedAt || occ.plannedAt)) || clock(), schedule.timezone || 'Asia/Shanghai')
+            persistSpaceDeliveryProgress(db, occ.id, schedule.id, spaceDelivery, pDate, writtenEntries, sourcesChecked, webSearch?.seedUrls ?? [], new Date(clock()).toISOString())
+          }
         }
         if (toolName === 'home_collection_entries' && ['create', 'update', 'upsert'].includes(String(parsedToolArgs.action)) && res?.id) {
           writtenEntries.push({
@@ -874,6 +1041,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             outcome: res.upsertOutcome ?? (parsedToolArgs.action === 'update' ? 'updated' : 'created'),
             sourceKey: res.sourceKey ?? (typeof parsedToolArgs.sourceKey === 'string' ? parsedToolArgs.sourceKey : null)
           })
+          if (spaceDelivery) {
+            const pDate = localDateInTimeZone(Date.parse(String(payload.plannedAt || occ.plannedAt)) || clock(), schedule.timezone || 'Asia/Shanghai')
+            persistSpaceDeliveryProgress(db, occ.id, schedule.id, spaceDelivery, pDate, writtenEntries, sourcesChecked, webSearch?.seedUrls ?? [], new Date(clock()).toISOString())
+          }
         }
         if (toolName === 'task_delegate' && res?.taskId) {
           turn.taskId = delegatedTaskId = String(res.taskId)
@@ -897,6 +1068,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             ok: false,
             error: errMsg
           })
+          if (spaceDelivery) {
+            const pDate = localDateInTimeZone(Date.parse(String(payload.plannedAt || occ.plannedAt)) || clock(), schedule.timezone || 'Asia/Shanghai')
+            persistSpaceDeliveryProgress(db, occ.id, schedule.id, spaceDelivery, pDate, writtenEntries, sourcesChecked, webSearch?.seedUrls ?? [], new Date(clock()).toISOString())
+          }
         }
         message(db, thread.id, 'system', 'tool', `${toolName} · ${errMsg}`, { replyTo: current.id, tool: toolName, ok: false, error: errMsg, automation: true })
         toolResults.push({ tool: toolName, ok: false, error: errMsg })
@@ -911,7 +1086,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       let deliveryReport: SpaceDeliveryReport | null = null
       let deliveryFailure: string | null = null
       if (spaceDelivery && spaceDelivery.requireDeliveryCheck !== false) {
-        const verified = verifySpaceDelivery(db, dir, schedule, spaceDelivery, projectLocalDate, writtenEntries, sourcesChecked, finalText, endIso)
+        const verified = verifySpaceDelivery(db, dir, schedule, spaceDelivery, projectLocalDate, writtenEntries, sourcesChecked, finalText, endIso, occ.id, webSearch?.seedUrls ?? [])
         deliveryReport = verified.report
         deliveryFailure = verified.failedReason
       }
@@ -970,10 +1145,15 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       db.prepare("UPDATE chat_jobs SET status='cancelled' WHERE id=?").run(job.id)
       return
     }
-    const exceeded = isGoalBudgetExceeded(goal.budgetConfig, goal.budgetUsed)
-    if (exceeded) {
+    const initialBudgetCheck = evaluateGoalEffectiveBudget(db, goal.id, clock())
+    if (initialBudgetCheck.blockedByParent || initialBudgetCheck.cumulativeExceeded || initialBudgetCheck.rollingExceeded) {
+      const reason = initialBudgetCheck.blockedByParent ?? initialBudgetCheck.cumulativeExceeded ?? initialBudgetCheck.rollingExceeded!
       opts.onGoalOutcome?.(goal.id, iter.id, goal.revision, {
-        action: 'block', summary: exceeded, modelCallsUsed: 0, toolStepsUsed: 0, error: exceeded
+        action: initialBudgetCheck.rollingExceeded ? 'hibernate' : 'block',
+        summary: reason,
+        modelCallsUsed: 0,
+        toolStepsUsed: 0,
+        ...(initialBudgetCheck.rollingExceeded ? {} : { error: reason })
       })
       db.prepare("UPDATE chat_jobs SET status='done' WHERE id=?").run(job.id)
       return
@@ -1116,21 +1296,47 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     let modelCalls = 0
     let totalUsage: NormalizedUsage | null = null
     let unknownUsageCalls = 0
+    const settledUsage = {
+      modelCalls: 0,
+      toolSteps: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      unknownUsageCalls: 0
+    }
+    turn.alreadySettledUsage = settledUsage
+    const flushIncrementalUsage = () => {
+      const curIn = totalUsage?.reported ? (totalUsage.inputTokens ?? 0) : 0
+      const curOut = totalUsage?.reported ? (totalUsage.outputTokens ?? 0) : 0
+      const curTot = totalUsage?.reported ? (totalUsage.totalTokens ?? (curIn + curOut)) : 0
+      const delta = {
+        modelCalls: Math.max(0, modelCalls - settledUsage.modelCalls),
+        toolSteps: Math.max(0, steps - settledUsage.toolSteps),
+        inputTokens: Math.max(0, curIn - settledUsage.inputTokens),
+        outputTokens: Math.max(0, curOut - settledUsage.outputTokens),
+        totalTokens: Math.max(0, curTot - settledUsage.totalTokens),
+        unknownUsageCalls: Math.max(0, unknownUsageCalls - settledUsage.unknownUsageCalls)
+      }
+      if (delta.modelCalls > 0 || delta.toolSteps > 0 || delta.inputTokens > 0 || delta.outputTokens > 0 || delta.totalTokens > 0 || delta.unknownUsageCalls > 0) {
+        recordGoalIncrementalUsage(db, goal.id, delta, clock())
+        settledUsage.modelCalls += delta.modelCalls
+        settledUsage.toolSteps += delta.toolSteps
+        settledUsage.inputTokens += delta.inputTokens
+        settledUsage.outputTokens += delta.outputTokens
+        settledUsage.totalTokens += delta.totalTokens
+        settledUsage.unknownUsageCalls += delta.unknownUsageCalls
+      }
+    }
+    const spawnedSubgoalIds: string[] = []
     let delegatedTaskId: string | null = null
     let delegatedRunId: string | null = null
     let delegatedWorkThreadId: string | null = null
     let finalOutcome: GoalTurnOutcome | null = null
     let terminalReply: { text: string; action: string } | undefined
     let contextHitHard = false
-    const cumulativeUsage = () => ({
-      iterations: Number(goal.budgetUsed?.iterations ?? 0),
-      modelCalls: Number(goal.budgetUsed?.modelCalls ?? 0) + modelCalls,
-      toolSteps: Number(goal.budgetUsed?.toolSteps ?? 0) + steps,
-      inputTokens: Number(goal.budgetUsed?.inputTokens ?? 0) + (totalUsage?.inputTokens ?? 0),
-      outputTokens: Number(goal.budgetUsed?.outputTokens ?? 0) + (totalUsage?.outputTokens ?? 0),
-      totalTokens: Number(goal.budgetUsed?.totalTokens ?? 0) + (totalUsage?.totalTokens ?? 0),
-      unknownUsageCalls: Number(goal.budgetUsed?.unknownUsageCalls ?? 0) + unknownUsageCalls
-    })
+    const hostCriteriaDigest = typeof payload.hostCriteriaDigest === 'string' && payload.hostCriteriaDigest.trim()
+      ? payload.hostCriteriaDigest.trim()
+      : computeGoalCriteriaDigest(db, goal)
 
     const recheck = () => {
       recheckTurn(turn)
@@ -1162,16 +1368,28 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const useFreshEpochContext = Boolean(handoff && handoff.contextEpoch > 1)
 
     while (modelCalls < maxCalls) {
-      const cumulativeLimit = isGoalBudgetExceeded(goal.budgetConfig, cumulativeUsage())
-      if (cumulativeLimit) {
+      const liveBudget = evaluateGoalEffectiveBudget(db, goal.id, clock())
+      if (liveBudget.blockedByParent || liveBudget.cumulativeExceeded || liveBudget.rollingExceeded) {
+        const limitReason = liveBudget.blockedByParent ?? liveBudget.cumulativeExceeded ?? liveBudget.rollingExceeded!
         finalOutcome = {
-          action: 'block', summary: cumulativeLimit + '；本轮已停止。', phase: goal.currentPhase,
-          progressed: steps > 0, evidence: collectedEvidence, modelCallsUsed: modelCalls,
-          toolStepsUsed: steps, usage: totalUsage, unknownUsageCalls
+          action: liveBudget.rollingExceeded ? 'hibernate' : 'block',
+          summary: limitReason + '；本轮已停止。',
+          phase: goal.currentPhase,
+          progressed: steps > 0,
+          evidence: collectedEvidence,
+          spawnedSubgoalIds,
+          modelCallsUsed: modelCalls,
+          toolStepsUsed: steps,
+          usage: totalUsage,
+          unknownUsageCalls,
+          alreadySettledUsage: { ...settledUsage }
         }
         break
       }
       recheck()
+      const hasExplicitIter = !goal.maintenancePolicy?.enabled ||
+        !goal.budgetConfig.cumulativeLimitsExplicit ||
+        goal.budgetConfig.cumulativeLimitsExplicit.maxIterations === true
       const built = await runOperation(turn, `context:${turn.ownerId}`, () => buildContext({
         db, dir, thread,
         current: { id: current.id, text: goal.goalText, sequence: current.sequence },
@@ -1189,6 +1407,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           triggerKind: payload.triggerKind,
           triggerEvent: mayShareAttachments ? payload.eventData ?? null : null,
           inboxEvents: Array.isArray(payload.inboxEvents) ? payload.inboxEvents : [],
+          experimentCriteria: {
+            expectedCriteriaDigest: hostCriteriaDigest
+          },
           maintenancePolicy: goal.maintenancePolicy?.enabled ? {
             phase: goal.maintenancePolicy.phase,
             exploreDirections: goal.maintenancePolicy.exploreDirections ?? [],
@@ -1202,9 +1423,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           executorBotId,
           team: team ? { id: team.id, name: team.name, description: team.description, members: team.members.map(m => ({ botId: m.botId, role: m.role, botCategory: m.botCategory })) } : null,
           budgetRemaining: {
-            iterationsLeft: Math.max(0, goal.budgetConfig.maxIterations - goal.budgetUsed.iterations),
-            modelCallsLeft: Math.max(0, goal.budgetConfig.maxTotalModelCalls - goal.budgetUsed.modelCalls - modelCalls),
-            stepsLeft: Math.max(0, goal.budgetConfig.maxTotalSteps - goal.budgetUsed.toolSteps - steps)
+            iterationsLeft: hasExplicitIter ? Math.max(0, goal.budgetConfig.maxIterations - goal.budgetUsed.iterations) : null,
+            modelCallsLeft: liveBudget.remaining.modelCalls,
+            stepsLeft: liveBudget.remaining.toolSteps,
+            tokensLeft: liveBudget.remaining.tokens
           }
         },
         persona: subbot ? subbot.rolePrompt : persona(dir).text,
@@ -1219,6 +1441,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         authoritativeSpecs: specSnapshot,
         toolBudget: { used: steps, softLimit: maxSteps, hardLimit: maxSteps },
         toolResults, exchanges, project, memory,
+        experiences: (thread.projectId ? mayShareProject && (!subbot || subbot.permissions.allowHomeRead) : maySharePersonal)
+          ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, query: `${goal.title} ${goal.goalText}`, includeGlobal: maySharePersonal, limit: 5 })
+          : [],
         explicitMaterials: [], sharedMaterialIds: [], attachments: [], rawAttachments: [],
         tasks: linkedTasks,
         goalHandoff: mayShareAttachments ? handoff : null,
@@ -1248,6 +1473,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       } catch (error) {
         if (modelCalls > callsBefore) unknownUsageCalls++
         syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
+        try { flushIncrementalUsage() } catch {}
         throw error
       }
       const reported = output && typeof output === 'object' && 'usage' in output
@@ -1256,6 +1482,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         unknownUsageCalls++
       if (reported) totalUsage = mergeUsage(totalUsage, reported)
       syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
+      flushIncrementalUsage()
       recheck()
       const decision = parseSystemDecision(output)
 
@@ -1271,12 +1498,21 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       }
 
       if (decision.action === 'tool') {
-        const cumulativeLimit = isGoalBudgetExceeded(goal.budgetConfig, cumulativeUsage())
-        if (cumulativeLimit) {
+        const postModelBudget = evaluateGoalEffectiveBudget(db, goal.id, clock())
+        if (postModelBudget.blockedByParent || postModelBudget.cumulativeExceeded || postModelBudget.rollingExceeded) {
+          const limitReason = postModelBudget.blockedByParent ?? postModelBudget.cumulativeExceeded ?? postModelBudget.rollingExceeded!
           finalOutcome = {
-            action: 'block', summary: cumulativeLimit + '；本轮已停止。', phase: goal.currentPhase,
-            progressed: steps > 0, evidence: collectedEvidence, modelCallsUsed: modelCalls,
-            toolStepsUsed: steps, usage: totalUsage, unknownUsageCalls
+            action: postModelBudget.rollingExceeded ? 'hibernate' : 'block',
+            summary: limitReason + '；本轮已停止。',
+            phase: goal.currentPhase,
+            progressed: steps > 0,
+            evidence: collectedEvidence,
+            spawnedSubgoalIds,
+            modelCallsUsed: modelCalls,
+            toolStepsUsed: steps,
+            usage: totalUsage,
+            unknownUsageCalls,
+            alreadySettledUsage: { ...settledUsage }
           }
           break
         }
@@ -1289,12 +1525,14 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             phase: goal.currentPhase,
             progressed: steps > 0,
             evidence: collectedEvidence,
+            spawnedSubgoalIds,
             handoffRequired: true,
             handoffReason: 'context_limit',
             modelCallsUsed: modelCalls,
             toolStepsUsed: steps,
             usage: totalUsage,
-            unknownUsageCalls
+            unknownUsageCalls,
+            alreadySettledUsage: { ...settledUsage }
           }
           break
         }
@@ -1303,6 +1541,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         recheck()
         steps++
         syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
+        flushIncrementalUsage()
         if (!(config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools).some((t: {name: string}) => t.name === toolName)) {
           toolResults.push({ tool: toolName, ok: false, error: '该工具不在目标授权范围内' })
           continue
@@ -1315,10 +1554,12 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
               summary: `工具 ${toolName} 需要用户人工确认后才能继续`,
               phase: goal.currentPhase,
               progressed: false,
+              spawnedSubgoalIds,
               modelCallsUsed: modelCalls,
               toolStepsUsed: steps,
               usage: totalUsage,
-              unknownUsageCalls
+              unknownUsageCalls,
+              alreadySettledUsage: { ...settledUsage }
             }
             break
           }
@@ -1331,6 +1572,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             return result
           })
           if (call.async) recheck()
+          if (toolName === 'goal_maintenance_action' && res?.id) {
+            spawnedSubgoalIds.push(String(res.id))
+          }
           const receiptId = message(db, thread.id, 'system', 'tool', `${toolName} · 目标推进已执行`, {
             replyTo: current.id, tool: toolName, ok: true, goalId: goal.id, goalRevision: goal.revision, iterationId: iter.id,
             ...(toolName === 'local_files_read' ? { file: goalFileSnapshot(res) } : {}),
@@ -1354,6 +1598,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
               phase: decision.phase || 'delegated',
               progressed: true,
               evidence: collectedEvidence,
+              spawnedSubgoalIds,
               taskId: delegatedTaskId,
               runId: delegatedRunId,
               waitingDependency: {
@@ -1368,7 +1613,8 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
               modelCallsUsed: modelCalls,
               toolStepsUsed: steps,
               usage: totalUsage,
-              unknownUsageCalls
+              unknownUsageCalls,
+              alreadySettledUsage: { ...settledUsage }
             }
             break
           }
@@ -1417,14 +1663,25 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         delayMs: typeof decision.delayMs === 'number' ? decision.delayMs : undefined,
         wakeAt: typeof decision.wakeAt === 'string' ? decision.wakeAt : undefined,
         hibernateReason: typeof decision.hibernateReason === 'string' ? decision.hibernateReason : undefined,
-        experiment: decision.experiment && typeof decision.experiment === 'object' && typeof decision.experiment.baselineRef === 'string' && ['keep', 'discard', 'defer'].includes(String(decision.experiment.verdict))
-          ? decision.experiment : undefined,
+        experiment: decision.experiment && typeof decision.experiment === 'object' && typeof decision.experiment.baselineRef === 'string'
+          ? {
+              ...decision.experiment,
+              verdict: ['keep', 'discard', 'defer'].includes(String(decision.experiment.verdict))
+                ? decision.experiment.verdict
+                : 'defer',
+              reason: typeof decision.experiment.reason === 'string' ? decision.experiment.reason : text
+            }
+          : undefined,
+        handledEventIds: Array.isArray(decision.handledEventIds) ? decision.handledEventIds.map(String) : undefined,
+        eventDispositions: Array.isArray(decision.eventDispositions) ? decision.eventDispositions : undefined,
+        spawnedSubgoalIds,
         handoffRequired: decision.handoffRequired === true || contextHitHard,
         handoffReason: contextHitHard ? 'context_limit' : undefined,
         modelCallsUsed: modelCalls,
         toolStepsUsed: steps,
         usage: totalUsage,
         unknownUsageCalls,
+        alreadySettledUsage: { ...settledUsage },
         taskId: dependencyTaskId,
         runId: dependencyRunId
       }
@@ -1440,12 +1697,14 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         phase: goal.currentPhase,
         progressed: steps > 0,
         evidence: collectedEvidence,
+        spawnedSubgoalIds,
         handoffRequired: true,
         handoffReason: 'context_limit',
         modelCallsUsed: modelCalls,
         toolStepsUsed: steps,
         usage: totalUsage,
-        unknownUsageCalls
+        unknownUsageCalls,
+        alreadySettledUsage: { ...settledUsage }
       }
     }
 
@@ -1474,6 +1733,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         opts.onGoalOutcome?.(turn.ownerId, turn.recordId, turn.revision, {
           action: 'block', summary: errMsg, error: errMsg, uncertain,
           modelCallsUsed: turn.modelCalls, toolStepsUsed: turn.toolSteps, usage: turn.usage, unknownUsageCalls: turn.unknownUsageCalls,
+          alreadySettledUsage: turn.alreadySettledUsage ? { ...turn.alreadySettledUsage } : undefined,
           taskId: turn.taskId, runId: turn.runId, evidence: turn.evidence
         })
       } else {
@@ -1559,17 +1819,28 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     while (activeTurns.size < maxConcurrent) {
       const busyThreads = new Set([...activeTurns.values()].map(x => x.threadId))
       const busyExecutors = new Set([...activeTurns.values()].map(x => x.executorId))
+      const busyLedgers = new Set([...activeTurns.values()].map(x => x.budgetLedgerKey).filter((k): k is string => Boolean(k)))
       const aged = agedSubbotWork(db)
       const candidates = db.prepare("SELECT * FROM chat_jobs WHERE status='queued' AND kind IN ('automation_turn','goal_turn') ORDER BY id ASC").all() as any[]
       let release: (() => void) | null = null
+      let chosenLedgerKey: string | null = null
       const job = candidates.find(c => {
         const p = JSON.parse(String(c.payload || '{}'))
         const execId = String(p.executorBotId || 'main')
         if (busyThreads.has(String(c.threadId)) || busyExecutors.has(execId)) return false
-        if (execId === 'main') return true
+        const ledgerKey = c.kind === 'goal_turn' && p.goalId ? rootBudgetLedgerKey(db, String(p.goalId)) : null
+        if (ledgerKey && busyLedgers.has(ledgerKey)) return false
+        if (execId === 'main') {
+          chosenLedgerKey = ledgerKey
+          return true
+        }
         if (aged.size && aged.get(execId) !== `job:${c.id}`) return false
         release = claimSubbotExecution(db, execId, String(c.threadId), subbotManagementPolicy(dir).maxConcurrentSubbots)
-        return release !== null
+        if (release !== null) {
+          chosenLedgerKey = ledgerKey
+          return true
+        }
+        return false
       })
       if (!job) break
       const payload = JSON.parse(String(job.payload || '{}'))
@@ -1597,11 +1868,16 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         modelCalls: 0, toolSteps: 0, usage: null, unknownUsageCalls: 0
       }
       const releaseClaim = release as (() => void) | null
+      const ledgerKey = chosenLedgerKey
       const promise = runJob(job, turn, maxDuration).finally(() => {
         releaseClaim?.()
         activeTurns.delete(turn.jobId)
+        if (!closing && db.isOpen && ledgerKey) {
+          const hasQueued = one(db, "SELECT 1 FROM chat_jobs WHERE status='queued' AND kind IN ('automation_turn','goal_turn') LIMIT 1")
+          if (hasQueued) queueMicrotask(() => { try { tick() } catch {} })
+        }
       })
-      activeTurns.set(turn.jobId, { turn, threadId: String(job.threadId), executorId, promise })
+      activeTurns.set(turn.jobId, { turn, threadId: String(job.threadId), executorId, budgetLedgerKey: ledgerKey, promise })
       started.push(promise)
     }
     if (started.length === 1) return started[0]

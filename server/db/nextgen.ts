@@ -374,4 +374,5 @@ export function initV18AutonomousSchema(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS experience_records_scope ON experience_records(scope, stage, updatedAt DESC);
     CREATE INDEX IF NOT EXISTS experience_records_fp ON experience_records(scope, fingerprint);
   `)
+  addColumnIfMissing(db, 'automation_event_inbox', 'handoffRef', 'TEXT')
 }

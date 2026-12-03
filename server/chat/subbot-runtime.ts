@@ -28,6 +28,7 @@ import {
 import { assertSpecsFitBudget, authoritativeProjectSpecs, recordAppliedProjectSpecs } from '../subbots/specs.ts'
 import { recallBotMemories } from '../subbots/memories.ts'
 import { onTaskStatusChangedForDependencies, recordBotTaskEvent } from '../subbots/teams.ts'
+import { recallExperiencesForTask } from '../self-improve/experience.ts'
 
 const subbotActions = ['reply', 'tool', 'delegate', 'progress'] as const
 type SubbotDecision = {
@@ -644,6 +645,14 @@ export function subbotWorker(
         attachments: attachments.map(a => ({ id: a.id, name: a.name, text: /^text\//.test(a.contentType) ? Buffer.from(a.data, 'base64').subarray(0, 6000).toString('utf8') : undefined })),
         rawAttachments: attachments,
         tasks: [],
+        experiences: (thread.projectId ? mayShareProject && subbot.permissions.allowHomeRead : maySharePersonal)
+          ? recallExperiencesForTask(db, {
+              projectId: thread.projectId ?? null,
+              query: String(current.text ?? ''),
+              includeGlobal: maySharePersonal,
+              limit: 5
+            })
+          : [],
         instances: allowedDelegateBots,
         recentWeb: [],
         fileRoots: !model || mayShareAttachments ? { read: effectiveReadRoots, write: effectiveWriteRoots } : undefined,

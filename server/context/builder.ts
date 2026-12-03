@@ -40,6 +40,7 @@ export type ContextBuildInput = {
   instances: any[]
   recentWeb: any[]
   skills?: any
+  experiences?: unknown[]
   fileRoots?: any
   budgetPausedJobs?: any[]
   goalHandoff?: any
@@ -424,6 +425,7 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
   add('sharedMaterialIds', input.sharedMaterialIds)
   add('attachments', input.attachments)
   add('skills', input.skills)
+  if (input.experiences?.length) add('recalledExperiences', input.experiences)
   add('tasks', input.tasks)
   add('budgetPausedJobs', input.budgetPausedJobs)
   add('instances', input.instances)

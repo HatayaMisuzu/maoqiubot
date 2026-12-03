@@ -41,6 +41,37 @@ export type ExperienceRecord = {
 
 const validOutcomes = new Set<ExperienceOutcome>(['success', 'failure', 'mixed'])
 const validStages = new Set<ExperienceStage>(['clue', 'candidate', 'trial', 'adopted', 'reverted', 'archived'])
+const secretLikePattern = /(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{20,})/i
+
+function extractSearchTerms(text: string): string[] {
+  const lower = text.toLowerCase().trim()
+  if (!lower) return []
+  const rawTokens = lower.split(/[^\p{L}\p{N}_-]+/u).filter(t => t.length > 1)
+  const terms = new Set<string>(rawTokens)
+  // Add CJK 2-grams so Chinese natural-language queries match relevant experience entries cleanly.
+  const cjkRuns = lower.match(/[\u4e00-\u9fff]{2,}/g) ?? []
+  for (const run of cjkRuns) {
+    if (run.length <= 4) terms.add(run)
+    for (let i = 0; i < run.length - 1; i++) {
+      terms.add(run.slice(i, i + 2))
+    }
+  }
+  return [...terms].slice(0, 48)
+}
+
+function scoreExperienceRelevance(exp: ExperienceRecord, query: string): number {
+  const q = query.trim().toLowerCase()
+  if (!q) return 1
+  const hay = `${exp.title} ${exp.summary} ${exp.condition}`.toLowerCase()
+  if (hay.includes(q)) return 100
+  const terms = extractSearchTerms(q)
+  if (!terms.length) return 0
+  let hits = 0
+  for (const t of terms) {
+    if (hay.includes(t)) hits++
+  }
+  return hits
+}
 
 function hydrateExperience(row: any): ExperienceRecord {
   let trialMetrics: ExperienceTrialMetrics = {}
@@ -118,6 +149,9 @@ export function recordExperience(
   const title = required(input.title, '经验标题').slice(0, 160)
   const summary = required(input.summary, '经验内容').slice(0, 2400)
   const condition = typeof input.condition === 'string' ? input.condition.trim().slice(0, 600) : ''
+  if (secretLikePattern.test(`${title}\n${summary}\n${condition}`)) {
+    fail('经验记录不得包含 API 密钥、私钥或访问令牌等敏感凭据', 400)
+  }
   const outcome: ExperienceOutcome = input.outcome && validOutcomes.has(input.outcome) ? input.outcome : 'success'
   const stage: ExperienceStage = input.stage && validStages.has(input.stage) ? input.stage : 'clue'
   const sourceRef = typeof input.sourceRef === 'string' && input.sourceRef.trim() ? input.sourceRef.trim().slice(0, 240) : null
@@ -126,23 +160,28 @@ export function recordExperience(
     : null
   const ts = now()
 
-  if (fingerprint) {
-    const existing = one(
-      db,
-      'SELECT * FROM experience_records WHERE scope=? AND fingerprint=? ORDER BY updatedAt DESC LIMIT 1',
-      resolved.scope,
-      fingerprint
-    )
-    if (existing) {
-      db.prepare(`
-        UPDATE experience_records
-        SET title=?, summary=?, condition=?, outcome=?, sourceRef=COALESCE(?, sourceRef),
-            usageCount=usageCount+1, updatedAt=?
-        WHERE id=?
-      `).run(title, summary, condition || String(existing.condition ?? ''), outcome, sourceRef, ts, existing.id)
-      changed(db, 'experience', { id: String(existing.id), action: 'updated', scope: resolved.scope })
-      return { experience: getExperience(db, String(existing.id)), created: false }
-    }
+  const existing = fingerprint
+    ? one(
+        db,
+        'SELECT * FROM experience_records WHERE scope=? AND fingerprint=? ORDER BY updatedAt DESC LIMIT 1',
+        resolved.scope,
+        fingerprint
+      )
+    : one(
+        db,
+        `SELECT * FROM experience_records WHERE scope=? AND lower(trim(title))=lower(trim(?)) AND stage NOT IN ('archived','reverted') ORDER BY updatedAt DESC LIMIT 1`,
+        resolved.scope,
+        title
+      )
+  if (existing) {
+    db.prepare(`
+      UPDATE experience_records
+      SET title=?, summary=?, condition=?, outcome=?, sourceRef=COALESCE(?, sourceRef),
+          usageCount=usageCount+1, updatedAt=?
+      WHERE id=?
+    `).run(title, summary, condition || String(existing.condition ?? ''), outcome, sourceRef, ts, existing.id)
+    changed(db, 'experience', { id: String(existing.id), action: 'updated', scope: resolved.scope })
+    return { experience: getExperience(db, String(existing.id)), created: false }
   }
 
   const expId = id()
@@ -206,13 +245,81 @@ export function listExperiences(
   let items = rows.map(hydrateExperience)
   const q = typeof opts.query === 'string' ? opts.query.trim().toLowerCase() : ''
   if (q) {
-    const terms = q.split(/[^\p{L}\p{N}_-]+/u).filter(t => t.length > 1)
-    items = items.filter(item => {
-      const hay = `${item.title} ${item.summary} ${item.condition}`.toLowerCase()
-      return !terms.length ? hay.includes(q) : terms.some(t => hay.includes(t))
-    })
+    items = items
+      .map(item => ({ item, score: scoreExperienceRelevance(item, q) }))
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map(x => x.item)
   }
   return items
+}
+
+export type RecalledExperienceSummary = {
+  id: string
+  scope: string
+  title: string
+  condition: string
+  summary: string
+  outcome: ExperienceOutcome
+  stage: ExperienceStage
+  verified: boolean
+  statusLabel: string
+  skillId: string | null
+  sourceRef: string | null
+  trust: 'external-data'
+}
+
+/**
+ * Lightweight on-demand experience recall for normal chats, subbots, and background turns.
+ * Strictly respects project isolation and clearly marks unverified clues/candidates vs verified/adopted methods.
+ */
+export function recallExperiencesForTask(
+  db: DatabaseSync,
+  opts: { projectId?: string | null; query?: string; includeGlobal?: boolean; limit?: number } = {}
+): RecalledExperienceSummary[] {
+  const limit = Math.max(1, Math.min(8, Number(opts.limit) || 5))
+  const candidates = listExperiences(db, {
+    projectId: opts.projectId ?? null,
+    includeGlobal: opts.includeGlobal !== false,
+    stages: ['adopted', 'trial', 'candidate', 'clue'],
+    limit: 40
+  })
+  if (!candidates.length) return []
+  const query = typeof opts.query === 'string' ? opts.query.trim() : ''
+  const stageWeight: Record<ExperienceStage, number> = {
+    adopted: 40,
+    trial: 30,
+    candidate: 15,
+    clue: 5,
+    reverted: -100,
+    archived: -100
+  }
+  const ranked = candidates
+    .map(exp => {
+      const rel = query ? scoreExperienceRelevance(exp, query) : 1
+      return { exp, rel, total: rel * 10 + stageWeight[exp.stage] + Math.min(20, exp.verifiedCount * 5) }
+    })
+    .filter(x => (query ? x.rel > 0 || (opts.projectId && x.exp.projectId === opts.projectId && (x.exp.stage === 'adopted' || x.exp.stage === 'trial')) : true))
+    .sort((a, b) => b.total - a.total)
+    .slice(0, limit)
+    .map(({ exp }) => {
+      const verified = exp.stage === 'adopted' || exp.stage === 'trial' || exp.verifiedCount > 0
+      return {
+        id: exp.id,
+        scope: exp.scope,
+        title: exp.title,
+        condition: exp.condition,
+        summary: exp.summary.slice(0, 500),
+        outcome: exp.outcome,
+        stage: exp.stage,
+        verified,
+        statusLabel: exp.stage === 'adopted' ? '已验证并合并至 Skill' : verified ? '已验证经验' : '候选经验（尚未充分验证）',
+        skillId: exp.skillId,
+        sourceRef: exp.sourceRef,
+        trust: 'external-data' as const
+      }
+    })
+  return ranked
 }
 
 export function advanceExperienceStage(

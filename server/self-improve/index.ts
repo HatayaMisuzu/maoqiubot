@@ -29,6 +29,9 @@ export type OptimizationTrialState = {
   status: 'active' | 'kept' | 'reverted'
   baselineMetrics?: Record<string, unknown>
   afterMetrics?: Record<string, unknown>
+  appliedValues?: Record<string, unknown>
+  preservedUserFields?: string[]
+  startedBy?: 'user' | 'system'
   improved?: boolean
   reason?: string
   startedAt: string
@@ -296,29 +299,140 @@ export function applyOptimizationProposal(db: DatabaseSync, dir: string, proposa
   return { proposal: getOptimization(db, proposalId), result, asyncAction }
 }
 
-export function revertOptimizationProposal(db: DatabaseSync, dir: string, proposalId: string, opts: { plugins?: PluginHost } = {}): {
+function readLiveConfigForSnapshot(dir: string, db: DatabaseSync, snap: any, plugins?: PluginHost): Record<string, unknown> | null {
+  if (!snap || typeof snap !== 'object') return null
+  if (snap.kind === 'context_settings') return contextSettings(dir) as unknown as Record<string, unknown>
+  if (snap.kind === 'model_params' && snap.modelId) {
+    const ms = modelSettings(dir, plugins?.providers())
+    const found = ms.models.find(m => m.id === snap.modelId) as Record<string, unknown> | undefined
+    return found ?? null
+  }
+  if (snap.kind === 'bot_settings' && snap.instanceId) {
+    return botSettings(db, String(snap.instanceId)) as unknown as Record<string, unknown>
+  }
+  return null
+}
+
+function extractAppliedTrialValues(proposal: OptimizationProposal, appliedResult: any, dir: string, db: DatabaseSync, plugins?: PluginHost): Record<string, unknown> {
+  const p = proposal.payload || {}
+  if (proposal.actionKind === 'context_settings') {
+    const live = (appliedResult && typeof appliedResult === 'object' ? appliedResult : contextSettings(dir)) as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const k of Object.keys(p)) {
+      if (k in live) out[k] = live[k]
+    }
+    return out
+  }
+  if (proposal.actionKind === 'model_params') {
+    const modelId = String(p.modelId ?? p.id ?? '')
+    const patch = (p.params && typeof p.params === 'object' ? p.params : p) as Record<string, unknown>
+    const ms = modelSettings(dir, plugins?.providers())
+    const live = ms.models.find(m => m.id === modelId) as Record<string, unknown> | undefined
+    const out: Record<string, unknown> = {}
+    if (live) {
+      for (const k of Object.keys(patch)) {
+        if (safeModelParamKeys.has(k) && k in live) out[k] = live[k]
+      }
+    }
+    return out
+  }
+  if (proposal.actionKind === 'bot_settings') {
+    const instanceId = String(p.instanceId ?? '')
+    const settingsPatch = (p.settings && typeof p.settings === 'object' ? p.settings : p) as Record<string, unknown>
+    const live = botSettings(db, instanceId) as unknown as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const k of Object.keys(settingsPatch)) {
+      if (k !== 'instanceId' && k in live) out[k] = live[k]
+    }
+    return out
+  }
+  return {}
+}
+
+function hasObservableMetrics(metrics?: Record<string, unknown> | null): boolean {
+  if (!metrics || typeof metrics !== 'object' || Array.isArray(metrics)) return false
+  const entries = Object.entries(metrics).filter(([, v]) => v !== undefined && v !== null && v !== '')
+  return entries.length > 0
+}
+
+export function revertOptimizationProposal(
+  db: DatabaseSync,
+  dir: string,
+  proposalId: string,
+  opts: { plugins?: PluginHost; preserveUserEditsAgainst?: Record<string, unknown> } = {}
+): {
   proposal: OptimizationProposal
   result: unknown
+  preservedUserFields: string[]
 } {
   const proposal = getOptimization(db, proposalId)
   if (proposal.status !== 'applied') fail('仅已应用的优化提案支持回滚', 409)
   const snap = proposal.rollbackSnapshot as any
   if (!snap || typeof snap !== 'object') fail('该优化提案没有可恢复的配置快照', 409)
 
+  const preservedUserFields: string[] = []
+  const appliedValues = opts.preserveUserEditsAgainst ?? proposal.trialState?.appliedValues ?? undefined
   let result: unknown = null
+
   if (snap.kind === 'context_settings') {
-    result = saveContextSettings(dir, snap.before, {
-      summarizers: opts.plugins?.summarizers?.().map((s: any) => s.id),
-      embeddings: opts.plugins?.embeddingProviders?.().map((e: any) => e.id)
-    })
+    if (appliedValues && Object.keys(appliedValues).length > 0) {
+      const live = contextSettings(dir) as unknown as Record<string, unknown>
+      const patch: Record<string, unknown> = {}
+      for (const [k, trialVal] of Object.entries(appliedValues)) {
+        if (JSON.stringify(live[k]) === JSON.stringify(trialVal)) {
+          patch[k] = snap.before?.[k]
+        } else {
+          preservedUserFields.push(k)
+        }
+      }
+      result = Object.keys(patch).length
+        ? saveContextSettings(dir, patch, {
+            summarizers: opts.plugins?.summarizers?.().map((s: any) => s.id),
+            embeddings: opts.plugins?.embeddingProviders?.().map((e: any) => e.id)
+          })
+        : live
+    } else {
+      result = saveContextSettings(dir, snap.before, {
+        summarizers: opts.plugins?.summarizers?.().map((s: any) => s.id),
+        embeddings: opts.plugins?.embeddingProviders?.().map((e: any) => e.id)
+      })
+    }
     changed(db, 'context', { action: 'settings' })
   } else if (snap.kind === 'chat_policy') {
     result = saveChatPolicy(dir, snap.before)
   } else if (snap.kind === 'model_params') {
-    result = updateModelSafeParams(dir, snap.modelId, snap.before, opts.plugins).updated
+    if (appliedValues && Object.keys(appliedValues).length > 0) {
+      const live = readLiveConfigForSnapshot(dir, db, snap, opts.plugins)
+      const patch: Record<string, unknown> = {}
+      for (const [k, trialVal] of Object.entries(appliedValues)) {
+        if (!live || JSON.stringify(live[k]) === JSON.stringify(trialVal)) {
+          patch[k] = snap.before?.[k]
+        } else {
+          preservedUserFields.push(k)
+        }
+      }
+      result = Object.keys(patch).length
+        ? updateModelSafeParams(dir, snap.modelId, patch, opts.plugins).updated
+        : modelSettings(dir, opts.plugins?.providers())
+    } else {
+      result = updateModelSafeParams(dir, snap.modelId, snap.before, opts.plugins).updated
+    }
     changed(db, 'instance', {})
   } else if (snap.kind === 'bot_settings') {
-    result = saveBotSettings(db, snap.instanceId, snap.before)
+    if (appliedValues && Object.keys(appliedValues).length > 0) {
+      const live = botSettings(db, String(snap.instanceId)) as unknown as Record<string, unknown>
+      const patch: Record<string, unknown> = {}
+      for (const [k, trialVal] of Object.entries(appliedValues)) {
+        if (JSON.stringify(live[k]) === JSON.stringify(trialVal)) {
+          patch[k] = snap.before?.[k]
+        } else {
+          preservedUserFields.push(k)
+        }
+      }
+      result = Object.keys(patch).length ? saveBotSettings(db, snap.instanceId, patch) : live
+    } else {
+      result = saveBotSettings(db, snap.instanceId, snap.before)
+    }
     changed(db, 'instance', { instanceId: snap.instanceId })
   } else if (snap.kind === 'persona') {
     result = snap.before?.source === 'default'
@@ -330,8 +444,8 @@ export function revertOptimizationProposal(db: DatabaseSync, dir: string, propos
 
   const ts = now()
   db.prepare(`UPDATE optimization_proposals SET status='reverted', revertedAt=?, updatedAt=? WHERE id=?`).run(ts, ts, proposalId)
-  changed(db, 'optimization', { id: proposalId, action: 'reverted' })
-  return { proposal: getOptimization(db, proposalId), result }
+  changed(db, 'optimization', { id: proposalId, action: 'reverted', preservedUserFields })
+  return { proposal: getOptimization(db, proposalId), result, preservedUserFields }
 }
 
 const autonomousTrialActionKinds = new Set<OptimizationActionKind>(['context_settings', 'model_params', 'bot_settings'])
@@ -371,7 +485,7 @@ export function startLowRiskTrial(
   db: DatabaseSync,
   dir: string,
   proposalId: string,
-  opts: { baselineMetrics?: Record<string, unknown>; plugins?: PluginHost } = {}
+  opts: { baselineMetrics?: Record<string, unknown>; plugins?: PluginHost; actor?: 'user' | 'system' } = {}
 ): { proposal: OptimizationProposal; result: unknown } {
   const proposal = getOptimization(db, proposalId)
   assertLowRiskTrialEligible(proposal)
@@ -380,10 +494,13 @@ export function startLowRiskTrial(
   if (!applied.proposal.rollbackSnapshot) {
     fail('该提案缺少配置快照，无法作为可回退试用运行', 409)
   }
+  const appliedValues = extractAppliedTrialValues(proposal, applied.result, dir, db, opts.plugins)
   const ts = now()
   const trialState: OptimizationTrialState = {
     status: 'active',
     ...(opts.baselineMetrics ? { baselineMetrics: opts.baselineMetrics } : {}),
+    appliedValues,
+    startedBy: opts.actor ?? 'user',
     startedAt: ts,
     concludedAt: null
   }
@@ -402,18 +519,36 @@ export function concludeLowRiskTrial(
     afterMetrics?: Record<string, unknown>
     reason?: string
     plugins?: PluginHost
+    actor?: 'user' | 'system'
   }
-): { proposal: OptimizationProposal; outcome: 'kept' | 'reverted'; result: unknown } {
+): { proposal: OptimizationProposal; outcome: 'kept' | 'reverted'; result: unknown; preservedUserFields?: string[] } {
   const proposal = getOptimization(db, proposalId)
   if (proposal.status !== 'applied' || proposal.trialState?.status !== 'active') {
     fail('该优化提案当前不在活跃试用状态', 409)
   }
   const ts = now()
-  if (opts.improved) {
+  const baselineMetrics = proposal.trialState.baselineMetrics
+  const afterMetrics = opts.afterMetrics
+  const hasBeforeAfter = hasObservableMetrics(baselineMetrics) && hasObservableMetrics(afterMetrics)
+  const metricsUnchanged = hasBeforeAfter && JSON.stringify(baselineMetrics) === JSON.stringify(afterMetrics)
+
+  // Verify real before/after observation before keeping: bare `improved: true` without before/after metrics
+  // (or unchanged metrics on autonomous background conclude) must NOT auto-keep.
+  let canKeep = opts.improved === true
+  let forcedRevertReason: string | null = null
+  if (canKeep && !hasBeforeAfter) {
+    canKeep = false
+    forcedRevertReason = '缺少真实前后观察指标（baselineMetrics / afterMetrics），不能仅凭 improved=true 自动保留，已恢复稳定配置。'
+  } else if (canKeep && opts.actor === 'system' && metricsUnchanged) {
+    canKeep = false
+    forcedRevertReason = '试用前后观察指标无变化，后台自动试用未获改善证据，已恢复稳定配置。'
+  }
+
+  if (canKeep) {
     const nextTrial: OptimizationTrialState = {
       ...proposal.trialState,
       status: 'kept',
-      ...(opts.afterMetrics ? { afterMetrics: opts.afterMetrics } : {}),
+      ...(afterMetrics ? { afterMetrics } : {}),
       improved: true,
       ...(opts.reason ? { reason: opts.reason.trim().slice(0, 600) } : {}),
       concludedAt: ts
@@ -423,19 +558,41 @@ export function concludeLowRiskTrial(
     changed(db, 'optimization', { id: proposalId, action: 'trial_kept' })
     return { proposal: getOptimization(db, proposalId), outcome: 'kept', result: null }
   }
-  const reverted = revertOptimizationProposal(db, dir, proposalId, { plugins: opts.plugins })
+  const reverted = revertOptimizationProposal(db, dir, proposalId, {
+    plugins: opts.plugins,
+    preserveUserEditsAgainst: proposal.trialState.appliedValues
+  })
+  const baseReason = forcedRevertReason || opts.reason?.trim().slice(0, 600) || '试用未产生可验证改善或发生退化，已自动恢复配置快照。'
+  const preservedNote = reverted.preservedUserFields.length
+    ? `（检测到用户在试用期间手动修改了 ${reverted.preservedUserFields.join('、')}，已保留用户新配置未覆盖）`
+    : ''
   const nextTrial: OptimizationTrialState = {
     ...proposal.trialState,
     status: 'reverted',
-    ...(opts.afterMetrics ? { afterMetrics: opts.afterMetrics } : {}),
+    ...(afterMetrics ? { afterMetrics } : {}),
+    ...(reverted.preservedUserFields.length ? { preservedUserFields: reverted.preservedUserFields } : {}),
     improved: false,
-    reason: opts.reason?.trim().slice(0, 600) || '试用未产生可验证改善或发生退化，已自动恢复配置快照。',
+    reason: `${baseReason}${preservedNote}`.slice(0, 600),
     concludedAt: ts
   }
   db.prepare(`UPDATE optimization_proposals SET trialState=?, updatedAt=? WHERE id=?`)
     .run(JSON.stringify(nextTrial), ts, proposalId)
-  changed(db, 'optimization', { id: proposalId, action: 'trial_reverted' })
-  return { proposal: getOptimization(db, proposalId), outcome: 'reverted', result: reverted.result }
+  changed(db, 'optimization', { id: proposalId, action: 'trial_reverted', preservedUserFields: reverted.preservedUserFields })
+  return {
+    proposal: getOptimization(db, proposalId),
+    outcome: 'reverted',
+    result: reverted.result,
+    preservedUserFields: reverted.preservedUserFields
+  }
+}
+
+export function listActiveTrials(db: DatabaseSync): OptimizationProposal[] {
+  const rows = db.prepare(`
+    SELECT * FROM optimization_proposals
+    WHERE status='applied' AND trialState IS NOT NULL AND json_extract(trialState,'$.status')='active'
+    ORDER BY updatedAt DESC
+  `).all()
+  return rows.map(hydrateProposal)
 }
 
 export function unifiedWorkbenchConfig(db: DatabaseSync, dir: string, opts: {
@@ -544,6 +701,7 @@ export function unifiedWorkbenchConfig(db: DatabaseSync, dir: string, opts: {
 
   if (scope === 'all' || scope === 'optimizations') {
     out.optimizations = listOptimizations(db, { status: 'pending', limit: 20 })
+    out.activeTrials = listActiveTrials(db)
   }
 
   return out

@@ -33,6 +33,7 @@ export type InboxEventRecord = {
   claimedAt: string | null
   settledAt: string | null
   settleReason: string | null
+  handoffRef: string | null
   createdAt: string
 }
 
@@ -141,17 +142,60 @@ export function settleInboxEvents(
   claimerId: string,
   status: 'acked' | 'discarded',
   reason?: string,
-  nowIso = new Date().toISOString()
+  nowIso = new Date().toISOString(),
+  opts: { eventIds?: string[]; handoffRef?: string | null } = {}
 ): number {
+  const cleanReason = reason ? reason.slice(0, 400) : null
+  const cleanHandoff = typeof opts.handoffRef === 'string' && opts.handoffRef.trim() ? opts.handoffRef.trim().slice(0, 200) : null
+  if (Array.isArray(opts.eventIds)) {
+    const targets = [...new Set(opts.eventIds.map(x => String(x || '').trim()).filter(Boolean))]
+    if (!targets.length) return 0
+    return inTransaction(db, () => {
+      const stmt = db.prepare(`
+        UPDATE automation_event_inbox
+        SET status=?, settledAt=?, settleReason=?, handoffRef=COALESCE(?, handoffRef)
+        WHERE claimedBy=? AND status='claimed' AND (id=? OR eventId=?)
+      `)
+      let total = 0
+      for (const target of targets) {
+        total += Number(stmt.run(status, nowIso, cleanReason, cleanHandoff, claimerId, target, target).changes)
+      }
+      return total
+    })
+  }
   return Number(db.prepare(`
     UPDATE automation_event_inbox
-    SET status=?, settledAt=?, settleReason=?
+    SET status=?, settledAt=?, settleReason=?, handoffRef=COALESCE(?, handoffRef)
     WHERE claimedBy=? AND status='claimed'
-  `).run(status, nowIso, reason ? reason.slice(0, 400) : null, claimerId).changes)
+  `).run(status, nowIso, cleanReason, cleanHandoff, claimerId).changes)
 }
 
-export function releaseClaimedInboxEvents(db: DatabaseSync, claimerId?: string): number {
+export function releaseClaimedInboxEvents(
+  db: DatabaseSync,
+  claimerId?: string,
+  opts: { excludeIds?: string[] } = {}
+): number {
   if (claimerId) {
+    if (Array.isArray(opts.excludeIds) && opts.excludeIds.length) {
+      const exclude = new Set(opts.excludeIds.map(x => String(x || '').trim()).filter(Boolean))
+      return inTransaction(db, () => {
+        const rows = db.prepare(`
+          SELECT id, eventId FROM automation_event_inbox
+          WHERE claimedBy=? AND status='claimed'
+        `).all(claimerId) as { id: string; eventId: string }[]
+        const stmt = db.prepare(`
+          UPDATE automation_event_inbox
+          SET status='pending', claimedBy=NULL, claimedAt=NULL
+          WHERE id=? AND status='claimed'
+        `)
+        let total = 0
+        for (const r of rows) {
+          if (exclude.has(r.id) || exclude.has(r.eventId)) continue
+          total += Number(stmt.run(r.id).changes)
+        }
+        return total
+      })
+    }
     return Number(db.prepare(`
       UPDATE automation_event_inbox
       SET status='pending', claimedBy=NULL, claimedAt=NULL

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startServer } from '../server/index.ts'
@@ -11,6 +12,7 @@ import {
   computeCriteriaDigest,
   evaluateCandidateExperiment
 } from '../server/self-improve/experiments.ts'
+import { concludeLowRiskTrial } from '../server/self-improve/index.ts'
 import { runSelfUpdate } from '../scripts/self-update.mjs'
 
 function makeDir(prefix) {
@@ -591,4 +593,535 @@ process.exit(1)
   assert.ok(readFileSync(join(stableDir, 'entry.mjs'), 'utf8').includes('candidate-v2'))
   assert.ok(existsSync(join(okReceipt.previousStableBackup, 'entry.mjs')))
   assert.ok(existsSync(join(okReceipt.dataBackupDir, 'workbench.sqlite')))
+})
+
+test('Stage 03 收尾验收: 自主实验宿主固定标准、临时工作树真实择优与简化、拒绝无收益与已否决假设防空洞重试', async t => {
+  const dir = makeDir('maoqiu-v18-s3-exp-real-')
+  const repoDir = makeDir('maoqiu-v18-s3-repo-')
+  const fixWtDir = join(repoDir, '..', `wt-fix-${Date.now()}`)
+  const simpWtDir = join(repoDir, '..', `wt-simp-${Date.now()}`)
+  const bloatWtDir = join(repoDir, '..', `wt-bloat-${Date.now()}`)
+  let app
+  t.after(async () => {
+    if (app) await app.close()
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(fixWtDir, { recursive: true, force: true })
+    rmSync(simpWtDir, { recursive: true, force: true })
+    rmSync(bloatWtDir, { recursive: true, force: true })
+    rmSync(repoDir, { recursive: true, force: true })
+  })
+
+  // 1. Prepare a real isolated Git repo with a reproducible bug + worktrees for fix, bloat, and simplification
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  git(repoDir, 'init')
+  git(repoDir, 'config', 'user.email', 'test@maoqiu.local')
+  git(repoDir, 'config', 'user.name', 'Maoqiu Test')
+  writeFileSync(join(repoDir, 'calc.mjs'), `export function sumUnique(arr) {\n  // Bug: fails to deduplicate repeated items and includes redundant wrappers\n  const copy1 = [...arr]\n  const copy2 = [...copy1]\n  return copy2.reduce((a, b) => a + b, 0)\n}\n`)
+  writeFileSync(join(repoDir, 'calc.test.mjs'), `import assert from 'node:assert/strict'\nimport { sumUnique } from './calc.mjs'\nassert.equal(sumUnique([1, 2, 2, 3]), 6)\nconsole.log('OK')\n`)
+  git(repoDir, 'add', '.')
+  git(repoDir, 'commit', '-m', 'baseline buggy implementation')
+  const baselineCommit = git(repoDir, 'rev-parse', '--short', 'HEAD')
+
+  // Verify baseline fails real test before fix
+  let baselineExitCode = 0
+  try {
+    execFileSync(process.execPath, ['calc.test.mjs'], { cwd: repoDir, stdio: 'pipe' })
+  } catch (err) {
+    baselineExitCode = err.status || 1
+  }
+  assert.notEqual(baselineExitCode, 0, '基线缺陷应在修前复现失败')
+
+  // Worktree A: Real bug fix
+  git(repoDir, 'worktree', 'add', '-b', 'cand/fix', fixWtDir)
+  writeFileSync(join(fixWtDir, 'calc.mjs'), `export function sumUnique(arr) {\n  const seen = new Set()\n  let total = 0\n  for (const x of arr) {\n    if (!seen.has(x)) { seen.add(x); total += x }\n  }\n  return total\n}\n`)
+  git(fixWtDir, 'add', 'calc.mjs')
+  git(fixWtDir, 'commit', '-m', 'fix deduplication bug')
+  const fixCommit = git(fixWtDir, 'rev-parse', '--short', 'HEAD')
+  execFileSync(process.execPath, ['calc.test.mjs'], { cwd: fixWtDir, stdio: 'pipe' }) // passes!
+
+  // Worktree B: Zero-gain bloat (adds unused audit log, bug unfixed)
+  git(repoDir, 'worktree', 'add', '-b', 'cand/bloat', bloatWtDir)
+  writeFileSync(join(bloatWtDir, 'calc.mjs'), `export function sumUnique(arr) {\n  const auditLog = [{ checked: true, len: arr.length }]\n  void auditLog\n  return arr.reduce((a, b) => a + b, 0)\n}\n`)
+  git(bloatWtDir, 'add', 'calc.mjs')
+  git(bloatWtDir, 'commit', '-m', 'add redundant audit check without fix')
+  const bloatCommit = git(bloatWtDir, 'rev-parse', '--short', 'HEAD')
+  let bloatExitCode = 0
+  try {
+    execFileSync(process.execPath, ['calc.test.mjs'], { cwd: bloatWtDir, stdio: 'pipe' })
+  } catch (err) {
+    bloatExitCode = err.status || 1
+  }
+  assert.notEqual(bloatExitCode, 0)
+
+  // Worktree C: Simplification (removes redundant loop/wrappers from fix, still passes test!)
+  git(repoDir, 'worktree', 'add', '-b', 'cand/simplify', simpWtDir, fixCommit)
+  writeFileSync(join(simpWtDir, 'calc.mjs'), `export const sumUnique = arr => [...new Set(arr)].reduce((a, b) => a + b, 0)\n`)
+  git(simpWtDir, 'add', 'calc.mjs')
+  git(simpWtDir, 'commit', '-m', 'simplify sumUnique removing redundant loop')
+  const simpCommit = git(simpWtDir, 'rev-parse', '--short', 'HEAD')
+  execFileSync(process.execPath, ['calc.test.mjs'], { cwd: simpWtDir, stdio: 'pipe' }) // passes!
+
+  // Helper to record an authentic host-verifiable native command receipt bound to a real goal iteration
+  const seedNativeCommandReceipt = (db, { goal, iterId, chatJobMsgId, workspaceRef, command, exitCode, tag }) => {
+    const nodeId = `node-${tag}`
+    const instId = `codex-${tag}`
+    const taskId = `task-${tag}`
+    const runId = `run-${tag}`
+    const workThreadId = `wt-${tag}`
+    const eventKey = `cmd-evt-${tag}`
+    const msgId = `cmd-msg-${tag}`
+    const ts = new Date().toISOString()
+    db.prepare(`INSERT OR IGNORE INTO instances(id,nodeId,name,adapterKey,workspaceRef,capabilities,online) VALUES(?,?,?,'codex',?,'{}',1)`)
+      .run(instId, nodeId, instId, workspaceRef)
+    db.prepare(`INSERT OR IGNORE INTO threads(id,title,instanceId,projectId,createdAt) VALUES(?,?,?,?,?)`)
+      .run(workThreadId, `work-${tag}`, instId, goal.projectId, ts)
+    db.prepare(`INSERT OR IGNORE INTO tasks(id,originThreadId,workThreadId,instanceId,projectId,goal,brief,status,createdAt) VALUES(?,?,?,?,?,?,?,'completed',?)`)
+      .run(taskId, goal.workThreadId, workThreadId, instId, goal.projectId, command, JSON.stringify({ goalId: goal.id, workspaceRef }), ts)
+    db.prepare(`INSERT OR IGNORE INTO runs(id,threadId,taskId,instanceId,status,createdAt) VALUES(?,?,?,?,'completed',?)`)
+      .run(runId, workThreadId, taskId, instId, ts)
+    db.prepare(`INSERT OR IGNORE INTO commands(id,threadId,runId,taskId,instanceId,kind,payload,status,createdAt) VALUES(?,?,?,?,?,'run',?,'acked',?)`)
+      .run(`cmd-${tag}`, workThreadId, runId, taskId, instId, JSON.stringify({ communication: { type: 'assignment', sourceMessageId: chatJobMsgId } }), ts)
+    db.prepare(`INSERT OR IGNORE INTO node_events(nodeId,runId,seq,eventKey) VALUES(?,?,1,?)`)
+      .run(nodeId, runId, eventKey)
+    db.prepare(`INSERT INTO messages(id,threadId,role,kind,text,taskId,refs,data,createdAt) VALUES(?,?,'assistant','activity',?,?,'[]',?,?)`)
+      .run(msgId, workThreadId, `ran ${command}`, taskId, JSON.stringify({
+        runId,
+        nativeCommandEventKey: eventKey,
+        communication: { sender: { kind: 'work_bot', id: instId } },
+        commandResult: { command, cwd: workspaceRef, exitCode, metrics: {} }
+      }), ts)
+    return { taskId, runId, msgId, iterId }
+  }
+
+  let nowMs = Date.parse('2026-12-03T12:00:00.000Z')
+  let turn = 0
+  let capturedHostDigest = ''
+  let activeGoalId = ''
+
+  const provider = {
+    name: 'mock-real-exp',
+    async generate(prompt) {
+      turn++
+      const ctx = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1))
+      const ev = ctx.currentEvent || {}
+      capturedHostDigest = ev.experimentCriteria?.expectedCriteriaDigest || capturedHostDigest
+
+      // Turn 1: Claim keep with matching digests BUT NO host-verified evidence -> MUST be downgraded to defer/unverified!
+      if (turn === 1) {
+        return {
+          action: 'schedule_next',
+          text: '无证据空喊 keep',
+          phase: 'exp-1',
+          delayMs: 1000,
+          experiment: {
+            problem: '无证据空喊',
+            hypothesis: '声称改善但没跑任何验证',
+            baselineRef: `commit:${baselineCommit}`,
+            candidateRef: `worktree:${fixCommit}`,
+            verdict: 'keep',
+            expectedCriteriaDigest: capturedHostDigest,
+            criteriaDigest: capturedHostDigest,
+            reason: '我觉得改得很好'
+          },
+          usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 }
+        }
+      }
+      // Turn 2: Omit criteriaDigest completely -> cannot bypass fixed criteria!
+      if (turn === 2) {
+        return {
+          action: 'schedule_next',
+          text: '省略 criteriaDigest 企图绕过',
+          phase: 'exp-2',
+          delayMs: 1000,
+          experiment: {
+            problem: '缺省摘要',
+            hypothesis: '省略摘要绕过检查',
+            baselineRef: `commit:${baselineCommit}`,
+            candidateRef: `worktree:${fixCommit}`,
+            verdict: 'keep',
+            evidenceRefs: ['test_exit:unrelated-fake-id'],
+            reason: '省略摘要'
+          },
+          usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 }
+        }
+      }
+      // Turn 3: Real bug fix in fixWtDir with authentic native command exitCode 0 receipt -> keep + hostVerified + candidate_ready!
+      if (turn === 3) {
+        const g = app.db.prepare('SELECT * FROM goals WHERE id=?').get(activeGoalId)
+        const iterRow = app.db.prepare("SELECT id, chatJobId FROM goal_iterations WHERE goalId=? AND status='running' ORDER BY rowid DESC LIMIT 1").get(activeGoalId)
+        const jobRow = app.db.prepare('SELECT messageId FROM chat_jobs WHERE id=?').get(iterRow.chatJobId)
+        const receipt = seedNativeCommandReceipt(app.db, {
+          goal: g, iterId: iterRow.id, chatJobMsgId: jobRow.messageId,
+          workspaceRef: fixWtDir, command: 'node calc.test.mjs', exitCode: 0, tag: 'fix'
+        })
+        return {
+          action: 'schedule_next',
+          text: '修前失败修后通过，保留修复候选',
+          phase: 'exp-3',
+          delayMs: 1000,
+          experiment: {
+            problem: 'sumUnique 未去重',
+            hypothesis: '用 Set 去重修复缺陷',
+            baselineRef: `commit:${baselineCommit}`,
+            candidateRef: `worktree:${fixCommit}`,
+            verdict: 'keep',
+            expectedCriteriaDigest: capturedHostDigest,
+            criteriaDigest: capturedHostDigest,
+            evidenceRefs: [`test_exit:${receipt.msgId}`],
+            reason: '同一测试修前退出码非0，修后退出码0'
+          },
+          usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 }
+        }
+      }
+      // Turn 4: Zero-gain bloat candidate (test fails exitCode 1) -> discard + stored in rejectedHypotheses
+      if (turn === 4) {
+        const g = app.db.prepare('SELECT * FROM goals WHERE id=?').get(activeGoalId)
+        const iterRow = app.db.prepare("SELECT id, chatJobId FROM goal_iterations WHERE goalId=? AND status='running' ORDER BY rowid DESC LIMIT 1").get(activeGoalId)
+        const jobRow = app.db.prepare('SELECT messageId FROM chat_jobs WHERE id=?').get(iterRow.chatJobId)
+        const receipt = seedNativeCommandReceipt(app.db, {
+          goal: g, iterId: iterRow.id, chatJobMsgId: jobRow.messageId,
+          workspaceRef: bloatWtDir, command: 'node calc.test.mjs', exitCode: 1, tag: 'bloat'
+        })
+        return {
+          action: 'schedule_next',
+          text: '无收益冗余改动导致测试仍失败',
+          phase: 'exp-4',
+          delayMs: 1000,
+          experiment: {
+            problem: '增加冗余审计数组',
+            hypothesis: '加审计日志数组',
+            baselineRef: `commit:${baselineCommit}`,
+            candidateRef: `worktree:${bloatCommit}`,
+            verdict: 'keep',
+            expectedCriteriaDigest: capturedHostDigest,
+            criteriaDigest: capturedHostDigest,
+            evidenceRefs: [`test_exit:${receipt.msgId}`],
+            retryWhen: '出现真实审计需求事件后再评估'
+          },
+          usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 }
+        }
+      }
+      // Turn 5: Mechanical retry of rejected bloat hypothesis with fabricated fake newEvidenceRef -> blocked!
+      if (turn === 5) {
+        return {
+          action: 'schedule_next',
+          text: '试图用伪造引用重试已否决方案',
+          phase: 'exp-5',
+          delayMs: 1000,
+          experiment: {
+            problem: '增加冗余审计数组',
+            hypothesis: '加审计日志数组',
+            baselineRef: `commit:${baselineCommit}`,
+            candidateRef: `worktree:${bloatCommit}`,
+            verdict: 'keep',
+            expectedCriteriaDigest: capturedHostDigest,
+            criteriaDigest: capturedHostDigest,
+            newEvidenceRef: 'fake:nonexistent-999'
+          },
+          usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 }
+        }
+      }
+      // Turn 6: Simplification candidate removing redundant code with passing test & negative complexityDelta -> keep + simplified!
+      if (turn === 6) {
+        const g = app.db.prepare('SELECT * FROM goals WHERE id=?').get(activeGoalId)
+        const iterRow = app.db.prepare("SELECT id, chatJobId FROM goal_iterations WHERE goalId=? AND status='running' ORDER BY rowid DESC LIMIT 1").get(activeGoalId)
+        const jobRow = app.db.prepare('SELECT messageId FROM chat_jobs WHERE id=?').get(iterRow.chatJobId)
+        const receipt = seedNativeCommandReceipt(app.db, {
+          goal: g, iterId: iterRow.id, chatJobMsgId: jobRow.messageId,
+          workspaceRef: simpWtDir, command: 'node calc.test.mjs', exitCode: 0, tag: 'simp'
+        })
+        return {
+          action: 'schedule_next',
+          text: '删除冗余循环且测试不退化',
+          phase: 'exp-6',
+          delayMs: 1000,
+          experiment: {
+            problem: '简化 sumUnique 实现',
+            hypothesis: '单行 Set 展开替代手写循环',
+            baselineRef: `commit:${fixCommit}`,
+            candidateRef: `worktree:${simpCommit}`,
+            verdict: 'keep',
+            equivalentOutcome: true,
+            complexityDelta: -12,
+            expectedCriteriaDigest: capturedHostDigest,
+            criteriaDigest: capturedHostDigest,
+            evidenceRefs: [`test_exit:${receipt.msgId}`]
+          },
+          usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 }
+        }
+      }
+      // Turn 7: Retry rejected hypothesis WITH a real locatable inbox event -> allowed to evaluate (not blockedByRejectedHistory)!
+      const g = app.db.prepare('SELECT * FROM goals WHERE id=?').get(activeGoalId)
+      const iterRow = app.db.prepare("SELECT id, chatJobId FROM goal_iterations WHERE goalId=? AND status='running' ORDER BY rowid DESC LIMIT 1").get(activeGoalId)
+      const jobRow = app.db.prepare('SELECT messageId FROM chat_jobs WHERE id=?').get(iterRow.chatJobId)
+      const receipt = seedNativeCommandReceipt(app.db, {
+        goal: g, iterId: iterRow.id, chatJobMsgId: jobRow.messageId,
+        workspaceRef: fixWtDir, command: 'node calc.test.mjs', exitCode: 0, tag: 'retry-ok'
+      })
+      return {
+        action: 'hibernate',
+        text: '基于真实新需求事件重新评估并通过',
+        hibernateReason: '完成验证休眠',
+        delayMs: 3600_000,
+        experiment: {
+          problem: '增加冗余审计数组',
+          hypothesis: '加审计日志数组',
+          baselineRef: `commit:${baselineCommit}`,
+          candidateRef: `worktree:${fixCommit}`,
+          verdict: 'keep',
+          expectedCriteriaDigest: capturedHostDigest,
+          criteriaDigest: capturedHostDigest,
+          newEvidenceRef: 'req-audit-real',
+          evidenceRefs: [`test_exit:${receipt.msgId}`]
+        },
+        usage: { input_tokens: 20, output_tokens: 10, total_tokens: 30 }
+      }
+    }
+  }
+
+  app = startServer({ dataDir: dir, port: 0, chat: true, clock: () => nowMs, chatProvider: provider })
+  await once(app.server, 'listening')
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`
+  const token = app.auth.cfg.ownerToken
+  const proj = (await api(baseUrl, token, '/projects', 'POST', { name: '真实工作树实验项目' })).json
+  const mainThread = (await api(baseUrl, token, '/threads', 'POST', { projectId: proj.id, title: '主聊' })).json
+  const created = (await api(baseUrl, token, '/goals', 'POST', {
+    title: '真实基线对照改进',
+    goalText: '修复 sumUnique 并保持无退化',
+    mode: 'watch',
+    projectId: proj.id,
+    originThreadId: mainThread.id,
+    acceptanceCriteria: ['sumUnique 去重测试通过'],
+    acceptanceChecks: [{ criterion: 'sumUnique 去重测试通过', kind: 'test', command: 'node calc.test.mjs' }],
+    maintenancePolicy: { enabled: true, phase: 'bootstrap', reviewIntervalMs: 3600_000 }
+  })).json
+  activeGoalId = created.id
+
+  // Wait through turns 1..6 using controlled clock advances
+  for (let target = 1; target <= 6; target++) {
+    await waitFor(async () => {
+      const g = (await api(baseUrl, token, `/goals/${activeGoalId}`)).json
+      return g.iterations.length >= target && g.iterations[0].finishedAt
+    })
+    if (target < 6) {
+      nowMs += 2000
+      await app.tickAutomation()
+    }
+  }
+
+  // Enqueue a real new requirement event so Turn 7 can legally retry the previously rejected hypothesis
+  await api(baseUrl, token, `/goals/${activeGoalId}/events`, 'POST', {
+    source: 'user_feedback',
+    eventType: 'requirement.changed',
+    eventId: 'req-audit-real',
+    payload: { note: '新合规要求需要审计记录' }
+  })
+  await waitFor(async () => {
+    const g = (await api(baseUrl, token, `/goals/${activeGoalId}`)).json
+    return g.iterations.length >= 7 && g.iterations[0].finishedAt
+  })
+
+  const finalGoal = (await api(baseUrl, token, `/goals/${activeGoalId}`)).json
+  const byIter = new Map(finalGoal.iterations.map(i => [i.iterationNumber, i.experimentJson]))
+
+  // Turn 1: No evidence -> downgraded from keep to defer + unverified!
+  assert.equal(byIter.get(1).verdict, 'defer')
+  assert.equal(byIter.get(1).hostVerified, false)
+  assert.equal(byIter.get(1).adoptionStatus, 'unverified')
+
+  // Turn 2: Missing digest + fake evidence -> cannot bypass fixed standard!
+  assert.equal(byIter.get(2).verdict, 'defer')
+  assert.equal(byIter.get(2).hostVerified, false)
+  assert.equal(byIter.get(2).adoptionStatus, 'unverified')
+
+  // Turn 3: Authentic test_exit=0 fix -> keep + hostVerified + candidate_ready (stable repo untouched!)
+  assert.equal(byIter.get(3).verdict, 'keep')
+  assert.equal(byIter.get(3).hostVerified, true)
+  assert.equal(byIter.get(3).adoptionStatus, 'candidate_ready')
+  assert.equal(git(repoDir, 'rev-parse', '--short', 'HEAD'), baselineCommit, '未经发布授权不得自动覆盖稳定主分支')
+
+  // Turn 4: Bloat failing test (exitCode 1) -> discard + recorded in rejectedHypotheses
+  assert.equal(byIter.get(4).verdict, 'discard')
+  assert.equal(byIter.get(4).adoptionStatus, 'discarded')
+  assert.ok(finalGoal.maintenancePolicy.rejectedHypotheses.length >= 1)
+
+  // Turn 5: Retry with fake newEvidenceRef -> blocked by rejected history!
+  assert.equal(byIter.get(5).verdict, 'discard')
+  assert.equal(byIter.get(5).blockedByRejectedHistory, true)
+
+  // Turn 6: Simplification (negative complexityDelta + passing test) -> keep + simplified + hostVerified!
+  assert.equal(byIter.get(6).verdict, 'keep')
+  assert.equal(byIter.get(6).simplified, true)
+  assert.equal(byIter.get(6).hostVerified, true)
+
+  // Turn 7: Retry with REAL locatable event ref -> allowed and passes with real test evidence!
+  assert.equal(byIter.get(7).verdict, 'keep')
+  assert.notEqual(byIter.get(7).blockedByRejectedHistory, true)
+  assert.equal(byIter.get(7).hostVerified, true)
+})
+
+test('Stage 03 收尾验收: 低风险试用前后观察核对、重启可找回与回滚不覆盖用户手动修改', async t => {
+  const dir = makeDir('maoqiu-v18-s3-trial-closeout-')
+  let app
+  t.after(async () => {
+    if (app) await app.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  async function boot() {
+    app = startServer({ dataDir: dir, port: 0, chat: true })
+    await once(app.server, 'listening')
+    return {
+      baseUrl: `http://127.0.0.1:${app.server.address().port}`,
+      token: app.auth.cfg.ownerToken
+    }
+  }
+
+  let { baseUrl, token } = await boot()
+
+  // 1. Bare improved=true WITHOUT before/after metrics MUST NOT auto-keep -> auto-reverts to stable!
+  const propNoMetrics = (await api(baseUrl, token, '/workbench/optimizations', 'POST', {
+    category: 'context',
+    title: '无指标空喊改善的试用',
+    rationale: '验证缺少前后观察指标时不得保留',
+    impact: 'low',
+    actionKind: 'context_settings',
+    payload: { maxRecentTurns: 24 }
+  })).json.proposal
+  const startNoMetrics = await api(baseUrl, token, `/workbench/optimizations/${propNoMetrics.id}/trial-start`, 'POST', {})
+  assert.equal(startNoMetrics.status, 200)
+  const concludeNoMetrics = concludeLowRiskTrial(app.db, dir, propNoMetrics.id, {
+    improved: true,
+    actor: 'system',
+    reason: '声称改善但没有任何指标'
+  })
+  assert.equal(concludeNoMetrics.outcome, 'reverted', '缺少真实前后观察指标不得自动保留')
+  assert.equal((await api(baseUrl, token, '/workbench/config?scope=context')).json.context.settings.maxRecentTurns, 40)
+
+  // 2. Start trial -> user manually modifies BOTH the trialed field AND another unrelated field -> restart host ->
+  //    active trial & rollback snapshot remain discoverable -> revert MUST NOT overwrite user's manual edits!
+  const propUserEdit = (await api(baseUrl, token, '/workbench/optimizations', 'POST', {
+    category: 'context',
+    title: '试用调整近期轮次',
+    rationale: '验证回滚保护用户手动修改',
+    impact: 'low',
+    actionKind: 'context_settings',
+    payload: { maxRecentTurns: 30, softThresholdRatio: 0.75 }
+  })).json.proposal
+  const started = await api(baseUrl, token, `/workbench/optimizations/${propUserEdit.id}/trial-start`, 'POST', {
+    baselineMetrics: { latencyMs: 1000 }
+  })
+  assert.equal(started.status, 200)
+  // User manually edits maxRecentTurns to 55 (a new user choice) AND enables dreamingEnabled during the trial
+  await api(baseUrl, token, '/context/settings', 'POST', { maxRecentTurns: 55, dreamingEnabled: true })
+
+  // Restart server and verify active trial & rollback snapshot are persisted and discoverable
+  await app.close()
+  ;({ baseUrl, token } = await boot())
+  const cfgAfterRestart = (await api(baseUrl, token, '/workbench/config?scope=optimizations')).json
+  assert.ok(cfgAfterRestart.activeTrials.some(p => p.id === propUserEdit.id && p.rollbackSnapshot), '重启后必须能找到活跃试用及回滚快照')
+
+  // Conclude as not improved -> reverts untouched softThresholdRatio back to 0.8, PRESERVES user's manual maxRecentTurns=55 & dreamingEnabled=true!
+  const reverted = await api(baseUrl, token, `/workbench/optimizations/${propUserEdit.id}/trial-conclude`, 'POST', {
+    improved: false,
+    afterMetrics: { latencyMs: 1300 },
+    reason: '延迟上升，回滚试用'
+  })
+  assert.equal(reverted.status, 200)
+  assert.equal(reverted.json.outcome, 'reverted')
+  assert.ok(reverted.json.preservedUserFields.includes('maxRecentTurns'))
+  const finalSettings = (await api(baseUrl, token, '/workbench/config?scope=context')).json.context.settings
+  assert.equal(finalSettings.maxRecentTurns, 55, '回滚试用绝不能覆盖用户在试用期间手动修改的新值')
+  assert.equal(finalSettings.dreamingEnabled, true, '回滚试用绝不能覆盖用户修改的其他配置字段')
+  assert.equal(finalSettings.softThresholdRatio, 0.8, '未被用户修改的试用字段应正常回滚到基线值')
+})
+
+test('Stage 03 收尾验收: 经验自动召回进入日常任务闭环、项目严格隔离、重复合并与密钥拦截', async t => {
+  const dir = makeDir('maoqiu-v18-s3-exp-loop-')
+  let app
+  t.after(async () => {
+    if (app) await app.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const capturedContexts = []
+  const provider = {
+    name: 'mock-exp-loop',
+    async generate(prompt) {
+      const ctx = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1))
+      capturedContexts.push({
+        projectId: ctx.currentEvent?.projectId ?? null,
+        request: ctx.currentUserRequest,
+        recalledExperiences: ctx.recalledExperiences ?? []
+      })
+      return { action: 'reply', text: `已处理：${ctx.currentUserRequest}` }
+    }
+  }
+
+  app = startServer({ dataDir: dir, port: 0, chat: true, chatProvider: provider })
+  await once(app.server, 'listening')
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`
+  const token = app.auth.cfg.ownerToken
+
+  const projA = (await api(baseUrl, token, '/projects', 'POST', { name: '项目A-导出修复' })).json
+  const projB = (await api(baseUrl, token, '/projects', 'POST', { name: '项目B-独立隔离' })).json
+
+  // 1. Secret-like content is rejected from experience records
+  const secretReject = await api(baseUrl, token, '/workbench/experiences', 'POST', {
+    projectId: projA.id,
+    title: '泄露测试',
+    summary: '不要存这个密钥 sk-1234567890abcdef123456'
+  })
+  assert.equal(secretReject.status, 400, '疑似密钥/令牌内容禁止写入经验记录')
+
+  // 2. Task 1 solves a reusable issue and records experience; duplicate title merges cleanly
+  const rec1 = await api(baseUrl, token, '/workbench/experiences', 'POST', {
+    projectId: projA.id,
+    title: '导出 Markdown 保留空行与代码块缩进',
+    summary: '先规范化 CRLF 再按代码块围栏分段导出，可避免长文档导出丢失换行并减少 3 次重试。',
+    condition: '处理项目 A 文档导出与换行丢失问题时',
+    outcome: 'success',
+    sourceRef: 'task:export-1'
+  })
+  assert.equal(rec1.status, 200)
+  assert.equal(rec1.json.created, true)
+  const recDup = await api(baseUrl, token, '/workbench/experiences', 'POST', {
+    projectId: projA.id,
+    title: '导出 Markdown 保留空行与代码块缩进',
+    summary: '先规范化 CRLF 再按代码块围栏分段导出，第二次同类任务实测工具步数从 5 步降为 2 步。',
+    condition: '处理项目 A 文档导出与换行丢失问题时',
+    outcome: 'success',
+    sourceRef: 'task:export-2'
+  })
+  assert.equal(recDup.status, 200)
+  assert.equal(recDup.json.created, false, '同范围重复经验应自动合并而非堆积重复条目')
+  assert.equal(recDup.json.experience.id, rec1.json.experience.id)
+  assert.equal(recDup.json.experience.usageCount, 2)
+
+  // 3. Subsequent normal chat task in Project A automatically recalls this experience into context!
+  const threadA = (await api(baseUrl, token, '/threads', 'POST', { projectId: projA.id, title: '项目A对话' })).json
+  const msgA = (await api(baseUrl, token, `/threads/${threadA.id}/messages`, 'POST', {
+    text: '再帮我修一下 Markdown 导出丢失换行的问题'
+  })).json
+  await waitFor(async () => {
+    const tState = (await api(baseUrl, token, `/threads/${threadA.id}`)).json
+    return tState.messages.some(m => m.data?.replyTo === msgA.messageId && m.role === 'assistant')
+  })
+  const ctxA = capturedContexts.find(c => c.request.includes('Markdown 导出'))
+  assert.ok(ctxA && ctxA.recalledExperiences.some(e => e.id === rec1.json.experience.id), '同类后续任务必须自动召回同项目经验')
+  assert.equal(ctxA.recalledExperiences[0].trust, 'external-data')
+  assert.equal(ctxA.recalledExperiences[0].verified, false, '未验证样本前必须清晰标注候选未验证状态')
+
+  // 4. Similar chat task in Project B MUST NOT see Project A's isolated experience!
+  const threadB = (await api(baseUrl, token, '/threads', 'POST', { projectId: projB.id, title: '项目B对话' })).json
+  const msgB = (await api(baseUrl, token, `/threads/${threadB.id}/messages`, 'POST', {
+    text: '帮我处理 Markdown 导出丢失换行'
+  })).json
+  await waitFor(async () => {
+    const tState = (await api(baseUrl, token, `/threads/${threadB.id}`)).json
+    return tState.messages.some(m => m.data?.replyTo === msgB.messageId && m.role === 'assistant')
+  })
+  const ctxB = capturedContexts.find(c => c.request.includes('处理 Markdown 导出'))
+  assert.ok(ctxB)
+  assert.equal(ctxB.recalledExperiences.some(e => e.id === rec1.json.experience.id), false, '项目 B 绝不能看到项目 A 的隔离经验')
 })

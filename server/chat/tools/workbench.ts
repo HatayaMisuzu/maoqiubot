@@ -304,7 +304,8 @@ export const workbenchTools: Tool[] = [
           return startLowRiskTrial(c.db, c.dir, proposalId, {
             baselineMetrics:
               a.baselineMetrics && typeof a.baselineMetrics === 'object' ? (a.baselineMetrics as Record<string, unknown>) : undefined,
-            plugins: c.plugins
+            plugins: c.plugins,
+            actor: c.actor === 'system' ? 'system' : 'user'
           })
         }
         if (action === 'trial_conclude') {
@@ -314,7 +315,8 @@ export const workbenchTools: Tool[] = [
             improved: a.improved,
             afterMetrics: a.afterMetrics && typeof a.afterMetrics === 'object' ? (a.afterMetrics as Record<string, unknown>) : undefined,
             reason: typeof a.reason === 'string' ? a.reason : undefined,
-            plugins: c.plugins
+            plugins: c.plugins,
+            actor: c.actor === 'system' ? 'system' : 'user'
           })
         }
         if (c.actor !== 'user' || c.backgroundProjectId !== undefined)
@@ -412,6 +414,9 @@ export const workbenchTools: Tool[] = [
           fail('项目上下文禁止修改其他项目或全局经验记录', 403)
         }
         if (action === 'advance') {
+          if (a.promoteToGlobal === true && c.actor === 'system' && fixedProjectId) {
+            fail('后台项目任务禁止将项目专用经验静默提升为全局通用经验，请由用户确认后再提升', 403)
+          }
           return advanceExperienceStage(c.db, expId, {
             stage: required(a.stage, 'stage') as any,
             beforeMetrics: a.beforeMetrics as any,
