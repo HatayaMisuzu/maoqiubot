@@ -122,6 +122,7 @@ const toolLabels = {
   home_space_change: '调整空间布局',
   home_collection_entries: '读写空间集合条目',
   home_dynamic_space_setup: '建立或更新动态空间',
+  project_work_stop: '按范围停止关联工作',
   automation_manage: '管理自动任务计划',
   goal_manage: '管理持续推进目标',
   bot_native_import: '导入原生会话',
@@ -1890,7 +1891,8 @@ export const chat = actions => {
             !pluginAuthorizationRequired && allowTurnScope
               ? btn('本轮同类操作免再确认', () => resolve(true, { ...approveExtra, scope: 'turn_tool_scope' }), 'secondary btn-sm')
               : null,
-            btn('拒绝', () => resolve(false), 'ghost btn-sm')
+            btn('拒绝本项（继续其他工作）', () => resolve(false), 'ghost btn-sm'),
+            btn('拒绝并取消本轮', () => resolve(false, { cancelTurn: true }), 'destructive-ghost btn-sm')
           )
         ));
         continue;

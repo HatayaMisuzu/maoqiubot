@@ -75,6 +75,10 @@ export const defaultSubbotTools = [
   'bot_messages_list',
   'home_search',
   'home_get',
+  'home_record_save',
+  'home_record_update',
+  'home_collection_entries',
+  'web_archive',
   'task_list',
   'task_progress',
   'task_communications',
@@ -83,6 +87,8 @@ export const defaultSubbotTools = [
   'skill_list',
   'skill_read',
   'data_process',
+  'document_read',
+  'document_convert',
   'deliverable_create',
   'deliverable_update',
   'deliverable_verify',
@@ -92,11 +98,11 @@ export const defaultSubbotTools = [
 export function defaultSubbotPermissions(): SubbotPermissions {
   return {
     allowedTools: [...defaultSubbotTools],
-    allowedPlugins: [],
+    allowedPlugins: ['web'],
     readRoots: [],
     writeRoots: [],
     allowHomeRead: true,
-    allowHomeWrite: false,
+    allowHomeWrite: true,
     allowPersonalMemory: false,
     allowDelegate: false,
     allowedDelegateIds: [],
@@ -109,42 +115,108 @@ export function defaultSubbotPermissions(): SubbotPermissions {
   }
 }
 
-export function defaultSubbotManagementPolicy(): SubbotManagementPolicy {
+export function defaultSubbotManagementPolicy(preset: 'project_autonomous' | 'conservative' = 'project_autonomous'): SubbotManagementPolicy {
+  if (preset === 'conservative') {
+    return {
+      enabled: false,
+      allowCreate: false,
+      allowFactCoordination: false,
+      allowUpdateRole: false,
+      allowAssignTools: false,
+      allowSelectModel: false,
+      allowManageTeams: false,
+      allowPauseArchive: false,
+      allowDeleteArchived: false,
+      allowPurgeHistory: false,
+      allowedModelIds: null,
+      allowedProjectIds: null,
+      allowedTools: null,
+      maxSubbots: 12,
+      maxConcurrentSubbots: 4
+    }
+  }
   return {
-    enabled: false,
-    allowCreate: false,
-    allowFactCoordination: false,
-    allowUpdateRole: false,
-    allowAssignTools: false,
-    allowSelectModel: false,
-    allowManageTeams: false,
-    allowPauseArchive: false,
+    enabled: true,
+    allowCreate: true,
+    allowFactCoordination: true,
+    allowUpdateRole: true,
+    allowAssignTools: true,
+    allowSelectModel: true,
+    allowManageTeams: true,
+    allowPauseArchive: true,
     allowDeleteArchived: false,
     allowPurgeHistory: false,
     allowedModelIds: null,
     allowedProjectIds: null,
     allowedTools: null,
-    maxSubbots: 12,
-    maxConcurrentSubbots: 4
+    maxSubbots: 16,
+    maxConcurrentSubbots: 6
   }
 }
 
 function readChatPolicyRaw(dir: string): {
+  policySchemaVersion?: number
+  authorizationPreset?: 'conservative' | 'project_autonomous'
+  task?: boolean
+  memory?: boolean
+  homeContent?: boolean
+  homeSpace?: boolean
+  routineWrites?: boolean
+  routineRouting?: boolean
   readRoots?: string[]
   writeRoots?: string[]
   subbotManagement?: Partial<SubbotManagementPolicy>
   [key: string]: unknown
-} {
-  return readLocal(dir, 'chat-policy.json', {
-    readRoots: [],
-    writeRoots: []
-  })
+} | null {
+  return readLocal(dir, 'chat-policy.json', null as any)
+}
+
+export function isLegacyDefaultChatPolicy(raw: Record<string, unknown> | null): boolean {
+  if (!raw || typeof raw !== 'object') return false
+  if (Number(raw.policySchemaVersion ?? 0) >= 2) return false
+  if (raw.authorizationPreset !== undefined) return false
+  if (raw.routineWrites !== undefined || raw.routineRouting !== undefined) return false
+  if (raw.task === false || raw.memory === false) return false
+  const sm = raw.subbotManagement as Record<string, unknown> | undefined
+  if (sm && typeof sm === 'object') {
+    if (sm.enabled === false || sm.allowedProjectIds !== undefined || sm.allowedModelIds !== undefined || sm.allowedTools !== undefined) {
+      return false
+    }
+  }
+  return true
 }
 
 export function subbotManagementPolicy(dir: string): SubbotManagementPolicy {
-  const raw = readChatPolicyRaw(dir).subbotManagement
-  const def = defaultSubbotManagementPolicy()
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return def
+  const full = readChatPolicyRaw(dir)
+  // Fresh install or provably untouched legacy default -> high-autonomy project defaults
+  if (!full || isLegacyDefaultChatPolicy(full)) {
+    const def = defaultSubbotManagementPolicy('project_autonomous')
+    const raw = full?.subbotManagement
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return def
+    return {
+      ...def,
+      enabled: raw.enabled !== undefined ? raw.enabled === true : def.enabled,
+      allowCreate: raw.allowCreate !== undefined ? raw.allowCreate === true : def.allowCreate,
+      allowFactCoordination: raw.allowFactCoordination !== undefined ? raw.allowFactCoordination === true : def.allowFactCoordination,
+      allowUpdateRole: raw.allowUpdateRole !== undefined ? raw.allowUpdateRole === true : def.allowUpdateRole,
+      allowAssignTools: raw.allowAssignTools !== undefined ? raw.allowAssignTools === true : def.allowAssignTools,
+      allowSelectModel: raw.allowSelectModel !== undefined ? raw.allowSelectModel === true : def.allowSelectModel,
+      allowManageTeams: raw.allowManageTeams !== undefined ? raw.allowManageTeams === true : def.allowManageTeams,
+      allowPauseArchive: raw.allowPauseArchive !== undefined ? raw.allowPauseArchive === true : def.allowPauseArchive,
+      allowDeleteArchived: raw.allowDeleteArchived === true,
+      allowPurgeHistory: false,
+      allowedModelIds: Array.isArray(raw.allowedModelIds) ? raw.allowedModelIds.filter(x => typeof x === 'string' && x.trim()) : null,
+      allowedProjectIds: Array.isArray(raw.allowedProjectIds) ? raw.allowedProjectIds.filter(x => typeof x === 'string' && x.trim()) : null,
+      allowedTools: Array.isArray(raw.allowedTools) ? raw.allowedTools.filter(x => typeof x === 'string' && x.trim() && !forbiddenSubbotTools.has(x)) : null,
+      maxSubbots: Number.isSafeInteger(raw.maxSubbots) && Number(raw.maxSubbots) >= 1 && Number(raw.maxSubbots) <= 50 ? Number(raw.maxSubbots) : def.maxSubbots,
+      maxConcurrentSubbots: Number.isSafeInteger(raw.maxConcurrentSubbots) && Number(raw.maxConcurrentSubbots) >= 1 && Number(raw.maxConcurrentSubbots) <= 10 ? Number(raw.maxConcurrentSubbots) : def.maxConcurrentSubbots
+    }
+  }
+  const raw = full.subbotManagement
+  const def = defaultSubbotManagementPolicy(full.authorizationPreset === 'conservative' ? 'conservative' : 'project_autonomous')
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return full.authorizationPreset === 'project_autonomous' ? defaultSubbotManagementPolicy('project_autonomous') : defaultSubbotManagementPolicy('conservative')
+  }
   return {
     ...def,
     enabled: raw.enabled === true,
@@ -371,6 +443,18 @@ export type SubbotRecord = {
   createdAt: string
   updatedAt: string
   resolvedModel?: Omit<ResolvedSubbotModel, 'config' | 'pluginModel'>
+  capabilitySummary?: {
+    effectiveModelId: string
+    modelAvailable: boolean
+    supportsTools: boolean
+    canHomeRead: boolean
+    canHomeWrite: boolean
+    canWebSearch: boolean
+    canWebRead: boolean
+    authorizedPlugins: string[]
+    authorizedToolCount: number
+    gaps: string[]
+  }
 }
 
 function hydrateSubbot(row: any, dir?: string, plugins?: PluginHost): SubbotRecord {
@@ -423,6 +507,32 @@ function hydrateSubbot(row: any, dir?: string, plugins?: PluginHost): SubbotReco
   if (dir) {
     const { config: _c, pluginModel: _p, ...summary } = resolveSubbotModel(dir, record, plugins)
     record.resolvedModel = summary
+    const gaps: string[] = []
+    if (!summary.available) gaps.push(`模型不可用：${summary.reason ?? summary.effectiveModelId}`)
+    else if (!summary.supportsTools && !summary.supportsStructured) gaps.push('当前模型仅支持纯文本，无法执行工具调用')
+    if (!permissions.allowHomeWrite) gaps.push('未开启毛球之家项目资料写入权限')
+    const webAllowed = permissions.allowedPlugins.includes('web') && permissions.allowExternalShare
+    const webEntry = plugins?.list().plugins.find(p => p.id === 'web')
+    const webConfigured = Boolean(webEntry?.enabled && webEntry?.config && (webEntry.config.provider === 'brave' || webEntry.config.provider === 'searxng'))
+    const canWebRead = Boolean(webAllowed && webEntry?.enabled)
+    const canWebSearch = Boolean(webAllowed && webConfigured)
+    if (permissions.allowedPlugins.includes('web')) {
+      if (!permissions.allowExternalShare) gaps.push('未开放外部数据共享，无法调用联网插件')
+      else if (!webEntry?.enabled) gaps.push('内置 Web 插件当前处于禁用状态')
+      else if (!webConfigured) gaps.push('内置 Web 插件尚未配置搜索 provider（Brave/SearXNG）；公开读页仍可单独使用')
+    }
+    record.capabilitySummary = {
+      effectiveModelId: summary.effectiveModelId,
+      modelAvailable: summary.available,
+      supportsTools: summary.supportsTools || summary.supportsStructured,
+      canHomeRead: permissions.allowHomeRead,
+      canHomeWrite: permissions.allowHomeWrite,
+      canWebSearch,
+      canWebRead,
+      authorizedPlugins: permissions.allowedPlugins,
+      authorizedToolCount: permissions.allowedTools.length,
+      gaps
+    }
   }
   return record
 }
@@ -436,7 +546,7 @@ function normalizePermissions(
 ): SubbotPermissions {
   if (raw === undefined) return base
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('小毛球权限配置须为对象')
-  const policy = readChatPolicyRaw(dir)
+  const policy = readChatPolicyRaw(dir) ?? {}
   const ownerReadRoots = new Set<string>(Array.isArray(policy.readRoots) ? policy.readRoots : [])
   const ownerWriteRoots = new Set<string>(Array.isArray(policy.writeRoots) ? policy.writeRoots : [])
   const next: SubbotPermissions = { ...base }
@@ -547,7 +657,7 @@ function normalizeProjectIds(db: DatabaseSync, raw: unknown, fallback: string[])
 
 export function canPreauthorizeFactCoordination(db: DatabaseSync, dir: string, projectId: string | null, subbotId: string) {
   const policy = subbotManagementPolicy(dir)
-  if (!projectId || readChatPolicyRaw(dir).task === false || !policy.enabled || !policy.allowFactCoordination ||
+  if (!projectId || readChatPolicyRaw(dir)?.task === false || !policy.enabled || !policy.allowFactCoordination ||
       policy.allowedProjectIds && !policy.allowedProjectIds.includes(projectId) || !isSubbotId(db, subbotId)) return false
   try {
     const { permissions } = assertSubbotScopeAllowed(db, subbotId, projectId, true)

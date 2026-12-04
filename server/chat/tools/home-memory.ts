@@ -56,6 +56,75 @@ function verifyLiveBackgroundSpaceWrite(c: Core, collectionId: string, values: R
   return { allowedFields, protectedFields }
 }
 
+const GENERIC_DYNAMIC_ITEM_FIELDS = [
+  { id: 'title', name: '标题', type: 'text' },
+  { id: 'category', name: '分类', type: 'text' },
+  { id: 'summary', name: '摘要/要点', type: 'text' },
+  { id: 'status', name: '状态', type: 'select', options: ['待核实', '进行中', '已核实', '已归档'] },
+  { id: 'sourceUrl', name: '来源链接', type: 'text' },
+  { id: 'verifiedAt', name: '核实时间', type: 'text' },
+  { id: 'issueDate', name: '记录日期', type: 'date' },
+  { id: 'userNote', name: '我的备注', type: 'text' }
+]
+
+const RESEARCH_DYNAMIC_ITEM_FIELDS = [
+  { id: 'title', name: '主题/对象', type: 'text' },
+  { id: 'vendor', name: '厂商/主体', type: 'text' },
+  { id: 'category', name: '分类', type: 'text' },
+  { id: 'version', name: '版本/发布日期', type: 'text' },
+  { id: 'pricing', name: '价格与额度', type: 'text' },
+  { id: 'capabilities', name: '核心能力/特点', type: 'text' },
+  { id: 'sourceUrl', name: '来源链接', type: 'text' },
+  { id: 'sourceType', name: '来源类型', type: 'text' },
+  { id: 'status', name: '核验状态', type: 'select', options: ['已核实', '待核实', '存在冲突', '已过时'] },
+  { id: 'verifiedAt', name: '检索/核验日期', type: 'text' },
+  { id: 'issueDate', name: '记录日期', type: 'date' },
+  { id: 'notes', name: '冲突与变更备注', type: 'text' }
+]
+
+const TRACKER_DYNAMIC_ITEM_FIELDS = [
+  { id: 'title', name: '问题/条目名称', type: 'text' },
+  { id: 'module', name: '模块/版本', type: 'text' },
+  { id: 'severity', name: '优先级/严重度', type: 'select', options: ['高', '中', '低'] },
+  { id: 'status', name: '处理状态', type: 'select', options: ['待排查', '处理中', '已修复', '已关闭'] },
+  { id: 'repro', name: '复现/细节', type: 'text' },
+  { id: 'sourceUrl', name: '相关链接', type: 'text' },
+  { id: 'issueDate', name: '更新日期', type: 'date' },
+  { id: 'userNote', name: '我的备注', type: 'text' }
+]
+
+function sanitizeCustomDynamicFields(rawFields: unknown) {
+  if (!Array.isArray(rawFields) || !rawFields.length || rawFields.length > 30) {
+    fail('fields 须为 1 到 30 个合法字段定义')
+  }
+  const allowedTypes = new Set(['text', 'date', 'select', 'number', 'attachment', 'record'])
+  const seenIds = new Set<string>()
+  return rawFields.map((item: any, idx: number) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) fail(`fields[${idx}] 须为对象`)
+    const fid =
+      typeof item.id === 'string' && /^[\p{L}\p{N}_.-]{1,60}$/u.test(item.id.trim()) ? item.id.trim() : fail(`fields[${idx}].id 无效`)
+    if (seenIds.has(fid)) fail(`字段 ID 重复：${fid}`)
+    seenIds.add(fid)
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 60) : fid
+    const type =
+      typeof item.type === 'string' && allowedTypes.has(item.type)
+        ? item.type
+        : fail(`fields[${idx}].type 须为 text/date/select/number/attachment/record`)
+    const options =
+      type === 'select' && Array.isArray(item.options) && item.options.length
+        ? [
+            ...new Set<string>(
+              item.options
+                .map((v: unknown) => String(v ?? '').trim())
+                .filter(Boolean)
+                .slice(0, 30)
+            )
+          ]
+        : undefined
+    return { id: fid, name, type, ...(options?.length ? { options } : {}) }
+  })
+}
+
 const DEFAULT_DYNAMIC_ITEM_FIELDS = [
   { id: 'title', name: '标题', type: 'text' },
   { id: 'category', name: '类别', type: 'select', options: ['AI额度', '云服务器', '开发工具', '综合优惠', '其他'] },
@@ -104,49 +173,76 @@ export const homeMemoryTools: Tool[] = [
       return home(c, 'GET', '/search', {}, { ...scopeQuery(c), q: a.query, limit: '20', ...(kind ? { kind } : {}) })
     }
   }),
-  define('home_get', '读取当前项目简报、记录、已授权来源、附件元数据或空间', { kind: 'string', id: 'string' }, ['kind'], {
-    execute: (c, a) => {
-      if (c.actor === 'subbot' || c.principal?.executorKind === 'subbot') {
-        if (!c.principal?.subbotPermissions?.allowHomeRead) fail('此小毛球未获准读取毛球之家资料', 403)
-        if (!c.thread.projectId && !c.principal.subbotPermissions.allowPersonalMemory) fail('此小毛球未获准读取个人资料', 403)
-      }
-      const project = c.thread.projectId
-      if (a.kind === 'record') return recordForScope(c, a.id)
-      if (a.kind === 'brief' && project) {
-        const {
-          project: meta,
-          requirements,
-          decisions,
-          latestWork,
-          openItems,
-          pendingVerification
-        } = home(c, 'GET', '/projects/' + idPath(project) + '/brief')
-        return {
-          project: meta,
-          requirements: requirements.slice(0, 12),
-          decisions: decisions.slice(0, 12),
-          latestWork: latestWork.slice(0, 12),
-          openItems,
-          pendingVerification
+  define(
+    'home_get',
+    '读取项目简报（brief）、空间（space）、记录（record）、来源（source）或附件元数据（attachment）。个人主聊查询项目数据时请显式传 projectId。',
+    { kind: 'string', id: 'string' },
+    ['kind'],
+    {
+      execute: (c, a) => {
+        if (c.actor === 'subbot' || c.principal?.executorKind === 'subbot') {
+          if (!c.principal?.subbotPermissions?.allowHomeRead) fail('此小毛球未获准读取毛球之家资料', 403)
+          if (!c.thread.projectId && !c.principal.subbotPermissions.allowPersonalMemory) fail('此小毛球未获准读取个人资料', 403)
         }
-      }
-      if (a.kind === 'space' && project) {
-        const p = home(c, 'GET', '/projects/' + idPath(project))
-        if (a.id && a.id !== p.spaceId) fail('只能读取当前项目的空间', 403)
-        return home(c, 'GET', '/spaces/' + idPath(p.spaceId))
-      }
-      if (['source', 'attachment'].includes(a.kind)) {
-        if (!project && isSubbot(c) && !(a.kind === 'attachment' && c.attachmentIds.includes(a.id))) {
-          fail('个人资料必须由用户在本轮显式分享', 403)
+        const kind = String(a.kind ?? '').trim()
+        const validKinds = ['brief', 'space', 'record', 'source', 'attachment']
+        if (!validKinds.includes(kind)) {
+          fail(`home_get 的 kind "${kind}" 无效；合法值为：${validKinds.join(' | ')}`, 400)
         }
-        if (c.model && !c.model.shareAttachments) fail('此模型未获授权读取原件资料', 403)
-        const original = home(c, 'GET', '/' + a.kind + 's/' + idPath(a.id), {}, project ? { projectId: project, meta: '1' } : { meta: '1' })
-        if (!project && (original.projectIds?.length || original.endpointIds?.length)) fail('资料不在个人范围内', 403)
-        return a.kind === 'source' ? { ...original, text: original.text.slice(0, 9000), localRef: undefined } : original
+        const project = c.thread.projectId
+        if (kind === 'record') {
+          if (!a.id) fail('home_get(kind="record") 需要提供记录 id', 400)
+          return recordForScope(c, a.id)
+        }
+        if (kind === 'brief') {
+          if (!project) {
+            fail(
+              '读取项目简报（kind="brief"）需要项目范围：请在项目话题调用，或在个人主聊中传入已授权的 projectId（可先用 home_project_find 获取）',
+              400
+            )
+          }
+          const {
+            project: meta,
+            requirements,
+            decisions,
+            latestWork,
+            openItems,
+            pendingVerification
+          } = home(c, 'GET', '/projects/' + idPath(project) + '/brief')
+          return {
+            project: meta,
+            requirements: requirements.slice(0, 12),
+            decisions: decisions.slice(0, 12),
+            latestWork: latestWork.slice(0, 12),
+            openItems,
+            pendingVerification
+          }
+        }
+        if (kind === 'space') {
+          if (!project) {
+            fail(
+              '读取项目空间（kind="space"）需要项目范围：请在项目话题调用，或在个人主聊中传入已授权的 projectId（可先用 home_project_find 获取）',
+              400
+            )
+          }
+          const p = home(c, 'GET', '/projects/' + idPath(project))
+          if (a.id && a.id !== p.spaceId) fail('只能读取当前项目的空间', 403)
+          return home(c, 'GET', '/spaces/' + idPath(p.spaceId))
+        }
+        if (['source', 'attachment'].includes(kind)) {
+          if (!a.id) fail(`home_get(kind="${kind}") 需要提供 id`, 400)
+          if (!project && isSubbot(c) && !(kind === 'attachment' && c.attachmentIds.includes(a.id))) {
+            fail('个人资料必须由用户在本轮显式分享', 403)
+          }
+          if (c.model && !c.model.shareAttachments) fail('此模型未获授权读取原件资料', 403)
+          const original = home(c, 'GET', '/' + kind + 's/' + idPath(a.id), {}, project ? { projectId: project, meta: '1' } : { meta: '1' })
+          if (!project && (original.projectIds?.length || original.endpointIds?.length)) fail('资料不在个人范围内', 403)
+          return kind === 'source' ? { ...original, text: original.text.slice(0, 9000), localRef: undefined } : original
+        }
+        fail('资料类型或范围不支持')
       }
-      fail('资料类型或范围不支持')
     }
-  }),
+  ),
   define('home_project_create', '使用用户本轮明确指定的名称创建项目及默认空间', { name: 'string' }, ['name'], {
     group: 'homeContent',
     confirm: true,
@@ -290,14 +386,21 @@ export const homeMemoryTools: Tool[] = [
   ),
   define(
     'home_dynamic_space_setup',
-    '在主聊中一次性创建或更新可持续自动更新的动态空间（复用或新建项目、配置通用集合与视图、绑定定时/搜索/空间交付计划）。action=setup/update 需一次确认，action=status 只读查询。',
+    '在主聊中一次性创建或更新动态资料空间（复用或新建项目、按任务目的配置通用/研究/跟踪/优惠或自定义字段集合与视图，并可选绑定或延后定时更新计划）。action=status 只读查询。',
     {
       action: 'string',
       projectId: 'string',
       projectName: 'string',
       topic: 'string',
+      template: 'string',
+      fields: 'array',
+      protectedFields: 'array',
+      views: 'array',
       collectionName: 'string',
       issueCollectionName: 'string',
+      createSchedule: 'boolean',
+      deferSchedule: 'boolean',
+      deferUntilGoalAccepted: 'string',
       scheduleId: 'string',
       scheduleName: 'string',
       instruction: 'string',
@@ -410,33 +513,75 @@ export const homeMemoryTools: Tool[] = [
         const itemColId = itemCol?.id ?? 'items_' + projectId.slice(0, 8)
         const issueColId = issueCol?.id ?? 'issues_' + projectId.slice(0, 8)
 
+        const templateRaw = typeof a.template === 'string' ? a.template.trim().toLowerCase() : ''
+        const isDealsIntent =
+          templateRaw === 'deals' ||
+          (!templateRaw && !Array.isArray(a.fields) && /(优惠|羊毛|折扣|免费额度|活动|促销|deal|coupon)/i.test(`${projectName} ${topic}`))
+        const chosenFields = Array.isArray(a.fields)
+          ? sanitizeCustomDynamicFields(a.fields)
+          : isDealsIntent
+            ? DEFAULT_DYNAMIC_ITEM_FIELDS
+            : templateRaw === 'research'
+              ? RESEARCH_DYNAMIC_ITEM_FIELDS
+              : templateRaw === 'tracker'
+                ? TRACKER_DYNAMIC_ITEM_FIELDS
+                : GENERIC_DYNAMIC_ITEM_FIELDS
+
         if (!itemCol) {
           ops.push({
             op: 'createCollection',
-            collection: { id: itemColId, name: collectionName, fields: DEFAULT_DYNAMIC_ITEM_FIELDS }
+            collection: { id: itemColId, name: collectionName, fields: chosenFields }
           })
           if (firstPageId) {
-            ops.push({
-              op: 'addBlock',
-              pageId: firstPageId,
-              block: {
-                title: `${collectionName}（全部与筛选）`,
-                type: 'collection',
-                config: { collectionId: itemColId, view: 'table', sort: { fieldId: 'issueDate', direction: 'desc' } }
+            const hasIssueDate = chosenFields.some(f => f.id === 'issueDate')
+            const hasFavorite = chosenFields.some(f => f.id === 'favorite')
+            if (Array.isArray(a.views) && a.views.length) {
+              for (const v of a.views.slice(0, 4)) {
+                if (!v || typeof v !== 'object') continue
+                ops.push({
+                  op: 'addBlock',
+                  pageId: firstPageId,
+                  block: {
+                    title: typeof v.title === 'string' && v.title.trim() ? v.title.trim().slice(0, 60) : collectionName,
+                    type: 'collection',
+                    config: {
+                      collectionId: itemColId,
+                      view: v.view === 'list' ? 'list' : 'table',
+                      ...(v.sort && typeof v.sort === 'object' ? { sort: v.sort } : {}),
+                      ...(v.filter && typeof v.filter === 'object' ? { filter: v.filter } : {})
+                    }
+                  }
+                })
               }
-            })
-            ops.push({
-              op: 'addBlock',
-              pageId: firstPageId,
-              block: {
-                title: '已收藏',
-                type: 'collection',
-                config: { collectionId: itemColId, view: 'list', filter: { fieldId: 'favorite', value: '是' } }
+            } else {
+              ops.push({
+                op: 'addBlock',
+                pageId: firstPageId,
+                block: {
+                  title: `${collectionName}（全部与筛选）`,
+                  type: 'collection',
+                  config: {
+                    collectionId: itemColId,
+                    view: 'table',
+                    ...(hasIssueDate ? { sort: { fieldId: 'issueDate', direction: 'desc' } } : {})
+                  }
+                }
+              })
+              if (hasFavorite) {
+                ops.push({
+                  op: 'addBlock',
+                  pageId: firstPageId,
+                  block: {
+                    title: '已收藏',
+                    type: 'collection',
+                    config: { collectionId: itemColId, view: 'list', filter: { fieldId: 'favorite', value: '是' } }
+                  }
+                })
               }
-            })
+            }
           }
         }
-        if (!issueCol) {
+        if (!issueCol && a.createSchedule !== false) {
           ops.push({
             op: 'createCollection',
             collection: { id: issueColId, name: issueCollectionName, fields: DEFAULT_ISSUE_LOG_FIELDS }
@@ -464,10 +609,30 @@ export const homeMemoryTools: Tool[] = [
         }
 
         // Only allow writing fields that actually exist on the collection and are not protected user fields
-        const protectedFields = DEFAULT_PROTECTED_SPACE_FIELDS
         const itemFieldIds = (itemCol?.fields ?? []).map((f: any) => String(f.id))
+        const requestedProtected = Array.isArray(a.protectedFields)
+          ? a.protectedFields.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+          : DEFAULT_PROTECTED_SPACE_FIELDS.filter(fid => itemFieldIds.includes(fid))
+        const protectedFields = requestedProtected
         const allowedFields = itemFieldIds.filter((fid: string) => !protectedFields.includes(fid))
         const effectiveAllowedFields = allowedFields.length ? allowedFields : DEFAULT_DYNAMIC_ITEM_WRITABLE_FIELDS
+
+        if (a.createSchedule === false && !existingSchedule) {
+          return {
+            projectId,
+            projectName: projectRow.name,
+            spaceId,
+            pageId: space.structure.pages[0]?.id ?? null,
+            collectionId: String(itemCol.id),
+            fields: itemCol?.fields ?? chosenFields,
+            issueCollectionId: issueCol ? String(issueCol.id) : null,
+            scheduleId: null,
+            schedule: null,
+            reusedProject,
+            reusedCollection,
+            reusedSchedule: false
+          }
+        }
 
         const spaceDelivery = {
           projectId,
@@ -494,7 +659,7 @@ export const homeMemoryTools: Tool[] = [
           ...(effectiveAllowedDomains?.length ? { allowedDomains: effectiveAllowedDomains } : {}),
           ...(effectiveSeedUrls?.length ? { seedUrls: effectiveSeedUrls } : {})
         }
-        const defaultInstruction = `围绕主题「${effectiveTopic}」检索最新公开信息并核实有效性与条件，使用 home_collection_entries(action="upsert", id="${itemCol.id}", sourceKey=官方ID或规范链接) 将核实后的条目写入空间集合（未知限制明确写“未知”，不覆盖用户收藏/忽略/备注），最后简明汇报本期新增、更新与来源检查结果。`
+        const defaultInstruction = `围绕主题「${effectiveTopic}」检索最新公开信息并核实有效性与条件，使用 home_collection_entries(action="upsert", id="${itemCol.id}", sourceKey=官方ID或规范链接) 将核实后的条目写入空间集合（未知限制明确写“未知”，不覆盖用户保留字段），最后简明汇报本期新增、更新与来源检查结果。`
         const scheduleInstruction = typeof a.instruction === 'string' && a.instruction.trim() ? a.instruction.trim() : defaultInstruction
         const scheduleName =
           typeof a.scheduleName === 'string' && a.scheduleName.trim() ? a.scheduleName.trim() : `${projectName} · 自动更新`
@@ -550,6 +715,10 @@ export const homeMemoryTools: Tool[] = [
               misfirePolicy: 'coalesce',
               overlapPolicy: 'skip',
               notifyPolicy: a.notifyPolicy ?? 'on_change',
+              ...(a.deferSchedule === true ? { deferSchedule: true, paused: true } : {}),
+              ...(typeof a.deferUntilGoalAccepted === 'string' && a.deferUntilGoalAccepted.trim()
+                ? { deferUntilGoalAccepted: a.deferUntilGoalAccepted.trim(), paused: true }
+                : {}),
               ...(a.budgetConfig !== undefined ? { budgetConfig: a.budgetConfig } : {}),
               ...(a.budgetPreset !== undefined ? { budgetPreset: a.budgetPreset } : {}),
               allowedTools,

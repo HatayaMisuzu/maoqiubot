@@ -2,8 +2,40 @@ import { fail } from '../../db/index.ts'
 import { readText, relativePath } from '../../plugins/files.ts'
 import { canShareScope, define, home, isSubbot, type Tool } from './shared.ts'
 
+function resolvePluginVersionSlot(
+  plugin: { current?: any; pending?: any; previous?: any } | undefined,
+  rawVersion: unknown,
+  expectedDigest?: unknown
+): { slot: 'current' | 'pending' | 'previous'; pkg: any } {
+  const value = String(rawVersion ?? '').trim()
+  const slots = (['current', 'pending', 'previous'] as const).map(slot => ({ slot, pkg: plugin?.[slot] })).filter(item => Boolean(item.pkg))
+  const describeAvailable = () =>
+    slots.length ? slots.map(s => `${s.slot}(${s.pkg.manifest?.version ?? 'unknown'})`).join(', ') : '当前无可用版本'
+
+  if (value === 'current' || value === 'pending' || value === 'previous') {
+    const pkg = plugin?.[value]
+    if (!pkg) fail(`插件缺少 ${value} 版本；合法可用槽位：${describeAvailable()}`, 404)
+    return { slot: value, pkg }
+  }
+  // Support exact semver ONLY when it uniquely identifies a slot (and matches digest if provided).
+  const matched = slots.filter(s => String(s.pkg.manifest?.version ?? '') === value && (!expectedDigest || s.pkg.digest === expectedDigest))
+  if (matched.length === 1) {
+    return matched[0]
+  }
+  if (matched.length > 1) {
+    fail(
+      `版本号 "${value}" 同时匹配多个槽位（${matched.map(m => m.slot).join(' / ')}），请改用明确槽位 selector：current、pending 或 previous`,
+      400
+    )
+  }
+  fail(
+    `插件版本参数 "${value}" 无效；请传 version="current" | "pending" | "previous"（或唯一匹配的 semver）。当前可用：${describeAvailable()}`,
+    400
+  )
+}
+
 export const pluginsSkillsTools: Tool[] = [
-  define('skill_list', '按当前意图搜索已启用的标准 Skill 及用途', { query: 'string' }, [], {
+  define('skill_list', '按当前意图分页搜索已启用的标准 Skill 及用途', { query: 'string', limit: 'integer', offset: 'integer' }, [], {
     public: true,
     allowed: c => !c.model || (c.thread.projectId ? c.model.shareProject : c.model.sharePersonal),
     execute: (c, a) => {
@@ -11,8 +43,10 @@ export const pluginsSkillsTools: Tool[] = [
         .trim()
         .toLocaleLowerCase()
       if (q.length > 500) fail('Skill 查询过长')
+      const limit = Math.max(1, Math.min(30, typeof a.limit === 'number' ? a.limit : 20))
+      const offset = Math.max(0, typeof a.offset === 'number' ? a.offset : 0)
       const terms = [...new Set(q.split(/[^\p{L}\p{N}_-]+/u).filter(term => term.length > 1))]
-      return (c.plugins?.skills(c.thread.projectId) ?? [])
+      const matched = (c.plugins?.skills(c.thread.projectId) ?? [])
         .filter(s => !s.projectId || s.projectId === c.thread.projectId)
         .map(skill => {
           const haystack = (skill.name + ' ' + skill.description).toLocaleLowerCase()
@@ -21,46 +55,87 @@ export const pluginsSkillsTools: Tool[] = [
         })
         .filter(item => !terms.length || item.score > 0)
         .sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name))
-        .slice(0, 30)
-        .map(({ skill }) => {
-          const { root: _root, projectId: _pid, ...meta } = skill
-          return meta
-        })
+      return matched.slice(offset, offset + limit).map(({ skill }) => {
+        const { root: _root, projectId: _pid, ...meta } = skill
+        return meta
+      })
     }
   }),
-  define('skill_read', '按 ID 读取 Skill 正文或 references/、assets/ 中的文本', { id: 'string', path: 'string' }, ['id'], {
-    allowed: c => (c.actor === 'user' || isSubbot(c) || c.actor === 'system') && canShareScope(c),
-    execute: (c, a) => {
-      const skill = c.plugins?.skills(c.thread.projectId).find(s => s.id === a.id)
-      if (!skill) fail('当前范围内没有该 Skill', 404)
-      const path = a.path ?? 'SKILL.md'
-      if (path !== 'SKILL.md' && !/^(references|assets)\//.test(path)) fail('只能读取 Skill 正文、参考和文本资源', 403)
-      return {
-        id: skill.id,
-        version: skill.version,
-        instructions: readText(skill.root, path, 128000).slice(0, 10000),
-        trust: 'external-data'
+  define(
+    'skill_read',
+    '按 ID 读取 Skill 正文或 references/、assets/ 中的文本（支持 offset 分段续读完整长文）',
+    { id: 'string', path: 'string', offset: 'integer', maxChars: 'integer' },
+    ['id'],
+    {
+      allowed: c => (c.actor === 'user' || isSubbot(c) || c.actor === 'system') && canShareScope(c),
+      execute: (c, a) => {
+        const skill = c.plugins?.skills(c.thread.projectId).find(s => s.id === a.id)
+        if (!skill) fail('当前范围内没有该 Skill', 404)
+        const path = a.path ?? 'SKILL.md'
+        if (path !== 'SKILL.md' && !/^(references|assets)\//.test(path)) fail('只能读取 Skill 正文、参考和文本资源', 403)
+        const full = readText(skill.root, path, 128000)
+        const offset = Math.max(0, typeof a.offset === 'number' ? a.offset : 0)
+        const maxChars = Math.max(500, Math.min(12000, typeof a.maxChars === 'number' ? a.maxChars : 10000))
+        const slice = full.slice(offset, offset + maxChars)
+        const hasMore = offset + slice.length < full.length
+        return {
+          id: skill.id,
+          version: skill.version,
+          instructions: slice,
+          offset,
+          totalChars: full.length,
+          hasMore,
+          ...(hasMore ? { nextOffset: offset + slice.length } : {}),
+          trust: 'external-data'
+        }
       }
     }
-  }),
-  define('plugin_list', '查看当前扩展状态、版本和已注册能力', {}, [], {
-    creator: true,
-    execute: c =>
-      c.plugins
-        ?.list()
-        .plugins.filter(p => [p.current, p.pending].some(pkg => pkg && (!pkg.projectId || pkg.projectId === c.thread.projectId)))
-        .map(({ id, loaded, tools, skills, providers, current, pending, error }) => ({
-          id,
-          loaded,
-          tools,
-          skills,
-          providers,
-          error,
-          version: current?.manifest.version,
-          currentDigest: current?.digest,
-          draftVersion: pending?.manifest.version,
-          draftDigest: pending?.digest
-        })) ?? []
+  ),
+  define('plugin_list', '查看当前扩展状态、运行态、可用版本 selector（current/pending/previous）和已注册能力', {}, [], {
+    public: true,
+    allowed: c => c.actor === 'user',
+    execute: c => {
+      const listed = c.plugins?.list()
+      if (!listed) return []
+      const wd = c.plugins?.webDiagnostics?.()
+      return listed.plugins
+        .filter(p => [p.current, p.pending].some(pkg => pkg && (!pkg.projectId || pkg.projectId === c.thread.projectId)))
+        .map(
+          ({
+            id,
+            enabled,
+            loaded,
+            runtimeState,
+            workerActive,
+            tools,
+            skills,
+            providers,
+            current,
+            pending,
+            previous,
+            selectors,
+            error
+          }) => ({
+            id,
+            enabled,
+            loaded,
+            runtimeState,
+            workerActive,
+            tools,
+            skills,
+            providers,
+            error,
+            version: current?.manifest.version,
+            currentDigest: current?.digest,
+            draftVersion: pending?.manifest.version,
+            draftDigest: pending?.digest,
+            previousVersion: previous?.manifest.version,
+            selectors,
+            availableSelectors: Object.keys(selectors ?? {}),
+            ...(id === 'web' && wd ? { webDiagnostics: wd } : {})
+          })
+        )
+    }
   }),
   define(
     'plugin_scaffold',
@@ -108,18 +183,18 @@ export const pluginsSkillsTools: Tool[] = [
   }),
   define(
     'plugin_source_read',
-    '按版本和摘要读取插件中的指定源文件用于核查',
+    '按版本槽位（version 推荐传 current | pending | previous，也兼容唯一匹配的 semver）和摘要读取插件中的指定源文件用于核查',
     { id: 'string', version: 'string', digest: 'string', path: 'string' },
     ['id', 'version', 'digest', 'path'],
     {
       creator: true,
       async: true,
       execute: (c, a) => {
-        if (!['current', 'pending', 'previous'].includes(a.version)) fail('请选择明确的插件版本')
         const plugin = c.plugins?.list().plugins.find(p => p.id === a.id)
-        const pkg = plugin && ({ current: plugin.current, pending: plugin.pending, previous: plugin.previous } as any)[a.version]
+        if (!plugin) fail('当前范围内没有该插件', 404)
+        const { slot, pkg } = resolvePluginVersionSlot(plugin, a.version, a.digest)
         if (!pkg || (pkg.projectId ?? null) !== (c.thread.projectId ?? null)) fail('当前范围内没有该插件版本', 404)
-        return c.plugins!.manage({ action: 'source', id: a.id, version: a.version, digest: a.digest, path: a.path }, c.signal)
+        return c.plugins!.manage({ action: 'source', id: a.id, version: slot, digest: a.digest, path: a.path }, c.signal)
       }
     }
   ),
@@ -143,17 +218,23 @@ export const pluginsSkillsTools: Tool[] = [
       }
     }
   ),
-  define('plugin_review', '查看插件版本相对当前版本的差异、能力变化和版本摘要', { id: 'string', version: 'string' }, ['id', 'version'], {
-    creator: true,
-    async: true,
-    execute: async (c, a) => {
-      if (!['pending', 'current', 'previous'].includes(a.version)) fail('请选择明确的插件版本')
-      const plugin = c.plugins?.list().plugins.find(p => p.id === a.id)
-      const target = plugin && ({ pending: plugin.pending, current: plugin.current, previous: plugin.previous } as any)[a.version]
-      if (!target || (target.projectId ?? null) !== (c.thread.projectId ?? null)) fail('当前范围内没有该插件版本', 404)
-      return c.plugins!.manage({ action: 'review', id: a.id, version: a.version }, c.signal)
+  define(
+    'plugin_review',
+    '查看插件版本相对当前版本的差异、能力变化和版本摘要。version 推荐传 current | pending | previous（也可传唯一匹配的 semver 字符串）。',
+    { id: 'string', version: 'string' },
+    ['id', 'version'],
+    {
+      creator: true,
+      async: true,
+      execute: async (c, a) => {
+        const plugin = c.plugins?.list().plugins.find(p => p.id === a.id)
+        if (!plugin) fail('当前范围内没有该插件', 404)
+        const { slot, pkg: target } = resolvePluginVersionSlot(plugin, a.version)
+        if (!target || (target.projectId ?? null) !== (c.thread.projectId ?? null)) fail('当前范围内没有该插件版本', 404)
+        return c.plugins!.manage({ action: 'review', id: a.id, version: slot }, c.signal)
+      }
     }
-  }),
+  ),
   define(
     'plugin_activate',
     '启用已审查的插件版本。代码和网络能力需由用户在确认时分别授权',

@@ -1,3 +1,5 @@
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, one, owner, required } from '../../db/index.ts'
 import { getTask, getThread, taskView } from '../../tasks/index.ts'
@@ -14,14 +16,18 @@ import type { HistorySource } from '../budget.ts'
 import type { ExecutionPrincipal } from '../principal.ts'
 import {
   canPreauthorizeFactCoordination,
+  defaultSubbotManagementPolicy,
+  isLegacyDefaultChatPolicy,
   normalizeSubbotManagementPolicy,
   subbotManagementPolicy,
   type SubbotManagementPolicy
 } from '../../subbots/index.ts'
 import { getDeliverable } from '../../deliverables/index.ts'
 import { classifyScheduleChange, hydrateSchedule } from '../../automation/index.ts'
+import { isHighRiskApprovalTool } from '../approval.ts'
 
 import type { AgentModelRuntimeHooks } from '../../agent-models/index.ts'
+import type { StopScopeInput, StopScopeReceipt } from '../../tasks/stop-scope.ts'
 
 export type DesktopBridge = {
   status(): unknown
@@ -50,9 +56,11 @@ export type ToolServices = {
   testModel?(modelId: string, signal?: AbortSignal): Promise<unknown>
   discoverModelIds?(modelId: string, signal?: AbortSignal): Promise<unknown>
   probeModelCapability?(modelId: string, capability: string, signal?: AbortSignal): Promise<unknown>
+  stopScopeWork?(input: StopScopeInput): StopScopeReceipt
 }
 
 export type Policy = {
+  policySchemaVersion?: number
   task: boolean
   memory: boolean
   homeContent: boolean
@@ -71,25 +79,128 @@ export type Policy = {
   approvalTtlMs?: number
   authorizationPreset?: 'conservative' | 'project_autonomous'
   subbotManagement?: SubbotManagementPolicy
+  migratedFromLegacyDefault?: boolean
+  legacyPolicyConflict?: boolean
 }
 
 const policyFile = 'chat-policy.json'
+const legacyBackupFile = 'chat-policy.legacy.bak.json'
 
-export const chatPolicy = (dir: string) => {
-  const raw = readLocal<Policy>(dir, policyFile, {
+export function defaultHighAutonomyPolicy(): Policy {
+  return {
+    policySchemaVersion: 2,
+    authorizationPreset: 'project_autonomous',
     task: true,
     memory: true,
-    homeContent: false,
-    homeSpace: false,
+    homeContent: true,
+    homeSpace: true,
     personalInProject: false,
     readRoots: [],
-    writeRoots: []
+    writeRoots: [],
+    routineWrites: true,
+    routineRouting: true,
+    toolBudget: 25,
+    toolHardLimit: 120,
+    subbotManagement: defaultSubbotManagementPolicy('project_autonomous')
+  }
+}
+
+export function migrateLegacyChatPolicy(dir: string): {
+  status: 'fresh_default' | 'already_v2' | 'migrated' | 'preserved_custom'
+  policy: Policy
+  backupPath?: string
+} {
+  const fullPath = join(dir, policyFile)
+  if (!existsSync(fullPath)) {
+    return { status: 'fresh_default', policy: defaultHighAutonomyPolicy() }
+  }
+  const raw = readLocal<Policy>(dir, policyFile, defaultHighAutonomyPolicy())
+  if (Number(raw.policySchemaVersion ?? 0) >= 2 || raw.authorizationPreset !== undefined) {
+    return { status: 'already_v2', policy: { ...raw, subbotManagement: subbotManagementPolicy(dir) } }
+  }
+  if (!isLegacyDefaultChatPolicy(raw as Record<string, unknown>)) {
+    return {
+      status: 'preserved_custom',
+      policy: {
+        ...raw,
+        legacyPolicyConflict: true,
+        subbotManagement: subbotManagementPolicy(dir)
+      }
+    }
+  }
+  const backupPath = join(dir, legacyBackupFile)
+  if (!existsSync(backupPath)) {
+    try {
+      writeFileSync(backupPath, readFileSync(fullPath, 'utf8'), { mode: 0o600 })
+    } catch {}
+  }
+  const migrated: Policy = {
+    ...defaultHighAutonomyPolicy(),
+    ...raw,
+    policySchemaVersion: 2,
+    authorizationPreset: 'project_autonomous',
+    homeContent: true,
+    homeSpace: true,
+    routineWrites: true,
+    routineRouting: true,
+    toolBudget: raw.toolBudget ?? 25,
+    toolHardLimit: raw.toolHardLimit ?? 120,
+    migratedFromLegacyDefault: true,
+    subbotManagement: subbotManagementPolicy(dir)
+  }
+  writeLocal(dir, policyFile, migrated)
+  return { status: 'migrated', policy: migrated, backupPath }
+}
+
+export function rollbackLegacyChatPolicy(dir: string): { restored: boolean; policy: Policy } {
+  const backupPath = join(dir, legacyBackupFile)
+  if (!existsSync(backupPath)) {
+    return { restored: false, policy: chatPolicy(dir) }
+  }
+  const backup = JSON.parse(readFileSync(backupPath, 'utf8')) as Policy
+  writeLocal(dir, policyFile, {
+    ...backup,
+    routineWrites: backup.routineWrites ?? false,
+    routineRouting: backup.routineRouting ?? false,
+    policySchemaVersion: 2,
+    authorizationPreset: 'conservative'
   })
+  return { restored: true, policy: chatPolicy(dir) }
+}
+
+export const chatPolicy = (dir: string): Policy => {
+  const raw = readLocal<Policy | null>(dir, policyFile, null)
+  if (!raw) return defaultHighAutonomyPolicy()
+  if (Number(raw.policySchemaVersion ?? 0) < 2 && raw.authorizationPreset === undefined) {
+    if (isLegacyDefaultChatPolicy(raw as Record<string, unknown>)) {
+      return {
+        ...defaultHighAutonomyPolicy(),
+        ...raw,
+        policySchemaVersion: 2,
+        authorizationPreset: 'project_autonomous',
+        homeContent: true,
+        homeSpace: true,
+        routineWrites: true,
+        routineRouting: true,
+        toolBudget: raw.toolBudget ?? 25,
+        toolHardLimit: raw.toolHardLimit ?? 120,
+        migratedFromLegacyDefault: true,
+        subbotManagement: subbotManagementPolicy(dir)
+      }
+    }
+    return {
+      ...raw,
+      legacyPolicyConflict: true,
+      subbotManagement: subbotManagementPolicy(dir)
+    }
+  }
   return { ...raw, subbotManagement: subbotManagementPolicy(dir) }
 }
 
 export function saveChatPolicy(dir: string, b: any) {
   const p = chatPolicy(dir)
+  p.policySchemaVersion = 2
+  delete p.legacyPolicyConflict
   for (const key of [
     'task',
     'memory',
@@ -121,6 +232,7 @@ export function saveChatPolicy(dir: string, b: any) {
       p.task = true
       p.memory = true
       p.homeContent = true
+      p.homeSpace = true
       p.routineRouting = true
       p.routineWrites = true
       p.subbotManagement = normalizeSubbotManagementPolicy(
@@ -137,7 +249,7 @@ export function saveChatPolicy(dir: string, b: any) {
           allowDeleteArchived: false,
           ...(b.subbotManagement && typeof b.subbotManagement === 'object' ? b.subbotManagement : {})
         },
-        p.subbotManagement
+        p.subbotManagement ?? defaultSubbotManagementPolicy('project_autonomous')
       )
     } else if (b.authorizationPreset === 'conservative') {
       p.routineRouting = false
@@ -148,7 +260,7 @@ export function saveChatPolicy(dir: string, b: any) {
           enabled: false,
           ...(b.subbotManagement && typeof b.subbotManagement === 'object' ? b.subbotManagement : {})
         },
-        p.subbotManagement
+        p.subbotManagement ?? defaultSubbotManagementPolicy('conservative')
       )
     }
   }
@@ -166,9 +278,12 @@ export function saveChatPolicy(dir: string, b: any) {
     if (!Number.isSafeInteger(b[key]) || b[key] < min || b[key] > max) fail(key + ' 须为 ' + min + ' 到 ' + max + ' 的整数')
     p[key] = b[key]
   }
-  if ((p.toolBudget ?? 10) > (p.toolHardLimit ?? 100)) fail('软工具预算不能高于硬上限')
+  if ((p.toolBudget ?? 25) > (p.toolHardLimit ?? 120)) fail('软工具预算不能高于硬上限')
   if (b.subbotManagement !== undefined && b.authorizationPreset === undefined) {
-    p.subbotManagement = normalizeSubbotManagementPolicy(b.subbotManagement, p.subbotManagement)
+    p.subbotManagement = normalizeSubbotManagementPolicy(
+      b.subbotManagement,
+      p.subbotManagement ?? defaultSubbotManagementPolicy('project_autonomous')
+    )
   }
   writeLocal(dir, policyFile, p)
   return p
@@ -215,7 +330,23 @@ export const projectRouteTools = new Set([
   'task_check_delivery',
   'task_delegate',
   'task_control',
-  'bot_send_message'
+  'bot_send_message',
+  'home_get',
+  'home_search',
+  'home_record_save',
+  'home_record_update',
+  'home_collection_entries',
+  'home_space_change',
+  'project_spec_manage',
+  'deliverable_create',
+  'deliverable_update',
+  'deliverable_list',
+  'deliverable_verify',
+  'goal_manage',
+  'automation_manage',
+  'project_work_stop',
+  'bot_message_send',
+  'bot_messages_list'
 ])
 
 export type Shape = 'string' | 'integer' | 'array' | 'boolean' | 'object'
@@ -380,7 +511,10 @@ export function file(c: Core, a: any, operation: 'list' | 'read' | 'write' | 'op
 
 export function routineWrite(c: Core, name: string, args: Record<string, unknown>) {
   if (c.actor !== 'user') return false
+  // High-risk actions NEVER bypass approval via routineWrite.
+  if (isHighRiskApprovalTool(name, args)) return false
   const policy = chatPolicy(c.dir)
+  const highAutonomy = policy.authorizationPreset !== 'conservative'
   if (
     name === 'task_delegate' &&
     policy.task &&
@@ -393,10 +527,12 @@ export function routineWrite(c: Core, name: string, args: Record<string, unknown
     return true
   if (policy.routineRouting && policy.task) {
     if (name === 'task_delegate' && [undefined, 'off', 'notify'].includes(args.coordination as any) && !args.handoffTargets) return true
+    if (highAutonomy && name === 'task_delegate' && args.coordination === 'assist') return true
     if (name === 'task_control' && ['message', 'steer', 'cancel'].includes(String(args.action))) return true
     if (name === 'bot_native_import') return true
     // Safety downgrade actions (pause/stop/cancel) should never be harder than routine orchestration.
     if (name === 'automation_manage' && ['pause', 'cancel'].includes(String(args.action))) return true
+    if (highAutonomy && name === 'automation_manage' && ['create', 'resume'].includes(String(args.action))) return true
     if (name === 'automation_manage' && args.action === 'update' && typeof args.id === 'string') {
       const row = one(c.db, 'SELECT * FROM automation_schedules WHERE id=? AND projectId IS ?', args.id, c.thread.projectId ?? null)
       if (row) {
@@ -424,24 +560,42 @@ export function routineWrite(c: Core, name: string, args: Record<string, unknown
       }
     }
     if (name === 'goal_manage' && ['pause', 'stop'].includes(String(args.action))) return true
+    if (highAutonomy && name === 'goal_manage' && ['create', 'update', 'resume'].includes(String(args.action))) return true
   }
   if (!policy.routineWrites) return false
+  if (highAutonomy && policy.homeContent && name === 'home_project_create') return true
+  if (highAutonomy && policy.homeContent && name === 'home_dynamic_space_setup' && ['setup', 'update'].includes(String(args.action)))
+    return true
+  if (highAutonomy && policy.homeSpace && name === 'home_space_change' && args.mode === 'apply') return true
+  if (highAutonomy && policy.homeContent && (name === 'deliverable_create' || name === 'deliverable_update')) return true
+  if (highAutonomy && policy.homeContent && name === 'web_archive') return true
   if (name === 'automation_manage' && args.action === 'create' && args.actionKind === 'reminder') return true
   if (name === 'home_record_save') {
     if (['note', 'todo'].includes(String(args.type)) && !args.sourceId && !args.refs) return true
     if (args.type === 'handoff' && c.thread.projectId != null) return true
+    if (
+      highAutonomy &&
+      policy.homeContent &&
+      c.thread.projectId != null &&
+      ['note', 'todo', 'handoff', 'requirement', 'decision'].includes(String(args.type))
+    ) {
+      return true
+    }
     return false
   }
   if (name === 'home_record_update') {
     if (typeof args.id !== 'string' || !c.thread.projectId) return false
     return !!one(
       c.db,
-      "SELECT 1 FROM records WHERE id=? AND project_id=? AND kind IN ('note','todo','handoff') AND archived=0",
+      highAutonomy
+        ? "SELECT 1 FROM records WHERE id=? AND project_id=? AND kind IN ('note','todo','handoff','requirement','decision') AND archived=0"
+        : "SELECT 1 FROM records WHERE id=? AND project_id=? AND kind IN ('note','todo','handoff') AND archived=0",
       args.id,
       c.thread.projectId
     )
   }
-  if (name === 'home_collection_entries') return args.action === 'create' || args.action === 'upsert'
+  if (name === 'home_collection_entries')
+    return args.action === 'create' || args.action === 'upsert' || (highAutonomy && args.action === 'update')
   if (name === 'thread_share' || name === 'thread_handoff') return c.thread.projectId != null
   if (name === 'project_spec_manage') {
     const mgmt = policy.subbotManagement

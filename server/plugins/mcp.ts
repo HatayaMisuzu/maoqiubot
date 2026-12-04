@@ -13,13 +13,16 @@ import { addressAllowed, checkedAddresses, networkUrl } from './http.ts'
 import { parseTool, toolEntry, type RegisteredTool } from './registry.ts'
 
 type Kind='browser'|'github'|'context7'|'stdio'|'http'
+type CachedMcpCatalog={tools:Tool[];version?:string;name?:string;cachedAt:string}
 type Profile={id:string;kind:Kind;enabled:boolean;tools:string[];projectId?:string;keyEnv?:string;
   endpoint?:string;command?:string;args?:string[];origins?:string[];writeOrigin?:string;repositories?:string[];
-  persistent?:boolean;profileName?:string;downloadDir?:string}
+  persistent?:boolean;profileName?:string;downloadDir?:string;
+  allowBackground?:boolean;allowSubbots?:boolean;autoApproveReads?:boolean;idleTimeoutMs?:number;
+  cachedCatalog?:CachedMcpCatalog}
 export type McpProfiles=Record<string,Profile>
-type Options={testOrigin?:string;dataDir?:string}
+type Options={testOrigin?:string;dataDir?:string;idleTimeoutMs?:number}
 type Session={client:Client;browser?:Awaited<ReturnType<typeof openBrowserMcp>>;
-  closed:boolean;lastUse:number;busy:boolean;ready:Promise<void>;close():Promise<void>}
+  closed:boolean;lastUse:number;busy:boolean;inFlight:number;ready:Promise<void>;close():Promise<void>}
 type Catalog={tools:Tool[];version?:string;name?:string}
 const githubTools=new Set(['get_file_contents','get_commit','list_commits','list_issues','issue_read','list_pull_requests','pull_request_read'])
 const presets={
@@ -143,15 +146,28 @@ function checkedArgs(profile:Profile,tool:Tool,args:Record<string,unknown>){
 }
 
 function allowed(profile:Profile,name:string,c:Core){
-  if(c.backgroundProjectId!==undefined||!['user','subbot'].includes(c.actor))return false
   const projectId=c.thread.projectId??null
   if(profile.projectId&&profile.projectId!==projectId||c.principal&&c.principal.projectId!==projectId)return false
+  const scoped=scopedName(profile.id,name)
+  if(c.actor==='system'){
+    if(!profile.allowBackground)return false
+    const bg=c.principal?.backgroundAuth
+    if(!bg)return false
+    if(c.principal?.allowedToolsOverride&&!c.principal.allowedToolsOverride.has(scoped))return false
+    if(c.principal?.executorKind==='subbot'){
+      const grants=c.principal.subbotPermissions
+      if(!grants?.allowedPlugins.includes(profile.id)||!grants.allowedTools.includes(scoped))return false
+    }
+    if(c.model&&!(projectId?c.model.shareProject:c.model.sharePersonal))return false
+    return name!=='browser_take_screenshot'
+  }
+  if(c.backgroundProjectId!==undefined||!['user','subbot'].includes(c.actor))return false
   const subbot=c.principal?.executorKind==='subbot'
   const grants=c.principal?.subbotPermissions
-  if(subbot&&(!grants?.allowedPlugins.includes(profile.id)||!grants.allowedTools.includes(scopedName(profile.id,name))||!grants.allowExternalShare||
-      c.principal?.allowedToolsOverride&&!c.principal.allowedToolsOverride.has(scopedName(profile.id,name))))return false
+  if(subbot&&(!grants?.allowedPlugins.includes(profile.id)||!grants.allowedTools.includes(scoped)||!grants.allowExternalShare||
+      c.principal?.allowedToolsOverride&&!c.principal.allowedToolsOverride.has(scoped)))return false
   if(c.actor==='subbot'&&!subbot||c.actor==='user'&&c.principal&&c.principal.executorKind!=='main_bot')return false
-  if((profile.kind==='stdio'||profile.kind==='http')&&c.actor!=='user')return false
+  if((profile.kind==='stdio'||profile.kind==='http')&&c.actor!=='user'&&!(subbot&&profile.allowSubbots===true))return false
   if(c.model&&!(projectId?c.model.shareProject:c.model.sharePersonal))return false
   return name!=='browser_take_screenshot'||(!c.model||c.model.shareAttachments)&&(c.actor==='user'||grants?.allowHomeWrite===true)
 }
@@ -192,14 +208,47 @@ function output(profile:Profile,tool:Tool,result:Awaited<ReturnType<Client['call
   return {summary:error?.message??'MCP 调用完成',source:profile.id,tool:tool.name,content,structured,truncated,attachments,error}
 }
 
+const mcpWriteHint=/(?:write|create|update|delete|remove|edit|post|put|patch|send|publish|exec|run_cmd|shell|submit|click|type|fill|upload|transfer|pay)/i
+function isLikelyReadOnlyMcpTool(tool:Tool){
+  const annotations=(tool as unknown as {annotations?:{readOnlyHint?:boolean;destructiveHint?:boolean}})?.annotations
+  if(annotations?.destructiveHint===true)return false
+  if(annotations?.readOnlyHint===true)return true
+  return !mcpWriteHint.test(tool.name)
+}
 function approvalFor(profile:Profile,tool:Tool){
-  return profile.kind==='http'||profile.kind==='stdio'||profile.kind==='browser'&&browserWrites.has(tool.name)
+  if(profile.kind==='browser')return browserWrites.has(tool.name)
+  if(profile.kind==='http'||profile.kind==='stdio'){
+    if(profile.autoApproveReads===true&&isLikelyReadOnlyMcpTool(tool))return false
+    return true
+  }
+  return false
 }
 
 export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,onChange:()=>void,safe:boolean,options:Options={}){
   const tools=new Map<string,RegisteredTool<Core>>(),catalogs=new Map<string,Catalog>(),errors=new Map<string,string>()
   const sessions=new Map<string,Promise<Session>>(),generations=new Map<string,AbortController>()
   let stopped=false
+  const defaultIdleTimeoutMs=Math.max(100,options.idleTimeoutMs??5*60_000)
+  const activeSessionCount=(id:string)=>[...sessions.keys()].filter(k=>k.startsWith(id+':')).length
+  const idleSweep=setInterval(()=>{
+    if(stopped)return
+    const profiles=read()
+    const nowMs=Date.now()
+    for(const [key,pending] of [...sessions.entries()]){
+      const profileId=key.split(':')[0]
+      const profile=profiles[profileId]
+      const limit=Math.max(100,profile?.idleTimeoutMs??defaultIdleTimeoutMs)
+      void pending.then(s=>{
+        if(s&&!s.closed&&!s.busy&&s.inFlight===0&&nowMs-s.lastUse>=limit){
+          if(sessions.get(key)===pending){
+            sessions.delete(key)
+            void s.close()
+          }
+        }
+      }).catch(()=>{})
+    }
+  },Math.min(30_000,Math.max(100,Math.floor(defaultIdleTimeoutMs/2))))
+  idleSweep.unref()
   const profileSignal=(id:string)=>{
     if(!generations.has(id))generations.set(id,new AbortController())
     return generations.get(id)!.signal
@@ -220,7 +269,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
     errors.set(id,message)
     return message
   }
-  function updateCatalog(profile:Profile,catalog:Catalog,signal:AbortSignal){
+  function updateCatalog(profile:Profile,catalog:Catalog,signal:AbortSignal,persist=true){
     if(signal.aborted||stopped)return
     const names=new Set<string>()
     const choice=catalog.tools.filter(tool=>{
@@ -231,6 +280,15 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
       try{toolEntry({name,description:'',parameters:tool.inputSchema,execute(){}});return true}catch{return false}
     })
     catalogs.set(profile.id,{...catalog,tools:choice})
+    if(persist){
+      const all=read()
+      if(all[profile.id]){
+        const cachedCatalog:CachedMcpCatalog={tools:choice,version:catalog.version,name:catalog.name,cachedAt:new Date().toISOString()}
+        if(JSON.stringify(all[profile.id].cachedCatalog?.tools??null)!==JSON.stringify(choice)){
+          try{save({...all,[profile.id]:{...all[profile.id],cachedCatalog}})}catch{}
+        }
+      }
+    }
     refreshTools()
   }
   function refreshTools(){
@@ -273,7 +331,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         name:client.getServerVersion()?.name},signal)
     }}}})
     let cleanup:Promise<void>|undefined
-    const session:Session={client,browser,closed:false,lastUse:Date.now(),busy:false,ready:Promise.resolve(),close(){
+    const session:Session={client,browser,closed:false,lastUse:Date.now(),busy:false,inFlight:0,ready:Promise.resolve(),close(){
       session.closed=true
       cleanup??=(async()=>{
         const transport=pipe.transport
@@ -327,6 +385,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
     let session:Session|undefined,reserved=false
     try{
       session=await sessionFor(profile,key,revokeSignal)
+      session.inFlight++
       signal.throwIfAborted()
       const actual=catalogs.get(profile.id)?.tools.find(item=>item.name===tool.name)
       if(!actual||JSON.stringify(actual.inputSchema)!==JSON.stringify(tool.inputSchema)||c&&(!read()[profile.id]?.enabled||!read()[profile.id]?.tools.includes(tool.name)))
@@ -350,7 +409,11 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
       if((e as {status?:number})?.status)throw e
       fail(showError(profile.id,e),502)
     }finally{
-      if(session){session.lastUse=Date.now();if(reserved){session.busy=false;session.browser?.allowWrite(false)}}
+      if(session){
+        session.inFlight=Math.max(0,session.inFlight-1)
+        session.lastUse=Date.now()
+        if(reserved){session.busy=false;session.browser?.allowWrite(false)}
+      }
     }
   }
 
@@ -360,7 +423,12 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
     const kind=preset(id)?.kind??body.kind
     if(!['browser','github','context7','stdio','http'].includes(kind)||!preset(id)&&!['stdio','http'].includes(kind))fail('MCP 类型无效')
     if(current&&current.kind!==kind)fail('更换连接类型需先卸载旧配置',409)
-    const config:Profile={id,kind,enabled:current?.enabled??false,tools:strings(body.tools??[],'工具名称')}
+    const config:Profile={id,kind,enabled:current?.enabled??false,tools:strings(body.tools??[],'工具名称'),
+      ...(body.allowBackground===true?{allowBackground:true}:{}),
+      ...(body.allowSubbots===true?{allowSubbots:true}:{}),
+      ...(body.autoApproveReads===true?{autoApproveReads:true}:{}),
+      ...(typeof body.idleTimeoutMs==='number'&&Number.isSafeInteger(body.idleTimeoutMs)&&body.idleTimeoutMs>=100&&body.idleTimeoutMs<=3_600_000?{idleTimeoutMs:body.idleTimeoutMs}:{}),
+      ...(current?.cachedCatalog?{cachedCatalog:current.cachedCatalog}:{})}
     if(config.tools.some(tool=>!namePattern.test(tool)))fail('MCP 工具名称无效')
     if(body.projectId)config.projectId=required(body.projectId,'项目 ID')
     if(body.keyEnv){
@@ -423,10 +491,14 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         let dependency:string|undefined
         if(info?.kind==='browser')try{browserLaunchOptions()}catch(e){dependency=(e as Error).message}
         if(info?.kind==='github'&&!tokenFor(profile??{id,kind:'github',enabled:false,tools:[]}))dependency='等待配置 GitHub 只读凭据'
+        const activeCount=activeSessionCount(id)
+        const runtimeState=!profile?.enabled?'disabled':errors.has(id)?'error':activeCount>0?'running':listing?'idle':'stopped'
         return {id,name:info?.name??id,kind:info?.kind??profile.kind,source:info?.source??profile?.endpoint??'本机 stdio',
           version:listing?.version??info?.version,config:profile,installed:!!profile,enabled:profile?.enabled===true,
-          loaded:!!profile?.enabled&&!!listing&&!safe,network:(info?.kind??profile.kind)!=='stdio',
-          ownerOnly:['stdio','http'].includes(info?.kind??profile.kind),error:errors.get(id),dependency,
+          loaded:!!profile?.enabled&&!!listing&&!safe,runtimeState,activeSessions:activeCount,
+          allowBackground:profile?.allowBackground===true,allowSubbots:profile?.allowSubbots===true,
+          network:(info?.kind??profile.kind)!=='stdio',
+          ownerOnly:['stdio','http'].includes(info?.kind??profile.kind)&&profile?.allowSubbots!==true,error:errors.get(id),dependency,
           tools:(listing?.tools??[]).map(tool=>({name:tool.name,id:scopedName(id,tool.name),description:tool.description?.slice(0,260),
             parameters:tool.inputSchema,granted:profile?.tools.includes(tool.name),confirm:profile?approvalFor(profile,tool):false}))}
       })
@@ -448,7 +520,13 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         refreshTools()
         await revoke(id)
         errors.delete(id)
-        if(next.enabled)void inspect(next,profileSignal(id)).catch(()=>{})
+        if(next.enabled){
+          if(keepCatalog&&next.cachedCatalog?.tools?.length){
+            updateCatalog(next,{tools:next.cachedCatalog.tools,version:next.cachedCatalog.version,name:next.cachedCatalog.name},profileSignal(id),false)
+          }else{
+            void inspect(next,profileSignal(id)).catch(()=>{})
+          }
+        }
         return {id,configured:true,enabled:next.enabled}
       }
       if(!current)fail('请先配置 MCP 服务',409)
@@ -481,7 +559,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         if(!current.tools.length)fail('请先授权至少一个实际工具',409)
         const listing=await inspect(current,signal)
         if(!listing||current.tools.some(name=>!listing.tools.some(tool=>tool.name===name)))fail('部分工具已不可用，请重新发现并授权',409)
-        profiles[id]={...current,enabled:true}
+        profiles[id]={...current,enabled:true,cachedCatalog:{tools:listing.tools,version:listing.version,name:listing.name,cachedAt:new Date().toISOString()}}
       }else if(body.action==='mcp_disable')profiles[id]={...current,enabled:false}
       else{delete profiles[id];catalogs.delete(id);errors.delete(id)}
       save(profiles)
@@ -492,10 +570,19 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
     },
     start(){
       if(safe)return
-      for(const profile of Object.values(read()))if(profile.enabled)void inspect(profile,profileSignal(profile.id)).catch(()=>{})
+      for(const profile of Object.values(read())){
+        if(!profile.enabled)continue
+        if(profile.cachedCatalog?.tools?.length){
+          // Lazy catalog restore: discoverable immediately without eagerly spawning child processes.
+          updateCatalog(profile,{tools:profile.cachedCatalog.tools,version:profile.cachedCatalog.version,name:profile.cachedCatalog.name},profileSignal(profile.id),false)
+        }else{
+          void inspect(profile,profileSignal(profile.id)).catch(()=>{})
+        }
+      }
     },
     async close(){
       stopped=true
+      clearInterval(idleSweep)
       refreshTools()
       await Promise.all([...generations.keys()].map(revoke))
     }

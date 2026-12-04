@@ -377,7 +377,8 @@ test('Stage 01: 主聊一键建立动态空间、后台搜索/写入/宿主交�
     await api('/chat/plugins', { action: 'activate', id: 'web', digest: web.current.digest, allowNetwork: true })
   }
 
-  // 1. Main chat one-sentence setup with single user approval
+  // 1. Main chat one-sentence setup with single user approval (conservative preset)
+  await api('/chat/policy', { authorizationPreset: 'conservative', homeContent: true })
   const mainThread = await api('/threads', { title: '主聊' })
   const setupMsg = await api('/threads/' + mainThread.id + '/messages', {
     text: '每天早上8点，把值得关注的 AI 免费额度、云服务器和开发工具优惠放到羊毛日报空间。'

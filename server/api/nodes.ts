@@ -35,12 +35,19 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
       let registered=false
       const helloTimeout=setTimeout(()=>{if(!registered) ws.terminate()},10000)
       ws.on('error',()=>ws.terminate())
-      ws.on('pong',()=>{const link=online.get(nodeId);if(link?.ws===ws){link.alive=true;db.prepare('UPDATE instances SET lastSeen=? WHERE nodeId=? AND online=1').run(now(),nodeId)}})
+      ws.on('pong',()=>{
+        if(!db.isOpen)return
+        try{
+          const link=online.get(nodeId)
+          if(link?.ws===ws){link.alive=true;db.prepare('UPDATE instances SET lastSeen=? WHERE nodeId=? AND online=1').run(now(),nodeId)}
+        }catch{}
+      })
       ws.on('close',()=>{
         clearTimeout(helloTimeout)
         if(online.get(nodeId)?.ws!==ws)return
         online.delete(nodeId)
-        transaction(db,()=>{db.prepare('UPDATE instances SET online=0 WHERE nodeId=?').run(nodeId);changed(db,'presence',{nodeId,online:false})})
+        if(!db.isOpen)return
+        try{transaction(db,()=>{db.prepare('UPDATE instances SET online=0 WHERE nodeId=?').run(nodeId);changed(db,'presence',{nodeId,online:false})})}catch{}
       })
       ws.on('message',raw=>{
         try {
@@ -171,11 +178,19 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
     })
   })
   const timer=setInterval(()=>{
-    db.prepare('DELETE FROM run_grants WHERE expiresAt<=?').run(now())
-    db.prepare(`DELETE FROM communication_grants WHERE expiresAt<=? OR runId IN
-      (SELECT id FROM runs WHERE status NOT IN ('queued','running','waiting_input','cancelling'))`).run(now())
-    db.prepare('DELETE FROM grants WHERE expiresAt<=?').run(now())
-    for(const c of online.values()){if(!c.alive)c.ws.terminate();else{c.alive=false;c.ws.ping()}}
+    if(!db.isOpen)return
+    try{db.prepare('DELETE FROM run_grants WHERE expiresAt<=?').run(now())}catch{}
+    try{db.prepare(`DELETE FROM communication_grants WHERE expiresAt<=? OR runId IN
+      (SELECT id FROM runs WHERE status NOT IN ('queued','running','waiting_input','cancelling'))`).run(now())}catch{}
+    try{db.prepare('DELETE FROM grants WHERE expiresAt<=?').run(now())}catch{}
+    for(const c of [...online.values()]){
+      try{
+        if(!c.alive)c.ws.terminate()
+        else{c.alive=false;c.ws.ping()}
+      }catch{
+        try{c.ws.terminate()}catch{}
+      }
+    }
   },30000)
   timer.unref()
   function reject(c:any,detail:string){

@@ -13,7 +13,7 @@
 
 源码环境如需下载匹配的 Chromium，在 `npm.cmd ci` 后运行 `node .\node_modules\@playwright\mcp\node_modules\playwright\cli.js install chromium`。浏览器按 Bot、项目和话题隔离会话，沿授权站点的受控代理联网。本机文件、私网、任意脚本、上传和下载均在此适配范围之外。
 
-MCP 工具仅用于前台对话。小毛球调用预设服务还须获得对应扩展、具体工具及外发授权，外部模型也须持有对应数据范围权限。授权范围变化会影响已发现的工具；网页、仓库和服务结果均按外部资料处理。启动时设置 `MAOQIU_SAFE_PLUGINS=1` 可暂停 MCP。
+MCP 工具支持前台对话与受控后台/小毛球预授权（`allowBackground`、`allowSubbots`、`autoApproveReads`）。小毛球调用预设服务须获得对应扩展、具体工具及外发授权，外部模型也须持有对应数据范围权限。授权范围变化会影响已发现的工具；网页、仓库和服务结果均按外部资料处理。MCP 与外部扩展均采用目录缓存 + 懒启动 + 空闲休眠（宿主启动时不常驻拉起外部子进程），并在主聊按意图预算控制工具暴露，目录末端工具通过 `tool_catalog_search` 与 `tool_schema_read` 按需发现。启动时设置 `MAOQIU_SAFE_PLUGINS=1` 可暂停全部外部扩展与 MCP。
 
 ## 本机文档工具
 

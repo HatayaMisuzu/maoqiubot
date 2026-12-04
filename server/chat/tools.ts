@@ -19,23 +19,149 @@ import { subbotsTeamsTools } from './tools/subbots-teams.ts'
 
 export { chatPolicy, saveChatPolicy, type Core, type DesktopBridge, type ToolServices }
 
-const discoveryTools: Tool[] = [
-  define('tool_catalog_search', '搜索当前主体已获授权且可用的工具目录（不会暴露未授权工具或插件）。', { query: 'string', limit: 'integer' }, [], {
-    public: true, allowed: c => c.actor === 'user' || c.actor === 'subbot' || c.actor === 'system', execute: (c, a) => {
-      const q = String(a.query ?? '').trim().toLowerCase()
-      const limit = Math.max(1, Math.min(40, typeof a.limit === 'number' ? a.limit : 20))
-      const all = toolsFor(c)
-      const matched = q ? all.filter(t => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)) : all
-      return { totalAuthorized: all.length, items: matched.slice(0, limit).map(({ name, description }) => ({ name, description })) }
+const TOOL_SYNONYM_GROUPS: ReadonlyArray<readonly string[]> = [
+  ['web', 'search', 'internet', 'online', 'url', 'page', 'fetch', 'research', '联网', '搜索', '检索', '网页', '调研', '研究', '查询'],
+  ['home', 'project', 'space', 'collection', 'record', 'brief', 'note', '项目', '空间', '集合', '记录', '简报', '笔记', '资料', '页面', '条目'],
+  ['subbot', 'bot', 'team', 'agent', 'delegate', 'task', 'supervision', '小毛球', '子bot', '团队', '小组', '委派', '派发', '任务', '监督', '协作'],
+  ['goal', 'automation', 'schedule', 'cron', 'timer', 'reminder', 'todo', 'daily', 'calculate', '目标', '计划', '定时', '周期', '提醒', '待办', '每日', '每周', '计算'],
+  ['plugin', 'skill', 'mcp', 'extension', 'tool', '插件', '扩展', '技能', '工具', '目录'],
+  ['file', 'local_files', 'document', 'doc', 'pdf', 'xlsx', 'docx', 'deliverable', 'report', '文件', '读取', '写入', '编辑', '文档', '交付', '报告', '附件', '.txt', '.md', '.json'],
+  ['memory', 'remember', 'forget', 'preference', '记忆', '记住', '忘掉', '遗忘', '偏好'],
+  ['model', 'provider', 'policy', 'config', 'workbench', 'context', '模型', '供应商', '权限', '配置', '工作台', '上下文', '诊断']
+]
+
+function expandQueryTerms(raw: string): string[] {
+  const lowered = raw.trim().toLowerCase()
+  if (!lowered) return []
+  const base = lowered.split(/[\s,，。；;、/|]+/).filter(Boolean)
+  const terms = new Set<string>([lowered, ...base])
+  for (const token of [...base, lowered]) {
+    for (const part of token.split(/[_-]+/).filter(p => p.length >= 2)) terms.add(part)
+    for (const group of TOOL_SYNONYM_GROUPS) {
+      if (group.some(word => token.includes(word) || word.includes(token) && token.length >= 2)) {
+        for (const word of group) terms.add(word)
+      }
     }
-  }),
-  define('tool_schema_read', '按需读取一个已授权工具的完整参数 Schema 以便调用。', { name: 'string' }, ['name'], {
-    public: true, allowed: c => c.actor === 'user' || c.actor === 'subbot' || c.actor === 'system', execute: (c, a) => {
+  }
+  return [...terms]
+}
+
+function toolCategoryFor(name: string, pluginId?: string): string {
+  if (pluginId) return pluginId.startsWith('mcp-') ? 'mcp' : `plugin:${pluginId}`
+  if (name.startsWith('home_') || name.startsWith('memory_') || name.startsWith('project_')) return 'home'
+  if (name.startsWith('subbot_') || name.startsWith('team_') || name.startsWith('bot_') || name.startsWith('task_') || name === 'supervision_overview') return 'collaboration'
+  if (name.startsWith('goal_') || name.startsWith('automation_') || name.startsWith('utility_')) return 'automation'
+  if (name.startsWith('plugin_') || name.startsWith('skill_') || name.startsWith('tool_')) return 'plugins'
+  if (name.startsWith('local_files_') || name.startsWith('document_') || name.startsWith('deliverable_') || name === 'data_process') return 'files'
+  if (name.startsWith('workbench_') || name.startsWith('agent_model_')) return 'workbench'
+  return 'general'
+}
+
+function scoreToolMatch(entry: RegisteredTool<Core>, rawQuery: string, expandedTerms: string[]): number {
+  if (!rawQuery) return 1
+  const name = entry.name.toLowerCase()
+  const desc = entry.description.toLowerCase()
+  const pluginId = String((entry as RegisteredTool<Core> & { pluginId?: string }).pluginId ?? '').toLowerCase()
+  const cat = toolCategoryFor(entry.name, pluginId || undefined).toLowerCase()
+  const haystack = `${name} ${pluginId} ${cat} ${desc}`
+  let score = 0
+  if (name === rawQuery) score += 200
+  else if (name.startsWith(rawQuery)) score += 120
+  else if (name.includes(rawQuery)) score += 80
+  if (pluginId && (pluginId === rawQuery || pluginId.includes(rawQuery))) score += 60
+  if (desc.includes(rawQuery)) score += 40
+  for (const term of expandedTerms) {
+    if (term.length < 2) continue
+    if (name.includes(term)) score += 18
+    else if (pluginId && pluginId.includes(term)) score += 12
+    else if (haystack.includes(term)) score += 6
+  }
+  return score
+}
+
+const discoveryTools: Tool[] = [
+  define(
+    'tool_catalog_search',
+    '按关键词、分类或插件 ID 分页搜索当前主体已获授权且可用的轻量工具目录（支持中英文与同义词，不会暴露未授权工具或插件；找到后请用 tool_schema_read 读取完整参数再调用）。',
+    { query: 'string', category: 'string', pluginId: 'string', limit: 'integer', offset: 'integer' },
+    [],
+    {
+      public: true,
+      allowed: c => c.actor === 'user' || c.actor === 'subbot' || c.actor === 'system',
+      execute: (c, a) => {
+        const rawQ = String(a.query ?? '').trim().toLowerCase()
+        const categoryFilter = typeof a.category === 'string' && a.category.trim() ? a.category.trim().toLowerCase() : null
+        const pluginFilter = typeof a.pluginId === 'string' && a.pluginId.trim() ? a.pluginId.trim().toLowerCase() : null
+        const limit = Math.max(1, Math.min(40, typeof a.limit === 'number' ? a.limit : 15))
+        const offset = Math.max(0, typeof a.offset === 'number' ? a.offset : 0)
+        const allEntries = availableEntries(c)
+        const pluginIndex = new Map((c.plugins?.list().plugins ?? []).map(p => [p.id, p]))
+        const expanded = expandQueryTerms(rawQ)
+        const filtered = allEntries
+          .filter(entry => {
+            const pid = (entry as RegisteredTool<Core> & { pluginId?: string }).pluginId
+            if (pluginFilter && String(pid ?? '').toLowerCase() !== pluginFilter) return false
+            if (categoryFilter && !toolCategoryFor(entry.name, pid).toLowerCase().includes(categoryFilter)) return false
+            return true
+          })
+          .map(entry => ({ entry, score: scoreToolMatch(entry, rawQ, expanded) }))
+          .filter(item => !rawQ || item.score > 0)
+          .sort((x, y) => y.score - x.score || x.entry.name.localeCompare(y.entry.name))
+
+        const page = filtered.slice(offset, offset + limit).map(({ entry }) => {
+          const ext = entry as RegisteredTool<Core> & { pluginId?: string; risk?: string }
+          const pInfo = ext.pluginId ? pluginIndex.get(ext.pluginId) : undefined
+          return {
+            name: entry.name,
+            description: entry.description.slice(0, 180),
+            category: toolCategoryFor(entry.name, ext.pluginId),
+            ...(ext.pluginId ? { pluginId: ext.pluginId } : {}),
+            ...(ext.risk ? { risk: ext.risk } : {}),
+            ...(pInfo ? { runtimeState: pInfo.runtimeState } : {}),
+            callable: true
+          }
+        })
+
+        const hints: string[] = []
+        if (rawQ && /(web|search|internet|research|联网|搜索|检索|网页)/.test(rawQ)) {
+          const wd = c.plugins?.webDiagnostics?.()
+          if (wd && !wd.searchReady && wd.searchBlockedReason) {
+            hints.push(`Web 能力诊断：${wd.searchBlockedReason}${wd.nextAction ? `；建议：${wd.nextAction}` : ''}`)
+          }
+        }
+        if (page.length === 0) {
+          hints.push('当前查询未匹配到已授权工具；可缩短关键词、去掉过滤条件或留空 query 分页浏览完整已授权目录。')
+        }
+        return {
+          totalAuthorized: allEntries.length,
+          totalMatched: filtered.length,
+          offset,
+          limit,
+          hasMore: offset + page.length < filtered.length,
+          items: page,
+          ...(hints.length ? { hints } : {})
+        }
+      }
+    }
+  ),
+  define('tool_schema_read', '按需读取一个已授权工具的完整参数 Schema 以便在下一步调用。', { name: 'string' }, ['name'], {
+    public: true,
+    allowed: c => c.actor === 'user' || c.actor === 'subbot' || c.actor === 'system',
+    execute: (c, a) => {
       const name = required(a.name, '工具名称')
       const entry = builtin.get(name) ?? c.plugins?.tools.get(name)
       if (!entry || !available(c, entry)) fail('该工具不存在或不在当前授权范围内', 403)
       c.discoveredTools?.add(name)
-      return { name: entry.name, description: entry.description, parameters: entry.parameters }
+      const ext = entry as RegisteredTool<Core> & { pluginId?: string; risk?: string }
+      const pInfo = ext.pluginId ? c.plugins?.list().plugins.find(p => p.id === ext.pluginId) : undefined
+      return {
+        name: entry.name,
+        description: entry.description,
+        parameters: entry.parameters,
+        ...(ext.pluginId ? { pluginId: ext.pluginId } : {}),
+        ...(ext.risk ? { risk: ext.risk } : {}),
+        ...(pInfo ? { runtimeState: pInfo.runtimeState } : {})
+      }
     }
   })
 ]
@@ -95,7 +221,8 @@ function subbotEntryAuthorized(c: Core, entry: RegisteredTool<Core>): boolean {
 
 function enabled(c: Core, t: Tool, policy: Policy) {
   const roots = t.file ? effectiveRoots(c, t.file) : null
-  return (!t.group || policy[t.group]) && (!t.project || c.thread.projectId) && (!t.creator || policy.pluginCreator && c.actor === 'user') &&
+  const projectSatisfied = !t.project || Boolean(c.thread.projectId) || (c.actor === 'user' && projectRouteTools.has(t.name) && (!c.model || c.model.shareProject))
+  return (!t.group || policy[t.group]) && projectSatisfied && (!t.creator || policy.pluginCreator && c.actor === 'user') &&
     (!c.model || !c.thread.projectId || c.model.shareProject || t.public) &&
     (!t.file || (!c.model || c.model.shareAttachments) && (roots?.length ?? 0) > 0) &&
     (!c.model || c.thread.projectId || c.model.sharePersonal || Boolean(t.file) || t.public) && t.allowed?.(c) !== false
@@ -122,32 +249,144 @@ const available = (c: Core, entry: RegisteredTool<Core>): boolean => {
   return (c.actor === 'user' || !!c.coordination && coordinationTools.has(entry.name)) && entry.allowed?.(c) !== false
 }
 
-export function toolsFor(c: Core): ChatToolDefinition[] {
-  return [...builtin.values(), ...(c.plugins?.tools.values() ?? [])]
-    .filter(t => available(c, t))
-    .map(({ name, description, parameters }) => ({ name, description, parameters }))
+function availableEntries(c: Core): RegisteredTool<Core>[] {
+  return [...builtin.values(), ...(c.plugins?.tools.values() ?? [])].filter(t => available(c, t))
 }
 
-const coreDiscoveryToolNames = new Set([
-  'tool_catalog_search', 'tool_schema_read', 'utility_clock', 'utility_calculate',
-  'bot_memory_manage', 'project_spec_manage', 'bot_message_send', 'bot_messages_list',
-  'task_list', 'task_progress', 'task_delegate', 'task_control', 'subbot_manage', 'team_manage',
-  'supervision_overview', 'home_search', 'home_get', 'home_collection_entries', 'home_dynamic_space_setup',
-  'project_work_context', 'automation_manage', 'goal_manage', 'experience_manage', 'deliverable_create', 'deliverable_verify', 'document_read',
-  'agent_model_manage'
+export function toolsFor(c: Core): ChatToolDefinition[] {
+  return availableEntries(c).map(({ name, description, parameters }) => ({ name, description, parameters }))
+}
+
+const alwaysRequiredEntryTools = new Set(['tool_catalog_search', 'tool_schema_read', 'skill_list', 'skill_read'])
+
+const compactChatCoreTools = new Set([
+  'utility_clock', 'utility_calculate', 'home_search', 'home_get', 'task_list', 'subbot_manage', 'workbench_config_get'
 ])
 
-export function selectActiveTools(c: Core, maxDirect = 28): ChatToolDefinition[] {
-  const all = toolsFor(c)
-  if (all.length <= maxDirect) return all
-  const selected = all.filter(
-    t => coreDiscoveryToolNames.has(t.name) || c.discoveredTools?.has(t.name) || c.plugins?.tools.has(t.name)
+const projectWorkCoreTools = new Set([
+  'utility_clock', 'utility_calculate', 'bot_memory_manage', 'project_spec_manage', 'bot_message_send', 'bot_messages_list',
+  'task_list', 'task_progress', 'task_delegate', 'task_control', 'subbot_manage', 'team_manage',
+  'supervision_overview', 'home_search', 'home_get', 'home_project_create', 'home_record_save', 'home_collection_entries',
+  'home_dynamic_space_setup', 'project_work_context', 'automation_manage', 'goal_manage', 'project_work_stop', 'deliverable_create', 'deliverable_verify'
+])
+
+export type ToolSelectionOptions = {
+  maxDirect?: number
+  maxSchemaChars?: number
+}
+
+export function selectActiveTools(c: Core, maxDirectOrOpts: number | ToolSelectionOptions = 24): ChatToolDefinition[] {
+  const maxDirect = typeof maxDirectOrOpts === 'number' ? maxDirectOrOpts : (maxDirectOrOpts.maxDirect ?? 24)
+  const maxSchemaChars = typeof maxDirectOrOpts === 'number' ? 18_000 : (maxDirectOrOpts.maxSchemaChars ?? 18_000)
+  const all = availableEntries(c)
+  const requestText = String(c.current?.text ?? '').trim().toLowerCase()
+  const expanded = expandQueryTerms(requestText)
+  const hasWorkIntent = Boolean(
+    c.thread?.projectId ||
+    c.actor !== 'user' ||
+    (c.discoveredTools?.size ?? 0) > 0 ||
+    requestText.length > 48 ||
+    /(项目|空间|集合|记录|小毛球|团队|任务|派发|研究|调研|联网|搜索|检索|计划|定时|目标|插件|扩展|模型|配置|交付|文档|报告|读取|写入|文件|记住|忘掉|待办|提醒|计算|project|task|subbot|search|web|plugin|goal|schedule|deliverable|document|model|read|write)/i.test(requestText)
   )
-  for (const t of all) {
-    if (selected.length >= maxDirect) break
-    if (!selected.some(x => x.name === t.name)) selected.push(t)
+
+  const chosen: RegisteredTool<Core>[] = []
+  const chosenNames = new Set<string>()
+  let usedChars = 0
+
+  const tryAdd = (entry: RegisteredTool<Core>, force = false): boolean => {
+    if (chosenNames.has(entry.name)) return true
+    const def: ChatToolDefinition = { name: entry.name, description: entry.description, parameters: entry.parameters }
+    const size = JSON.stringify(def).length
+    if (!force && (chosen.length >= maxDirect || (usedChars + size > maxSchemaChars && chosen.length >= 4))) {
+      return false
+    }
+    chosen.push(entry)
+    chosenNames.add(entry.name)
+    usedChars += size
+    return true
   }
-  return selected
+
+  // 1. Always-reachable discovery entrypoints (never starved even under tight schema budget).
+  for (const entry of all) {
+    if (alwaysRequiredEntryTools.has(entry.name)) tryAdd(entry, true)
+  }
+
+  // 2. Explicitly discovered tools via tool_schema_read in this turn (guaranteed available on next model step).
+  for (const entry of all) {
+    if (c.discoveredTools?.has(entry.name)) tryAdd(entry, true)
+  }
+
+  // 3. Task/query-matched tools (including matched plugin tools, ranked by lexical + synonym relevance).
+  if (requestText) {
+    const customPluginTools = all.filter(entry => {
+      const pid = (entry as RegisteredTool<Core> & { pluginId?: string }).pluginId
+      return Boolean(pid && pid !== 'web')
+    })
+    const mentionsExtension = /(扩展|插件|plugin|extension)/i.test(requestText)
+    const matched = all
+      .filter(entry => !chosenNames.has(entry.name))
+      .map(entry => {
+        let score = scoreToolMatch(entry, requestText, expanded)
+        const pid = (entry as RegisteredTool<Core> & { pluginId?: string }).pluginId
+        if (mentionsExtension && pid && pid !== 'web' && customPluginTools.length <= 6) {
+          score += 45
+        }
+        if (/(读取|read|\.txt|\.md|\.json)/i.test(requestText) && entry.name.startsWith('local_files_read')) {
+          score += 35
+        }
+        if (/(写入|编辑|write|edit)/i.test(requestText) && (entry.name === 'local_files_write' || entry.name === 'local_files_edit')) {
+          score += 35
+        }
+        if (/(记住|记忆|偏好)/i.test(requestText) && entry.name === 'memory_save') score += 35
+        if (/(忘掉|遗忘)/i.test(requestText) && entry.name === 'memory_forget') score += 35
+        if (/(计算|算)/i.test(requestText) && entry.name === 'utility_calculate') score += 35
+        if (/(待办|提醒)/i.test(requestText) && entry.name === 'utility_daily') score += 35
+        return { entry, score }
+      })
+      .filter(item => item.score >= 12)
+      .sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name))
+    const matchCap = hasWorkIntent ? Math.max(10, Math.floor(maxDirect * 0.55)) : 6
+    let added = 0
+    for (const item of matched) {
+      if (added >= matchCap) break
+      if (tryAdd(item.entry)) added++
+    }
+  }
+
+  // 4. Role & mode core tools (casual chat stays compact; project/subbot/system gets relevant work tools; never blindly dumps all plugin tools!).
+  const baselineSet = hasWorkIntent ? projectWorkCoreTools : compactChatCoreTools
+  const effectiveMax = hasWorkIntent ? maxDirect : Math.min(maxDirect, 12)
+  for (const entry of all) {
+    if (chosen.length >= effectiveMax) break
+    if (baselineSet.has(entry.name)) tryAdd(entry)
+  }
+
+  // 5. For subbots or restricted system turns with small explicit allowlists, include remaining non-plugin tools if within budget.
+  if (c.actor !== 'user' && all.length <= effectiveMax) {
+    for (const entry of all) {
+      if (chosen.length >= effectiveMax) break
+      if (!(entry as RegisteredTool<Core> & { pluginId?: string }).pluginId) tryAdd(entry)
+    }
+  }
+
+  return chosen.map(({ name, description, parameters }) => ({ name, description, parameters }))
+}
+
+export function toolSelectionTelemetry(c: Core, selected: ChatToolDefinition[]) {
+  const all = availableEntries(c)
+  const exposedChars = JSON.stringify(selected).length
+  const pluginTotal = all.filter(e => Boolean((e as RegisteredTool<Core> & { pluginId?: string }).pluginId)).length
+  const exposedPluginCount = selected.filter(t => c.plugins?.tools.has(t.name)).length
+  return {
+    totalAuthorized: all.length,
+    totalPluginToolsAuthorized: pluginTotal,
+    exposedCount: selected.length,
+    exposedPluginCount,
+    discoveredCount: c.discoveredTools?.size ?? 0,
+    exposedChars,
+    estimatedSchemaTokens: Math.ceil(exposedChars / 3.5),
+    metricKind: 'estimated_schema_budget' as const
+  }
 }
 
 const subbotDirectGrantedTools = new Set([
@@ -178,8 +417,19 @@ export function toolCall(c: Core, name: string, raw: string, pluginAuthorization
       if (c.backgroundAllowedInstanceIds) {
         routed = routed.filter(instance => c.backgroundAllowedInstanceIds!.has(String(instance.id)))
       }
-      c = { ...c, thread: { ...c.thread, projectId }, allowedInstances: routed, materials: [], attachmentIds: [] }
+      c = {
+        ...c,
+        thread: { ...c.thread, projectId },
+        principal: c.principal ? { ...c.principal, projectId } : c.principal,
+        allowedInstances: routed,
+        materials: [],
+        attachmentIds: []
+      }
     }
+  }
+  const rawBuiltin = tools.find(t => t.name === name)
+  if (rawBuiltin?.project && !c.thread.projectId) {
+    fail(`工具 ${name} 需要项目作用域；请先在项目话题中调用，或在个人主聊中显式提供已授权的 projectId`, 400)
   }
   let needsConfirmation = typeof entry.confirm === 'function' ? entry.confirm(args) : entry.confirm === true
   // Pre-authorized Maoqiu subbot/team management skips per-call confirmation within bounds

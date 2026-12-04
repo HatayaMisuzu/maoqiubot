@@ -56,7 +56,10 @@ process.once('exit', () => {
 export function sanitizedPluginEnvironment(): Record<string, string> {
   const env: Record<string, string> = { ...getDefaultEnvironment() }
   for (const key of Object.keys(env)) {
-    if (/^(?:NODE_OPTIONS$|NODE_PATH$|ELECTRON_RUN_AS_NODE$|OWNER_TOKEN$|NODE_TOKEN$|MAOQIU_)/i.test(key)) {
+    if (
+      /^(?:NODE_OPTIONS$|NODE_PATH$|ELECTRON_RUN_AS_NODE$|OWNER_TOKEN$|NODE_TOKEN$|MAOQIU_)/i.test(key) ||
+      /(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_HEADER|COOKIE)/i.test(key)
+    ) {
       delete env[key]
     }
   }

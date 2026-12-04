@@ -6,12 +6,18 @@ import type { ToolExchange } from './provider.ts'
 import { assertSubbotScopeAllowed } from '../subbots/index.ts'
 import { DEFAULT_TOOL_HARD_LIMIT, describeBudgetSource, MAX_TOOL_HARD_LIMIT, resolveEffectiveBudget } from './subbot-execution.ts'
 
+import type { ExecutionProgressState, RejectedOperationRecord } from './execution-guard.ts'
+import { emptyExecutionProgress } from './execution-guard.ts'
+
 export type HistorySource={contextRevision:number;resetVersion:number;state:string;read?:boolean}
 export type ChatCheckpoint={
   steps:number;seen:string[];toolResults:unknown[];exchanges:ToolExchange[];
   softStepLimit:number;hardStepLimit:number;consecutiveFailures:number;authStamp?:string;
   historySources?:Record<string,HistorySource>;
-  turnApprovedScopes?:string[]
+  turnApprovedScopes?:string[];
+  discoveredTools?:string[];
+  rejectedOperations?:RejectedOperationRecord[];
+  progress?:ExecutionProgressState
 }
 
 function toolPolicy(dir:string){
@@ -35,7 +41,10 @@ export function initialBudget(dir:string,threadValue:string|null,turnValue:any){
 }
 
 export function emptyCheckpoint(softStepLimit:number,hardStepLimit:number):ChatCheckpoint{
-  return {steps:0,seen:[],toolResults:[],exchanges:[],softStepLimit,hardStepLimit,consecutiveFailures:0}
+  return {
+    steps:0,seen:[],toolResults:[],exchanges:[],softStepLimit,hardStepLimit,consecutiveFailures:0,
+    discoveredTools:[],rejectedOperations:[],progress:emptyExecutionProgress()
+  }
 }
 
 export function continueBudget(db:DatabaseSync,dir:string,messageId:string,hardLimit?:number){

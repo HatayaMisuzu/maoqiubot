@@ -23,6 +23,7 @@ import {
   updateGoal
 } from '../../goals/index.ts'
 import { one } from '../../db/index.ts'
+import { stopScopeWork } from '../../tasks/stop-scope.ts'
 import { define, scopeId, type Tool } from './shared.ts'
 
 export const automationGoalsTools: Tool[] = [
@@ -76,6 +77,8 @@ export const automationGoalsTools: Tool[] = [
       executorBotId: 'string',
       spaceDelivery: 'object',
       webSearch: 'object',
+      paused: 'boolean',
+      deferUntilGoalAccepted: 'string',
       confirm: 'boolean'
     },
     ['action'],
@@ -225,6 +228,37 @@ export const automationGoalsTools: Tool[] = [
           return { goalId: bg.sourceId, nextReviewAt: nextIso }
         }
         fail('不支持的长期维护受托操作')
+      }
+    }
+  ),
+  define(
+    'project_work_stop',
+    '按项目、目标、任务或计划范围真实停止或暂停所有关联工作（任务、运行、排队轮次、待审批、关联目标与定时计划），保留项目资料与历史记录，并再次核对数据库返回真实回执。绝不误停其他项目。',
+    {
+      mode: 'string',
+      goalId: 'string',
+      taskId: 'string',
+      scheduleId: 'string',
+      reason: 'string'
+    },
+    [],
+    {
+      public: true,
+      allowed: c => c.actor === 'user',
+      confirm: false,
+      execute: (c, a) => {
+        const mode = a.mode === 'pause' ? 'pause' : 'stop'
+        const input = {
+          projectId: c.thread.projectId ?? null,
+          goalId: typeof a.goalId === 'string' && a.goalId.trim() ? a.goalId.trim() : null,
+          taskId: typeof a.taskId === 'string' && a.taskId.trim() ? a.taskId.trim() : null,
+          scheduleId: typeof a.scheduleId === 'string' && a.scheduleId.trim() ? a.scheduleId.trim() : null,
+          mode: mode as 'stop' | 'pause',
+          reason: typeof a.reason === 'string' ? a.reason : undefined,
+          excludeMessageId: c.current?.id ? String(c.current.id) : null
+        }
+        if (c.stopScopeWork) return c.stopScopeWork(input)
+        return stopScopeWork(c.db, c.dir, input)
       }
     }
   )

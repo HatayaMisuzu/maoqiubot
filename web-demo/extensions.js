@@ -5,7 +5,22 @@ const plug = body => api('/chat/plugins', body);
 
 export async function extensions(back) {
   const state = await plug();
+  const summary = state.summary;
+  const runtimeLabel = p => {
+    if (p.runtimeState === 'running') return p.workerActive ? '运行中（独立进程）' : '运行中';
+    if (p.runtimeState === 'idle') return '已启用 · 按需休眠';
+    if (p.runtimeState === 'starting') return '启动中';
+    if (p.runtimeState === 'error') return '故障';
+    if (p.runtimeState === 'disabled') return '已停用';
+    return p.loaded ? '已加载' : p.enabled ? '待唤醒' : '已停用';
+  };
   const body = [
+    summary ? el('p', 'muted',
+      `已安装 ${summary.totalPlugins} · 已启用 ${summary.enabledPlugins} · 活跃进程 ${summary.runningWorkers} · 按需休眠 ${summary.idlePlugins} · 已注册工具 ${summary.totalRegisteredTools}`
+    ) : null,
+    summary?.webDiagnostics && !summary.webDiagnostics.searchReady && summary.webDiagnostics.searchBlockedReason
+      ? el('p', 'muted', '联网搜索提示：' + summary.webDiagnostics.searchBlockedReason)
+      : null,
     state.safe ? el('p', 'muted', '安全模式已暂停外部扩展。') : null,
     state.configurationError ? el('p', 'form-err', state.configurationError) : null,
     ...(state.mcpServers || []).map(server => mcpCard(server, () => extensions(back), state.safe)),
@@ -18,12 +33,16 @@ export async function extensions(back) {
         manifest?.httpTools?.length ? '声明式 API 工具' : null,
         manifest?.skills?.length ? 'Skill 文档' : null
       ].filter(Boolean);
+      const metricNote = p.metrics && (p.metrics.startCount || p.metrics.invokeCount)
+        ? `启动 ${p.metrics.startCount} 次 · 调用 ${p.metrics.invokeCount} 次${p.metrics.failCount ? ` · 失败 ${p.metrics.failCount}` : ''}${p.residentReason ? ` · 常驻原因：${p.residentReason}` : ''}`
+        : (p.residentReason ? `常驻原因：${p.residentReason}` : '');
       return el('article', 'record',
         el('div', 'record-head',
           el('strong', '', current?.manifest.name || pending?.manifest.name || p.id),
-          el('span', 'badge ' + (p.loaded ? 'online' : ''), p.loaded ? '已加载' : p.enabled ? '等待加载' : '已停用')
+          el('span', 'badge ' + (p.runtimeState === 'running' || p.runtimeState === 'idle' || p.loaded ? 'online' : ''), runtimeLabel(p))
         ),
         el('small', 'muted', [...types, current?.manifest.version, current?.source, current?.projectId].filter(Boolean).join(' · ')),
+        metricNote ? el('small', 'muted', metricNote) : null,
         pending ? el('small', 'muted', '待审查 ' + pending.manifest.version) : null,
         p.error ? el('p', 'form-err', p.error) : null,
         p.restartRequired ? el('small', 'muted', '外部代码的进程级效果须重启工作台清理。') : null,

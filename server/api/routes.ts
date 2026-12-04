@@ -6,6 +6,8 @@ import { hash,secret } from './auth.ts'
 import { persona, savePersona } from '../chat/persona.ts'
 import { modelSettings, updateModelSettings } from '../chat/model-settings.ts'
 import { chatPolicy, saveChatPolicy } from '../chat/tools.ts'
+import { migrateLegacyChatPolicy, rollbackLegacyChatPolicy } from '../chat/tools/shared.ts'
+import { stopScopeWork } from '../tasks/stop-scope.ts'
 import { pendingChat, resolveOperation } from '../chat/approval.ts'
 import { budgetOverride, continueBudget } from '../chat/budget.ts'
 import { projectWorkspaces } from '../tasks/workspaces.ts'
@@ -330,6 +332,25 @@ export function route(db:DatabaseSync,ctx:any){
       return updated
     }
     return method==='GET'?chatPolicy(dataDir):saveChatPolicy(dataDir,b)
+  }
+  if(path==='/chat/policy/migrate'&&method==='POST'){
+    if(!localRequest)fail('策略迁移限本机所有者',403)
+    return migrateLegacyChatPolicy(dataDir)
+  }
+  if(path==='/chat/policy/rollback'&&method==='POST'){
+    if(!localRequest)fail('策略回退限本机所有者',403)
+    return rollbackLegacyChatPolicy(dataDir)
+  }
+  if(path==='/work/stop'&&method==='POST'){
+    if(!localRequest)fail('停止工作范围限本机所有者',403)
+    return stopScopeWork(db,dataDir,{
+      projectId:b.projectId??null,
+      goalId:b.goalId??null,
+      taskId:b.taskId??null,
+      scheduleId:b.scheduleId??null,
+      mode:b.mode==='pause'?'pause':'stop',
+      reason:typeof b.reason==='string'?b.reason:undefined
+    })
   }
   if(path==='/chat/approve'&&method==='POST'){
     if(!localRequest)fail('操作确认限本机',403)

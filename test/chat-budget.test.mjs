@@ -90,6 +90,7 @@ test('成功重复工具返回原回执，失败的只读工具最多重试一�
     assert.equal(response.status,200,data.error)
     return data
   }
+  await api('/chat/policy',{authorizationPreset:'conservative'})
   const thread=await api('/threads',{title:'重复工具回归'})
   const success=await api('/threads/'+thread.id+'/messages',{text:'重复成功操作'})
   let snapshot

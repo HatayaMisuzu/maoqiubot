@@ -12,8 +12,16 @@ import { chatPolicy, selectActiveTools, toolCall } from './tools.ts'
 import type { Core, ToolServices } from './tools.ts'
 import { effectiveDataSharing, mainUserPrincipal } from './principal.ts'
 import { authoritativeProjectSpecs } from '../subbots/specs.ts'
-import { approvalTtlForTool, approvalTurnScopeKey, isHighRiskApprovalTool, proposeOperation } from './approval.ts'
+import { approvalTtlForTool, approvalTurnScopeKey, checkObjectRevisionMismatch, isHighRiskApprovalTool, proposeOperation } from './approval.ts'
 import type { Operation } from './approval.ts'
+import {
+  classifyToolError,
+  ensureExecutionProgress,
+  evaluateLoopGuard,
+  extractArtifactRef,
+  isEmptyToolResult,
+  isSubstantiveProgress
+} from './execution-guard.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { offerMemory } from './memory.ts'
 import { routingBots } from '../tasks/bots.ts'
@@ -69,7 +77,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         AND json_extract(data,'$.ok') IS NOT NULL
         ORDER BY rowid DESC LIMIT 1`,job.threadId,job.messageId,flight.fingerprint,flight.step)
       if(!receipt){
-        db.prepare("UPDATE chat_jobs SET status='failed' WHERE id=?").run(job.id)
+        db.prepare("UPDATE chat_jobs SET status='failed',inFlight=NULL WHERE id=?").run(job.id)
         message(db,String(job.threadId),'system','error','主聊在工具执行中断后无法核对送达状态。请检查外部结果，再用新指令继续。',
           {replyTo:job.messageId,tool:flight.tool,uncertain:true})
         continue
@@ -89,7 +97,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       db.prepare(`UPDATE chat_jobs SET status='queued',checkpoint=?,inFlight=NULL,operation=CASE WHEN ? THEN NULL ELSE operation END WHERE id=?`)
         .run(JSON.stringify(checkpoint),Number(clearOperation),job.id)
     }else if(typeof job.checkpoint!=='string'&&one(db,"SELECT 1 FROM messages WHERE threadId=? AND kind='tool' AND json_extract(data,'$.replyTo')=? LIMIT 1",job.threadId,job.messageId)){
-      db.prepare("UPDATE chat_jobs SET status='failed' WHERE id=?").run(job.id)
+      db.prepare("UPDATE chat_jobs SET status='failed',inFlight=NULL WHERE id=?").run(job.id)
       message(db,String(job.threadId),'system','error','旧版本主聊在工具执行后中断。已保留回执，请检查实际结果后再继续。',{replyTo:job.messageId})
     }else{
       db.prepare("UPDATE chat_jobs SET status='queued',checkpoint=? WHERE id=?").run(JSON.stringify(checkpoint),job.id)
@@ -204,7 +212,9 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       const webSources=new Map<string,{url:string;title:string;retrievedAt:string;body?:string}>()
       const webDestinations=new Set<string>()
       const recentWeb=new Map<string,string>()
-      const discoveredTools=new Set<string>()
+      const discoveredTools=new Set<string>(Array.isArray(checkpoint.discoveredTools)?checkpoint.discoveredTools:[])
+      const progress=ensureExecutionProgress(checkpoint.progress)
+      const rejectedOperations=Array.isArray(checkpoint.rejectedOperations)?[...checkpoint.rejectedOperations]:[]
       const core:Core={db,dir,thread,current,model,allowedInstances:mayShareWork?instances:[],materials:receiveFiles?materials:[],attachmentIds:receiveFiles?attachmentIds:[],signal:abort.signal,
         actor:'user',principal:mainUserPrincipal(thread.projectId??null),plugins,webSources,webDestinations,historyVersions,discoveredTools,onWakeSubbot,...services}
       function captureWeb(result:any,keepSources=true){
@@ -232,7 +242,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         }
       }
       const plainExternal=Boolean(config&&!config.model.tools&&!config.model.structured)
-      let enabledTools=plainExternal?[]:selectActiveTools(core,80)
+      let enabledTools=plainExternal?[]:selectActiveTools(core)
       const memory=[...(thread.projectId?mayShareProject?recallMemory(db,thread.projectId,current.text):[]:
         maySharePersonal?recallMemory(db,null,current.text):[]),
         ...(thread.projectId&&maySharePersonal&&policy.personalInProject?recallMemory(db,null,current.text):[])]
@@ -274,16 +284,26 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         checkpoint.consecutiveFailures=consecutiveFailures
         checkpoint.historySources=Object.fromEntries(historyVersions)
         checkpoint.turnApprovedScopes=[...turnApprovedScopes]
+        checkpoint.discoveredTools=[...discoveredTools]
+        checkpoint.rejectedOperations=rejectedOperations
+        checkpoint.progress=progress
         checkpoint.authStamp=authStamp()
         db.prepare(`UPDATE chat_jobs SET checkpoint=?,inFlight=?,operation=CASE WHEN ? THEN NULL ELSE operation END WHERE id=?`)
           .run(JSON.stringify(checkpoint),inFlight?JSON.stringify(inFlight):null,Number(clearOperation),job.id)
       }
       persistCheckpoint()
+      const stateRevisionKey=()=>`${plugins?.revision??0}:${policySnapshot.length}:${progress.effectiveProgressCount}:${discoveredTools.size}`
       async function execute(tool:string,args:string,step:number,approval=false,nativeCall?:ToolCall,
         pluginAuthorization?:{digest:string;trustCode:boolean;allowNetwork:boolean;pluginRevision?:number}){
         check()
         const signature=fingerprint(tool,args)
         const evidence={replyTo:current.id,tool,step,fingerprint:signature}
+        const priorRejection=rejectedOperations.find(r=>r.tool===tool&&r.fingerprint===signature)
+        if(priorRejection&&!approval){
+          const msg=`操作 ${tool} 已在本轮被用户拒绝（${priorRejection.reason}），不得重复申请或绕过`
+          return {tool,ok:false,executed:false,replayed:true,rejectedByUser:true,errorCategory:'rejected_by_user',retryable:false,error:msg,
+            hint:'请勿再次尝试被用户拒绝的操作，继续推进其他未依赖工作或明确说明阻塞。'}
+        }
         try{
           const call=toolCall(core,tool,args,pluginAuthorization)
           let parsedArgs:Record<string,unknown>={}
@@ -311,8 +331,10 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
               core.allowedInstances=routingBots(db,thread.projectId,dir,plugins)
               meta.instances=core.allowedInstances
             }
+            const emptyResult=isEmptyToolResult(tool,result)
             const messageId=message(db,thread.id,'system','tool',tool+' · 已执行',
-              {...evidence,ok:true,resultId:result?.id??result?.taskId??result?.task?.id??null,
+              {...evidence,ok:true,executed:true,replayed:false,emptyResult,stateRevision:stateRevisionKey(),
+                resultId:result?.id??result?.taskId??result?.task?.id??null,
                 result:smallResult(result),...(web?{webResult:result}:{}),workThreadId:result?.workThreadId??result?.thread?.id,
                 ...(result?.projectId&&result?.spaceId?{projectId:result.projectId,spaceId:result.spaceId,collectionId:result.collectionId??null}:{})})
             plugins?.publish({type:'tool.finished',threadId:thread.id,projectId:thread.projectId,messageId,name:tool,ok:true})
@@ -329,9 +351,23 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             save(result)
             return result
           })
+          progress.actualExecutions++
+          const emptyResult=isEmptyToolResult(tool,result)
+          if(isSubstantiveProgress(tool,parsedArgs,result,true)){
+            progress.effectiveProgressCount++
+            progress.consecutiveEmptyOrReplay=0
+            progress.consecutiveSameError=0
+            progress.stage='executing'
+            const art=extractArtifactRef(tool,result)
+            if(art)progress.verifiedArtifacts=[...progress.verifiedArtifacts,{...art,tool,at:new Date().toISOString()}].slice(-40)
+          }else if(emptyResult){
+            progress.consecutiveEmptyOrReplay++
+          }else{
+            progress.consecutiveSameError=0
+          }
           if(tool==='plugin_activate'||tool==='plugin_switch'||tool==='tool_schema_read'){
             if(tool==='plugin_activate'||tool==='plugin_switch')authorizedPluginRevision=plugins?.revision
-            enabledTools=selectActiveTools(core,80)
+            enabledTools=selectActiveTools(core)
             meta.availableTools=enabledTools
           }
           if(approval&&['workbench_policy_manage','workbench_model_manage','workbench_persona_manage','workbench_optimization_manage'].includes(tool)){
@@ -341,7 +377,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             if(!providerOverride){
               selected=modelSettings(dir).activeId
               pluginModel=selected.startsWith('plugin:')?plugins?.provider(selected):undefined
-              config=pluginModel?null:selectedModel(dir)
+              try{config=pluginModel?null:selectedModel(dir)}catch{config=null}
               model=effectiveDataSharing({provider:pluginModel?'plugin':config?'configured':'codex',model:config?.model})
               provider=pluginModel?{
                 name:pluginModel.name,
@@ -370,9 +406,9 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
               }
             }
             const nextPlainExternal=Boolean(config&&!config.model.tools&&!config.model.structured)
-            enabledTools=nextPlainExternal?[]:selectActiveTools(core,80)
+            enabledTools=nextPlainExternal?[]:selectActiveTools(core)
             meta.availableTools=enabledTools
-            hardStepLimit=Math.min(policy.toolHardLimit??100,Math.max(hardStepLimit,policy.toolBudget??10))
+            hardStepLimit=Math.min(policy.toolHardLimit??120,Math.max(hardStepLimit,policy.toolBudget??25))
           }
           // A synchronous tool may revoke its own prior context as part of a committed change.
           const liveReset=call.async?{version:authorizedContext,sequence:resetSequence}:contextReset(db,thread.id)
@@ -390,15 +426,30 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             core.attachmentIds=[]
           }
           checkpoint.authStamp=authStamp()
-          return {tool,ok:true,result:smallResult(tool.startsWith('web__')?webModelResult(result):result)}
+          return {tool,ok:true,executed:true,replayed:false,emptyResult,stateRevision:stateRevisionKey(),
+            result:smallResult(tool.startsWith('web__')?webModelResult(result):result)}
         }catch(e){
-          if(!db.isOpen)return {tool,ok:false,error:'工作台已关闭'}
+          if(!db.isOpen)return {tool,ok:false,executed:false,replayed:false,error:'工作台已关闭'}
           const error=(e as {status?:number}).status?(e as Error).message:'工具未能执行'
+          const classified=classifyToolError(tool,e)
+          progress.actualExecutions++
+          const errKey=`${tool}:${classified.category}:${error.slice(0,100)}`
+          progress.repeatedErrorCounts[errKey]=(progress.repeatedErrorCounts[errKey]??0)+1
+          if(progress.lastErrorKey===errKey)progress.consecutiveSameError++
+          else{progress.lastErrorKey=errKey;progress.consecutiveSameError=1}
+          if(classified.category==='unavailable_or_unconfigured'||classified.category==='permission_denied'){
+            progress.consecutiveEmptyOrReplay++
+            progress.blockedDependencies=[
+              ...progress.blockedDependencies.filter(d=>d.tool!==tool),
+              {capability:classified.capability??tool,tool,reason:error,nextAction:classified.hint,at:new Date().toISOString(),stateRevision:stateRevisionKey()}
+            ].slice(-20)
+          }
           transaction(db,()=>{
-            const messageId=message(db,thread.id,'system','tool',tool+' · '+error,{...evidence,ok:false,error})
+            const messageId=message(db,thread.id,'system','tool',tool+' · '+error,{...evidence,ok:false,executed:true,replayed:false,
+              error,errorCategory:classified.category,retryable:classified.retryable,hint:classified.hint,stateRevision:stateRevisionKey()})
             plugins?.publish({type:'tool.finished',threadId:thread.id,projectId:thread.projectId,messageId,name:tool,ok:false})
           })
-          return {tool,ok:false,error}
+          return {tool,ok:false,executed:true,replayed:false,error,errorCategory:classified.category,retryable:classified.retryable,hint:classified.hint}
         }
       }
       function remember(result:unknown,call:ToolCall|undefined,version:number){
@@ -407,31 +458,48 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       }
       if(job.operation){
         const approved=JSON.parse(job.operation) as Operation
-        if(!approved.approved||approved.expires<Date.now()||approved.stamp!==stamp())fail('该操作的授权已过期或改变，请重新发起',409)
-        for(const receipt of db.prepare(`SELECT json_extract(data,'$.webResult') AS result FROM messages WHERE threadId=?
-          AND rowid>? AND kind='tool' AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.webResult') IS NOT NULL
-          ORDER BY rowid`).all(thread.id,sequence,current.id)){
-          captureWeb(JSON.parse(String(receipt.result)))
+        const revMismatch=checkObjectRevisionMismatch(db,approved.objectRevision)
+        if(!approved.approved||approved.expires<Date.now()||approved.stamp!==stamp()||revMismatch){
+          const staleReason=revMismatch
+            ? `关联对象版本已变更（${revMismatch}），旧审批已自动失效并拦截，请按最新状态重新评估。`
+            : '该操作的授权已过期或环境已改变，旧审批已自动失效并拦截，请根据最新状态决定下一步。'
+          const staleOutcome={
+            tool:approved.tool,ok:false,executed:false,replayed:false,staleRevision:true,
+            errorCategory:'invalid_arguments',retryable:false,error:staleReason
+          }
+          remember(staleOutcome,approved.call,authorizedContext)
+          transaction(db,()=>{
+            message(db,thread.id,'system','tool',approved.tool+' · 旧审批已自动失效',{
+              replyTo:current.id,tool:approved.tool,approvalId:approved.id,ok:false,executed:false,staleRevision:true,error:staleReason
+            })
+            persistCheckpoint(null,true)
+          })
+        }else{
+          for(const receipt of db.prepare(`SELECT json_extract(data,'$.webResult') AS result FROM messages WHERE threadId=?
+            AND rowid>? AND kind='tool' AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.webResult') IS NOT NULL
+            ORDER BY rowid`).all(thread.id,sequence,current.id)){
+            captureWeb(JSON.parse(String(receipt.result)))
+          }
+          if(steps>=hardStepLimit){
+            persistCheckpoint()
+            db.prepare("UPDATE chat_jobs SET status='budget_paused' WHERE id=?").run(job.id)
+            message(db,thread.id,'system','activity','当前工具硬限已用完。已批准操作仍待执行，增加允许预算后可以续行。',
+              {replyTo:current.id,used:steps,hardLimit:hardStepLimit})
+            return
+          }
+          const version=authorizedContext
+          const pluginAuthorization=approved.pluginAuthorization&&approved.pluginRevision!==undefined
+            ?{...approved.pluginAuthorization,pluginRevision:approved.pluginRevision}:approved.pluginAuthorization
+          let approvedArgs:Record<string,unknown>={}
+          try{approvedArgs=JSON.parse(approved.args)}catch{}
+          if(approved.approvalScope==='turn_tool_scope'&&!isHighRiskApprovalTool(approved.tool,approvedArgs)){
+            turnApprovedScopes.add(approved.scopeKey??approvalTurnScopeKey(approved.tool,thread.projectId??null,'main'))
+          }
+          const result=await execute(approved.tool,approved.args,++steps,true,approved.call,pluginAuthorization)
+          seen.add(fingerprint(approved.tool,approved.args))
+          if(result)remember(result,approved.call,version)
+          persistCheckpoint(null,true)
         }
-        if(steps>=hardStepLimit){
-          persistCheckpoint()
-          db.prepare("UPDATE chat_jobs SET status='budget_paused' WHERE id=?").run(job.id)
-          message(db,thread.id,'system','activity','当前工具硬限已用完。已批准操作仍待执行，增加允许预算后可以续行。',
-            {replyTo:current.id,used:steps,hardLimit:hardStepLimit})
-          return
-        }
-        const version=authorizedContext
-        const pluginAuthorization=approved.pluginAuthorization&&approved.pluginRevision!==undefined
-          ?{...approved.pluginAuthorization,pluginRevision:approved.pluginRevision}:approved.pluginAuthorization
-        let approvedArgs:Record<string,unknown>={}
-        try{approvedArgs=JSON.parse(approved.args)}catch{}
-        if(approved.approvalScope==='turn_tool_scope'&&!isHighRiskApprovalTool(approved.tool,approvedArgs)){
-          turnApprovedScopes.add(approved.scopeKey??approvalTurnScopeKey(approved.tool,thread.projectId??null,'main'))
-        }
-        const result=await execute(approved.tool,approved.args,++steps,true,approved.call,pluginAuthorization)
-        seen.add(fingerprint(approved.tool,approved.args))
-        if(result)remember(result,approved.call,version)
-        persistCheckpoint(null,true)
       }
       for(;;){
         check()
@@ -474,8 +542,10 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         usedMemories=(input.memory??[]).map(({id,revision,projectId}:any)=>({id,revision,projectId}))
         let output:unknown
         streamText=''
-        const prompt=instruction+webResearchInstruction+(policy.memory&&policy.memoryCandidates?
+        const webAvailable=Boolean(plugins?.tools.has('web__search')||plugins?.tools.has('web__read'))
+        const prompt=instruction+(webAvailable?webResearchInstruction:'')+(policy.memory&&policy.memoryCandidates?
           '。普通回复中可附一个 memoryCandidate，body 必须来自当前用户原话，只提议稳定偏好、长期约定或项目规则。敏感内容和工具数据不能成为候选。':'')
+        progress.modelDecisions++
         try{output=await provider.generate(prompt+'\n'+JSON.stringify(input),attachments,{signal:abort.signal,tools:config?.model.contextWindow?(input.availableTools??[]):enabledTools,exchanges,delta:delta=>{
           if(abort.signal.aborted)return
           streamText=(streamText+delta).slice(0,20000)
@@ -523,41 +593,88 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         }
         if(steps>=softStepLimit)softStepLimit=Math.min(hardStepLimit,softStepLimit+10)
         const tool=d.tool!,args=d.arguments!
+        progress.toolAttempts++
         const signature=fingerprint(tool,args)
+        const currentRevKey=stateRevisionKey()
         if(seen.has(signature)){
-          const prior=one(db,`SELECT data FROM messages WHERE threadId=? AND kind='tool'
+          const prior=one(db,`SELECT id, data FROM messages WHERE threadId=? AND kind='tool'
             AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.fingerprint')=?
             AND json_extract(data,'$.ok') IS NOT NULL ORDER BY rowid DESC LIMIT 1`,thread.id,current.id,signature)
+          let retrySafe=false
+          try{retrySafe=toolCall(core,tool,args).retrySafe===true}catch{}
           if(prior){
             const receipt=JSON.parse(String(prior.data))
-            if(receipt.ok===true){
+            const priorRevKey=typeof receipt.stateRevision==='string'?receipt.stateRevision:null
+            const stateChangedForRead=retrySafe&&priorRevKey!==null&&priorRevKey!==currentRevKey&&receipt.rejectedByUser!==true
+            if(stateChangedForRead){
+              // Safe read-only query after environment/catalog/progress revision changed -> allow fresh read!
+            }else if(receipt.ok===true){
               if(tool.startsWith('web__'))captureWeb(receipt.webResult??receipt.result)
-              const result={tool,ok:true,result:smallResult(tool.startsWith('web__')
-                ?webModelResult(receipt.webResult??receipt.result):receipt.result),duplicateReceipt:true}
+              progress.receiptReplays++
+              progress.consecutiveEmptyOrReplay++
+              const result={tool,ok:true,executed:false,replayed:true,duplicateReceipt:true,
+                originalReceiptId:String(prior.id),
+                emptyResult:receipt.emptyResult===true,
+                hint:retrySafe?'该只读查询在当前状态下已缓存且未变化，请利用已有结果或切换下一步动作，避免重复查询。':'该写操作已提交并返回原回执，切勿重复提交。',
+                result:smallResult(tool.startsWith('web__')
+                  ?webModelResult(receipt.webResult??receipt.result):receipt.result)}
               remember(result,d.nativeCall,authorizedContext)
               steps++
+              const guard=evaluateLoopGuard(progress)
               persistCheckpoint()
+              if(guard.stop){
+                progress.stage='blocked'
+                persistCheckpoint(null,true)
+                d={...d,action:'reply',text:guard.reason}
+                break
+              }
               continue
-            }
-            let retrySafe=false
-            try{retrySafe=toolCall(core,tool,args).retrySafe===true}catch{}
-            const failedCount=Number(one(db,`SELECT count(*) AS n FROM messages WHERE threadId=? AND kind='tool'
-              AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.fingerprint')=?
-              AND json_extract(data,'$.ok')=0`,thread.id,current.id,signature)?.n??0)
-            if(retrySafe&&failedCount<2){
-              // One bounded retry follows the original failed read. The regular tool budget still applies.
             }else{
-              remember({tool,ok:false,error:String(receipt.error??'此前的只读工具调用失败'),duplicateReceipt:true},
-                d.nativeCall,authorizedContext)
-              steps++
-              persistCheckpoint()
-              continue
+              const failedCount=Number(one(db,`SELECT count(*) AS n FROM messages WHERE threadId=? AND kind='tool'
+                AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.fingerprint')=?
+                AND json_extract(data,'$.ok')=0`,thread.id,current.id,signature)?.n??0)
+              const transientRetry=retrySafe&&!['unavailable_or_unconfigured','permission_denied','rejected_by_user'].includes(String(receipt.errorCategory??''))&&failedCount<2
+              if(transientRetry){
+                // Bounded retry for safe transient read failure.
+              }else{
+                progress.receiptReplays++
+                progress.consecutiveEmptyOrReplay++
+                progress.consecutiveSameError++
+                remember({tool,ok:false,executed:false,replayed:true,duplicateReceipt:true,
+                  originalReceiptId:String(prior.id),
+                  errorCategory:receipt.errorCategory??'execution_error',
+                  retryable:false,
+                  error:String(receipt.error??'此前的工具调用失败'),
+                  hint:receipt.hint??'请修正参数或改用其他已授权路径，不要原样重放失败调用。'},
+                  d.nativeCall,authorizedContext)
+                steps++
+                const guard=evaluateLoopGuard(progress)
+                persistCheckpoint()
+                if(guard.stop){
+                  progress.stage='blocked'
+                  persistCheckpoint(null,true)
+                  d={...d,action:'reply',text:guard.reason}
+                  break
+                }
+                continue
+              }
             }
           }else{
-            remember({tool,ok:false,error:'重复操作没有可核对的持久回执，未再次执行',duplicateReceipt:true},
+            progress.receiptReplays++
+            progress.consecutiveEmptyOrReplay++
+            remember({tool,ok:false,executed:false,replayed:true,duplicateReceipt:true,
+              errorCategory:'uncertain_write',retryable:false,
+              error:'重复操作没有可核对的持久回执，未再次执行'},
               d.nativeCall,authorizedContext)
             steps++
+            const guard=evaluateLoopGuard(progress)
             persistCheckpoint()
+            if(guard.stop){
+              progress.stage='blocked'
+              persistCheckpoint(null,true)
+              d={...d,action:'reply',text:guard.reason}
+              break
+            }
             continue
           }
         }
@@ -569,12 +686,17 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         remember(outcome,d.nativeCall,version)
         if((outcome as any).ok===false&&!(outcome as any).duplicateReceipt){
           consecutiveFailures++
-          if(consecutiveFailures>=3){
-            d={...d,action:'reply',text:'连续三次工具操作失败，已停止本轮自动执行。请查看上方回执后调整目标或稍后继续。'}
-            break
-          }
-        }else if((outcome as any).ok===true)consecutiveFailures=0
+        }else if((outcome as any).ok===true){
+          consecutiveFailures=0
+        }
+        const guard=evaluateLoopGuard(progress)
         persistCheckpoint()
+        if(guard.stop){
+          progress.stage='blocked'
+          persistCheckpoint(null,true)
+          d={...d,action:'reply',text:guard.reason}
+          break
+        }
       }
       check()
       transaction(db,()=>{
@@ -588,6 +710,15 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         }else{
           if(d.action!=='reply'||!d.text)fail('主聊返回了无效决策')
           message(db,thread.id,'assistant','message',d.text,{replyTo:current.id,model:provider.name,usedMemories,
+            executionStats:{
+              modelDecisions:progress.modelDecisions,
+              toolAttempts:progress.toolAttempts,
+              actualExecutions:progress.actualExecutions,
+              receiptReplays:progress.receiptReplays,
+              effectiveProgressCount:progress.effectiveProgressCount,
+              stage:progress.stage,
+              blockedDependencies:progress.blockedDependencies
+            },
             webReferences:[...webSources].slice(0,20).map(([id,{url,title,retrievedAt}])=>({id,url,title,retrievedAt}))})
         }
         if(summaryThrough&&d.summary?.trim()&&contextReset(db,thread.id).version===reset){
@@ -595,12 +726,14 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             ON CONFLICT(threadId) DO UPDATE SET throughMessageId=excluded.throughMessageId,body=excluded.body,updatedAt=excluded.updatedAt`)
             .run(thread.id,summaryThrough,d.summary.trim().slice(0,3000),now())
         }
-        db.prepare("UPDATE chat_jobs SET status='done',operation=NULL WHERE id=?").run(job.id)
+        if(progress.stage!=='blocked')progress.stage='completed'
+        persistCheckpoint(null,true)
+        db.prepare("UPDATE chat_jobs SET status='done',operation=NULL,inFlight=NULL WHERE id=?").run(job.id)
       })
     }catch(e){if(db.isOpen&&one(db,'SELECT status FROM chat_jobs WHERE id=?',job.id)?.status==='working'&&
       (!abort.signal.aborted||(abort.signal.reason as {status?:number})?.status))transaction(db,()=>{
       message(db,job.threadId,'system','error',(e as Error).message,{replyTo:job.messageId})
-      db.prepare("UPDATE chat_jobs SET status='failed',operation=NULL WHERE id=?").run(job.id)
+      db.prepare("UPDATE chat_jobs SET status='failed',operation=NULL,inFlight=NULL WHERE id=?").run(job.id)
     })}finally{preview?.(job.threadId,job.messageId,'');busy=false;active=null}
   }
   return {tick,abort(id?:number){if(active&&(id===undefined||active.id===id))active.abort.abort()},

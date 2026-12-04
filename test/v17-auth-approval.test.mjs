@@ -171,6 +171,7 @@ test('Stage 2: 审批过期不丢失进度与检查点、绝不自动通过、�
     }
   })
 
+  await api('/chat/policy', { authorizationPreset: 'conservative' })
   const { body: thread } = await api('/threads', { title: '审批过期恢复测试' })
   const { body: sent } = await api(`/threads/${thread.id}/messages`, { text: '先算再建两个待办' })
   const paused = await waitForJob(app.db, sent.messageId, 'awaiting_approval')

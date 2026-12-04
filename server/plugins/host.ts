@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { lstatSync,mkdirSync,readFileSync,rmSync } from 'node:fs'
 import { basename,isAbsolute,join } from 'node:path'
@@ -20,10 +21,29 @@ import { createPluginSandbox } from './sandbox-client.ts'
 import { zipSync } from 'fflate'
 
 type Package={folder:string;digest:string;manifest:PluginManifest;source:string;projectId?:string}
-type Entry={current?:Package;pending?:Package;previous?:Package;enabled:boolean;trusted?:string;config:Record<string,unknown>}
+export type PluginRuntimeState='disabled'|'stopped'|'starting'|'running'|'idle'|'error'
+export type PluginBackgroundGrant={
+  id:string;principalKind:'system'|'subbot'|'any';projectId:string|null;digest:string;
+  tools:string[];autoApproveReads?:boolean;allowExternalCode?:boolean;grantedAt:string;expiresAt?:string
+}
+type CachedToolMeta={name:string;description:string;parameters:object;risk:'read'|'confirm';network?:'network.public'|'network.api'}
+type CachedCatalog={
+  digest:string;configHash:string;manifestVersion:string;
+  tools:CachedToolMeta[];skills:string[];hasTest:boolean;
+  keepResident:boolean;residentReason?:string;cachedAt:string
+}
+type Entry={
+  current?:Package;pending?:Package;previous?:Package;enabled:boolean;explicitlyDisabled?:boolean;
+  trusted?:string;config:Record<string,unknown>;
+  catalogCache?:CachedCatalog;backgroundGrants?:PluginBackgroundGrant[];idleTimeoutMs?:number
+}
 type State={revision:number;entries:Record<string,Entry>;mcp?:McpProfiles}
 type Skill=ReturnType<typeof skillMetadata>&{id:string;root:string;projectId?:string;source:string;version:string}
 type Handler=(event:PluginEvent)=>void|Promise<void>
+type RuntimeMetrics={
+  startCount:number;invokeCount:number;failCount:number;
+  lastInvokeAt:number|null;lastStartMs:number|null;lastDurationMs:number|null
+}
 type Live={manifest:PluginManifest;tools:Map<string,RegisteredTool<Core>>;skills:Map<string,Skill>;
   providers:Map<string,PluginProvider>;
   summarizers:Map<string,PluginSummarizer>;
@@ -32,7 +52,11 @@ type Live={manifest:PluginManifest;tools:Map<string,RegisteredTool<Core>>;skills
   conditionCheckers:Map<string,PluginConditionChecker>;
   eventAdapters:Map<string,PluginEventAdapter>;
   handlers:Map<PluginEvent['type'],Set<Handler>>;projectId:string|null;stop?:()=>void|Promise<void>;
-  test?:PluginModule['test'];calls:number;acceptingCalls:boolean}
+  test?:PluginModule['test'];calls:number;acceptingCalls:boolean;
+  hasWorker:boolean;keepResident:boolean;residentReason?:string;
+  toolMetas:CachedToolMeta[];skillRels:string[];lastActivityAt:number}
+type Dormant={manifest:PluginManifest;pkg:Package;tools:Map<string,RegisteredTool<Core>>;skills:Map<string,Skill>;
+  projectId:string|null;cache:CachedCatalog}
 const stateFile='plugins.json'
 const identifier=/^[a-z][a-z0-9-]{0,39}$/
 const exportedName=/^[a-z][a-z0-9_]{0,31}$/
@@ -40,6 +64,8 @@ const uuid=/^[a-f0-9-]{36}$/
 const checkSyntax=promisify(execFile)
 const bundled={web:fileURLToPath(new URL('../../plugins/web/',import.meta.url))}
 const network=new Set<PluginCapability>(['network.public','network.api'])
+const residentCapabilities=new Set<PluginCapability>(['events','event_adapters','providers','summarizers','embeddings','retrievers','condition_checkers'])
+const hashConfig=(cfg:Record<string,unknown>)=>createHash('sha256').update(JSON.stringify(cfg??{})).digest('hex').slice(0,16)
 
 async function lifecycle<T>(work:()=>T|Promise<T>){
   let timer:ReturnType<typeof setTimeout>|undefined
@@ -56,8 +82,10 @@ function explain(error:unknown){
 }
 const object=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value)
 
-export function pluginHost(dir:string,options?:{testOrigin?:string}){
+export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs?:number;maxExternalPlugins?:number}){
   const root=join(dir,'plugins','packages'),safe=process.env.MAOQIU_SAFE_PLUGINS==='1'
+  const defaultIdleTimeoutMs=Math.max(100,options?.idleTimeoutMs??5*60_000)
+  const maxExternalPlugins=Math.max(60,options?.maxExternalPlugins??250)
   mkdirSync(root,{recursive:true,mode:0o700})
   let state:State, configurationError:string|undefined
   try{
@@ -67,7 +95,14 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
       throw Error('invalid state')
   }
   catch{state={revision:0,entries:{}};configurationError='插件安装配置无法读取，已跳过加载'}
-  const active=new Map<string,Live>(),errors=new Map<string,string>(),restart=new Set<string>()
+  const active=new Map<string,Live>(),dormant=new Map<string,Dormant>(),starting=new Map<string,Promise<Live>>(),errors=new Map<string,string>(),restart=new Set<string>()
+  const metricsMap=new Map<string,RuntimeMetrics>()
+  let closed=false
+  const metricFor=(name:string):RuntimeMetrics=>{
+    let m=metricsMap.get(name)
+    if(!m){m={startCount:0,invokeCount:0,failCount:0,lastInvokeAt:null,lastStartMs:null,lastDurationMs:null};metricsMap.set(name,m)}
+    return m
+  }
   const adapterListeners=new Set<(source:string,event:PluginEmittedEvent)=>void>()
   const builtin=new Map<string,Package>()
   for(const [name,path] of Object.entries(bundled)){
@@ -84,6 +119,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
   }
   function snapshot(){
     registeredTools.clear()
+    for(const item of dormant.values())for(const [name,tool] of item.tools)registeredTools.set(name,tool)
     for(const item of active.values())for(const [name,tool] of item.tools)registeredTools.set(name,tool)
     for(const [name,tool] of mcp.tools)registeredTools.set(name,tool)
   }
@@ -92,7 +128,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     const next={...state,mcp,revision:state.revision+1}
     writeLocal(dir,stateFile,next)
     state=next
-  },snapshot,safe,{...options,dataDir:dir})
+  },snapshot,safe,{...options,dataDir:dir,idleTimeoutMs:defaultIdleTimeoutMs})
   function save(name:string,value:Entry|undefined,changed=false){
     if(configurationError)fail(configurationError,409)
     const entries={...state.entries}
@@ -104,13 +140,164 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
   function entry(name:string):Entry{
     const saved=Object.hasOwn(state.entries,name)?state.entries[name]:undefined
     const current=builtin.get(name)
-    if(!saved)return {current,enabled:false,config:{}}
-    return saved.current?.source==='bundled'?{...saved,current}:saved
+    if(!saved){
+      // Trusted built-in web plugin defaults to enabled on fresh installs (user explicit disable is persisted and respected).
+      return {current,enabled:name==='web'&&Boolean(current),config:{}}
+    }
+    if(saved.current?.source==='bundled'||(name==='web'&&current&&!saved.current)){
+      const effectiveEnabled=name==='web'&&saved.enabled===false&&saved.explicitlyDisabled!==true&&Object.keys(saved.config??{}).length===0
+        ?true:saved.enabled
+      return {...saved,current:current??saved.current,enabled:effectiveEnabled}
+    }
+    return saved
+  }
+  function hasValidBackgroundGrant(item:Entry,pkg:Package,toolName:string,c:Core):PluginBackgroundGrant|null{
+    const grants=item.backgroundGrants
+    if(!Array.isArray(grants)||!grants.length)return null
+    const nowMs=Date.now()
+    const projectId=c.thread.projectId??null
+    for(const grant of grants){
+      if(grant.digest!==pkg.digest)continue
+      if(grant.expiresAt&&Date.parse(grant.expiresAt)<=nowMs)continue
+      if(grant.projectId!==null&&grant.projectId!==projectId)continue
+      if(!grant.tools.includes(toolName)&&!grant.tools.includes('*'))continue
+      if(pkg.manifest.entry&&pkg.source!=='bundled'&&grant.allowExternalCode!==true)continue
+      if(c.actor==='system'&&(grant.principalKind==='system'||grant.principalKind==='any')){
+        if(c.principal?.allowedToolsOverride&&!c.principal.allowedToolsOverride.has(toolName))continue
+        return grant
+      }
+      if(c.actor==='subbot'&&(grant.principalKind==='subbot'||grant.principalKind==='any')){
+        if(c.principal?.subbotPermissions?.allowedPlugins.includes(pkg.manifest.id))return grant
+      }
+    }
+    return null
+  }
+  function toolAllowedForContext(pkg:Package,manifest:PluginManifest,toolName:string,toolRisk:'read'|'confirm',toolNet:'network.public'|'network.api'|undefined,c:Core):boolean{
+    const liveItem=entry(manifest.id)
+    if(!liveItem.enabled)return false
+    if(c.actor==='subbot'){
+      const grants=c.principal?.subbotPermissions
+      if(!grants?.allowedPlugins.includes(manifest.id))return false
+      if(toolNet&&(!grants.allowExternalShare||!c.model||!(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)))return false
+    }else if(c.actor==='system'){
+      const bgWeb=c.principal?.backgroundAuth?.webSearch
+      const isBundledWeb=pkg.source==='bundled'&&manifest.id==='web'
+      if(isBundledWeb&&bgWeb?.enabled){
+        if(c.principal?.executorKind==='subbot'){
+          const grants=c.principal.subbotPermissions
+          if(!grants?.allowedPlugins.includes('web')||!grants.allowExternalShare)return false
+        }
+      }else{
+        const bgGrant=hasValidBackgroundGrant(liveItem,pkg,toolName,c)
+        if(!bgGrant||!c.principal?.backgroundAuth)return false
+        if(toolRisk==='confirm'&&!bgGrant.autoApproveReads)return false
+      }
+    }else if(c.actor!=='user')return false
+    return (!pkg.projectId||pkg.projectId===c.thread.projectId)&&
+      (!c.model||toolNet==='network.public'||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal))
   }
   function verifyPackage(pkg:Package){
     const path=packageRoot(pkg)
     if(fingerprint(tree(path))!==pkg.digest)fail('包内容已经改变，请重新导入并审查',409)
     return {path,manifest:pluginManifest(path)}
+  }
+  function residentInfo(manifest:PluginManifest,live?:Live):{keepResident:boolean;reason?:string}{
+    const cap=manifest.capabilities.find(c=>residentCapabilities.has(c))
+    if(cap)return {keepResident:true,reason:`声明常驻能力：${cap}`}
+    if(live){
+      if(live.handlers.size)return {keepResident:true,reason:'已注册事件监听器'}
+      if(live.eventAdapters.size)return {keepResident:true,reason:'已注册事件适配器'}
+      if(live.providers.size)return {keepResident:true,reason:'已注册模型提供方'}
+      if(live.summarizers.size||live.embeddingProviders.size||live.retrievers.size||live.conditionCheckers.size){
+        return {keepResident:true,reason:'已注册后台扩展服务'}
+      }
+    }
+    return {keepResident:false}
+  }
+  function buildCatalogCache(pkg:Package,item:Entry,live:Live):CachedCatalog{
+    const res=residentInfo(pkg.manifest,live)
+    return {
+      digest:pkg.digest,
+      configHash:hashConfig(item.config),
+      manifestVersion:pkg.manifest.version,
+      tools:live.toolMetas,
+      skills:live.skillRels,
+      hasTest:typeof live.test==='function',
+      keepResident:res.keepResident,
+      ...(res.reason?{residentReason:res.reason}:{}),
+      cachedAt:new Date().toISOString()
+    }
+  }
+  function buildDormant(pkg:Package,cache:CachedCatalog):Dormant{
+    const path=packageRoot(pkg)
+    const manifest=pkg.manifest
+    const namespace=manifest.id.replaceAll('-','_')+'__'
+    const tools=new Map<string,RegisteredTool<Core>>()
+    const skills=new Map<string,Skill>()
+    for(const rel of cache.skills){
+      try{
+        const sRoot=packagePath(path,rel)
+        const meta=skillMetadata(readText(sRoot,'SKILL.md',128000),rel)
+        const sid=manifest.id+'/'+meta.name
+        skills.set(sid,{...meta,id:sid,root:sRoot,projectId:pkg.projectId,source:pkg.source,version:manifest.version})
+      }catch{}
+    }
+    for(const t of cache.tools){
+      const fullName=namespace+t.name
+      tools.set(fullName,Object.assign(toolEntry<Core>({
+        name:fullName,
+        description:t.description,
+        parameters:t.parameters,
+        async:true,
+        confirm:t.risk==='confirm',
+        allowed:c=>toolAllowedForContext(pkg,manifest,fullName,t.risk,t.network,c),
+        execute:async(c,args)=>{
+          const live=await ensureLive(manifest.id)
+          const realTool=live.tools.get(fullName)
+          if(!realTool||JSON.stringify(realTool.parameters)!==JSON.stringify(t.parameters)){
+            fail('插件激活后工具定义与缓存不一致，目录已刷新，请重新读取 Schema 后调用',409)
+          }
+          if(!realTool.allowed?.(c))fail('当前未授权该工具或资料范围',403)
+          return await realTool.execute(c,args)
+        }
+      }),{pluginId:manifest.id,risk:t.risk,lazy:true}))
+    }
+    return {manifest,pkg,tools,skills,projectId:pkg.projectId??null,cache}
+  }
+  async function ensureLive(name:string):Promise<Live>{
+    const existing=active.get(name)
+    if(existing&&existing.acceptingCalls)return existing
+    const inflight=starting.get(name)
+    if(inflight)return inflight
+    const task=(async()=>{
+      const item=entry(name)
+      if(!item.enabled||!item.current)fail('插件未启用或未安装',409)
+      const pkg=item.current.source==='bundled'?builtin.get(name):item.current
+      if(!pkg)fail('随应用安装的插件缺失',409)
+      for(const dep of pkg.manifest.requires??[]){
+        await ensureLive(dep)
+      }
+      const started=Date.now()
+      const live=await prepare(pkg,item)
+      const m=metricFor(name)
+      m.startCount++
+      m.lastStartMs=Date.now()-started
+      if(entry(name).enabled&&entry(name).current?.digest===pkg.digest){
+        dormant.delete(name)
+        active.set(name,live)
+        errors.delete(name)
+        const nextCache=buildCatalogCache(pkg,item,live)
+        if(pkg.source!=='bundled'&&JSON.stringify(item.catalogCache?.tools??null)!==JSON.stringify(nextCache.tools)){
+          try{save(name,{...item,catalogCache:nextCache},false)}catch{}
+        }
+        snapshot()
+        return live
+      }
+      try{await lifecycle(()=>live.stop?.())}catch{}
+      fail('插件状态在启动期间发生变化，请重试',409)
+    })()
+    starting.set(name,task)
+    try{return await task}finally{starting.delete(name)}
   }
   async function prepare(pkg:Package,item:Entry):Promise<Live>{
     const {path,manifest}=verifyPackage(pkg)
@@ -123,11 +310,26 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     if(manifest.configSchema&&!validateSchema(manifest.configSchema)(item.config))fail('插件配置不符合清单')
     const live:Live={manifest,tools:new Map(),skills:new Map(),providers:new Map(),summarizers:new Map(),
       embeddingProviders:new Map(),retrievers:new Map(),conditionCheckers:new Map(),eventAdapters:new Map(),
-      handlers:new Map(),projectId:pkg.projectId??null,calls:0,acceptingCalls:true}
+      handlers:new Map(),projectId:pkg.projectId??null,calls:0,acceptingCalls:true,
+      hasWorker:Boolean(manifest.entry&&pkg.source!=='bundled'),keepResident:false,toolMetas:[],skillRels:[],lastActivityAt:Date.now()}
     const withLiveCall=async<T>(work:()=>T|Promise<T>):Promise<T>=>{
       if(!live.acceptingCalls)fail('插件正在更新，请稍后重试',409)
       live.calls++
-      try{return await work()}finally{live.calls--}
+      live.lastActivityAt=Date.now()
+      const m=metricFor(manifest.id)
+      m.invokeCount++
+      m.lastInvokeAt=live.lastActivityAt
+      const started=Date.now()
+      try{
+        const out=await work()
+        m.lastDurationMs=Date.now()-started
+        live.lastActivityAt=Date.now()
+        return out
+      }catch(err){
+        m.failCount++
+        m.lastDurationMs=Date.now()-started
+        throw err
+      }finally{live.calls--}
     }
     const namespace=manifest.id.replaceAll('-','_')+'__'
     const permitted=(cap:PluginCapability)=>{
@@ -153,25 +355,11 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
         if(!exportedName.test(tool.name)||!['read','confirm'].includes(tool.risk))fail('插件工具名称或风险级别无效')
         if(tool.network){if(!network.has(tool.network))fail('插件工具网络能力无效');permitted(tool.network)}
         const name=namespace+tool.name
-        if(name.length>64||registeredTools.has(name)&&!active.get(manifest.id)?.tools.has(name))fail('插件工具名称过长或冲突')
+        if(name.length>64||registeredTools.has(name)&&!active.get(manifest.id)?.tools.has(name)&&!dormant.get(manifest.id)?.tools.has(name))fail('插件工具名称过长或冲突')
+        live.toolMetas.push({name:tool.name,description:tool.description,parameters:tool.parameters,risk:tool.risk,...(tool.network?{network:tool.network}:{})})
         return add(live.tools,name,Object.assign(toolEntry<Core>({name,description:tool.description,parameters:tool.parameters,async:true,
-          confirm:tool.risk==='confirm',allowed:c=>{
-            if(c.actor==='subbot'){
-              const grants=c.principal?.subbotPermissions
-              if(!grants?.allowedPlugins.includes(manifest.id))return false
-              if(tool.network&&(!grants.allowExternalShare||!c.model||!(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)))return false
-            }else if(c.actor==='system'){
-              // Only built-in public web tools are allowed in verified background turns, never arbitrary external JS plugins.
-              const bgWeb=c.principal?.backgroundAuth?.webSearch
-              if(pkg.source!=='bundled'||manifest.id!=='web'||!bgWeb?.enabled)return false
-              if(c.principal?.executorKind==='subbot'){
-                const grants=c.principal.subbotPermissions
-                if(!grants?.allowedPlugins.includes('web')||!grants.allowExternalShare)return false
-              }
-            }else if(c.actor!=='user')return false
-            return (!pkg.projectId||pkg.projectId===c.thread.projectId)&&
-              (!c.model||tool.network==='network.public'||(c.thread.projectId?c.model.shareProject:c.model.sharePersonal))
-          },
+          confirm:tool.risk==='confirm',
+          allowed:c=>toolAllowedForContext(pkg,manifest,name,tool.risk,tool.network,c),
           execute:async(c,args)=>withLiveCall(()=>tool.execute(args,{actor:c.actor,executorId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
             threadId:c.thread.id,messageId:c.current.id,projectId:c.thread.projectId,
             taskId:c.coordination?.taskId??c.thread.taskId??undefined,runId:c.coordination?.runId,
@@ -183,7 +371,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
               topic:c.principal.backgroundAuth.webSearch.topic,
               allowedDomains:c.principal.backgroundAuth.webSearch.allowedDomains,
               seedUrls:c.principal.backgroundAuth.webSearch.seedUrls
-            }}:{})}))}),{pluginId:manifest.id}))
+            }}:{})}))}),{pluginId:manifest.id,risk:tool.risk}))
       },
       registerProvider(provider){
         permitted('providers')
@@ -196,6 +384,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
         const root=packagePath(path,rel)
         const meta=skillMetadata(readText(root,'SKILL.md',128000),rel)
         const name=manifest.id+'/'+meta.name
+        live.skillRels.push(rel)
         return add(live.skills,name,{...meta,id:name,root,projectId:pkg.projectId,source:pkg.source,version:manifest.version})
       },
       on(type,handler){
@@ -407,6 +596,9 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
           }
         }
       }
+      const res=residentInfo(manifest,live)
+      live.keepResident=res.keepResident
+      live.residentReason=res.reason
       return live
     }catch(e){
       try{await lifecycle(()=>live.stop?.())}catch{if(manifest.entry&&pkg.source!=='bundled')restart.add(manifest.id)}
@@ -418,10 +610,41 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     if(name===target)return true
     if(seen.has(name))return false
     seen.add(name)
-    return (active.get(name)?.manifest.requires??[]).some(d=>dependsOn(d,target,seen))
+    const reqs=active.get(name)?.manifest.requires??dormant.get(name)?.manifest.requires??[]
+    return reqs.some(d=>dependsOn(d,target,seen))
   }
+  async function hibernatePlugin(name:string){
+    const live=active.get(name)
+    if(!live||!live.hasWorker||live.keepResident||live.calls>0)return false
+    if([...active.keys()].some(other=>other!==name&&dependsOn(other,name)))return false
+    const item=entry(name)
+    if(!item.enabled||!item.current)return false
+    const cache=buildCatalogCache(item.current,item,live)
+    if(cache.keepResident)return false
+    live.acceptingCalls=false
+    if(live.calls>0){live.acceptingCalls=true;return false}
+    active.delete(name)
+    dormant.set(name,buildDormant(item.current,cache))
+    snapshot()
+    try{await lifecycle(()=>live.stop?.())}catch{restart.add(name)}
+    return true
+  }
+  const idleSweep=setInterval(()=>{
+    if(closed)return
+    const nowMs=Date.now()
+    for(const [name,live] of [...active.entries()]){
+      if(!live.hasWorker||live.keepResident||live.calls>0)continue
+      const item=entry(name)
+      const limit=Math.max(100,item.idleTimeoutMs??defaultIdleTimeoutMs)
+      if(nowMs-live.lastActivityAt>=limit){
+        void hibernatePlugin(name).catch(()=>{})
+      }
+    }
+  },Math.min(30_000,Math.max(80,Math.floor(defaultIdleTimeoutMs/2))))
+  idleSweep.unref()
   async function replace(name:string,item:Entry,prepareNext?:()=>Promise<Live>){
     const old=active.get(name)
+    dormant.delete(name)
     if(old){
       old.acceptingCalls=false
       const deadline=Date.now()+2000
@@ -436,8 +659,17 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     }
     let live:Live|undefined
     try{
+      const started=Date.now()
       live=await prepareNext?.()
-      save(name,item,true)
+      if(live){
+        const m=metricFor(name)
+        m.startCount++
+        m.lastStartMs=Date.now()-started
+      }
+      const nextItem=live&&item.current&&item.current.source!=='bundled'
+        ?{...item,catalogCache:buildCatalogCache(item.current,item,live)}
+        :item
+      save(name,nextItem,true)
     }catch(e){
       if(old)old.acceptingCalls=true
       try{await lifecycle(()=>live?.stop?.())}catch{}
@@ -454,7 +686,8 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     errors.delete(name)
   }
   const ready=(async()=>{
-    const queued=new Map(Object.keys(state.entries).filter(name=>entry(name).enabled).map(name=>[name,entry(name)]))
+    const names=new Set([...builtin.keys(),...Object.keys(state.entries)])
+    const queued=new Map([...names].filter(name=>entry(name).enabled).map(name=>[name,entry(name)]))
     while(queued.size){
       const selected=[...queued].find(([,item])=>!item.current?.manifest.requires?.some(dep=>queued.has(dep)))
       if(!selected){for(const name of queued.keys())errors.set(name,'插件依赖形成循环');break}
@@ -463,7 +696,34 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
       if(!item.current)continue
       const pkg=item.current.source==='bundled'?builtin.get(name):item.current
       if(!pkg){errors.set(name,'随应用安装的插件缺失');continue}
-      try{active.set(name,await prepare(pkg,item));snapshot()}
+      // Lazy startup for external JS tool plugins with verified matching catalogCache (0 eager worker processes!)
+      const cache=item.catalogCache
+      const canLazy=pkg.source!=='bundled'&&Boolean(pkg.manifest.entry)&&!safe&&
+        item.trusted===pkg.digest&&
+        Boolean(cache&&cache.digest===pkg.digest&&cache.configHash===hashConfig(item.config)&&!cache.keepResident)
+      if(canLazy&&cache){
+        try{
+          verifyPackage(pkg)
+          dormant.set(name,buildDormant(pkg,cache))
+          snapshot()
+          continue
+        }catch(e){errors.set(name,explain(e));continue}
+      }
+      try{
+        const started=Date.now()
+        const live=await prepare(pkg,item)
+        const m=metricFor(name)
+        m.startCount++
+        m.lastStartMs=Date.now()-started
+        active.set(name,live)
+        if(pkg.source!=='bundled'&&pkg.manifest.entry){
+          const nextCache=buildCatalogCache(pkg,item,live)
+          if(JSON.stringify(item.catalogCache?.tools??null)!==JSON.stringify(nextCache.tools)){
+            try{save(name,{...item,catalogCache:nextCache},false)}catch{}
+          }
+        }
+        snapshot()
+      }
       catch(e){errors.set(name,explain(e))}
     }
     mcp.start()
@@ -482,7 +742,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
       if(expectedId&&manifest.id!==expectedId)fail('修订不能更换插件 ID',409)
       if(builtin.has(manifest.id)||manifest.id.startsWith('mcp-')&&!Object.hasOwn(state.entries,manifest.id))
         fail('此插件 ID 由随应用安装的插件保留')
-      if(!Object.hasOwn(state.entries,manifest.id)&&Object.keys(state.entries).length>=60)fail('最多管理 60 个外部插件')
+      if(!Object.hasOwn(state.entries,manifest.id)&&Object.keys(state.entries).length>=maxExternalPlugins)fail(`最多管理 ${maxExternalPlugins} 个外部插件`)
       const pkg={folder,digest:fingerprint(tree(path)),manifest,source,projectId}
       const previous=entry(manifest.id)
       if([previous.current,previous.pending].some(existing=>existing&&(existing.projectId??null)!==(projectId??null)))
@@ -498,29 +758,106 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
       try{rmSync(join(root,pkg.folder),{recursive:true,force:true})}catch{}
     }
   }
+  function webDiagnostics(){
+    const item=entry('web')
+    const live=active.get('web')
+    const cfg=(item.config??{}) as {provider?:string;endpoint?:string;keyEnv?:string}
+    const provider=cfg.provider==='brave'||cfg.provider==='searxng'?cfg.provider:null
+    const keyEnv=provider==='brave'?(cfg.keyEnv||'MAOQIU_PLUGIN_KEY_BRAVE'):null
+    const hasKey=Boolean(keyEnv&&process.env[keyEnv]?.trim())
+    const endpointConfigured=Boolean(provider==='searxng'&&typeof cfg.endpoint==='string'&&cfg.endpoint.trim())
+    const providerConfigured=provider==='brave'?hasKey:provider==='searxng'?endpointConfigured:false
+    const readReady=Boolean(item.enabled&&live&&live.tools.has('web__read'))
+    const searchReady=Boolean(readReady&&providerConfigured&&live?.tools.has('web__search'))
+    let searchBlockedReason:string|null=null
+    let nextAction:string|null=null
+    if(!item.enabled){
+      searchBlockedReason=item.explicitlyDisabled?'内置 Web 插件已被用户显式停用':'内置 Web 插件当前未启用'
+      nextAction=item.explicitlyDisabled?'尊重用户停用决定；如需联网请由用户显式重新启用内置 Web 插件。':'请启用内置 Web 插件。'
+    }else if(!live){
+      searchBlockedReason=errors.get('web')??'内置 Web 插件尚未就绪'
+      nextAction='请检查内置 Web 插件状态与错误诊断。'
+    }else if(!provider){
+      searchBlockedReason='内置 Web 插件已启用但尚未配置搜索 provider（Brave Search 或 SearXNG）；公开读页（web__read）仍可对已知获准 URL 独立使用'
+      nextAction='请在插件设置中配置 Brave Search（设置 MAOQIU_PLUGIN_KEY_BRAVE）或已允许的 SearXNG 端点；在此之前可先推进不依赖搜索的工作。'
+    }else if(provider==='brave'&&!hasKey){
+      searchBlockedReason=`Brave Search 缺少密钥环境变量 ${keyEnv}`
+      nextAction=`请配置环境变量 ${keyEnv} 或切换至已允许的 SearXNG 端点。`
+    }else if(provider==='searxng'&&!endpointConfigured){
+      searchBlockedReason='SearXNG 搜索缺少 endpoint 地址'
+      nextAction='请在插件设置中填写可用的 SearXNG HTTPS/局域网端点。'
+    }
+    const runtimeState:PluginRuntimeState=!item.enabled?'disabled':errors.has('web')?'error':live?'running':'stopped'
+    return {
+      installed:builtin.has('web'),
+      enabled:item.enabled,
+      explicitlyDisabled:item.explicitlyDisabled===true,
+      loaded:Boolean(live),
+      runtimeState,
+      provider,
+      providerConfigured,
+      keyEnv,
+      hasKey,
+      endpointConfigured,
+      readReady,
+      searchReady,
+      searchBlockedReason,
+      nextAction
+    }
+  }
   function list(){
     const ids=new Set([...builtin.keys(),...Object.keys(state.entries),...errors.keys()])
     const mcpServers=mcp.list().filter(item=>!ids.has(item.id))
+    let runningWorkers=0, idlePlugins=0
     const plugins=[...ids].map(name=>{
-      const item=entry(name),live=active.get(name)
+      const item=entry(name),live=active.get(name),idle=dormant.get(name)
       const summarize=(pkg?:Package)=>pkg&&({manifest:pkg.manifest,source:pkg.source,digest:pkg.digest,projectId:pkg.projectId})
-      return {id:name,enabled:item.enabled,loaded:Boolean(live),error:errors.get(name),restartRequired:restart.has(name),
+      const runtimeState:PluginRuntimeState=!item.enabled?'disabled':errors.has(name)?'error':starting.has(name)?'starting':live?'running':idle?'idle':'stopped'
+      if(live?.hasWorker)runningWorkers++
+      if(idle)idlePlugins++
+      const toolKeys=[...(live?.tools.keys()??idle?.tools.keys()??[])]
+      const skillKeys=[...(live?.skills.keys()??idle?.skills.keys()??[])]
+      const res=live?{keepResident:live.keepResident,reason:live.residentReason}:idle?{keepResident:false,reason:undefined}:item.current?residentInfo(item.current.manifest):{keepResident:false,reason:undefined}
+      return {id:name,enabled:item.enabled,explicitlyDisabled:item.explicitlyDisabled===true,loaded:Boolean(live||idle),runtimeState,
+        workerActive:Boolean(live?.hasWorker),keepResident:res.keepResident,residentReason:res.reason,
+        metrics:metricFor(name),backgroundGrants:item.backgroundGrants??[],
+        selectors:{
+          ...(item.current?{current:item.current.manifest.version}:{}),
+          ...(item.pending?{pending:item.pending.manifest.version}:{}),
+          ...(item.previous?{previous:item.previous.manifest.version}:{})
+        },
+        error:errors.get(name),restartRequired:restart.has(name),
         config:item.config,current:summarize(item.current),pending:summarize(item.pending),previous:summarize(item.previous),
-        tools:[...(live?.tools.keys()??[])],skills:[...(live?.skills.keys()??[])],providers:[...(live?.providers.keys()??[])],
+        tools:toolKeys,skills:skillKeys,providers:[...(live?.providers.keys()??[])],
         summarizers:[...(live?.summarizers.keys()??[])],embeddings:[...(live?.embeddingProviders.keys()??[])],
         retrievers:[...(live?.retrievers.keys()??[])],conditionCheckers:[...(live?.conditionCheckers.keys()??[])],
         eventAdapters:[...(live?.eventAdapters.keys()??[])],
-        events:[...(live?.handlers.keys()??[])],testAvailable:typeof live?.test==='function',mcp:false,subbotAssignable:true}
+        events:[...(live?.handlers.keys()??[])],testAvailable:typeof live?.test==='function'||Boolean(idle?.cache.hasTest),mcp:false,subbotAssignable:true}
     })
     for(const server of mcpServers)if(server.config){
       const manifest:PluginManifest={id:server.id,name:server.name,version:server.version??'未知',hostApi:1,description:'通过 MCP 协议调用已授权工具。',
         capabilities:['mcp.bridge','tools',...(server.network?['network.api' as const]:[])]}
-      plugins.push({id:server.id,enabled:server.enabled,loaded:server.loaded,error:server.error,restartRequired:false,config:{},
+      if(server.activeSessions>0)runningWorkers+=server.activeSessions
+      else if(server.runtimeState==='idle')idlePlugins++
+      plugins.push({id:server.id,enabled:server.enabled,explicitlyDisabled:false,loaded:server.loaded,runtimeState:server.runtimeState as PluginRuntimeState,
+        workerActive:server.activeSessions>0,keepResident:false,residentReason:undefined,
+        metrics:metricFor(server.id),backgroundGrants:[],selectors:{current:manifest.version},
+        error:server.error,restartRequired:false,config:{},
         current:{manifest,source:server.source,digest:'',projectId:server.config.projectId},pending:undefined,previous:undefined,
         tools:server.loaded?server.tools.filter(tool=>tool.granted).map(tool=>tool.id):[],skills:[],providers:[],summarizers:[],embeddings:[],
         retrievers:[],conditionCheckers:[],eventAdapters:[],events:[],testAvailable:true,mcp:true,subbotAssignable:!server.ownerOnly})
     }
-    return {safe,configurationError,plugins,mcpServers}
+    return {
+      safe,configurationError,plugins,mcpServers,
+      summary:{
+        totalPlugins:plugins.length,
+        enabledPlugins:plugins.filter(p=>p.enabled).length,
+        runningWorkers,
+        idlePlugins,
+        totalRegisteredTools:registeredTools.size,
+        webDiagnostics:webDiagnostics()
+      }
+    }
   }
   async function manage(body:any,signal:AbortSignal,ownerMcp=false){
     return exclusive(async()=>{
@@ -634,8 +971,9 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
         }
         case 'review': return review(item,body.version)
         case 'test':{
-          const plugin=active.get(name)
+          let plugin=active.get(name)
           if(body.digest&&body.digest!==item.current?.digest)fail('插件已更新，请重新选择测试版本',409)
+          if(!plugin&&dormant.has(name))plugin=await ensureLive(name)
           if(!plugin?.test||!object(body.input))fail('此插件没有可用的连接测试',409)
           return plugin.test(Object.freeze(structuredClone(item.config)),body.input,signal)
         }
@@ -658,8 +996,12 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
             fail('启用本机代码须确认该版本的执行权限',403)
           if(pkg.manifest.capabilities.some(cap=>network.has(cap))&&body.allowNetwork!==true)
             fail('请确认此版本的网络能力',403)
-          const next={...item,current:pkg,previous:item.pending?item.current:item.previous,pending:undefined,
-            enabled:true,trusted:pkg.source!=='bundled'&&pkg.manifest.entry?pkg.digest:undefined}
+          // Drop stale background grants when package digest changes (never silently transfer old grants across versions!)
+          const validGrants=(item.backgroundGrants??[]).filter(g=>g.digest===pkg.digest)
+          const next:Entry={...item,current:pkg,previous:item.pending?item.current:item.previous,pending:undefined,
+            enabled:true,explicitlyDisabled:false,trusted:pkg.source!=='bundled'&&pkg.manifest.entry?pkg.digest:undefined,
+            backgroundGrants:validGrants,
+            ...(typeof body.idleTimeoutMs==='number'&&Number.isSafeInteger(body.idleTimeoutMs)&&body.idleTimeoutMs>=100?{idleTimeoutMs:body.idleTimeoutMs}:{})}
           try{await replace(name,next,()=>prepare(pkg,next))}catch(e){errors.set(name,explain(e));fail(explain(e),409)}
           if(item.pending)clean(item.previous)
           break
@@ -669,26 +1011,64 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
           if(!pkg||body.digest!==pkg.digest)fail('请选择并审查要回滚的版本',409)
           if(pkg.manifest.entry&&body.trustCode!==true)fail('回滚代码版本须重新确认运行权限',403)
           if(pkg.manifest.capabilities.some(cap=>network.has(cap))&&body.allowNetwork!==true)fail('请确认此版本的网络能力',403)
-          const next={...item,current:pkg,previous:item.current,enabled:true,trusted:pkg.manifest.entry?pkg.digest:undefined}
+          const validGrants=(item.backgroundGrants??[]).filter(g=>g.digest===pkg.digest)
+          const next:Entry={...item,current:pkg,previous:item.current,enabled:true,explicitlyDisabled:false,
+            trusted:pkg.manifest.entry?pkg.digest:undefined,backgroundGrants:validGrants,catalogCache:undefined}
           await replace(name,next,()=>prepare(pkg,next));break
         }
         case 'configure':{
           if(!item.current||!object(body.config))fail('插件配置须为对象')
           const current=item.current
-          const next={...item,config:structuredClone(body.config)}
+          const next:Entry={...item,config:structuredClone(body.config),catalogCache:undefined}
           if(item.current.manifest.configSchema&&!validateSchema(item.current.manifest.configSchema)(next.config))fail('插件配置不符合清单')
-          const networkConfig=item.current.manifest.capabilities.some(cap=>network.has(cap))&&
+          const networkConfig=current.source!=='bundled'&&item.current.manifest.capabilities.some(cap=>network.has(cap))&&
             JSON.stringify(item.config)!==JSON.stringify(next.config)
           if(item.enabled&&networkConfig&&body.allowNetwork!==true)fail('请确认更新后的网络配置',403)
           if(item.enabled)await replace(name,next,()=>prepare(current,next));else save(name,next)
           break
         }
+        case 'grant_background':{
+          if(!item.current||!item.enabled)fail('请先启用该插件再配置后台预授权',409)
+          const pkg=item.current
+          if(body.digest&&body.digest!==pkg.digest)fail('插件版本摘要不匹配，请重新核对',409)
+          if(pkg.manifest.entry&&pkg.source!=='bundled'&&body.allowExternalCode!==true){
+            fail('外部代码插件默认不开放无人值守后台执行，须所有者显式确认 allowExternalCode',403)
+          }
+          const tools=Array.isArray(body.tools)&&body.tools.length
+            ?body.tools.filter((t:unknown):t is string=>typeof t==='string'&&t.trim().length>0)
+            :fail('请明确指定需要预授权的工具名称')
+          const principalKind=['system','subbot','any'].includes(String(body.principalKind))
+            ?(String(body.principalKind) as 'system'|'subbot'|'any'):'system'
+          const projectId=typeof body.projectId==='string'&&body.projectId.trim()?body.projectId.trim():null
+          const grant:PluginBackgroundGrant={
+            id:id(),
+            principalKind,
+            projectId,
+            digest:pkg.digest,
+            tools:[...new Set<string>(tools)],
+            autoApproveReads:body.autoApproveReads!==false,
+            allowExternalCode:body.allowExternalCode===true,
+            grantedAt:new Date().toISOString(),
+            ...(typeof body.expiresAt==='string'&&body.expiresAt.trim()?{expiresAt:body.expiresAt.trim()}:{})
+          }
+          const nextGrants=[...(item.backgroundGrants??[]).filter(g=>g.digest===pkg.digest),grant].slice(-20)
+          save(name,{...item,backgroundGrants:nextGrants},true)
+          snapshot()
+          break
+        }
+        case 'revoke_background':{
+          const grantId=typeof body.grantId==='string'?body.grantId:null
+          const nextGrants=grantId?(item.backgroundGrants??[]).filter(g=>g.id!==grantId):[]
+          save(name,{...item,backgroundGrants:nextGrants},true)
+          snapshot()
+          break
+        }
         case 'disable':
         case 'uninstall':{
           if(body.digest&&body.digest!==item.current?.digest)fail('插件已更新，请重新选择版本',409)
-          if([...active.keys()].some(other=>other!==name&&dependsOn(other,name)))fail('请先停用依赖此插件的扩展',409)
+          if([...active.keys(),...dormant.keys()].some(other=>other!==name&&dependsOn(other,name)))fail('请先停用依赖此插件的扩展',409)
           if(body.action==='uninstall'&&builtin.has(name))fail('随应用安装的插件可停用',409)
-          await replace(name,{...item,enabled:false})
+          await replace(name,{...item,enabled:false,explicitlyDisabled:true})
           if(body.action==='uninstall'){save(name,undefined);clean(item.current);clean(item.pending);clean(item.previous)}
           break
         }
@@ -727,16 +1107,19 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
     return {id:manifest.id,digest:pkg.digest,files,checks:['plugin.json','JSON Schema','JavaScript / TypeScript 语法','SKILL.md'],executed:false}
   }
   async function close(){
+    closed=true
+    clearInterval(idleSweep)
     const closingMcp=mcp.close()
     const stops=[...active.values()].map(item=>{
       item.acceptingCalls=false
       return Promise.resolve().then(()=>item.stop?.()).catch(()=>{})
     })
     active.clear()
+    dormant.clear()
     snapshot()
     await Promise.all([closingMcp,...stops])
   }
-  return {ready,manage,list,tools:registeredTools,closeMcp:mcp.close,close,
+  return {ready,manage,list,tools:registeredTools,closeMcp:mcp.close,close,webDiagnostics,hibernatePlugin,ensureLive,
     stageDraft(files:Map<string,Buffer>,signal:AbortSignal,projectId?:string){
       return exclusive(()=>{signal.throwIfAborted();return stage(files,'creator',projectId)})
     },
@@ -767,7 +1150,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string}){
       return ()=>{adapterListeners.delete(listener)}
     },
     skills(projectId?:string|null){
-      return [...active.values()].flatMap(plugin=>[...plugin.skills.values()]).filter(skill=>!skill.projectId||skill.projectId===projectId)
+      return [...active.values(),...dormant.values()].flatMap(plugin=>[...plugin.skills.values()]).filter(skill=>!skill.projectId||skill.projectId===projectId)
     },
     publish(event:PluginEvent){
       for(const plugin of active.values())for(const fn of plugin.handlers.get(event.type)??[]){

@@ -96,10 +96,25 @@ function normalized(b:any,key:string):ModelConfig{
 }
 export function modelSettings(dir:string,plugins:{id:string;name:string}[]=[]){
   const data=settings(dir),privateKeys=keys(dir)
-  return {activeId:data.activeId,models:[
-    {id:'codex',name:'本机 Codex',protocol:'codex',structured:true,tools:false,vision:true,stream:false},
-    ...data.models.map(m=>({...m,hasKey:!!(credential(privateKeys[m.id],m)||m.keyEnv&&process.env[m.keyEnv])})),
-    ...plugins.map(({id,name})=>({id,name,protocol:'plugin',structured:false,tools:false,vision:false,stream:false}))]}
+  const models=[
+    {id:'codex',name:'本机 Codex',protocol:'codex',layer:'codex_local',configStatus:'ready',structured:true,tools:false,vision:true,stream:false},
+    ...data.models.map(m=>{
+      const hasEnvKey=Boolean(m.keyEnv&&process.env[m.keyEnv]?.trim())
+      const hasSavedKey=Boolean(credential(privateKeys[m.id],m))
+      const hasKey=hasEnvKey||hasSavedKey
+      const keyEnvMissing=Boolean(m.keyEnv&&!hasEnvKey)
+      const configStatus=m.disabled?'disabled':keyEnvMissing?'missing_key_env':'ready'
+      return {...m,hasKey,keyEnvMissing,configStatus,layer:'independent_api'}
+    }),
+    ...plugins.map(({id,name})=>({id,name,protocol:'plugin',layer:'plugin_provider',configStatus:'ready',structured:false,tools:false,vision:false,stream:false}))
+  ]
+  const activeEntry=models.find(m=>m.id===data.activeId)
+  return {
+    activeId:data.activeId,
+    activeLayer:activeEntry?.layer??'unknown',
+    activeReady:activeEntry?.configStatus==='ready',
+    models
+  }
 }
 export function updateModelSettings(dir:string,b:any,plugins:{id:string;name:string}[]=[]){
   const data=settings(dir),privateKeys=keys(dir)
@@ -108,8 +123,20 @@ export function updateModelSettings(dir:string,b:any,plugins:{id:string;name:str
     if(typeof previous==='string')privateKeys[model.id]={value:previous,baseUrl:model.baseUrl,protocol:model.protocol}
   }
   if(b.action==='select'){
-    if(b.id!=='codex'&&!data.models.some(m=>m.id===b.id&&!m.disabled)&&!plugins.some(p=>p.id===b.id))fail('主聊模型配置不存在或已停用',404)
-    data.activeId=b.id
+    if(b.id==='codex'){
+      data.activeId='codex'
+    }else if(typeof b.id==='string'&&b.id.startsWith('plugin:')){
+      if(!plugins.some(p=>p.id===b.id))fail('所选插件模型不存在或已停用，已保留原主聊模型',409)
+      data.activeId=b.id
+    }else{
+      const target=data.models.find(m=>m.id===b.id)
+      if(!target||target.disabled)fail('主聊模型配置不存在或已停用，已保留原主聊模型',404)
+      if(!protocols.includes(target.protocol))fail('主聊模型协议不受支持，已保留原主聊模型',409)
+      if(target.keyEnv&&!process.env[target.keyEnv]?.trim()){
+        fail(`主聊模型缺少配置的密钥环境变量 ${target.keyEnv}，已保留原主聊模型`,409)
+      }
+      data.activeId=target.id
+    }
   }else if(b.action==='toggle'){
     const model=data.models.find(m=>m.id===b.id)
     if(!model)fail('主聊模型配置不存在',404)
@@ -144,7 +171,7 @@ export function selectedModel(dir:string,providerId?:string){
   if(key==='codex')return null
   const model=cfg.models.find(m=>m.id===key)
   if(!model||model.disabled)fail('主聊模型配置不存在或已停用',404)
-  const apiKey=model.keyEnv?process.env[model.keyEnv]:credential(keys(dir)[key],model)
-  if(model.keyEnv&&!apiKey)fail('主聊模型缺少配置的密钥环境变量',409)
+  const apiKey=model.keyEnv?process.env[model.keyEnv]?.trim():credential(keys(dir)[key],model)
+  if(model.keyEnv&&!apiKey)fail(`主聊模型缺少配置的密钥环境变量 ${model.keyEnv}`,409)
   return {model,apiKey}
 }

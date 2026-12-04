@@ -11,8 +11,9 @@ import { recordBotUsage } from '../db/bot-usage.ts'
 import { compatibleProvider } from './compatible.ts'
 import { codexChat, webResearchInstruction, type ChatProvider, type ToolCall } from './provider.ts'
 import { chatPolicy, selectActiveTools, toolCall, type Core, type ToolServices } from './tools.ts'
-import { approvalTtlForTool, approvalTurnScopeKey, isHighRiskApprovalTool, proposeOperation, type Operation } from './approval.ts'
+import { approvalTtlForTool, approvalTurnScopeKey, checkObjectRevisionMismatch, isHighRiskApprovalTool, proposeOperation, type Operation } from './approval.ts'
 import { emptyCheckpoint, initialBudget, type ChatCheckpoint, type HistorySource } from './budget.ts'
+import { classifyToolError, ensureExecutionProgress, evaluateLoopGuard, isEmptyToolResult, isSubstantiveProgress } from './execution-guard.ts'
 import { contextReset } from './context-boundary.ts'
 import { effectiveDataSharing, subbotPrincipal, type InitiatorKind, type InstructionOrigin } from './principal.ts'
 import type { PluginHost } from '../plugins/host.ts'
@@ -368,7 +369,8 @@ export function subbotWorker(
     let steps = checkpoint.steps
     let consecutiveFailures = checkpoint.consecutiveFailures ?? 0
     const historyVersions = new Map<string, HistorySource>(Object.entries(checkpoint.historySources ?? {}))
-    const discoveredTools = new Set<string>()
+    const discoveredTools = new Set<string>(Array.isArray(checkpoint.discoveredTools) ? checkpoint.discoveredTools : [])
+    const progress = ensureExecutionProgress(checkpoint.progress)
     const webSources = new Map<string, { url: string; title: string; retrievedAt: string; body?: string }>()
     const webDestinations = new Set<string>()
     const remainingDurationMs = Math.max(0, limits.durationMs - previousElapsed)
@@ -490,6 +492,8 @@ export function subbotWorker(
       checkpoint.hardStepLimit = hardStepLimit
       checkpoint.consecutiveFailures = consecutiveFailures
       checkpoint.historySources = Object.fromEntries(historyVersions)
+      checkpoint.discoveredTools = [...discoveredTools]
+      checkpoint.progress = progress
       db.prepare(`UPDATE chat_jobs SET checkpoint=?, inFlight=?, operation=CASE WHEN ? THEN NULL ELSE operation END WHERE id=?`)
         .run(JSON.stringify(checkpoint), inFlight ? JSON.stringify(inFlight) : null, Number(clearOperation), job.id)
     }
@@ -552,41 +556,71 @@ export function subbotWorker(
             return out
           })
         }
-        return { tool, ok: true, result: smallResult(result) }
+        progress.actualExecutions++
+        const emptyResult = isEmptyToolResult(tool, result)
+        if (isSubstantiveProgress(tool, parsedArgs, result, true)) {
+          progress.effectiveProgressCount++
+          progress.consecutiveEmptyOrReplay = 0
+          progress.consecutiveSameError = 0
+        } else if (emptyResult) {
+          progress.consecutiveEmptyOrReplay++
+        } else {
+          progress.consecutiveSameError = 0
+        }
+        return { tool, ok: true, executed: true, replayed: false, emptyResult, result: smallResult(result) }
       } catch (e) {
-        if (!db.isOpen) return { tool, ok: false, error: '工作台已关闭' }
+        if (!db.isOpen) return { tool, ok: false, executed: false, replayed: false, error: '工作台已关闭' }
         const error = (e as { status?: number }).status ? (e as Error).message : '工具未能执行'
+        const classified = classifyToolError(tool, e)
+        progress.actualExecutions++
+        const errKey = `${tool}:${classified.category}:${error.slice(0, 100)}`
+        progress.repeatedErrorCounts[errKey] = (progress.repeatedErrorCounts[errKey] ?? 0) + 1
+        if (progress.lastErrorKey === errKey) progress.consecutiveSameError++
+        else { progress.lastErrorKey = errKey; progress.consecutiveSameError = 1 }
+        if (classified.category === 'unavailable_or_unconfigured' || classified.category === 'permission_denied') {
+          progress.consecutiveEmptyOrReplay++
+        }
         transaction(db, () => {
-          const messageId = message(db, thread.id, 'system', 'tool', `${tool} · ${error}`, { ...evidence, ok: false, error }, [], taskId ?? thread.taskId ?? null)
+          const messageId = message(db, thread.id, 'system', 'tool', `${tool} · ${error}`, {
+            ...evidence, ok: false, executed: true, replayed: false, error, errorCategory: classified.category, retryable: classified.retryable
+          }, [], taskId ?? thread.taskId ?? null)
           opts.plugins?.publish({ type: 'tool.finished', threadId: thread.id, projectId: thread.projectId, messageId, name: tool, ok: false })
         })
-        return { tool, ok: false, error }
+        return { tool, ok: false, executed: true, replayed: false, error, errorCategory: classified.category, retryable: classified.retryable, hint: classified.hint }
       }
     }
 
     // Resume approved operation (preserving original subbot identity!)
     if (job?.operation) {
       const approved = JSON.parse(job.operation) as Operation
-      if (!approved.approved || approved.expires < Date.now() || approved.stamp !== stamp()) {
-        fail('该操作的授权已过期或小毛球权限已变化，请重新发起', 409)
+      const revMismatch = checkObjectRevisionMismatch(db, approved.objectRevision)
+      if (!approved.approved || approved.expires < Date.now() || approved.stamp !== stamp() || revMismatch) {
+        const staleReason = revMismatch
+          ? `关联对象版本已变更（${revMismatch}），旧审批已自动失效。`
+          : '该操作的授权已过期或小毛球权限已变化，旧审批已自动失效。'
+        const staleOutcome = { tool: approved.tool, ok: false, executed: false, replayed: false, staleRevision: true, error: staleReason }
+        if (approved.call) exchanges.push({ call: approved.call, result: staleOutcome })
+        else toolResults.push(staleOutcome)
+        persistCheckpoint(null, true)
+      } else {
+        if (approved.executorId && approved.executorId !== subbotId) {
+          fail('审批执行主体与当前小毛球不匹配', 403)
+        }
+        if (steps >= hardStepLimit) fail('本轮小毛球可执行工具预算已用尽', 409)
+        let approvedArgs: Record<string, unknown> = {}
+        try { approvedArgs = JSON.parse(approved.args) } catch {}
+        if (approved.approvalScope === 'turn_tool_scope' && !isHighRiskApprovalTool(approved.tool, approvedArgs)) {
+          turnApprovedScopes.add(approved.scopeKey ?? approvalTurnScopeKey(approved.tool, thread.projectId ?? null, subbotId))
+          checkpoint.turnApprovedScopes = [...turnApprovedScopes]
+        }
+        const res = await executeToolStep(approved.tool, approved.args, ++steps, true, approved.call)
+        seen.add(fingerprint(approved.tool, approved.args))
+        if (res) {
+          if (approved.call) exchanges.push({ call: approved.call, result: res })
+          else toolResults.push(res)
+        }
+        persistCheckpoint(null, true)
       }
-      if (approved.executorId && approved.executorId !== subbotId) {
-        fail('审批执行主体与当前小毛球不匹配', 403)
-      }
-      if (steps >= hardStepLimit) fail('本轮小毛球可执行工具预算已用尽', 409)
-      let approvedArgs: Record<string, unknown> = {}
-      try { approvedArgs = JSON.parse(approved.args) } catch {}
-      if (approved.approvalScope === 'turn_tool_scope' && !isHighRiskApprovalTool(approved.tool, approvedArgs)) {
-        turnApprovedScopes.add(approved.scopeKey ?? approvalTurnScopeKey(approved.tool, thread.projectId ?? null, subbotId))
-        checkpoint.turnApprovedScopes = [...turnApprovedScopes]
-      }
-      const res = await executeToolStep(approved.tool, approved.args, ++steps, true, approved.call)
-      seen.add(fingerprint(approved.tool, approved.args))
-      if (res) {
-        if (approved.call) exchanges.push({ call: approved.call, result: res })
-        else toolResults.push(res)
-      }
-      persistCheckpoint(null, true)
     }
 
     const instruction = subbotSystemInstruction(subbot.displayName, subbotId, subbot.rolePrompt, instructionOrigin, plainTextOnly)
@@ -785,11 +819,22 @@ export function subbotWorker(
             AND json_extract(data,'$.ok') IS NOT NULL ORDER BY rowid DESC LIMIT 1
         `, thread.id, current.id, sig)
         const dup = prior ? JSON.parse(String(prior.data)) : { ok: false, error: '重复工具调用未再次执行' }
-        const dupOutcome = { tool: toolName, ok: dup.ok === true, ...(dup.ok === true ? { result: smallResult(dup.result) } : { error: dup.error }), duplicateReceipt: true }
+        progress.receiptReplays++
+        progress.consecutiveEmptyOrReplay++
+        if (dup.ok !== true) progress.consecutiveSameError++
+        const dupOutcome = {
+          tool: toolName, ok: dup.ok === true, executed: false, replayed: true, duplicateReceipt: true,
+          ...(dup.ok === true ? { result: smallResult(dup.result) } : { error: dup.error })
+        }
         if (finalDecision.nativeCall) exchanges.push({ call: finalDecision.nativeCall, result: dupOutcome })
         else toolResults.push(dupOutcome)
         steps++
+        const guard = evaluateLoopGuard(progress)
         persistCheckpoint()
+        if (guard.stop) {
+          finalDecision = { action: 'reply', text: guard.reason }
+          break
+        }
         continue
       }
 
@@ -801,10 +846,10 @@ export function subbotWorker(
       else toolResults.push(outcome)
       if (outcome.ok === false) {
         consecutiveFailures++
-        if (consecutiveFailures >= 3) {
-          const reason = `连续三次工具执行失败（最近错误：${outcome.error}），已停止本轮自动执行。`
-          if (runId) fail(reason, 409)
-          finalDecision = { action: 'reply', text: reason }
+        const guard = evaluateLoopGuard(progress)
+        if (guard.stop) {
+          if (runId) fail(guard.reason, 409)
+          finalDecision = { action: 'reply', text: guard.reason }
           break
         }
       } else {
@@ -1255,6 +1300,14 @@ export function subbotWorker(
     abortSubbot(subbotId: string, reason = '小毛球状态或权限已改变') {
       for (const entry of active.values()) {
         if (entry.subbotId === subbotId) entry.abort.abort(new Error(reason))
+      }
+    },
+    abortRun(runId: string) {
+      for (const entry of active.values()) {
+        if (entry.runId === runId) {
+          if (entry.cancelByUser) entry.cancelByUser()
+          else entry.abort.abort(new Error('任务已停止'))
+        }
       }
     },
     revalidate() {

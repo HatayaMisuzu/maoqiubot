@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required, unpack } from '../db/index.ts'
 import { createThread, getTask, getThread, message } from '../tasks/index.ts'
-import { createSchedule, cancelSchedule, pauseSchedule, resumeSchedule } from '../automation/index.ts'
+import { activateDeferredSchedulesForGoal, createSchedule, cancelSchedule, pauseSchedule, resumeSchedule } from '../automation/index.ts'
 import type { NormalizedUsage } from '../context/budget.ts'
 import { createGoalHandoff, latestValidGoalHandoff, listGoalHandoffs, type UnverifiedClaim, type VerifiedAchievement } from './handoff.ts'
 import { collectGoalRunEvidence, evaluateGoalAcceptance, parseGoalAcceptanceChecks, verifyGoalEvidence, type EvidenceCandidate } from './evidence.ts'
@@ -1822,6 +1822,9 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       const prevHandoff = latestValidGoalHandoff(db, goal.id)
       const currentEpoch = prevHandoff ? prevHandoff.contextEpoch : 1
       let createdHandoffId: string | null = null
+      if (nextStatus === 'completed') {
+        activateDeferredSchedulesForGoal(db, goal.id, nowMs)
+      }
       if (phaseChanged || outcome.handoffRequired || goal.mode === 'iteration' || nextStatus === 'completed') {
         const linkedTaskRows = db.prepare(`
           SELECT t.id, t.workThreadId, th.sessionId,

@@ -535,6 +535,10 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
       : 'user_direct'
   const scheduleId = id()
   const created = new Date(nowMs).toISOString()
+  const deferUntilGoalAccepted =
+    typeof b.deferUntilGoalAccepted === 'string' && b.deferUntilGoalAccepted.trim()
+      ? b.deferUntilGoalAccepted.trim()
+      : null
   const authScope = {
     actor: 'user',
     approvalOrigin,
@@ -546,10 +550,11 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
     triggerKind,
     allowDelegate: false,
     expiresAt: null as string | null,
+    ...(deferUntilGoalAccepted ? { deferUntilGoalAccepted } : {}),
     ...authorization,
     hardLimits: budgetConfig
   }
-  const initialState = b.paused === true ? 'paused' : 'active'
+  const initialState = b.paused === true || b.deferSchedule === true || Boolean(deferUntilGoalAccepted) ? 'paused' : 'active'
 
   return inTransaction(db, () => {
     let workThreadId: string | null = null
@@ -580,6 +585,21 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
     changed(db, 'automation', { scheduleId, action: 'created', projectId, executorBotId })
     return getSchedule(db, scheduleId)
   })
+}
+
+export function activateDeferredSchedulesForGoal(db: DatabaseSync, goalId: string, nowMs = Date.now()): string[] {
+  const rows = db.prepare(`
+    SELECT id FROM automation_schedules
+    WHERE state='paused' AND json_extract(authScope,'$.deferUntilGoalAccepted')=?
+  `).all(goalId) as { id: string }[]
+  const activated: string[] = []
+  for (const row of rows) {
+    try {
+      resumeSchedule(db, String(row.id), undefined, nowMs)
+      activated.push(String(row.id))
+    } catch {}
+  }
+  return activated
 }
 
 export function getSchedule(db: DatabaseSync, scheduleId: string) {

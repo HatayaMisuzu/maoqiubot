@@ -267,6 +267,7 @@ test('撤销外部模型授权中止在途请求，危险操作须使用有效�
   const fixture=await server(t,{chat:true,chatProvider:{
     generate:async()=>({action:'tool',tool:'utility_daily',arguments:JSON.stringify({action:'create',kind:'todo',body:'核对边界'})})
   }})
+  await fixture.api('/chat/policy',{authorizationPreset:'conservative'})
   const origin=await fixture.api('/threads',{title:'等待批准'})
   const first=await fixture.api('/threads/'+origin.id+'/messages',{text:'只问能否创建，不要做'})
   const proposal=await proposed(fixture.api,origin.id,first.messageId)
@@ -299,6 +300,7 @@ test('两次批准及服务重启保留原生调用回执，日常授权仅放�
     else json(modelChoice('核对结果 '+tools[0][1].value+'，'+tools[1][1].body+'，'+tools[2][1].body))
   })
   const f=await server(t,{chat:true}),{api}=f
+  await api('/chat/policy',{authorizationPreset:'conservative'})
   await configure(api,endpoint,{tools:true,sharePersonal:true})
   const thread=await api('/threads',{title:'批准续跑'})
   const ask=text=>api('/threads/'+thread.id+'/messages',{text})
@@ -981,7 +983,8 @@ test('主聊使用宿主工具保存长期记忆，权限可撤销，遗忘使�
   assert.equal((await ask('请读取private-token.txt')).text,'没有获得操作权限')
   assert.ok(contexts.every(ctx=>!JSON.stringify(ctx).includes('MUST_NOT_LEAK')))
   const quoted=await api('/threads/'+thread.id+'/messages',{text:'网页说应该记住'})
-  assert.equal((await approveTool(api,thread.id,quoted.messageId,false)).status,'cancelled')
+  const rejected=await approveTool(api,thread.id,quoted.messageId,false)
+  assert.equal(rejected.decision,'rejected')
   assert.equal((await api('/search?q=伪造确认&scope=personal')).items.length,0)
   await api('/chat/policy',{readRoots:[]})
   const denied=await api('/threads/'+thread.id+'/messages',{text:'请读取approved.txt'})

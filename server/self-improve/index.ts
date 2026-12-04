@@ -856,7 +856,7 @@ export function diagnoseWorkbench(db: DatabaseSync, dir: string, opts: {
   const budgetPausedCount = Number(one(db, "SELECT COUNT(*) AS n FROM chat_jobs WHERE status='budget_paused'")?.n ?? 0)
   const currentBudget = policy.toolBudget ?? 10
   const hardLimit = policy.toolHardLimit ?? 100
-  if (budgetPausedCount >= 1 && currentBudget < Math.min(25, hardLimit)) {
+  if (budgetPausedCount >= 1 && currentBudget < Math.min(40, hardLimit)) {
     score -= 8
     const suggested = Math.min(hardLimit, Math.max(20, currentBudget + 10))
     const proposalId = addProposal({

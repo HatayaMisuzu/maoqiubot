@@ -5,6 +5,13 @@ import { join,resolve,extname,sep } from 'node:path'
 import { pathToFileURL,fileURLToPath } from 'node:url'
 import { openDatabase, transaction, one, fail, owner } from './db/index.ts'
 import { access,hash,same,secret } from './api/auth.ts'
+import {
+  clearLocalLoginTicketFile,
+  createRuntimeDiagnostics,
+  redactSensitiveText,
+  writeLocalLoginTicketFile,
+  type RuntimeErrorCategory
+} from './runtime-diagnostics.ts'
 import { route } from './api/routes.ts'
 import { attachNodes } from './api/nodes.ts'
 import { mainWorker } from './chat/index.ts'
@@ -12,6 +19,7 @@ import type { ChatProvider } from './chat/provider.ts'
 import { selectedModel } from './chat/model-settings.ts'
 import { discoverModels, probeCapability, probeModel } from './chat/compatible.ts'
 import { checkQueuedInput, control, createThread, getThread, homeRead, nativeSessionCatalogTarget, onTaskLifecycleEvent, sendInput } from './tasks/index.ts'
+import { stopScopeWork, type StopScopeInput } from './tasks/stop-scope.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
 import { documentSetup } from './plugins/document-setup.ts'
@@ -133,12 +141,34 @@ function acquireHostLock(dataDir:string,host:string,port:number){
   }
 }
 
-export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat?:boolean,chatProvider?:ChatProvider,desktop?:DesktopBridge,clock?:()=>number}={}){
+export function startServer(opts:{
+  dataDir?:string,port?:number,host?:string,chat?:boolean,chatProvider?:ChatProvider,desktop?:DesktopBridge,clock?:()=>number,
+  installProcessMonitor?:boolean,
+  onFatalError?:(info:{category:RuntimeErrorCategory;worker:string;error:unknown})=>void,
+  faultHooks?:Partial<Record<string,()=>void|Promise<void>>>
+}={}){
   const dataDir=resolve(opts.dataDir??process.env.MAOQIU_DATA??'data')
   const port=opts.port??Number(process.env.PORT??4317),host=opts.host??process.env.HOST??'127.0.0.1'
   const hostLock=acquireHostLock(dataDir,host,port)
   let db:ReturnType<typeof openDatabase>
   try{db=openDatabase(dataDir)}catch(e){hostLock.release();throw e}
+  let closing=false
+  const diagnostics=createRuntimeDiagnostics(dataDir,{
+    installProcessMonitor:opts.installProcessMonitor===true,
+    onFatal:info=>{opts.onFatalError?.(info)}
+  })
+  const runSync=(worker:string,fn:()=>unknown,skipBackoff=false)=>{
+    diagnostics.runIsolatedSync(worker,()=>{
+      opts.faultHooks?.[worker]?.()
+      return fn()
+    },{closing,dbOpen:db.isOpen,skipBackoff})
+  }
+  const runAsync=(worker:string,fn:()=>Promise<unknown>|unknown,skipBackoff=false)=>{
+    diagnostics.runIsolatedAsync(worker,async()=>{
+      if(opts.faultHooks?.[worker])await opts.faultHooks[worker]!()
+      return await fn()
+    },{closing,dbOpen:db.isOpen,skipBackoff})
+  }
   const auth=access(dataDir)
   const clock=opts.clock??(()=>Date.now())
   const plugins=pluginHost(dataDir)
@@ -146,12 +176,13 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
   const coordination=coordinationWorker(db,dataDir,plugins,opts.chatProvider)
   const compaction=compactionWorker(db,dataDir,opts.chatProvider,plugins)
   let systemTurns:ReturnType<typeof systemTurnWorker>
+  const triggerSystemTurns=()=>{if(!closing&&opts.chat!==false&&systemTurns)runAsync('systemTurns',()=>systemTurns.tick(),true)}
   const goals=goalWorker(db,dataDir,{
     clock,
     notify:opts.desktop?.notify,
     plugins,
     providerOverride:opts.chatProvider,
-    onSystemJobQueued:()=>{if(opts.chat!==false)void systemTurns?.tick()}
+    onSystemJobQueued:triggerSystemTurns
   })
   const automation=automationWorker(db,dataDir,{
     clock,
@@ -172,7 +203,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       }
       return Boolean(goals.wakeGoal(goalId,triggerKey,'schedule',payload))
     },
-    onSystemJobQueued:()=>{if(opts.chat!==false)void systemTurns?.tick()}
+    onSystemJobQueued:triggerSystemTurns
   })
   const unsubscribeTaskEvents=onTaskLifecycleEvent(db,event=>{
     automation.onHostEvent({
@@ -219,7 +250,24 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       }
     }
   })
-  const ticket=secret(), sessions=new Set<string>();let ticketExpires=Date.now()+5*60000
+  let ticket=secret(), ticketExpires=Date.now()+5*60000
+  const sessions=new Set<string>()
+  const rotateLoginTicket=(optsRotate?:{revoke?:boolean;ttlMs?:number;writeFile?:boolean})=>{
+    if(optsRotate?.revoke){
+      ticket=secret()
+      ticketExpires=0
+      clearLocalLoginTicketFile(dataDir)
+      return {active:false,expiresAt:null}
+    }
+    const ttlMs=Math.max(30_000,Math.min(15*60_000,optsRotate?.ttlMs??5*60_000))
+    ticket=secret()
+    ticketExpires=Date.now()+ttlMs
+    const addr=server?.address?.() as any
+    const hostLabel=addr&&typeof addr!=='string'?(addr.address.includes(':')?'['+addr.address+']':addr.address):host
+    const actualPort=addr&&typeof addr!=='string'?addr.port:port
+    const ticketFile=optsRotate?.writeFile?writeLocalLoginTicketFile(dataDir,{url:`http://${hostLabel}:${actualPort}/login?ticket=${ticket}`,expiresAt:ticketExpires,pid:process.pid}):null
+    return {active:true,expiresAt:new Date(ticketExpires).toISOString(),ticketFile}
+  }
   const streams=new Map<ServerResponse,number>()
   const agentModelHooks: AgentModelRuntimeHooks = {
     reloadInstance: (instanceId: string, opts?: { allowScopeChange?: boolean }) => nodes.reloadInstance(instanceId, opts),
@@ -356,6 +404,16 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       const config=selectedModel(dataDir,modelId)
       if(!config)fail('本机 Codex 不支持独立能力探测',409)
       return await probeCapability(config,capability,signal)
+    },
+    stopScopeWork:(input:StopScopeInput)=>{
+      const receipt=stopScopeWork(db,dataDir,input,{
+        abortChatJob:jid=>chat.abort(jid),
+        abortSubbotJob:jid=>subbots.abort(jid),
+        abortSystemTurnJob:jid=>systemTurns.abort(jid),
+        abortSubbotRun:rid=>subbots.abortRun(rid)
+      })
+      broadcast()
+      return receipt
     }}
   const sendChatDelta=(threadId:string,messageId:string,text:string)=>{
     const data=JSON.stringify({kind:'chat_delta',threadId,messageId,text})
@@ -401,6 +459,7 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         const providedTicket=url.searchParams.get('ticket')
         if(ticketExpires<=Date.now()||typeof providedTicket!=='string'||!providedTicket||!same(providedTicket,ticket))fail('登录链接已使用或已过期',403)
         ticketExpires=0
+        clearLocalLoginTicketFile(dataDir)
         const sid=secret();sessions.add(sid)
         res.writeHead(303,{'Location':'/','Cache-Control':'no-store','Set-Cookie':'maoqiu='+sid+'; HttpOnly; SameSite=Strict; Path=/'});res.end();return
       }
@@ -441,6 +500,15 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
         if(!Number.isSafeInteger(cursor)||cursor<0)fail('游标无效')
         res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache, no-transform','Connection':'keep-alive','X-Accel-Buffering':'no'})
         res.write(': connected\n\n');streams.set(res,cursor);res.on('close',()=>streams.delete(res));broadcast();return
+      }
+      if(path==='/diagnostics/runtime'&&method==='GET'){
+        if(!principal.owner)fail('运行时诊断仅限所有者查看',403)
+        return json(res,200,diagnostics.snapshot())
+      }
+      if(path==='/auth/rotate-ticket'&&method==='POST'){
+        if(!principal.owner||!isLocal(req))fail('登录票据管理限本机所有者',403)
+        const bAuth=await body(req)
+        return json(res,200,rotateLoginTicket({revoke:bAuth.revoke===true,writeFile:bAuth.writeFile===true,ttlMs:typeof bAuth.ttlMs==='number'?bAuth.ttlMs:undefined}))
       }
       const b=method==='GET'?{}:await body(req)
       if(path==='/chat/plugins/dependencies'&&['GET','POST'].includes(method)){
@@ -856,21 +924,34 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
           systemTurns.abortExecutor(subbotMutMatch[1],'小毛球状态或权限已变更，已立即中止后台轮次')
         }
         if(Array.isArray(result?.cancelledJobs)){
-          for(const jid of result.cancelledJobs)systemTurns.abort(Number(jid))
+          for(const jid of result.cancelledJobs){
+            const n=Number(jid)
+            chat.abort(n);subbots.abort(n);systemTurns.abort(n)
+          }
         }
-        systemTurns.revalidate()
-        chat.revalidate()
-        subbots.revalidate()
-        coordination.revalidate()
-        if(b.action==='inspect'&&/^\/runs\/[^/]+\/recovery$/.test(path))nodes.inspect(result.runId)
-        else nodes.flush()
-        apiBots.tick();broadcast()
+        if(path==='/work/stop'&&Array.isArray(result?.cancelledTasks)){
+          for(const tid of result.cancelledTasks){
+            const r=one(db,'SELECT id FROM runs WHERE taskId=? ORDER BY rowid DESC LIMIT 1',tid)
+            if(r?.id)subbots.abortRun(String(r.id))
+          }
+        }
+        runSync('systemTurns.revalidate',()=>systemTurns.revalidate(),true)
+        runSync('chat.revalidate',()=>chat.revalidate(),true)
+        runSync('subbots.revalidate',()=>subbots.revalidate(),true)
+        runSync('coordination.revalidate',()=>coordination.revalidate(),true)
+        if(b.action==='inspect'&&/^\/runs\/[^/]+\/recovery$/.test(path))runSync('nodes.inspect',()=>nodes.inspect(result.runId),true)
+        else runSync('nodes.flush',()=>nodes.flush(),true)
+        runSync('apiBots.tick',()=>apiBots.tick(),true)
+        runSync('broadcast',()=>broadcast(),true)
         if(opts.chat!==false){
-          void chat.tick();void subbots.tick();goals.tick();void systemTurns.tick()
+          runAsync('chat.tick',()=>chat.tick(),true)
+          runAsync('subbots.tick',()=>subbots.tick(),true)
+          runSync('goals.tick',()=>goals.tick(),true)
+          runAsync('systemTurns.tick',()=>systemTurns.tick(),true)
         }
       }
     }catch(e:any){
-      if(!e.status)console.error(e)
+      if(!e.status)console.error(redactSensitiveText(e instanceof Error?(e.stack||e.message):String(e)))
       if((req as IncomingMessage&{bodyTooLarge?:boolean}).bodyTooLarge)res.once('finish',()=>req.destroy())
       if(!res.headersSent)json(res,e.status??500,{error:e.status?e.message:'服务端处理失败',current:e.current});else res.end()
     }
@@ -885,24 +966,40 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
   function mustProject(projectId:unknown){
     if(typeof projectId!=='string'||!one(db,'SELECT 1 FROM projects WHERE id=?',projectId))fail('项目不存在',404)
   }
-  function broadcast(){for(const [res,after] of streams){
-    if(res.writableNeedDrain)continue
-    const events=db.prepare('SELECT * FROM events WHERE cursor>? ORDER BY cursor LIMIT 200').all(after)
-    for(const e of events){const value={...JSON.parse(String(e.body)),kind:e.kind,cursor:e.cursor};const ok=res.write('id: '+e.cursor+'\ndata: '+JSON.stringify(value)+'\n\n');streams.set(res,Number(e.cursor));if(!ok)break}
-  }}
+  function broadcast(){
+    if(closing||!db.isOpen)return
+    for(const [res,after] of [...streams]){
+      if(res.writableEnded||res.destroyed){streams.delete(res);continue}
+      if(res.writableNeedDrain)continue
+      try{
+        const events=db.prepare('SELECT * FROM events WHERE cursor>? ORDER BY cursor LIMIT 200').all(after)
+        for(const e of events){
+          const value={...JSON.parse(String(e.body)),kind:e.kind,cursor:e.cursor}
+          const ok=res.write('id: '+e.cursor+'\ndata: '+JSON.stringify(value)+'\n\n')
+          streams.set(res,Number(e.cursor))
+          if(!ok)break
+        }
+      }catch{
+        streams.delete(res)
+        try{res.end()}catch{}
+      }
+    }
+  }
   let dreamingRunning=false
   async function runPeriodicDreaming(){
-    if(dreamingRunning||!db.isOpen||opts.chat===false)return
-    const cfg=contextSettings(dataDir)
-    if(!cfg.dreamingEnabled)return
-    const last=one(db,"SELECT lastRunAt FROM dreaming_state WHERE scopeKey='personal'")?.lastRunAt
-    const nowMs=clock()
-    if(last&&nowMs-Date.parse(String(last))<cfg.dreamingIntervalMinutes*60_000)return
+    if(dreamingRunning||closing||!db.isOpen||opts.chat===false)return
     dreamingRunning=true
-    try{await runDreamingPass({db,dir:dataDir,projectId:null,providerOverride:opts.chatProvider,plugins})}
-    finally{dreamingRunning=false}
+    try{
+      const cfg=contextSettings(dataDir)
+      if(!cfg.dreamingEnabled)return
+      const last=one(db,"SELECT lastRunAt FROM dreaming_state WHERE scopeKey='personal'")?.lastRunAt
+      const nowMs=clock()
+      if(last&&nowMs-Date.parse(String(last))<cfg.dreamingIntervalMinutes*60_000)return
+      await runDreamingPass({db,dir:dataDir,projectId:null,providerOverride:opts.chatProvider,plugins})
+    }finally{dreamingRunning=false}
   }
   async function tickAutomation(){
+    if(closing||!db.isOpen)return
     dueReminders(db,opts.desktop?.notify)
     await automation.tick()
     goals.tick()
@@ -917,21 +1014,43 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
     broadcast()
   }
   const interval=setInterval(()=>{
-    nodes.flush();apiBots.tick();chat.revalidate();subbots.revalidate();coordination.revalidate();expireApprovals(db);dueReminders(db,opts.desktop?.notify);
-    void automation.tick();goals.tick();dispatchPendingBotMessages(db,dataDir,onWakeSubbot,opts.chat!==false);broadcast()
+    if(closing||!db.isOpen)return
+    runSync('nodes.flush',()=>nodes.flush())
+    runSync('apiBots.tick',()=>apiBots.tick())
+    runSync('chat.revalidate',()=>chat.revalidate())
+    runSync('subbots.revalidate',()=>subbots.revalidate())
+    runSync('coordination.revalidate',()=>coordination.revalidate())
+    runSync('expireApprovals',()=>expireApprovals(db))
+    runSync('dueReminders',()=>dueReminders(db,opts.desktop?.notify))
+    runAsync('automation.tick',()=>automation.tick())
+    runSync('goals.tick',()=>goals.tick())
+    runSync('dispatchPendingBotMessages',()=>dispatchPendingBotMessages(db,dataDir,onWakeSubbot,opts.chat!==false))
+    runSync('broadcast',()=>broadcast())
     if(opts.chat!==false){
-      archiveCompletedEphemeralSubbots(db,dataDir,plugins)
-      void chat.tick();void subbots.tick();void coordination.tick();void compaction.tick();void systemTurns.tick();void runPeriodicDreaming()
+      runSync('archiveCompletedEphemeralSubbots',()=>archiveCompletedEphemeralSubbots(db,dataDir,plugins))
+      runAsync('chat.tick',()=>chat.tick())
+      runAsync('subbots.tick',()=>subbots.tick())
+      runAsync('coordination.tick',()=>coordination.tick())
+      runAsync('compaction.tick',()=>compaction.tick())
+      runAsync('systemTurns.tick',()=>systemTurns.tick())
+      runAsync('runPeriodicDreaming',()=>runPeriodicDreaming())
     }
   },500)
-  const heartbeat=setInterval(()=>{for(const r of streams.keys())if(!r.writableNeedDrain)r.write(': heartbeat\n\n')},15000)
-  server.on('close',()=>{clearInterval(interval);clearInterval(heartbeat);hostLock.release()})
+  const heartbeat=setInterval(()=>{
+    if(closing)return
+    for(const r of [...streams.keys()]){
+      if(r.writableEnded||r.destroyed){streams.delete(r);continue}
+      if(r.writableNeedDrain)continue
+      try{r.write(': heartbeat\n\n')}catch{streams.delete(r);try{r.end()}catch{}}
+    }
+  },15000)
+  server.on('close',()=>{closing=true;clearInterval(interval);clearInterval(heartbeat);clearLocalLoginTicketFile(dataDir);hostLock.release()})
   server.once('listening',()=>{
     const addr=server.address()
     if(addr&&typeof addr!=='string')hostLock.updatePort(addr.port)
   })
   server.listen(port,host)
-  return {server,db,auth,ticket,dataDir,tickAutomation,
+  return {server,db,auth,get ticket(){return ticket},dataDir,tickAutomation,diagnostics,rotateLoginTicket,
     pauseLocalDispatch:nodes.pauseLocalDispatch,localQueriesPending:nodes.localQueriesPending,expectLocalGeneration:nodes.expectLocalGeneration,
     localConnectorStatus: nodes.localConnectorStatus,reloadInstance:nodes.reloadInstance,
     agentMonitor: (options?:{days?:number},dshDatabases?:DshMonitorDatabase[])=>agentMonitor(db,dataDir,options,dshDatabases),
@@ -941,19 +1060,40 @@ export function startServer(opts:{dataDir?:string,port?:number,host?:string,chat
       return nodes.readUsage(instanceId)
     },
     async close(){
+    if(closing)return
+    closing=true
     clearInterval(interval);clearInterval(heartbeat);unsubscribeTaskEvents();compaction.abort();nodes.close();apiBots.close();chat.abort();coordination.abort()
     const closingAutomation=automation.close()
     const closingSystemTurns=systemTurns.close()
     const closingSubbots=subbots.close()
     const closingPlugins=plugins.close()
-    for(const r of streams.keys())r.end()
+    for(const r of [...streams.keys()]){try{r.end()}catch{}}
+    streams.clear()
+    server.closeIdleConnections?.()
+    server.closeAllConnections?.()
     await new Promise<void>((done)=>server.close(()=>done()))
     await Promise.all([closingAutomation,closingSystemTurns,closingSubbots,closingPlugins])
-    db.close()
+    clearLocalLoginTicketFile(dataDir)
+    diagnostics.close()
+    if(db.isOpen)db.close()
     hostLock.release()
   }}
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
-  const app=startServer()
-  app.server.once('listening',()=>{const a=app.server.address() as any;console.log('小毛球工作台 http://'+(a.address.includes(':')?'['+a.address+']':a.address)+':'+a.port+'/login?ticket='+app.ticket);console.log('数据目录 '+app.dataDir)})
+  const app=startServer({installProcessMonitor:true})
+  app.server.once('listening',()=>{
+    const a=app.server.address() as any
+    const hostLabel=a.address.includes(':')?'['+a.address+']':a.address
+    const baseUrl=`http://${hostLabel}:${a.port}`
+    const ticketFile=writeLocalLoginTicketFile(app.dataDir,{url:`${baseUrl}/login?ticket=${app.ticket}`,expiresAt:Date.now()+5*60_000,pid:process.pid})
+    console.log(`小毛球工作台已就绪 ${baseUrl}`)
+    console.log(`一次性本机登录链接已写入受限文件（0600，不输出到日志）：${ticketFile}`)
+    console.log('数据目录 '+app.dataDir)
+  })
+  const handleSignal=(sig:NodeJS.Signals)=>{
+    app.diagnostics.recordExit('signal',{signal:sig})
+    void app.close().finally(()=>process.exit(0))
+  }
+  process.once('SIGTERM',()=>handleSignal('SIGTERM'))
+  process.once('SIGINT',()=>handleSignal('SIGINT'))
 }

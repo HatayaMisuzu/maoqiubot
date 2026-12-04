@@ -214,7 +214,8 @@ test('小毛球生命周期全链路：手工创建、毛球无预授权确认/�
   assert.equal(instances.find(i => i.id === subA.id).botCategory, 'subbot')
   assert.equal(instances.find(i => i.id === subB.id).botCategory, 'subbot')
 
-  // 2. Maoqiu without pre-auth -> must propose approval card!
+  // 2. Maoqiu without pre-auth (conservative mode) -> must propose approval card!
+  await api('/chat/policy', { authorizationPreset: 'conservative' })
   const mainThread = await api('/threads/main')
   const msg1 = await api(`/threads/${mainThread.id}/messages`, { text: '帮我新建一个整理会议纪要的小毛球' })
   const pending1 = await eventually(async () => {
