@@ -1,10 +1,44 @@
 {
   "id": "service-connect",
   "name": "Service Connect",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "hostApi": 1,
-  "description": "Read-only OpenAPI operation conversion and reviewed service connection guidance.",
+  "description": "SDK v1 可选插件；发行版审查的受控后端、明确权限与真实能力状态。OpenAPI 转换仍只产生待审查草稿；所有者配置 connections 后，通过固定声明式 GET 调用真实服务。方法、地址、路径、参数、密钥引用与 SSRF 使用现有宿主边界。",
   "entry": "src/index.js",
-  "skills": ["skills/service-connect"],
-  "capabilities": ["tools", "skills"]
+  "skills": [
+    "skills/service-connect"
+  ],
+  "capabilities": [
+    "tools",
+    "skills",
+    "network.api"
+  ],
+  "controlledBackend": true,
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "connections": {
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "httpTool"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+            },
+            "httpTool": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  }
 }

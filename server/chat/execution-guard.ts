@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { verifiedToolResultEvidence } from './progress-evidence.ts'
 
 export type ToolErrorCategory =
   | 'invalid_arguments'
@@ -25,6 +26,8 @@ export type BlockedDependencyRecord = {
   nextAction: string
   at: string
   stateRevision?: string
+  category?: ToolErrorCategory
+  artifactsAtFailure?: number
 }
 
 export type ExecutionProgressState = {
@@ -34,6 +37,8 @@ export type ExecutionProgressState = {
   actualExecutions: number
   receiptReplays: number
   effectiveProgressCount: number
+  intermediateProgressCount: number
+  artifactProgressCount: number
   consecutiveEmptyOrReplay: number
   consecutiveSameError: number
   stepsWithoutProgress: number
@@ -52,6 +57,8 @@ export function emptyExecutionProgress(): ExecutionProgressState {
     actualExecutions: 0,
     receiptReplays: 0,
     effectiveProgressCount: 0,
+    intermediateProgressCount: 0,
+    artifactProgressCount: 0,
     consecutiveEmptyOrReplay: 0,
     consecutiveSameError: 0,
     stepsWithoutProgress: 0,
@@ -72,6 +79,8 @@ export function ensureExecutionProgress(raw: unknown): ExecutionProgressState {
     actualExecutions: Number.isSafeInteger(r.actualExecutions) ? Number(r.actualExecutions) : 0,
     receiptReplays: Number.isSafeInteger(r.receiptReplays) ? Number(r.receiptReplays) : 0,
     effectiveProgressCount: Number.isSafeInteger(r.effectiveProgressCount) ? Number(r.effectiveProgressCount) : 0,
+    intermediateProgressCount: Number.isSafeInteger(r.intermediateProgressCount) ? Number(r.intermediateProgressCount) : 0,
+    artifactProgressCount: Number.isSafeInteger(r.artifactProgressCount) ? Number(r.artifactProgressCount) : 0,
     consecutiveEmptyOrReplay: Number.isSafeInteger(r.consecutiveEmptyOrReplay) ? Number(r.consecutiveEmptyOrReplay) : 0,
     consecutiveSameError: Number.isSafeInteger(r.consecutiveSameError) ? Number(r.consecutiveSameError) : 0,
     stepsWithoutProgress: Number.isSafeInteger(r.stepsWithoutProgress) ? Number(r.stepsWithoutProgress) : 0,
@@ -91,6 +100,7 @@ export function classifyToolError(
   error: unknown
 ): { category: ToolErrorCategory; retryable: boolean; hint: string; capability?: string } {
   const status = (error as { status?: number })?.status
+  const code = String((error as { code?: string })?.code ?? '')
   const msg = error instanceof Error ? error.message : String(error ?? '')
 
   if (/被用户拒绝|已拒绝本次操作|已拒绝这项操作/.test(msg)) {
@@ -98,6 +108,12 @@ export function classifyToolError(
       category: 'rejected_by_user',
       retryable: false,
       hint: '用户已明确拒绝该操作，请勿重复调用或变相绕过；请在允许的范围内调整方案或说明阻塞。'
+    }
+  }
+  if (code === 'DEPENDENCY_MISSING' || /DEPENDENCY_MISSING|未安装.*(?:python|ffmpeg|ffprobe|rclone|restic)|缺少.*(?:依赖|模型权重)/i.test(msg)) {
+    return {
+      category: 'unavailable_or_unconfigured', retryable: false, capability: tool,
+      hint: '本机后端缺少明确的依赖或模型权重。请按插件依赖说明安装或配置后再试；不要反复启动或自动下载，先继续其他已就绪工作。'
     }
   }
   if (/缺少配置的密钥环境变量|API 密钥未配置|请先配置|请在网页插件设置里配置|未配置.*(?:Brave|SearXNG|搜索|provider)|搜索服务未配置/i.test(msg)) {
@@ -184,6 +200,15 @@ export function isEmptyToolResult(tool: string, result: unknown): boolean {
   return false
 }
 
+export function canRefreshReadReceipt(receipt: Record<string, unknown>, options: {
+  retrySafe: boolean; stateRevision: string; now: number; refreshAfterMs?: number
+}): boolean {
+  if (!options.retrySafe || receipt.ok !== true || receipt.rejectedByUser === true) return false
+  const changed = typeof receipt.stateRevision === 'string' && receipt.stateRevision !== options.stateRevision
+  const aged = typeof receipt.executedAt === 'number' && options.now - receipt.executedAt >= (options.refreshAfterMs ?? 5000)
+  return changed || aged
+}
+
 const SUBSTANTIVE_PROGRESS_TOOLS = new Set([
   'home_project_create',
   'home_dynamic_space_setup',
@@ -215,30 +240,88 @@ const SUBSTANTIVE_PROGRESS_TOOLS = new Set([
 
 const READ_ONLY_SUB_ACTIONS = new Set(['list', 'get', 'status', 'history', 'impact', 'memories', 'discover', 'test', 'probe_capability'])
 
-export function recordToolProgress(progress: ExecutionProgressState, tool: string, args: Record<string, unknown>, result: unknown): boolean {
+// Compare content rather than transport metadata. Array order, timestamps and
+// freshly allocated receipt IDs cannot turn the same answer into new evidence.
+function stableEvidence(value: unknown, depth = 0): unknown {
+  if (depth > 16) return null
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
+  if (typeof value === 'boolean' || value == null) return value
+  if (Array.isArray(value)) return value.slice(0, 1000).map(item => stableEvidence(item, depth + 1))
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+  if (typeof value !== 'object') return null
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .filter(([key]) => !/^(?:id|.*Id|uuid|nonce|timestamp|.*At|created_at|updated_at|retrieved_at|lastModified|[mc]time(?:Ms)?|duration(?:Ms)?|elapsed(?:Ms)?|progress|ok|success|summary|message|sql|query|arguments|request)$/i.test(key))
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, item]) => [key, stableEvidence(item, depth + 1)]))
+}
+
+function hasMeaningfulEvidence(value: unknown): boolean {
+  if (typeof value === 'string') return value.length >= 8
+  if (Array.isArray(value)) return value.some(item => typeof item === 'number' || hasMeaningfulEvidence(item))
+  if (!value || typeof value !== 'object') return false
+  return Object.entries(value).some(([key, item]) =>
+    !/^(?:path|url|attachments?|references?|filename|name|version|state|status|changed|found|count|offset|limit|total|nextOffset)$/i.test(key) &&
+    (typeof item === 'number' || hasMeaningfulEvidence(item)))
+}
+
+export function recordToolProgress(progress: ExecutionProgressState, tool: string, args: Record<string, unknown>, result: unknown,
+  options?: { readOnly?: boolean }): boolean {
   progress.stepsWithoutProgress++
   const data = result && typeof result === 'object' ? result as Record<string, unknown> : null
   if (isEmptyToolResult(tool, result) || data?.error || data?.changed === false || data?.upsertOutcome === 'unchanged') return false
   let evidence: unknown
-  if (tool.startsWith('web__')) {
+  let intermediate = false
+  const verified = verifiedToolResultEvidence(result)
+  let freshVerified = verified
+  let fingerprints: string[] = []
+  if (verified.length) {
+    const seen = new Set(progress.recentProgressEvidence)
+    // Deduplicate each checked artifact independently. Regrouping old files or
+    // attaching a new state receipt must not count those files as new output.
+    freshVerified = verified.filter(item => {
+      const fingerprint = createHash('sha256').update(JSON.stringify(item.kind === 'artifact'
+        ? [tool, item.kind, item.digest] : [tool, item.kind, item.identity, item.digest])).digest('hex')
+      if (seen.has(fingerprint)) return false
+      seen.add(fingerprint)
+      fingerprints.push(fingerprint)
+      return true
+    })
+    if (!freshVerified.length) return false
+  } else if (tool.startsWith('web__')) {
     const refs = Array.isArray(data?.references) ? data.references : []
-    evidence = refs.map(ref => ref?.url).filter(Boolean).sort()
-    if (!(evidence as unknown[]).length) return false
+    if (!refs.some(ref => ref?.url)) return false
+    evidence = stableEvidence(result)
   } else if (tool === 'utility_calculate' || tool === 'local_files_read') {
-    evidence = result
+    evidence = stableEvidence(result)
   } else if (SUBSTANTIVE_PROGRESS_TOOLS.has(tool) && !READ_ONLY_SUB_ACTIONS.has(String(args.action ?? ''))) {
     const artifact = extractArtifactRef(tool, result)
     const objectId = artifact?.id ?? data?.id ?? data?.taskId
     if (!objectId && !data?.path && !data?.attachmentId) return false
     evidence = [objectId, data?.path, data?.attachmentId, data?.state, data?.status, data?.version]
+  } else if (options?.readOnly) {
+    evidence = stableEvidence(data?.data ?? result)
+    if (!hasMeaningfulEvidence(evidence)) return false
+    intermediate = true
   } else {
     return false
   }
-  const fingerprint = createHash('sha256').update(JSON.stringify([tool, evidence])).digest('hex')
-  if (progress.recentProgressEvidence.includes(fingerprint)) return false
-  progress.recentProgressEvidence = [...progress.recentProgressEvidence, fingerprint].slice(-64)
+  if (!verified.length) {
+    const fingerprint = createHash('sha256').update(JSON.stringify([tool, evidence])).digest('hex')
+    if (progress.recentProgressEvidence.includes(fingerprint)) return false
+    fingerprints = [fingerprint]
+  }
+  progress.recentProgressEvidence = [...progress.recentProgressEvidence, ...fingerprints].slice(-64)
   progress.stepsWithoutProgress = 0
-  progress.effectiveProgressCount++
+  if (intermediate) progress.intermediateProgressCount++
+  else progress.effectiveProgressCount++
+  const artifactRefs: Array<{ kind: string; id: string }> = freshVerified.filter(item => item.kind === 'artifact').map(item => ({ kind: item.kind, id: item.identity }))
+  const builtinArtifact = !verified.length ? extractArtifactRef(tool, result) : null
+  if (builtinArtifact) artifactRefs.push(builtinArtifact)
+  if (artifactRefs.length) {
+    progress.artifactProgressCount++
+    progress.verifiedArtifacts = [...progress.verifiedArtifacts, ...artifactRefs.map(item => ({ ...item, tool, at: new Date().toISOString() }))].slice(-40)
+  }
   return true
 }
 
@@ -265,7 +348,7 @@ export function extractArtifactRef(tool: string, result: unknown): { kind: strin
 }
 
 export type LoopGuardVerdict =
-  | { stop: false }
+  | { stop: false; guidance?: { reason: string; strategies: string[]; stepsWithoutProgress: number } }
   | { stop: true; reason: string; blockedCapability?: string; nextAction?: string }
 
 export function evaluateLoopGuard(
@@ -296,7 +379,7 @@ export function evaluateLoopGuard(
       nextAction: dep?.nextAction
     }
   }
-  if (progress.stepsWithoutProgress >= 12) {
+  if (progress.stepsWithoutProgress >= 24) {
     const dependency = progress.blockedDependencies.at(-1)
     return {
       stop: true,
@@ -306,6 +389,14 @@ export function evaluateLoopGuard(
       blockedCapability: dependency?.capability,
       nextAction: dependency?.nextAction
     }
+  }
+  if (progress.stepsWithoutProgress >= 12) {
+    return { stop: false, guidance: {
+      reason: '近期操作尚未产生可核对的新内容。请检查现有回执并调整策略，独立工作仍可继续。',
+      strategies: ['使用已有结果并推进处理或交付', '修正查询或参数，读取尚未取得的新内容',
+        '核对缺少的依赖并改用已授权替代能力', '仅将无法推进的部分标记为阻塞；不要重复不确定写入或绕过用户拒绝'],
+      stepsWithoutProgress: progress.stepsWithoutProgress
+    } }
   }
   return { stop: false }
 }

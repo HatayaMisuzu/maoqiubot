@@ -1,10 +1,17 @@
 {
   "id": "extension-hub",
   "name": "Extension Hub",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "hostApi": 1,
-  "description": "Read-only discovery of public MCP servers and GitHub repositories, plus conservative Maoqiu compatibility checks.",
+  "description": "SDK v1 可选插件；发行版审查的受控后端、明确权限与真实能力状态。现有3个 SDK 工具已经真实读取固定官方 Registry / GitHub；不重复注册搜索器。backend_status 说明发现及既有 plugin 审查安装流程。候选元数据不授予执行权。",
   "entry": "index.mjs",
-  "skills": ["skills/extension-discovery"],
-  "capabilities": ["tools", "network.public", "skills"]
+  "skills": [
+    "skills/extension-discovery"
+  ],
+  "capabilities": [
+    "tools",
+    "network.public",
+    "skills"
+  ],
+  "controlledBackend": true
 }

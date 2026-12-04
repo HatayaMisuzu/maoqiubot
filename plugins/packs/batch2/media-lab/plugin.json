@@ -1,9 +1,15 @@
 {
   "id": "media-lab",
   "name": "Media Lab",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "hostApi": 1,
-  "description": "Media workflow guidance and an isolated FFmpeg, OCR, and ASR adapter backend.",
-  "skills": ["skills/media-lab"],
-  "capabilities": ["skills"]
+  "description": "SDK v1 可选插件；发行版审查的受控后端、明确权限与真实能力状态。真实 FFmpeg/ffprobe 已经接入；支持转换、裁剪、缩放、旋转、抽帧及拼接。新产物通过暂存、禁止覆盖原件并登记附件。依赖缺失时返回具体错误；OCR/ASR 权重下载和转录未接入。",
+  "skills": [
+    "skills/media-lab"
+  ],
+  "capabilities": [
+    "skills",
+    "tools"
+  ],
+  "controlledBackend": true
 }

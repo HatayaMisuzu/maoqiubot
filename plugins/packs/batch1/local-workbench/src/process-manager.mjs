@@ -56,6 +56,9 @@ export class ProcessManager {
     let resolveDone;
     job.done = new Promise(resolve => { resolveDone = resolve; });
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => inherited.test(key)));
+    // The packaged executable is Electron, not node.exe. Only our own canonical
+    // runtime may receive this bootstrap flag; unrelated executables never inherit it.
+    if (process.versions.electron && executable === await realpath(process.execPath)) env.ELECTRON_RUN_AS_NODE = '1';
     const child = spawn(executable, recipe.args, { cwd, env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
     job.child = child; job.pid = child.pid ?? null; this.#jobs.set(id, job);
     const append = (stream, bytes) => {

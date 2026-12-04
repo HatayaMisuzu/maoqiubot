@@ -1,4 +1,4 @@
-"""Class C backend. Explicit local test roots are not MaoQiu authorization grants."""
+"""Independent data core. The release-reviewed host_adapter.py receives actual host grants; standalone roots are not host authorization."""
 from __future__ import annotations
 import csv
 import hashlib

@@ -165,7 +165,7 @@ test('F12–F15/F17: 两批交付 ZIP 经真实宿主安装、目录发现、Sch
   }
   const noPacks = await measureChat(0)
   for (const [index, pack] of packages.entries()) {
-    await f.install(pack, pack.id === 'extension-hub' ? { allowNetwork: true } : { idleTimeoutMs: 200 })
+    await f.install(pack, { allowNetwork: true, idleTimeoutMs: 200 })
     if (index === 5) assert.deepEqual(await measureChat(6), noPacks)
   }
   assert.deepEqual(await measureChat(12), noPacks)

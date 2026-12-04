@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import { lstat, realpath, mkdtemp, rm, readdir, readFile } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep, join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 const fail = message => { throw Error('AUTHORIZATION_DENIED: ' + message); };
 const branchPattern = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,100}$/;
@@ -41,7 +42,7 @@ export class GitWorkbench {
   async #execute(cwd, args, { signal, maxBytes = 262144, timeoutMs = 15000 } = {}) {
     if (this.#closed) throw Error('BACKEND_CLOSED');
     signal?.throwIfAborted();
-    if (!this.#hooks) this.#hooks = await mkdtemp(join(await realpath(this.#root), '.repo-workbench-hooks-'));
+    if (!this.#hooks) this.#hooks = await mkdtemp(join(tmpdir(), 'maoqiu-repo-workbench-hooks-'));
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(PATH|SystemRoot|SystemDrive|WINDIR|TEMP|TMP|LANG|LC_ALL)$/i.test(k)));
     Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_PAGER: '', GIT_OPTIONAL_LOCKS: '0', GIT_ALLOW_PROTOCOL: 'file' });
     return await new Promise((resolveResult, reject) => {
@@ -101,7 +102,16 @@ export class GitWorkbench {
     if (entries.some(name => !name.endsWith('.sample'))) fail('存在仓库 hooks；后端不会执行或静默绕过，请经正式宿主/Agent 工作流处理');
   }
   async status(repo, options) { return this.#execute(await this.#repo(repo, options), ['status', '--porcelain=v1', '--branch', '--untracked-files=normal'], options); }
-  async diff(repo, { staged = false, ...options } = {}) { return this.#execute(await this.#repo(repo, options), ['diff', '--no-ext-diff', '--no-textconv', ...(staged ? ['--cached'] : []), '--'], options); }
+  async changedPaths(repo, { staged = false, ...options } = {}) {
+    const result = await this.#execute(await this.#repo(repo, options), ['diff', '--name-only', '-z', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', ...(staged ? ['--cached'] : []), '--'], options);
+    return result.stdout.split('\0').filter(Boolean);
+  }
+  async diff(repo, { staged = false, paths, ...options } = {}) {
+    if (paths !== undefined && (!Array.isArray(paths) || paths.length > 1000)) throw Error('INVALID_PATHS');
+    const selected = paths?.map(relativeFile);
+    if (selected?.length === 0) return { exitCode: 0, stdout: '', stderr: '' };
+    return this.#execute(await this.#repo(repo, options), ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', ...(staged ? ['--cached'] : []), '--', ...(selected ?? [])], options);
+  }
   async log(repo, { limit = 20, ...options } = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw Error('INVALID_LIMIT');
     return this.#execute(await this.#repo(repo, options), ['log', '--no-show-signature', '--format=%H%x09%aI%x09%s', '-n', String(limit), '--'], options);

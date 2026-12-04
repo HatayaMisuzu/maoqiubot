@@ -1,14 +1,14 @@
 # Media Lab (`media-lab`)
 
-Media Lab separates the installable Skill from a standalone backend. The Skill is importable by the host SDK v1. The backend can be run by a separately authorized orchestrator against explicitly selected input and output roots.
+Media Lab exposes reviewed host-controlled FFmpeg/ffprobe tools and a Skill. The current release resolves authorized input/output roots, cancels the actual process, stages new files without replacing originals, and registers successful artifacts as attachments.
 
 ## Delivery status
 
-- **A — SDK v1 usable subset:** none. The current `ToolContext` has no authorized binary file handles, long-running job control, or host process service, so the package does not register a processing tool.
+- **A — current host subset:** `media_lab__probe`, `media_lab__transform`, and `media_lab__backend_status` use the release-reviewed controlled backend. Ordinary third-party `ToolContext` does not receive arbitrary file or process access.
 - **B — installable configuration/Skill:** the `media-lab` Skill is included in `plugin.json`. It guides use of an already available authorized backend and does not claim that one is connected.
 - **C — independently testable backend:** `src/backend.mjs` wraps system FFmpeg/ffprobe, optional Tesseract, and an optional faster-whisper bridge. The caller must provide selected roots; the backend rejects traversal and symlinks that resolve outside them, refuses overwrite, passes argument arrays without a shell, and accepts cancellation signals.
 
-The backend is not connected to Maoqiu and must not be represented as a production host tool. No model weights, Python environment, FFmpeg, Tesseract, or native image libraries are included in the ZIP.
+The reviewed probe and transformation subset is connected to Maoqiu; OCR/ASR remains outside the exposed subset. No model weights, Python environment, FFmpeg, Tesseract, or native image libraries are included in the ZIP.
 
 ## Supported operations
 
@@ -35,7 +35,7 @@ npm test
 
 The tests create WAV, PNG, and MP4 inputs with the installed FFmpeg; probe and convert audio; resize, crop, and rotate images with pixel-level checks; extract a video frame; check clipped and concatenated audio duration and tone order; reject a real HLS playlist pointing to an existing media segment outside the selected input root; and check path and overwrite rejection. Cancellation is tested both before execution and while a real FFmpeg conversion is running after opening its output. They skip FFmpeg integration tests when FFmpeg or ffprobe is unavailable. They do not simulate OCR/ASR success.
 
-The caller owns operation lifetime and result publication. FFmpeg errors or cancellation can leave an incomplete newly created output file; the adapter preserves it rather than risk deleting a path another process has replaced. Treat an output as usable only after the method resolves successfully. Use a dedicated output workspace per job, remove failed outputs there, and publish validated files through a future host attachment bridge. SDK v1 has no such bridge or persistent process/job manager.
+The caller owns operation lifetime and result publication. FFmpeg errors or cancellation can leave an incomplete newly created output file; the adapter preserves it rather than risk deleting a path another process has replaced. Treat an output as usable only after the method resolves successfully. Use a dedicated output workspace per job, remove failed outputs there, and use the current controlled host adapter, which stages each operation and publishes verified new files through the existing attachment API. Direct standalone callers still own their output lifetime.
 
 ## Host compatibility
 
@@ -43,7 +43,17 @@ The caller owns operation lifetime and result publication. FFmpeg errors or canc
 | --- | --- |
 | SDK `hostApi: 1` Skill import | Supported |
 | Tool registration for media files | Not exposed; host lacks file handles and process lifecycle APIs |
-| Attachment output registration | Not available in SDK v1 |
+| Attachment output registration | Current controlled host adapter publishes verified new outputs; generic third-party SDK v1 gets no arbitrary attachment service |
 | Windows | Node adapter uses argument arrays and Windows builds of the selected tools; Windows execution not tested |
 
 See [DEPENDENCIES.md](DEPENDENCIES.md), [COMPATIBILITY.md](COMPATIBILITY.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## v19 受控宿主接入（0.1.2）
+
+实际工具：`probe / transform`，另有 `backend_status`。
+
+真实 FFmpeg/ffprobe 已经接入；支持转换、裁剪、缩放、旋转、抽帧及拼接。新产物通过暂存、禁止覆盖原件并登记附件。依赖缺失时返回具体错误；OCR/ASR 权重下载和转录未接入。
+
+安装、启用、当前摘要授信、文件根授权、网络授权与依赖就绪分别判断。新增能力不会继承旧摘要权限。`controlledBackend` 仅接受与当前发行版审查字节完全一致的包；旧宿主会明确拒绝不支持的字段。停用/撤权即时停止后续执行，升级或回退均需现有宿主流程核对摘要。
+
+验证入口：仓库 `node --test test/v19-node-backends.test.mjs`（真实隔离宿主+真实后端；模型决策为 fixture，外部账户不使用生产凭据）。

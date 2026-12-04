@@ -1,1 +1,13 @@
-{"name":"maoqiu-repo-workbench","version":"1.0.1","private":true,"type":"module","license":"MIT","engines":{"node":">=22.18.0"},"scripts":{"test":"node --test tests/repo.test.mjs"}}
+{
+  "name": "maoqiu-repo-workbench",
+  "version": "1.0.2",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test tests/repo.test.mjs"
+  }
+}

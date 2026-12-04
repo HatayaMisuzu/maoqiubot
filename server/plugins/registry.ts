@@ -13,6 +13,8 @@ export function validateSchema(schema:object):ValidateFunction{
   finally{validator.removeSchema(schema)}
 }
 export type ToolEntry<Context>=ChatToolDefinition&{
+  /** Host-assigned only for audited, non-overwriting derived file outputs. */
+  controlledRoutineWrite?:boolean;
   allowed?(context:Context):boolean;
   confirm?:boolean|((args:Record<string,unknown>)=>boolean);
   async?:boolean;

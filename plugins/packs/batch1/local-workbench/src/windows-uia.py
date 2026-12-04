@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from ctypes import wintypes
 
 
 def fail(code, message):
@@ -49,6 +50,29 @@ def perform(request):
     if not pids or any(type(pid) is not int or pid <= 0 for pid in pids):
         fail("AUTHORIZATION_DENIED", "Explicit authorized process IDs required")
     available()
+    process_times = grants.get("processTimes")
+    if process_times is not None:
+        if not isinstance(process_times, dict):
+            fail("AUTHORIZATION_DENIED", "Process identity grant is invalid")
+        kernel = ctypes.windll.kernel32
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4)]
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        for pid in pids:
+            process = kernel.OpenProcess(0x1000, False, pid)
+            if not process:
+                fail("AUTHORIZATION_DENIED", "Authorized process no longer exists")
+            try:
+                created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+                if not kernel.GetProcessTimes(process, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                    fail("AUTHORIZATION_DENIED", "Cannot verify process identity")
+                ticks = str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+                if process_times.get(str(pid)) != ticks:
+                    fail("AUTHORIZATION_DENIED", "Process start identity changed; obtain a fresh owner grant")
+            finally:
+                kernel.CloseHandle(process)
     from pywinauto import Desktop
     desktop = Desktop(backend="uia")
     if action == "windows":
@@ -119,5 +143,8 @@ if __name__ == "__main__":
         result = perform(json.loads(line))
         print(json.dumps({"ok": True, "data": result}, ensure_ascii=False))
     except Exception as error:
-        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
+        code, _, detail = str(error).partition(":")
+        if not code.replace("_", "").isupper():
+            code, detail = "UIA_FAILED", "UIA operation failed; refresh the authorized test window"
+        print(json.dumps({"ok": False, "error": {"code": code, "message": detail.strip()}}, ensure_ascii=False))
         sys.exit(1)

@@ -1,39 +1,32 @@
-# Data Lab 1.0.0
+# Data Lab 1.0.2
 
-| 模块 | 状态 | 实际能力 |
-| --- | --- | --- |
-| chart_spec | A | 纯输入小数据生成内联 Vega-Lite6声明，无文件/网络/表达式执行 |
-| data-analysis Skill | B | 复用data_process与现有deliverable流程，定义可复现分析和交付工作流 |
-| src/backend.py / DataLab | C | 真实DuckDB内存表、CSV/TSV/JSON/Parquet/XLSX导入、诊断、SQL连接/去重/条件透视/统计/回归/窗口时间序列、限量结果与显式确认JSON导出 |
-| Polars / render_chart | C 可选 | 已导入结果的DataFrame空值诊断，受限内联Vega-Lite静态SVG/PNG真实渲染 |
-| 宿主文件/附件/长任务桥 | C 未接入 | 不注册SQL/Python/文件工具，不返回虚假附件ID；等待受控句柄、任务与交付登记接口 |
+此版本保留 `chart_spec` 和标准 Skill，并通过发行版受审查的 `controlledBackend` 接入真实 Python 数据后端。导入、安装、启用、代码授信、目录授权和依赖就绪是不同状态；导入不会安装 Python 或联网下载依赖。
 
-安装包只包含源码、Skill、测试、锁和说明，不带Python环境、DuckDB原生库或模型。`plugin.json`根部，hostApi1；A仅Node内置可直接导入。SDK没有本地目录授权服务；C的explicit root仅为独立测试工作区约束，不等同于毛球授权。
+| 能力 | 原能力 | 当前宿主入口 | 权限与状态 |
+| --- | --- | --- | --- |
+| 内联图表规范 | 纯计算 SDK 工具 | `data_lab__chart_spec` | 无文件或网络权限 |
+| CSV/TSV/JSON/Parquet/XLSX 查询、筛选、聚合、统计与连接 | 独立 DataLab | `data_lab__query_files` | 当前主体 readRoots；只读 SELECT；可显式授权后台 |
+| JSON 与 SVG/PNG 图表 | 独立导出/渲染 | `data_lab__export_analysis` | readRoots + writeRoots；独占新建、真实哈希与可下载附件 |
+| 现有表格/交付物协作 | Skill | `data_process`、`deliverable_create` | 复用现有工具及其权限 |
+| 科学 FITS、任意 Python/UDF、超大数据 | 未实现 | 不注册 | 不宣称可用 |
 
-在本包外创建Python3.12+虚拟环境，人工审查锁后运行（Windows用venv/Scripts/python.exe）：
+在宿主外准备 Python 3.12+ 环境，并审查本包锁文件后安装：
 
-```sh
-python3 -m venv /absolute/authorized/workspace/data-venv
-/absolute/authorized/workspace/data-venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.lock
-# 可选，按需准备；不与插件导入绑定
-/absolute/authorized/workspace/data-venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-optional.lock
+```powershell
+python -m venv C:\YourWorkspace\data-env
+C:\YourWorkspace\data-env\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r requirements.lock -r requirements-optional.lock
 ```
 
-独立使用示例（Python从src加入导入路径；实际文件位于明确的测试根）：
+由所有者在插件配置中设置 `pythonExecutable` 为该解释器绝对路径；未设置时使用系统 Python。模型不能传入解释器、命令或任意程序。图表需要 optional 锁中的 vl-convert；纯查询不需要图表依赖。
 
-```python
-from backend import DataLab
-with DataLab('/absolute/authorized/test-directory') as lab:
-    lab.load('sales', 'sales.csv')
-    # 所有数据集必须在首次query/diagnose之前导入
-    report = lab.query('SELECT region, sum(amount) AS total FROM sales GROUP BY region')
-    lab.export_json(report, 'analysis.json', confirmed=True)
+示例：先向主聊授权专用测试目录，再发现并调用 `data_lab__query_files`：
+
+```json
+{"readRoot":0,"datasets":[{"name":"sales","path":"sales.csv"}],"sql":"SELECT team, SUM(units * price) AS revenue FROM sales GROUP BY team ORDER BY team"}
 ```
 
-每个结果附输入SHA256、原始SQL与引擎版本。query只允许一个SELECT，主查询前关闭external_access并锁配置，禁止扩展自动安装/加载、Python replacement scan和任意UDF；无shell或Python执行接口。仅内存数据库，128MB内存、禁磁盘溢出、2个引擎线程。单会话按顺序调用；取消线程仅调用DuckDB interrupt。每文件16MiB、最多200000行/256列；结果最多1000行/512KiB，显式truncated，不伪称完整结果。SQL超时/取消后连接可复用。
+导出时另选 `writeRoot`、不存在的 `output: "analysis.json"`，以及可选 `chart: {"x":"team","y":"revenue","output":"analysis.png"}`。回执中的附件 ID 来自宿主实际登记，不是预期文件名。输入最多每文件 16 MiB、200000 行/256 列；模型只收到有界预览。导入快照位于宿主临时目录，不向只读源目录写入。SQL 在加载后封闭外部访问，禁止扩展自动安装、Python replacement scan、任意 UDF 与外部文件函数。
 
-输入先验证路径/链接/硬链接/Windows危险路径，再在root中建立临时快照；导入结束删除快照，close回收目录与连接。DuckDB导入和XLSX逐行转换响应取消；XLSX还限制解压64MiB、2,000,000个矩阵单元格，避免稀疏尺寸声明触发大规模空单元格展开。不要把该Python路径检查称为OS沙箱；对恶意同用户进程的竞争替换未提供内核级隔离。root必须是专用可信工作区。XLSX读首个sheet，data_only读取公式缓存，不计算公式，不执行宏；外部关系/宏和膨胀超限拒绝。类型按DuckDB自动推断，诊断后应核对单位/日期；复杂嵌套值和Decimal/日期结果序列化为可解释文本，不宣称完整科学数据类型保真。
+后台需所有者按当前摘要、项目、主体和具体工具执行 `grant_background`，并在 Goal/Automation 显式选择 `data_lab__query_files`；内部小毛球还需相同目录与插件授权。派生文件输出可在现有高自主 routineWrites 策略中运行；不会因此授予账号、网络或覆盖权限。停用、撤权、摘要改变或取消会中止调用；升级不继承旧摘要后台授权，回退不恢复撤销权限。
 
-图表渲染只允许简单bar/line/point和内联有限标量，不允许外部URL、表达式、变换或任意Vega程序；静态渲染器不是SDK工具。科学栈/FITS/复杂模型不在默认包。
-
-测试：`node --test tests/chart.test.mjs`；工作区运行Python命令见TEST_REPORT.md。统一真实宿主验收由HOST_ACCEPTANCE.json记录。Windows、超大数据、生产授权句柄与长期任务分页未验证；跨平台仅依据官方wheel可用性列兼容，不冒称实测。
+当前真实 Windows 验收：Node 22.22.3、Python 3.13，CSV 非平凡汇总、真实图像/JSON、附件下载、越界和外部 SQL 拒绝；真实 Worker 连续超过12步和后台内部小毛球用例见仓库 `test/v19-python-backends.test.mjs`、`test/v19-plugin-progress.test.mjs`。独立后端测试和历史 Linux 证据见 TEST_REPORT.md。没有 OS 级恶意代码隔离；需要可信专用根，不承诺抵御同一 OS 用户恶意并发换目录。停用/卸载/回退沿用插件管理器，独立环境由所有者管理。

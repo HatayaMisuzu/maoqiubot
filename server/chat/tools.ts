@@ -471,7 +471,7 @@ export function toolCall(c: Core, name: string, raw: string, pluginAuthorization
   }
   let confirm = needsConfirmation && !routineWrite(c, name, args)
   if (c.actor === 'subbot') {
-    if (confirm && subbotDirectGrantedTools.has(name)) {
+    if (confirm && (subbotDirectGrantedTools.has(name) || entry.controlledRoutineWrite === true)) {
       confirm = false
     } else if (confirm && c.principal?.instructionOrigin !== 'user_direct') {
       fail('这项操作超出小毛球自主授权范围，须由所有者或毛球明确确认', 403)

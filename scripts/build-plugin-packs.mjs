@@ -3,12 +3,12 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { zipSync } from 'fflate'
-import { tree } from '../server/plugins/files.ts'
+import { fingerprint } from '../server/plugins/files.ts'
+import { packFiles } from '../server/plugins/pack-files.ts'
 
 const source = fileURLToPath(new URL('../plugins/packs/', import.meta.url))
 const checksum = bytes => createHash('sha256').update(bytes).digest('hex')
 const zip = entries => Buffer.from(zipSync(entries, { mtime: new Date(2000, 0, 1), level: 9 }))
-const excludedFromRelease = /^(?:tests?|__pycache__|\.tools|\.work|\.test-.*|.*\.(?:pyc|exe|dll|sqlite|db))$/i
 
 export function buildPluginPacks(outputDirectory) {
   const original = JSON.parse(readFileSync(join(source, 'original-packages.json'), 'utf8'))
@@ -19,15 +19,23 @@ export function buildPluginPacks(outputDirectory) {
     const entries = {}
     const manifest = []
     for (const name of readdirSync(join(source, batch)).sort()) {
-      const files = tree(join(source, batch, name), item => excludedFromRelease.test(item))
-      const { id, version } = JSON.parse(files.get('plugin.json').toString('utf8'))
+      const files = packFiles(join(source, batch, name))
+      const plugin = JSON.parse(files.get('plugin.json').toString('utf8'))
+      const { id, version } = plugin
       if (id !== name) throw new Error(`Plugin folder differs from ID: ${name}`)
       const input = original.plugins.find(item => item.batch === batch && item.id === id)
       if (!input) throw new Error(`Missing original package record: ${id}`)
       const filename = `${id}-${version}.zip`
       const archive = zip(Object.fromEntries(files))
+      if (!files.has('LICENSE')) throw new Error(`Missing plugin license: ${id}`)
       const record = { ...input, originalVersion: input.version, originalSha256: input.sha256,
-        version, filename, sha256: checksum(archive) }
+        version, filename, sha256: checksum(archive), bytes: archive.length,
+        contentDigest: fingerprint(files), hostApi: plugin.hostApi, capabilities: plugin.capabilities,
+        requires: plugin.requires ?? [], skills: plugin.skills ?? [],
+        permissions: { codeTrust: Boolean(plugin.entry || plugin.controlledBackend), network: plugin.capabilities.filter(cap => cap.startsWith('network.')),
+          background: 'separate-owner-grant', filesAndAccounts: 'operation-specific-authorization' },
+        dependencies: [...files.keys()].filter(path => /^(?:requirements.*\.(?:lock|txt)|package-lock\.json|runtime-lock\.json|DEPS_LOCK\.md|LOCKED-DEPENDENCIES\.md)$/.test(path)),
+        files: [...files].map(([path, bytes]) => ({ path, bytes: bytes.length, sha256: checksum(bytes) })) }
       manifest.push(record)
       writeFileSync(join(outputDirectory, filename), archive)
       entries[filename] = archive
@@ -37,9 +45,10 @@ export function buildPluginPacks(outputDirectory) {
     const filename = `maoqiubot-v19-plugins-${batch}.zip`
     const archive = zip(entries)
     writeFileSync(join(outputDirectory, filename), archive)
-    bundles.push({ filename, sha256: checksum(archive) })
+    bundles.push({ filename, sha256: checksum(archive), bytes: archive.length })
   }
-  const release = { original: { archive: original.archive, sha256: original.sha256 }, bundles,
+  const release = { schemaVersion: 1, source: 'HatayaMisuzu/maoqiubot/plugins/packs',
+    original: { archive: original.archive, sha256: original.sha256 }, bundles,
     packages: packages.map(({ path, ...record }) => record) }
   writeFileSync(join(outputDirectory, 'plugin-packs.json'), JSON.stringify(release, null, 2) + '\n')
   return { packages, bundles }

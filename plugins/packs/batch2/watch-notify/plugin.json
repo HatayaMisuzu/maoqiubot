@@ -1,20 +1,37 @@
 {
   "id": "watch-notify",
   "name": "Watch & Notify",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "hostApi": 1,
-  "description": "Host metadata event relay and scoped checker, monitoring Skill, plus isolated file-watch and webhook backends pending host authorization bridges.",
+  "description": "SDK v1 可选插件；发行版审查的受控后端、明确权限与真实能力状态。既有事件适配器与条件检查器继续承接 Automation；新增有限时单文件监听并按内容摘要去重，完成/超时/取消回收监听。未建立隐藏常驻目录监听或生产外部通知。",
   "entry": "src/host-events.js",
-  "skills": ["skills/watch-notify"],
-  "capabilities": ["skills", "events", "event_adapters", "condition_checkers"],
+  "skills": [
+    "skills/watch-notify"
+  ],
+  "capabilities": [
+    "skills",
+    "events",
+    "event_adapters",
+    "condition_checkers",
+    "tools"
+  ],
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
     "properties": {
       "forwardedTypes": {
-        "type": "array", "maxItems": 3, "uniqueItems": true,
-        "items": { "enum": ["tool.finished", "task.communication", "task.delivery"] }
+        "type": "array",
+        "maxItems": 3,
+        "uniqueItems": true,
+        "items": {
+          "enum": [
+            "tool.finished",
+            "task.communication",
+            "task.delivery"
+          ]
+        }
       }
     }
-  }
+  },
+  "controlledBackend": true
 }

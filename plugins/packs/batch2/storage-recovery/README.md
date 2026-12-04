@@ -1,6 +1,6 @@
 # Storage & Recovery
 
-This package provides a standard Skill and reviewable connection plan for rclone transfers and restic snapshots, plus a separately tested local CLI backend. It registers **no native tool** because Maoqiu SDK v1 has no file-scope authorization, credential proxy, asynchronous process manager, or background authorization bridge.
+This package provides a standard Skill, `storage_recovery__inventory`, `storage_recovery__local_backup`, and `storage_recovery__backend_status`. The current release-reviewed adapter applies real file scope, cancellation, and credential-reference checks while ordinary third-party SDK v1 code receives no arbitrary host access.
 
 ## Delivery status
 
@@ -36,12 +36,22 @@ All fixtures are created under this package's `.test-work/` directory and remove
 
 The test password is synthetic fixture data, not a real account credential. The backend accepts a secret only through the supplied `passwordProvider`, passes it to restic through a stripped child environment, and never returns it in receipts or includes it in argv. No credential is stored in this source package or its reports.
 
-Every operation calls the provided authorization callback again. Aborted operations do not start a child; in-flight cancellation terminates the child. No real host permission bridge exists, so production account and directory authorization remain unresolved and no tools are exposed.
+Every operation calls the provided authorization callback again. Aborted operations do not start a child; in-flight cancellation terminates the child. The controlled host adapter rechecks current file roots and plugin/principal authorization. Production cloud accounts remain unconfigured and cloud synchronization is not exposed.
 
 The caller must retain the original backup receipt to use content-only recovery. Snapshot ID, source-root scope, destination scope, path validation, byte count and hash are checked. Recovery refuses an existing destination, and a mismatch removes only the newly created recovery directory and reports failure. File-content recovery has a 16 MiB per-file, 64 MiB total, and 1000-file budget. This is a small local adapter, not an unrestricted storage service or OS sandbox; callers must own the workspace exclusively while an operation runs.
 
-Cloud listings/transfers, S3/Drive/OneDrive/WebDAV authentication, production automation, retention deletion, Windows execution, and complete metadata restore are not validated. See [TEST_REPORT.md](TEST_REPORT.md) for real test results and the failed metadata-restore attempt.
+Cloud listings/transfers, S3/Drive/OneDrive/WebDAV authentication, production automation, retention deletion, and complete metadata restore are not validated. The historical [TEST_REPORT.md](TEST_REPORT.md) records the original Linux run and failed metadata-restore attempt; the v19 Windows host and isolated CLI reruns are described below.
 
 ## License and dependencies
 
 This authored package is MIT licensed; [LICENSE](LICENSE). No npm runtime dependency, Python environment, native binary, runtime or model is bundled. rclone is MIT; restic is BSD-2-Clause. Exact-version license texts were inspected but those binaries are not redistributed. Read [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) before bundling any future external build.
+
+## v19 受控宿主接入（1.0.3）
+
+实际工具：`inventory / local_backup`，另有 `backend_status`。
+
+授权目录 SHA-256 清单以及真实本地 rclone copy、restic init/backup/snapshots/check/restore_contents 已接入。CLI 必须由所有者单独安装配置；密钥仅引用 MAOQIU_PLUGIN_KEY_*，不返回秘密。递归读取在计算摘要或启动备份前拒绝硬链接，防止普通文件名借用授权根外内容；同时拒绝云端路径、凭据、活跃数据库、目录重叠和覆盖恢复。内容恢复不等于元数据恢复。本轮 Windows x64 已通过真实宿主聊天、隔离 rclone/restic 备份/增量/恢复及取消测试；生产云账户未使用。
+
+安装、启用、当前摘要授信、文件根授权、网络授权与依赖就绪分别判断。新增能力不会继承旧摘要权限。`controlledBackend` 仅接受与当前发行版审查字节完全一致的包；旧宿主会明确拒绝不支持的字段。停用/撤权即时停止后续执行，升级或回退均需现有宿主流程核对摘要。
+
+验证入口：仓库 `node --test test/v19-node-backends.test.mjs`（真实隔离宿主+真实后端；模型决策为 fixture，外部账户不使用生产凭据）。

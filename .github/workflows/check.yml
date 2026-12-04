@@ -16,17 +16,32 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: npm
       - run: npm ci
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install pinned isolated plugin backend dependencies
+        run: |
+          python -m venv build/v19-plugin-env
+          build/v19-plugin-env/Scripts/python.exe -m pip install --only-binary=:all: --require-hashes -r plugins/packs/batch1/data-lab/requirements.lock -r plugins/packs/batch1/data-lab/requirements-optional.lock -r plugins/packs/batch1/document-studio/requirements.lock
       - run: npm run check
       - run: npm run check:unused
       - run: npm run format:check
       - run: npx playwright install chromium --only-shell
       - run: npm test
       - run: npm run test:e2e
+      - run: node scripts/build-plugin-packs.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: maoqiubot-v19-plugin-packs
+          path: build/plugin-packs/
+          if-no-files-found: error
+          retention-days: 30
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

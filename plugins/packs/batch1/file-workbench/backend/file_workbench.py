@@ -1,4 +1,4 @@
-"""C-only local backend. Explicit root is a caller grant; never an SDK tool.
+"""Independent local core. host_adapter.py is invoked through actual scoped host authorization; standalone roots alone are not SDK grants.
 
 The root must be controlled by the caller (no hostile concurrent OS writers).
 Python APIs cannot provide a portable handle-relative Windows security sandbox.

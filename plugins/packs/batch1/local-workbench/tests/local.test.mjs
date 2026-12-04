@@ -74,10 +74,14 @@ test('Windows worker refuses unsupported platform, ungranted actions and passwor
   const script = fileURLToPath(new URL('../src/windows-uia.py', import.meta.url));
   for (const request of [{ action: 'shell', grants: { actions: ['shell'], pids: [1] } }, { action: 'windows', grants: { pids: [1] } }]) {
     const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-B', script], { input: JSON.stringify(request), encoding: 'utf8' });
-    assert.equal(result.status, 1); assert.match(JSON.parse(result.stdout).error, /AUTHORIZATION_DENIED|UNSUPPORTED_ACTION/);
+    assert.equal(result.status, 1);
+    const receipt = JSON.parse(result.stdout);
+    assert.equal(receipt.ok, false);
+    assert.match(receipt.error.code, /^(?:AUTHORIZATION_DENIED|UNSUPPORTED_ACTION)$/);
+    assert.equal(typeof receipt.error.message, 'string');
   }
   if (process.platform !== 'win32') {
     const result = spawnSync('python3', ['-B', script], { input: JSON.stringify({ action: 'windows', grants: { actions: ['windows'], pids: [1] } }), encoding: 'utf8' });
-    assert.match(JSON.parse(result.stdout).error, /PLATFORM_UNAVAILABLE/);
+    assert.equal(JSON.parse(result.stdout).error.code, 'PLATFORM_UNAVAILABLE');
   }
 });

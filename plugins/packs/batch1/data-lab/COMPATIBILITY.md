@@ -1,15 +1,14 @@
-# 兼容矩阵
+# 当前兼容与验收矩阵
 
-| 组合 | 验证/限制 |
+| 项目 | 当前状态 |
 | --- | --- |
-| MaoQiu3331b32 / hostApi1 | A+B真实隔离宿主导入及生命周期见HOST_ACCEPTANCE.json |
-| Node24.22.1 Linux x64 | A已独立测试 |
-| Node22.18+ Windows x64 | SDK理论兼容，未实机 |
-| Python3.12.3 Linux x64 / DuckDB2.0.1 | C真实CSV/JSON/Parquet/XLSX、SQL、拒绝、取消、释放已测 |
-| XLSX输入形状 | 最多200,001行、256列且不超过2,000,000个矩阵单元格；稀疏超大矩阵拒绝 |
-| Python3.12+ Windows x64 | 官方wheel可用性见证据，未实机；Python根目录路径/文件竞争限制需实机复核 |
-| Polars2.2.0 | 可选真实空值计算已测，不开放任意Python/UDF |
-| vl-convert1.9.0.post1 / Vega-Lite6.4 | 可选真实SVG和PNG渲染已测，仅简单内联声明 |
-| XLSX公式/多sheet/宏 | 首sheet缓存值，无公式计算；宏/外链拒绝，多sheet选择未实现 |
-| 科学FITS/复杂模型/大结果附件/长期任务 | 未实现或宿主缺桥，未注册假工具 |
-| 卸载 | A/B由宿主撤销；C由context manager释放内存连接/临时快照；独立venv由操作者管理，不由插件删除 |
+| 发行版宿主 | SDK hostApi 1；另需支持 optional controlledBackend 契约的本轮宿主；旧宿主明确拒绝未知清单属性 |
+| 可信代码边界 | 固定发行内容摘要与代码授信同时核对；第三方自报同ID不能进入主进程适配 |
+| Windows x64 | 本轮 Node22.22.3 / Python3.13 真实主聊后端用例通过；逐操作见 README 与仓库测试 |
+| Linux/macOS | 原独立后端历史测试见 TEST_REPORT.md；本轮宿主未在这些平台重新实测，不套用Windows结果 |
+| 目录权限 | 实时读取当前主体read/writeRoots、项目与来源revision；拒绝越界/链接/受保护资料，写不隐含读 |
+| 取消/依赖 | 进程取消/超时区分；依赖按调用检查，不自动下载；操作失败不冒充产物 |
+| 升级/回退 | 必须重审当前摘要；不转移旧后台授权，不复活显式停用或撤权 |
+| 完整能力与剩余缺口 | README能力表；仅已列宿主入口算直接工具，原独立API不自动算接入 |
+
+历史证据文件保留其原日期、平台与测试口径。当前真实组合测试在 `test/v19-python-backends.test.mjs`，后台与长任务测试在 `test/v19-plugin-progress.test.mjs`。本机文件/进程权限代理不是OS级恶意代码沙箱。

@@ -37,7 +37,7 @@ import { getTeam } from '../subbots/teams.ts'
 import { agedSubbotWork, claimSubbotExecution, describeBudgetSource, resolveEffectiveBudget } from './subbot-execution.ts'
 import { effectiveDataSharing, subbotPrincipal, systemMainPrincipal, type BackgroundAuthorization, type SpaceDeliveryAuth } from './principal.ts'
 import { homeApi } from '../home/index.ts'
-import { classifyToolError, emptyExecutionProgress, evaluateLoopGuard, recordToolProgress, type ExecutionProgressState } from './execution-guard.ts'
+import { classifyToolError, emptyExecutionProgress, evaluateLoopGuard, isEmptyToolResult, recordToolProgress, type ExecutionProgressState } from './execution-guard.ts'
 
 function backgroundToolFailure(progress: ExecutionProgressState, tool: string, args: string, error: unknown, clock: number) {
   const reason = error instanceof Error ? error.message : String(error)
@@ -48,9 +48,19 @@ function backgroundToolFailure(progress: ExecutionProgressState, tool: string, a
   progress.consecutiveSameError = progress.repeatedErrorCounts[key]
   if (capability || category === 'permission_denied') {
     progress.blockedDependencies = [...progress.blockedDependencies.filter(item => item.tool !== tool),
-      { tool, capability: capability ?? tool, reason, nextAction: hint, at: new Date(clock).toISOString() }].slice(-20)
+      { tool, capability: capability ?? tool, reason, category, artifactsAtFailure: progress.artifactProgressCount,
+        nextAction: hint, at: new Date(clock).toISOString() }].slice(-20)
   }
   return { tool, ok: false, error: reason, category, hint }
+}
+
+function backgroundDependencyStatus(progress: ExecutionProgressState) {
+  const blocked = progress.blockedDependencies
+  const reason = blocked.length ? '[宿主核对：仍有未解决的能力阻塞] ' + blocked.map(item => `${item.capability}：${item.reason}。${item.nextAction}`).join('；') : null
+  // Permission withdrawal is never cured by writing an unrelated success note.
+  const mayUseVerifiedAlternative = blocked.length > 0 && blocked.every(item =>
+    item.category === 'unavailable_or_unconfigured' && progress.artifactProgressCount > (item.artifactsAtFailure ?? progress.artifactProgressCount))
+  return { reason, mayUseVerifiedAlternative }
 }
 type SourceCheckRecord = {
   tool: string
@@ -966,7 +976,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         },
         availableTools: enabledTools,
         authoritativeSpecs: specSnapshot,
-        toolBudget: { used: steps, softLimit: maxSteps, hardLimit: maxSteps },
+        toolBudget: { used: steps, softLimit: maxSteps, hardLimit: maxSteps, ...(guard.guidance ? { loopGuard: guard } : {}) },
         toolResults, exchanges, project, memory,
         explicitMaterials: [], sharedMaterialIds: [], attachments: [], rawAttachments: [],
         tasks, instances, recentWeb: [],
@@ -1089,7 +1099,12 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         }
         progress.consecutiveSameError = 0
         progress.blockedDependencies = progress.blockedDependencies.filter(item => item.tool !== toolName)
-        if (recordToolProgress(progress, toolName, parsedToolArgs, res)) progress.repeatedErrorCounts = {}
+        if (recordToolProgress(progress, toolName, parsedToolArgs, res, { readOnly: call.retrySafe })) {
+          progress.repeatedErrorCounts = {}
+          progress.consecutiveEmptyOrReplay = 0
+        } else {
+          progress.consecutiveEmptyOrReplay = isEmptyToolResult(toolName, res) ? progress.consecutiveEmptyOrReplay + 1 : 0
+        }
         message(db, thread.id, 'system', 'tool', `${toolName} · 自动任务已执行`, { replyTo: current.id, tool: toolName, ok: true, automation: true })
         const outcome = { tool: toolName, ok: true, result: res }
         if (decision.nativeCall) exchanges.push({ call: decision.nativeCall as ToolCall, result: outcome })
@@ -1130,20 +1145,26 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         deliveryReport = verified.report
         deliveryFailure = verified.failedReason
       }
-      const effectiveSummary = deliveryFailure ? `${finalText}\n[宿主交付核验未通过] ${deliveryFailure}` : finalText
+      const dependencyStatus = backgroundDependencyStatus(progress)
+      const verifiedAlternative = dependencyStatus.mayUseVerifiedAlternative && deliveryReport?.verifiedByHost === true &&
+        !deliveryFailure && deliveryReport.status === 'delivered'
+      const dependencyFailure = dependencyStatus.reason && !verifiedAlternative ? dependencyStatus.reason : null
+      const deliverySummary = deliveryFailure ? `${finalText}\n[宿主交付核验未通过] ${deliveryFailure}` : finalText
+      const effectiveSummary = dependencyStatus.reason ? `${deliverySummary}\n${dependencyStatus.reason}` : deliverySummary
       const digest = createHash('sha256').update(effectiveSummary).digest('hex').slice(0, 16)
       message(db, thread.id, 'assistant', 'message', effectiveSummary, {
         replyTo: current.id, model: provider.name, scheduleId: schedule.id, occurrenceId: occ.id, executorBotId, automation: true,
         ...(deliveryReport ? { delivery: deliveryReport } : {}),
         ...(progress.blockedDependencies.length ? { blockedDependencies: progress.blockedDependencies } : {}),
+        ...(verifiedAlternative ? { partial: true, verifiedAlternative: true } : {}),
         specVersions: specSnapshot?.versions ?? [], specVersionDigest: specSnapshot?.versionDigest ?? null
       }, [], null, subbot ? { sender: { kind: 'subbot', id: subbot.id }, type: 'message' } : undefined)
       recordScheduleUsage(db, schedule.id, { runs: 1, modelCalls, toolSteps: steps, usage: totalUsage, unknownUsageCalls })
       const liveSchedule = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', schedule.id))
       const usageLimit = liveSchedule ? isScheduleBudgetExceeded(liveSchedule.budgetConfig, liveSchedule.budgetUsed) : null
       const budgetReason = usageLimit ?? turnBudgetLimit
-      const occurrenceStatus = budgetReason ? 'budget_paused' : deliveryFailure || toolBlock ? 'failed' : 'completed'
-      const finalError = budgetReason ?? deliveryFailure ?? toolBlock
+      const occurrenceStatus = budgetReason ? 'budget_paused' : deliveryFailure || toolBlock || dependencyFailure ? 'failed' : 'completed'
+      const finalError = budgetReason ?? deliveryFailure ?? toolBlock ?? dependencyFailure
       db.prepare(`
         UPDATE automation_occurrences
         SET status=?, finishedAt=?, taskId=?, runId=?, resultSummary=?, resultDigest=?, usageJson=?, deliveryJson=?, modelCallsUsed=?, error=?
@@ -1488,7 +1509,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         },
         availableTools: enabledTools,
         authoritativeSpecs: specSnapshot,
-        toolBudget: { used: steps, softLimit: maxSteps, hardLimit: maxSteps },
+        toolBudget: { used: steps, softLimit: maxSteps, hardLimit: maxSteps, ...(guard.guidance ? { loopGuard: guard } : {}) },
         toolResults, exchanges, project, memory,
         experiences: (thread.projectId ? mayShareProject && (!subbot || subbot.permissions.allowHomeRead) : maySharePersonal)
           ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, query: `${goal.title} ${goal.goalText}`, includeGlobal: maySharePersonal, limit: 5 })
@@ -1624,7 +1645,12 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           if (call.async) recheck()
           progress.consecutiveSameError = 0
           progress.blockedDependencies = progress.blockedDependencies.filter(item => item.tool !== toolName)
-          if (recordToolProgress(progress, toolName, JSON.parse(argsStr), res)) progress.repeatedErrorCounts = {}
+          if (recordToolProgress(progress, toolName, JSON.parse(argsStr), res, { readOnly: call.retrySafe })) {
+            progress.repeatedErrorCounts = {}
+            progress.consecutiveEmptyOrReplay = 0
+          } else {
+            progress.consecutiveEmptyOrReplay = isEmptyToolResult(toolName, res) ? progress.consecutiveEmptyOrReplay + 1 : 0
+          }
           if (toolName === 'goal_maintenance_action' && res?.id) {
             spawnedSubgoalIds.push(String(res.id))
           }
@@ -1761,11 +1787,22 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       }
     }
 
+    const dependencyStatus = backgroundDependencyStatus(progress)
+    if (dependencyStatus.reason && ['reply', 'propose_complete', 'hibernate'].includes(finalOutcome.action)) {
+      const claims = finalOutcome.evidenceClaims ?? []
+      const verifiedAlternative = finalOutcome.action === 'propose_complete' && dependencyStatus.mayUseVerifiedAlternative &&
+        claims.some((claim: any) => progress.verifiedArtifacts.some(artifact => artifact.id === claim.refId))
+      finalOutcome = { ...finalOutcome, action: verifiedAlternative ? finalOutcome.action : 'block',
+        summary: verifiedAlternative ? `${finalOutcome.summary}\n${dependencyStatus.reason}` : `${dependencyStatus.reason}\n${finalOutcome.summary}` }
+      terminalReply = { text: finalOutcome.summary, action: finalOutcome.action }
+    }
     recheck()
     const outcome = finalOutcome
     transaction(db, () => {
       if (terminalReply) message(db, thread.id, 'assistant', 'message', terminalReply.text, {
-        replyTo: current.id, model: provider.name, goalId: goal.id, iterationId: iter.id, executorBotId, action: terminalReply.action, specVersions: specSnapshot?.versions ?? [], specVersionDigest: specSnapshot?.versionDigest ?? null
+        replyTo: current.id, model: provider.name, goalId: goal.id, iterationId: iter.id, executorBotId, action: terminalReply.action,
+        ...(progress.blockedDependencies.length ? { blockedDependencies: progress.blockedDependencies } : {}),
+        specVersions: specSnapshot?.versions ?? [], specVersionDigest: specSnapshot?.versionDigest ?? null
       }, [], null, subbot ? { sender: { kind: 'subbot', id: subbot.id }, type: 'message' } : undefined)
       opts.onGoalOutcome?.(goal.id, iter.id, goal.revision, outcome)
       db.prepare("UPDATE chat_jobs SET status='done' WHERE id=?").run(job.id)

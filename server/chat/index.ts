@@ -16,9 +16,9 @@ import { approvalTtlForTool, approvalTurnScopeKey, checkObjectRevisionMismatch, 
 import type { Operation } from './approval.ts'
 import {
   classifyToolError,
+  canRefreshReadReceipt,
   ensureExecutionProgress,
   evaluateLoopGuard,
-  extractArtifactRef,
   isEmptyToolResult,
   recordToolProgress
 } from './execution-guard.ts'
@@ -334,7 +334,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             }
             const emptyResult=isEmptyToolResult(tool,result)
             const messageId=message(db,thread.id,'system','tool',tool+' · 已执行',
-              {...evidence,ok:true,executed:true,replayed:false,emptyResult,stateRevision:stateRevisionKey(),
+              {...evidence,ok:true,executed:true,replayed:false,emptyResult,stateRevision:stateRevisionKey(),executedAt:Date.now(),
                 resultId:result?.id??result?.taskId??result?.task?.id??null,
                 result:smallResult(result),...(web?{webResult:result}:{}),workThreadId:result?.workThreadId??result?.thread?.id,
                 ...(createdProjectId||result?.projectId&&result?.spaceId
@@ -356,12 +356,10 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           progress.actualExecutions++
           const emptyResult=isEmptyToolResult(tool,result)
           progress.blockedDependencies=progress.blockedDependencies.filter(dependency=>dependency.tool!==tool)
-          if(recordToolProgress(progress,tool,parsedArgs,result)){
+          if(recordToolProgress(progress,tool,parsedArgs,result,{readOnly:call.retrySafe})){
             progress.consecutiveEmptyOrReplay=0
             progress.consecutiveSameError=0
             progress.stage='executing'
-            const art=extractArtifactRef(tool,result)
-            if(art)progress.verifiedArtifacts=[...progress.verifiedArtifacts,{...art,tool,at:new Date().toISOString()}].slice(-40)
           }else if(emptyResult){
             progress.consecutiveEmptyOrReplay++
           }else{
@@ -435,6 +433,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           const error=(e as {status?:number}).status?(e as Error).message:'工具未能执行'
           const classified=classifyToolError(tool,e)
           progress.actualExecutions++
+          progress.stepsWithoutProgress++
           const errKey=`${tool}:${classified.category}:${error.slice(0,100)}`
           progress.repeatedErrorCounts[errKey]=(progress.repeatedErrorCounts[errKey]??0)+1
           if(progress.lastErrorKey===errKey)progress.consecutiveSameError++
@@ -516,7 +515,8 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             personalInProject:Boolean(policy.personalInProject)
           },
           availableTools:meta.availableTools,authoritativeSpecs:specSnapshot,
-          toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit},
+          toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit,
+            ...(progress.stepsWithoutProgress>=12?{loopGuard:evaluateLoopGuard(progress)}:{})},
           toolResults,exchanges,project:meta.project,memory:meta.memory,
           explicitMaterials:meta.explicitMaterials,sharedMaterialIds:meta.sharedMaterialIds,
           attachments:meta.attachments,rawAttachments:attachments,
@@ -606,8 +606,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           try{retrySafe=toolCall(core,tool,args).retrySafe===true}catch{}
           if(prior){
             const receipt=JSON.parse(String(prior.data))
-            const priorRevKey=typeof receipt.stateRevision==='string'?receipt.stateRevision:null
-            const stateChangedForRead=retrySafe&&priorRevKey!==null&&priorRevKey!==currentRevKey&&receipt.rejectedByUser!==true
+            const stateChangedForRead=canRefreshReadReceipt(receipt,{retrySafe,stateRevision:currentRevKey,now:Date.now()})
             if(stateChangedForRead){
               // Safe read-only query after environment/catalog/progress revision changed -> allow fresh read!
             }else if(receipt.ok===true){
@@ -718,6 +717,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
               actualExecutions:progress.actualExecutions,
               receiptReplays:progress.receiptReplays,
               effectiveProgressCount:progress.effectiveProgressCount,
+              intermediateProgressCount:progress.intermediateProgressCount,
               stage:progress.stage,
               blockedDependencies:progress.blockedDependencies
             },

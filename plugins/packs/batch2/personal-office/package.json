@@ -1,8 +1,12 @@
 {
   "name": "maoqiu-personal-office-backend",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=20.19.0" },
-  "scripts": { "test": "node --test" }
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
 }

@@ -1,5 +1,16 @@
 {
-  "id":"data-lab", "name":"Data Lab", "version":"1.0.1", "hostApi":1,
-  "description":"纯输入 Vega-Lite 图表声明与数据分析 Skill；DuckDB/Polars 独立受限后端等待文件和任务桥。",
-  "entry":"index.mjs", "capabilities":["tools","skills"], "skills":["skills/data-analysis"]
+  "id": "data-lab",
+  "name": "Data Lab",
+  "version": "1.0.2",
+  "hostApi": 1,
+  "description": "受控文件数据SELECT汇总、JSON导出与SVG/PNG图表；实际后端执行，输出核验与附件登记。",
+  "entry": "index.mjs",
+  "capabilities": [
+    "tools",
+    "skills"
+  ],
+  "skills": [
+    "skills/data-analysis"
+  ],
+  "controlledBackend": true
 }

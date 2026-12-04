@@ -1,9 +1,33 @@
 {
   "id": "storage-recovery",
   "name": "Storage & Recovery",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "hostApi": 1,
-  "description": "Reviewable rclone/restic setup Skill with a separately tested local backend; file and credential bridges are not yet available in SDK v1.",
-  "skills": ["skills/storage-recovery"],
-  "capabilities": ["skills"]
+  "description": "SDK v1 可选插件；发行版审查的受控后端、明确权限与真实能力状态。授权目录 SHA-256 清单以及真实本地 rclone copy、restic init/backup/snapshots/check/restore_contents 已接入。CLI 必须由所有者单独安装配置；密钥仅引用 MAOQIU_PLUGIN_KEY_*，不返回秘密。拒绝云端路径、凭据、活跃数据库、目录重叠和覆盖恢复。内容恢复不等于元数据恢复。",
+  "skills": [
+    "skills/storage-recovery"
+  ],
+  "capabilities": [
+    "skills",
+    "tools"
+  ],
+  "controlledBackend": true,
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "rclonePath": {
+        "type": "string",
+        "maxLength": 1000
+      },
+      "resticPath": {
+        "type": "string",
+        "maxLength": 1000
+      },
+      "passwordEnv": {
+        "type": "string",
+        "pattern": "^MAOQIU_PLUGIN_KEY_[A-Z0-9_]{1,80}$"
+      }
+    }
+  }
 }

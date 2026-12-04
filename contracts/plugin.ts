@@ -5,6 +5,8 @@ export type PluginCapability=
 export type PluginManifest={
   id:string; name:string; version:string; hostApi:typeof pluginApiVersion; description:string;
   entry?:string; skills?:string[]; requires?:string[]; capabilities:PluginCapability[];
+  /** Optional release-reviewed backend. Old hosts reject this explicitly. */
+  controlledBackend?:boolean;
   configSchema?:object; httpTools?:DeclarativeTool[];
 }
 export type BackgroundWebAuth={

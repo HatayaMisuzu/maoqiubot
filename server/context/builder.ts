@@ -26,7 +26,7 @@ export type ContextBuildInput = {
   }
   authoritativeSpecs?: { specs: unknown[] } | null
   availableTools: ChatToolDefinition[]
-  toolBudget: { used: number; softLimit: number; hardLimit: number }
+  toolBudget: { used: number; softLimit: number; hardLimit: number; loopGuard?: unknown }
   toolResults: unknown[]
   exchanges?: ToolExchange[]
   project: unknown

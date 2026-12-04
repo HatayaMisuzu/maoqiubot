@@ -33,3 +33,39 @@ This adapter remains C because `ToolContext` has no general authorized DNS/TLS/H
 - Archive: `service-connect.zip` places `plugin.json` at the archive root and is checked against the 8 MiB import cap.
 
 See [COMPATIBILITY.md](COMPATIBILITY.md), [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), and [TESTING.md](TESTING.md) for review and verification details.
+
+## v19 受控宿主接入（1.0.1）
+
+实际工具：`connection_read`，另有 `backend_status`。
+
+OpenAPI 转换仍只产生待审查草稿；所有者配置 connections 后，通过固定声明式 GET 调用真实服务。方法、地址、路径、参数、密钥引用与 SSRF 使用现有宿主边界。
+
+安装、启用、当前摘要授信、文件根授权、网络授权与依赖就绪分别判断。新增能力不会继承旧摘要权限。`controlledBackend` 仅接受与当前发行版审查字节完全一致的包；旧宿主会明确拒绝不支持的字段。停用/撤权即时停止后续执行，升级或回退均需现有宿主流程核对摘要。
+
+验证入口：仓库 `node --test test/v19-node-backends.test.mjs`（真实隔离宿主+真实后端；模型决策为 fixture，外部账户不使用生产凭据）。
+
+### 当前宿主配置示例（需要所有者审查）
+
+```json
+{
+  "connections": [
+    {
+      "id": "approved_read",
+      "httpTool": {
+        "name": "reviewed_read",
+        "description": "Owner reviewed GET",
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {}
+        },
+        "endpoint": "https://approved.example.invalid",
+        "method": "GET",
+        "path": "/read"
+      }
+    }
+  ]
+}
+```
+
+示例地址不是真实服务。替换为已获授权的固定端点后，通过现有插件configure界面/API确认网络配置；模型调用只能选择已配置ID及声明参数。局域网服务需明确privateLan，loopback与云元数据继续被宿主SSRF策略拒绝。真实发送/DELETE不在此入口内。

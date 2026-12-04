@@ -98,7 +98,7 @@ test('rejects unsupported auth, non-HTTPS endpoints, external refs, and complex 
   assert.throws(() => generateHttpTool({ spec: withExternalRef, operationId: 'getItem', baseUrl: 'https://api.example.org' }), /文档内引用/)
 })
 
-test('SDK v1 activation registers a usable local conversion tool; manifest supplies the skill without network capability', async () => {
+test('SDK converter remains local; reviewed host backend declares its separate API capability', async () => {
   const tools = []
   await activate({
     registerTool(tool) { tools.push(tool); return () => tools.splice(tools.indexOf(tool), 1) }
@@ -106,7 +106,10 @@ test('SDK v1 activation registers a usable local conversion tool; manifest suppl
   assert.equal(tools.length, 1)
   const manifest = JSON.parse(await readFile(new URL('../plugin.json', import.meta.url), 'utf8'))
   assert.deepEqual(manifest.skills, ['skills/service-connect'])
-  assert.equal(manifest.capabilities.some(capability => capability.startsWith('network.')), false)
+  assert.equal(manifest.controlledBackend, true)
+  assert.ok(manifest.capabilities.includes('network.api'))
+  assert.equal(tools[0].network, undefined)
+  assert.equal(tools[0].risk, 'read')
   const result = await tools[0].execute({ spec, operationId: 'getItem', baseUrl: 'https://api.example.org' }, { signal: new AbortController().signal })
   assert.equal(result.httpTool.name, 'get_item')
 })

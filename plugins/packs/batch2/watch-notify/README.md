@@ -12,7 +12,7 @@ No website, RSS, GitHub, uptime, process, desktop, ntfy, or Apprise source is bu
 
 ## Standalone backend
 
-The host integration boundary is an explicit `source.start(emit, signal)` plus a notification callback. A future host bridge must pass only an authorized file root and an authorized webhook destination. `watchFileSource()` observes one existing regular file under a supplied root; it reads metadata only and emits a short summary without the path or contents. It starts only after the first subscription and stops after the last subscription is removed. Network errors and webhook failures are delivery failures, never change events.
+The host integration boundary is an explicit `source.start(emit, signal)` plus a notification callback. The controlled file-wait adapter passes only the current authorized file root. The standalone webhook backend remains unregistered until a destination-authorized notification bridge exists. `watchFileSource()` observes one existing regular file under a supplied root; it reads metadata only and emits a short summary without the path or contents. It starts only after the first subscription and stops after the last subscription is removed. Network errors and webhook failures are delivery failures, never change events.
 
 `createWatchRuntime()` persists bounded event IDs and notification receipt state under a caller supplied private data path. Keep that path inside the plugin's private data directory. Persisted state does not contain credentials or remote destinations. Receipt retry delays are bounded and end after the configured attempt limit; failed receipts remain visible in `status()` and `retry(eventId)` is an explicit recovery hook. The outbox holds at most 256 events; saturation sets `status().lastError` and requires operator attention. This backend is not a lossless audit log. A webhook callback accepts no authentication headers, rejects URL credentials and redirects, and treats a 2xx response as its receipt.
 
@@ -39,3 +39,13 @@ Possible separately operated services from the audit are changedetection.io, Upt
 ## Configure the A subset
 
 After import, review the code digest and enable it using the host's normal code-trust flow. Set `forwardedTypes` to a selected array such as `["task.delivery"]`. Use checker `plugin:watch_notify__host_event` with `args.type: "task.delivery"` and optionally `args.afterEventId` equal to the last observed digest. Adapter `plugin:watch_notify__host_events` emits `watch.host_event`. This is a bounded metadata observation cache, not a replacement event inbox or a lossless audit log. Repeated identical SDK event metadata is deduplicated; the plugin cannot identify a newer occurrence with identical metadata because the SDK provides no separate occurrence ID.
+
+## v19 受控宿主接入（0.1.1）
+
+实际工具：`wait_file_change + 既有 host_events`，另有 `backend_status`。
+
+既有事件适配器与条件检查器继续承接 Automation；新增有限时单文件监听并按内容摘要去重，完成/超时/取消回收监听。未建立隐藏常驻目录监听或生产外部通知。
+
+安装、启用、当前摘要授信、文件根授权、网络授权与依赖就绪分别判断。新增能力不会继承旧摘要权限。`controlledBackend` 仅接受与当前发行版审查字节完全一致的包；旧宿主会明确拒绝不支持的字段。停用/撤权即时停止后续执行，升级或回退均需现有宿主流程核对摘要。
+
+验证入口：仓库 `node --test test/v19-node-backends.test.mjs`（真实隔离宿主+真实后端；模型决策为 fixture，外部账户不使用生产凭据）。

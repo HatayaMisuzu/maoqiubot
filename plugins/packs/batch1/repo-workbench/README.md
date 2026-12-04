@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | A | `repo_workbench__diff_summary` | 对调用者提供的 unified diff 统计文件/新增/删除/二进制标记；不读取工作区或运行 Git |
 | B | `repo-workbench` Skill、`config/github-mcp.example.json` | 沿宿主已有 GitHub MCP 只读工具与真实发现/授权流程；不启动第二套 MCP |
-| C | `src/git-backend.mjs` | 独立 Git CLI：status/diff/log/branch/remote、暂存/commit、授权本地 bare 远端 clone/fetch/push、受控 worktree |
+| A / C | `src/git-backend.mjs` | status/diff/log/branches/remotes已由受控宿主实际调用；写入、clone/fetch/push与worktree仍为独立后端，不自动开放 |
 | C | `src/github-api.mjs` | 官方固定 GitHub REST API：Issue/PR 读取/创建/编辑、CI runs/jobs、Release 查询；要求独立凭据桥，未接宿主 |
 
 ZIP 可导入子集是 A + B；C 源码不被 `index.mjs` 导入或注册成工具。导入不会安装依赖、运行 Git/API、配置凭据或修改宿主。需要 Node >=22.18、hostApi=1。
@@ -31,3 +31,13 @@ GitHub C 适配器仅访问 `https://api.github.com/repos/<明确授权的owner/
 SDK 缺口：项目目录/仓库授权、远端授权、凭据代理、终端和长任务生命周期服务。未实现：Git HTTPS/SSH 远端操作、受保护分支策略接入、CI 重定向日志下载、GitLab/Gitea、任意仓库 worktree 接管。没有占位工具或虚构远端回执。
 
 测试：`node --test tests/repo.test.mjs`。审计复跑 8 项全部通过，包括关闭时取消凭据等待及 Git 进程组。测试只生成 fixture 文本，在临时 Git 仓库提交并推送到同目录本地 bare 仓库；没有对源码仓库提交/推送或访问真实远端写 API。详见 TEST_REPORT.md。
+
+## v19 受控宿主接入（1.0.2）
+
+实际工具：`repository_read`，另有 `backend_status`。
+
+按当前主体授权目录调用 GitWorkbench 的 status/diff/log/branches/remotes。只读；拒绝危险 Git 配置、真实 hooks 及涉及受保护文件的 diff；不推送。
+
+安装、启用、当前摘要授信、文件根授权、网络授权与依赖就绪分别判断。新增能力不会继承旧摘要权限。`controlledBackend` 仅接受与当前发行版审查字节完全一致的包；旧宿主会明确拒绝不支持的字段。停用/撤权即时停止后续执行，升级或回退均需现有宿主流程核对摘要。
+
+验证入口：仓库 `node --test test/v19-node-backends.test.mjs`（真实隔离宿主+真实后端；模型决策为 fixture，外部账户不使用生产凭据）。

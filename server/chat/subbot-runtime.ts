@@ -13,7 +13,7 @@ import { codexChat, webResearchInstruction, type ChatProvider, type ToolCall } f
 import { chatPolicy, selectActiveTools, toolCall, type Core, type ToolServices } from './tools.ts'
 import { approvalTtlForTool, approvalTurnScopeKey, checkObjectRevisionMismatch, isHighRiskApprovalTool, proposeOperation, type Operation } from './approval.ts'
 import { emptyCheckpoint, initialBudget, type ChatCheckpoint, type HistorySource } from './budget.ts'
-import { classifyToolError, ensureExecutionProgress, evaluateLoopGuard, isEmptyToolResult, recordToolProgress } from './execution-guard.ts'
+import { canRefreshReadReceipt, classifyToolError, ensureExecutionProgress, evaluateLoopGuard, isEmptyToolResult, recordToolProgress } from './execution-guard.ts'
 import { contextReset } from './context-boundary.ts'
 import { effectiveDataSharing, subbotPrincipal, type InitiatorKind, type InstructionOrigin } from './principal.ts'
 import type { PluginHost } from '../plugins/host.ts'
@@ -473,6 +473,7 @@ export function subbotWorker(
     const exchanges = checkpoint.exchanges
     const seen = new Set(checkpoint.seen)
     const fingerprint = (tool: string, args: string) => createHash('sha256').update(tool + '\u0000' + args).digest('hex')
+    const stateRevisionKey = () => `${opts.plugins?.revision ?? 0}:${progress.effectiveProgressCount}:${discoveredTools.size}`
     let lastReportedUsage: ReturnType<typeof normalizeUsage> | null = null
     let totalInputTokens = 0
     let totalOutputTokens = 0
@@ -533,7 +534,8 @@ export function subbotWorker(
         persistCheckpoint({ tool, args, step, fingerprint: sig, nativeCall })
         const save = (result: any) => {
           const messageId = message(db, thread.id, 'system', 'tool', `${tool} · 已执行`, {
-            ...evidence, ok: true, resultId: result?.id ?? result?.taskId ?? null, result: smallResult(result)
+            ...evidence, ok: true, executedAt: Date.now(), stateRevision: stateRevisionKey(),
+            resultId: result?.id ?? result?.taskId ?? null, result: smallResult(result)
           }, [], taskId ?? thread.taskId ?? null, {
             sender: { kind: 'tool', id: subbotId },
             recipient: { kind: 'bot', id: subbotId },
@@ -559,7 +561,7 @@ export function subbotWorker(
         progress.actualExecutions++
         const emptyResult = isEmptyToolResult(tool, result)
         progress.blockedDependencies = progress.blockedDependencies.filter(dependency => dependency.tool !== tool)
-        if (recordToolProgress(progress, tool, parsedArgs, result)) {
+        if (recordToolProgress(progress, tool, parsedArgs, result, { readOnly: call.retrySafe })) {
           progress.consecutiveEmptyOrReplay = 0
           progress.consecutiveSameError = 0
         } else if (emptyResult) {
@@ -573,6 +575,7 @@ export function subbotWorker(
         const error = (e as { status?: number }).status ? (e as Error).message : '工具未能执行'
         const classified = classifyToolError(tool, e)
         progress.actualExecutions++
+        progress.stepsWithoutProgress++
         const errKey = `${tool}:${classified.category}:${error.slice(0, 100)}`
         progress.repeatedErrorCounts[errKey] = (progress.repeatedErrorCounts[errKey] ?? 0) + 1
         if (progress.lastErrorKey === errKey) progress.consecutiveSameError++
@@ -672,7 +675,8 @@ export function subbotWorker(
         allowHomeRead: subbot.permissions.allowHomeRead,
         availableTools: enabledTools,
         authoritativeSpecs: specSnapshot,
-        toolBudget: { used: steps, softLimit: softStepLimit, hardLimit: hardStepLimit },
+        toolBudget: { used: steps, softLimit: softStepLimit, hardLimit: hardStepLimit,
+          ...(progress.stepsWithoutProgress >= 12 ? { loopGuard: evaluateLoopGuard(progress) } : {}) },
         toolResults, exchanges,
         project,
         memory: [...botMemories, ...personalLongTerm],
@@ -821,6 +825,11 @@ export function subbotWorker(
             AND json_extract(data,'$.ok') IS NOT NULL ORDER BY rowid DESC LIMIT 1
         `, thread.id, current.id, sig)
         const dup = prior ? JSON.parse(String(prior.data)) : { ok: false, error: '重复工具调用未再次执行' }
+        let retrySafe = false
+        try { retrySafe = toolCall(core, toolName, rawArgs).retrySafe === true } catch {}
+        if (canRefreshReadReceipt(dup, { retrySafe, stateRevision: stateRevisionKey(), now: Date.now() })) {
+          seen.delete(sig)
+        } else {
         progress.receiptReplays++
         progress.consecutiveEmptyOrReplay++
         if (dup.ok !== true) progress.consecutiveSameError++
@@ -838,6 +847,7 @@ export function subbotWorker(
           break
         }
         continue
+        }
       }
 
       seen.add(sig)
@@ -869,6 +879,13 @@ export function subbotWorker(
             }
           }
         }
+      }
+      const guard = evaluateLoopGuard(progress)
+      if (guard.stop) {
+        if (runId) fail(guard.reason, 409)
+        finalDecision = { action: 'reply', text: guard.reason }
+        persistCheckpoint()
+        break
       }
       persistCheckpoint()
     }

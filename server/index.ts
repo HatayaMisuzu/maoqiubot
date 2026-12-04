@@ -22,6 +22,7 @@ import { checkQueuedInput, control, createThread, getThread, homeRead, nativeSes
 import { stopScopeWork, type StopScopeInput } from './tasks/stop-scope.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
+import { managePluginCatalog, pluginCatalog } from './plugins/catalog.ts'
 import { documentSetup } from './plugins/document-setup.ts'
 import { coordinationWorker } from './chat/coordination.ts'
 import { apiBotWorker } from './tasks/api-bots.ts'
@@ -511,6 +512,13 @@ export function startServer(opts:{
         return json(res,200,rotateLoginTicket({revoke:bAuth.revoke===true,writeFile:bAuth.writeFile===true,ttlMs:typeof bAuth.ttlMs==='number'?bAuth.ttlMs:undefined}))
       }
       const b=method==='GET'?{}:await body(req)
+      if(path==='/chat/plugins/catalog'&&['GET','POST'].includes(method)){
+        if(!principal.owner||!isLocal(req))fail('默认插件库管理限本机所有者',403)
+        await plugins.ready
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        return json(res,200,method==='GET'?pluginCatalog(plugins):await managePluginCatalog(plugins,b,ctrl.signal))
+      }
       if(path==='/chat/plugins/dependencies'&&['GET','POST'].includes(method)){
         if(!principal.owner||!isLocal(req))fail('本机依赖管理限本机所有者',403)
         const ctrl=new AbortController()

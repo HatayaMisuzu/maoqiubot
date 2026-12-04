@@ -4,8 +4,10 @@ import { lstat, mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { run } from './process.mjs'
 
-const forbiddenNames = new Set(['.ssh', '.gnupg', '.aws', '.azure', '.config', '.mozilla', 'google chrome', 'chromium', 'firefox', 'browser', 'profiles'])
-const forbiddenFile = /(?:^\.env(?:\.|$)|\.(?:pem|key|p12|pfx)$|^(?:id_rsa|id_ed25519|credentials|secrets)(?:\.|$)|\.(?:sqlite|sqlite3|db)(?:-wal|-shm)?$)/i
+const forbiddenNames = new Set(['.git', '.codex', 'node_modules', '.ssh', '.gnupg', '.aws', '.azure', '.config', '.mozilla', 'google chrome', 'chromium', 'firefox', 'browser', 'profiles'])
+// Apply the host's protected-material policy before opening or hashing any file.
+// Keep this self-contained so separately installed plugin packages have the same boundary.
+const forbiddenFile = /(?:^\.env(?:\.|$)|^\.dsh|(?:secret|credential|token|auth|api[-_]?key|password|私钥|密钥)|^project\.json$|\.(?:pem|key|p12|pfx)$|^(?:id_rsa|id_ed25519)(?:\.|$)|\.(?:sqlite|sqlite3|db)(?:-wal|-shm)?$)/i
 
 function inside(root, target) {
   const rel = relative(root, target)
@@ -47,12 +49,16 @@ export async function inventory(root) {
   async function visit(path) {
     for (const entry of await readdir(path, { withFileTypes: true })) {
       if (forbiddenNames.has(entry.name.toLowerCase()) || forbiddenFile.test(entry.name)) {
-        throw new Error('source contains excluded credentials, browser data, or database material')
+        throw new Error('AUTHORIZATION_DENIED: source contains excluded credentials, browser data, or database material')
       }
       const child = join(path, entry.name)
       if (entry.isSymbolicLink()) throw new Error('symbolic links are outside this backend scope')
       if (entry.isDirectory()) await visit(child)
       else if (entry.isFile()) {
+        if (result.length >= 1000) throw new Error('RESULT_LIMIT: inventory exceeds 1000 files; select a smaller directory')
+        const stat = await lstat(child)
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('AUTHORIZATION_DENIED: source must be a regular file without hard links')
+        if (stat.size > 16 * 1024 * 1024) throw new Error('RESULT_LIMIT: one file exceeds the 16 MiB bounded adapter scope')
         result.push({ path: relative(root, child).split(sep).join('/'), ...await hashFile(child) })
       } else throw new Error('source contains a nonregular file')
     }

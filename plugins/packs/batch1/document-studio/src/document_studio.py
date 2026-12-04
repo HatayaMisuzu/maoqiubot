@@ -1,4 +1,4 @@
-"""Standalone format adapter, deliberately NOT registered with MaoQiu SDK v1.
+"""Format core, used by the release-reviewed host_adapter.py and standalone tests.
 
 Caller supplies an explicitly authorised test root. This is an application boundary,
 not an OS sandbox; use an isolated account for documents from untrusted sources.

@@ -55,3 +55,13 @@ The package source and authored Skill are licensed under MIT; see [LICENSE](LICE
 ## Locked dependency note
 
 `package-lock.json` is committed. It locks only this private package metadata and contains zero npm packages. Do not add candidate packages as dependencies of the Hub. Any future dependency requires maintenance, vulnerability, Windows, license, and redistribution review before inclusion.
+
+## v19 受控宿主接入（1.0.1）
+
+实际工具：`既有 candidate_check / mcp_registry_search / github_repository_search`，另有 `backend_status`。
+
+现有3个 SDK 工具已经真实读取固定官方 Registry / GitHub；不重复注册搜索器。backend_status 说明发现及既有 plugin 审查安装流程。候选元数据不授予执行权。
+
+安装、启用、当前摘要授信、文件根授权、网络授权与依赖就绪分别判断。新增能力不会继承旧摘要权限。`controlledBackend` 仅接受与当前发行版审查字节完全一致的包；旧宿主会明确拒绝不支持的字段。停用/撤权即时停止后续执行，升级或回退均需现有宿主流程核对摘要。
+
+验证入口：仓库 `node --test test/v19-node-backends.test.mjs`（真实隔离宿主+真实后端；模型决策为 fixture，外部账户不使用生产凭据）。

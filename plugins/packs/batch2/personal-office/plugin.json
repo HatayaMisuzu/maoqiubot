@@ -1,9 +1,54 @@
 {
   "id": "personal-office",
   "name": "Personal Office",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "hostApi": 1,
-  "description": "Account scoped office workflows for owner configured official connectors, with a standalone authorization adapter pending credential and attachment bridges.",
-  "skills": ["skills/personal-office"],
-  "capabilities": ["skills"]
+  "description": "SDK v1 可选插件；发行版审查的受控后端、明确权限与真实能力状态。账户只读查询复用所有者 httpOperations 中固定声明式 GET，按 accountId+operation 隔离并校验 payload Schema。草稿及冲突检查可本地运行；真实发送/云端变更不可用，OAuth/IMAP 尚未实现。",
+  "skills": [
+    "skills/personal-office"
+  ],
+  "capabilities": [
+    "skills",
+    "tools",
+    "network.api"
+  ],
+  "controlledBackend": true,
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "httpOperations": {
+        "type": "array",
+        "maxItems": 32,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "accountId",
+            "operation",
+            "httpTool"
+          ],
+          "properties": {
+            "accountId": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,63}$"
+            },
+            "operation": {
+              "enum": [
+                "mail.search",
+                "mail.read",
+                "calendar.query",
+                "tasks.query",
+                "contacts.query",
+                "notes.query"
+              ]
+            },
+            "httpTool": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  }
 }

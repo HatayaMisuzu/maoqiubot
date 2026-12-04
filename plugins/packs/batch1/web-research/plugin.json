@@ -1,5 +1,16 @@
 {
-  "id": "web-research", "name": "Web & Research", "version": "1.0.1", "hostApi": 1,
-  "description": "复用现有 Web、Playwright MCP 与归档的研究 Skill；纯输入检索计划和来源去重工具。",
-  "entry": "index.mjs", "capabilities": ["tools", "skills"], "skills": ["skills/web-research"]
+  "id": "web-research",
+  "name": "Web & Research",
+  "version": "1.0.2",
+  "hostApi": 1,
+  "description": "SDK v1 可选插件；发行版审查的受控后端、明确权限与真实能力状态。搜索和读页复用 web__search / web__read；backend_status 展示真实 readReady/searchReady。source_table 整理后由 archive_sources 保存本轮真实来源记录及附件，输入来源 ID 必须来自宿主 Web 回执。",
+  "entry": "index.mjs",
+  "capabilities": [
+    "tools",
+    "skills"
+  ],
+  "skills": [
+    "skills/web-research"
+  ],
+  "controlledBackend": true
 }

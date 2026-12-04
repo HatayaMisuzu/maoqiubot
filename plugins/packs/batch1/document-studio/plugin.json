@@ -1,9 +1,15 @@
 {
   "id": "document-studio",
   "name": "Document Studio / 文档交付工作台",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "hostApi": 1,
-  "description": "B：复用毛球文档与交付物工具的标准 Skill；C：独立 PDF、DOCX、XLSX、PPTX 格式适配器，等待受控附件与交付物桥接。",
-  "capabilities": ["skills"],
-  "skills": ["skills/document-studio"]
+  "description": "受控PDF/DOCX/XLSX/PPTX回读、局部修订、PPTX生成及可选转换；新文件不覆盖原件，宿主核验并登记附件。",
+  "capabilities": [
+    "skills",
+    "tools"
+  ],
+  "skills": [
+    "skills/document-studio"
+  ],
+  "controlledBackend": true
 }

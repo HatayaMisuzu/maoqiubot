@@ -3,8 +3,13 @@ import { addMcp, mcpCard } from './mcp-extensions.js';
 
 const plug = body => api('/chat/plugins', body);
 
-export async function extensions(back) {
+export async function extensions(back, expectedView = $('dialog').firstElementChild) {
+  const dialog = $('dialog');
+  const wasOpen = dialog.open;
+  if (dialog.firstElementChild !== expectedView) return;
   const state = await plug();
+  // A completed operation must not replace a view opened while its refresh was pending.
+  if (dialog.firstElementChild !== expectedView || dialog.open !== wasOpen) return;
   const summary = state.summary;
   const runtimeLabel = p => {
     if (p.runtimeState === 'running') return p.workerActive ? '运行中（独立进程）' : '运行中';
@@ -30,6 +35,7 @@ export async function extensions(back) {
       const manifest = current?.manifest || pending?.manifest;
       const types = [
         manifest?.entry ? '可执行 JavaScript 扩展' : null,
+        manifest?.controlledBackend ? '受控本机后端' : null,
         manifest?.httpTools?.length ? '声明式 API 工具' : null,
         manifest?.skills?.length ? 'Skill 文档' : null
       ].filter(Boolean);
@@ -55,7 +61,11 @@ export async function extensions(back) {
           current ? btn('查看包内容', () => review(p, 'current', false, back), 'ghost btn-xs') : null,
           current?.manifest.configSchema ? btn('配置', () => configure(p, back), 'secondary btn-xs') : null,
           p.testAvailable ? btn('测试连接', () => testPlugin(p, back), 'secondary btn-xs') : null,
-          p.enabled ? btn('停用', async () => { await plug({ action: 'disable', id: p.id }); await extensions(back); }, 'ghost btn-xs') : null,
+          p.enabled ? btn('停用', async () => {
+            const view = dialog.firstElementChild;
+            await plug({ action: 'disable', id: p.id });
+            await extensions(back, view);
+          }, 'ghost btn-xs') : null,
           p.previous ? btn('审查回滚', () => review(p, 'previous', true, back), 'ghost btn-xs') : null,
           current?.source !== 'bundled' && pending?.source !== 'bundled' ? btn('卸载', async () => {
             const ok = await confirmDialog({
@@ -77,6 +87,7 @@ export async function extensions(back) {
     el('p', 'muted', 'Skill 是供模型读取的文档。声明式 API 按固定参数向配置的服务发送请求。非内置的可执行 JavaScript 扩展在独立裁剪环境工作子进程中运行（提供崩溃隔离，不等同于 OS 沙箱），仍共享本机操作系统权限，请仅启用已审查摘要的可信扩展。'),
     ...body
   ], [
+    btn('默认可选插件库', () => catalogLibrary(back), 'primary'),
     btn('导入目录或 ZIP', () => importLocal(back), 'primary'),
     btn('导入固定 Git 提交', () => importGit(back), 'secondary'),
     btn('添加声明式 API', () => apiTool(back), 'secondary'),
@@ -84,6 +95,84 @@ export async function extensions(back) {
     btn('本机文档工具', () => documentTools(() => extensions(back)), 'secondary'),
     btn('关闭', () => $('dialog').close(), 'ghost')
   ], { back, wide: true });
+}
+
+async function catalogLibrary(back) {
+  const catalog = await api('/chat/plugins/catalog');
+  const choices = catalog.packages.map(pkg => {
+    const selected = el('input');
+    selected.type = 'checkbox';
+    selected.checked = !pkg.installed && !pkg.pendingDigest;
+    return { pkg, selected };
+  });
+  displayDialog('默认可选插件库', [
+    el('p', 'muted', '随本发行版离线提供。选择安装会生成待审版本；安装、启用、代码信任、网络授权及账户/系统依赖分别管理。已安装版本、停用选择和其他待审草稿均会保留。'),
+    ...choices.map(({ pkg, selected }) => el('article', 'record',
+      el('label', 'field', selected, el('strong', '', pkg.manifest.name + ' ' + pkg.manifest.version)),
+      el('p', '', pkg.manifest.description),
+      el('small', 'muted', pkg.batch + ' · SDK ' + pkg.manifest.hostApi + ' · ' + pkg.runtimeState + (pkg.updateAvailable ? ' · 有随包更新' : '')),
+      el('small', 'muted', '内容 SHA-256 · ' + pkg.digest),
+      el('small', 'muted', '能力 · ' + pkg.manifest.capabilities.join('、')),
+      pkg.registeredTools.length ? el('small', 'muted', '当前实际工具 · ' + pkg.registeredTools.join('、')) : null,
+      pkg.availableBackendTools.length ? el('small', 'muted', '此版本受控后端入口（授权启用后注册） · ' + pkg.availableBackendTools.map(tool => tool.name).join('、')) : null,
+      el('small', 'muted', '系统依赖 · 尚未探测；当前操作系统 ' + catalog.platform),
+      pkg.skills.length ? el('small', 'muted', 'Skill · ' + pkg.skills.join('、')) : null,
+      pkg.dependencyFiles.length ? el('small', 'muted', '依赖说明 · ' + pkg.dependencyFiles.join('、') + '；不会自动安装') : null,
+      el('small', 'muted', [pkg.hasCode ? '需信任此摘要的本机代码' : '无 JavaScript 入口', pkg.hasNetwork ? '需另行授权网络' : '未声明网络能力'].join(' · ')),
+      el('small', 'muted', pkg.nextAction),
+      pkg.error ? el('p', 'form-err', pkg.error) : null
+    ))
+  ], [
+    btn('安装并审查所选', async () => {
+      const selected = choices.filter(choice => choice.selected.checked).map(choice => choice.pkg);
+      if (!selected.length) { notice('请选择插件'); return; }
+      await api('/chat/plugins/catalog', { action: 'stage', ids: selected.map(pkg => pkg.id), expectedDigests: Object.fromEntries(selected.map(pkg => [pkg.id, pkg.digest])) });
+      const pending = selected.filter(pkg => !pkg.enabled || pkg.currentDigest !== pkg.digest);
+      if (!pending.length) { notice('所选内容已启用，保留现有状态'); await catalogLibrary(back); return; }
+      const reviews = [];
+      for (const pkg of pending) reviews.push({ id: pkg.id, data: await plug({ action: 'review', id: pkg.id }) });
+      await reviewCatalogBatch(reviews, back);
+    }, 'primary'),
+    btn('返回插件列表', () => extensions(back), 'ghost')
+  ], { back: () => extensions(back), wide: true });
+}
+
+async function reviewCatalogBatch(reviews, back) {
+  const trust = el('input'); trust.type = 'checkbox';
+  const network = el('input'); network.type = 'checkbox';
+  const hasCode = reviews.some(item => item.data.manifest.entry || item.data.manifest.controlledBackend);
+  const hasNetwork = reviews.some(item => item.data.manifest.capabilities.some(cap => cap.startsWith('network.')));
+  displayDialog('审查默认库所选版本', [
+    el('p', 'muted', '以下版本已暂存。只有点击授权并启用才会执行代码；不会授予后台任务、私有目录、账户或新增服务目的地权限。'),
+    ...reviews.map(({ data }) => el('details', 'fold-card',
+      el('summary', '', data.manifest.name + ' ' + data.manifest.version),
+      el('p', 'muted', '内容 SHA-256 · ' + data.digest),
+      el('p', 'muted', '能力 · ' + data.manifest.capabilities.join('、')),
+      ...data.files.map(file => el('details', 'fold-card', el('summary', '', file.path),
+        file.before ? el('pre', 'text', file.before) : null,
+        file.after ? el('pre', 'text', file.after) : null))
+    )),
+    hasCode ? el('p', 'form-err', '本机代码仍共享当前操作系统用户权限；工作子进程提供故障隔离，不是 OS 沙箱。') : null,
+    hasCode ? el('label', 'field', trust, el('span', 'field-label', '已审查并信任以上固定摘要版本的本机代码')) : null,
+    hasNetwork ? el('label', 'field', network, el('span', 'field-label', '授权以上声明网络能力的固定摘要版本访问网络')) : null
+  ], [
+    btn('授权并启用所选版本', async () => {
+      if (hasCode && !trust.checked || hasNetwork && !network.checked) { notice('请明确勾选需要授予的权限'); return; }
+      const completed = [];
+      try {
+        for (const { id, data } of reviews) {
+          await plug({ action: 'activate', id, digest: data.digest, trustCode: trust.checked, allowNetwork: network.checked });
+          completed.push(id);
+        }
+      } catch (error) {
+        notice('已启用 ' + (completed.join('、') || '无') + '；后续未完成：' + error.message);
+        await extensions(back);
+        return;
+      }
+      await extensions(back);
+    }, 'primary'),
+    btn('保留待审，返回', () => extensions(back), 'ghost')
+  ], { back: () => extensions(back), wide: true });
 }
 
 async function documentTools(back) {
@@ -161,7 +250,7 @@ async function review(p, version, canActivate = true, back) {
   const data = await plug({ action: 'review', id: p.id, version });
   const mode = version === 'previous' ? 'rollback' : 'activate';
   const manifest = data.manifest;
-  const hasCode = Boolean(manifest.entry && data.source !== 'bundled');
+  const hasCode = Boolean((manifest.entry || manifest.controlledBackend) && data.source !== 'bundled');
   const hasNetwork = manifest.capabilities.some(cap => cap.startsWith('network.'));
 
   const files = data.files.map(file => el('details', 'fold-card',
@@ -208,7 +297,7 @@ async function review(p, version, canActivate = true, back) {
 }
 
 function choosePluginAuthorization(manifest, data, mode) {
-  const hasCode = Boolean(manifest.entry && data.source !== 'bundled');
+  const hasCode = Boolean((manifest.entry || manifest.controlledBackend) && data.source !== 'bundled');
   const hasNetwork = manifest.capabilities.some(capability => capability.startsWith('network.'));
   const trust = el('input');
   trust.type = 'checkbox';

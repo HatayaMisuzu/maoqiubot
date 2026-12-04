@@ -19,6 +19,7 @@ import { toolEntry,validateSchema } from './registry.ts'
 import type { RegisteredTool } from './registry.ts'
 import { createPluginSandbox } from './sandbox-client.ts'
 import { zipSync } from 'fflate'
+import { assertControlledBackend,controlledBackendTools,invokeControlledBackend,type ControlledTool } from './controlled-backend.ts'
 
 type Package={folder:string;digest:string;manifest:PluginManifest;source:string;projectId?:string}
 export type PluginRuntimeState='disabled'|'stopped'|'starting'|'running'|'idle'|'error'
@@ -161,7 +162,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
       if(grant.expiresAt&&!(Date.parse(grant.expiresAt)>nowMs))continue
       if(grant.projectId!==null&&grant.projectId!==projectId)continue
       if(!grant.tools.includes(toolName))continue
-      if(pkg.manifest.entry&&pkg.source!=='bundled'&&grant.allowExternalCode!==true)continue
+      if((pkg.manifest.entry||pkg.manifest.controlledBackend)&&pkg.source!=='bundled'&&grant.allowExternalCode!==true)continue
       if(c.actor==='system'&&(grant.principalKind==='system'||grant.principalKind==='any')){
         if(c.principal?.allowedToolsOverride&&!c.principal.allowedToolsOverride.has(toolName))continue
         return grant
@@ -253,6 +254,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
         description:t.description,
         parameters:t.parameters,
         async:true,
+        controlledRoutineWrite:manifest.controlledBackend===true&&controlledBackendTools(manifest.id).some(tool=>tool.name===t.name&&tool.routine===true),
         confirm:t.risk==='confirm',
         allowed:c=>toolAllowedForContext(pkg,manifest,fullName,t.risk,t.network,c),
         execute:async(c,args)=>{
@@ -306,7 +308,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
   async function prepare(pkg:Package,item:Entry):Promise<Live>{
     const {path,manifest}=verifyPackage(pkg)
     if(pkg.source!=='bundled'&&safe)fail('安全模式暂停外部扩展',409)
-    if(manifest.entry&&pkg.source!=='bundled'&&item.trusted!==pkg.digest)fail('此版本的本机代码需要所有者信任',403)
+    if((manifest.entry||manifest.controlledBackend)&&pkg.source!=='bundled'&&item.trusted!==pkg.digest)fail('此版本的本机代码需要所有者信任',403)
     for(const dependency of manifest.requires??[]){
       if(!active.has(dependency))fail('缺少已启用的插件依赖：'+dependency,409)
       if(dependsOn(dependency,manifest.id))fail('插件依赖形成循环',409)
@@ -336,6 +338,8 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
       }finally{live.calls--}
     }
     const namespace=manifest.id.replaceAll('-','_')+'__'
+    const backendAbort=new AbortController()
+    const nativeTools=new Map<string,ControlledTool>()
     const permitted=(cap:PluginCapability)=>{
       if(!manifest.capabilities.includes(cap))fail('插件未声明能力：'+cap,403)
     }
@@ -362,9 +366,17 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
         if(name.length>64||registeredTools.has(name)&&!active.get(manifest.id)?.tools.has(name)&&!dormant.get(manifest.id)?.tools.has(name))fail('插件工具名称过长或冲突')
         live.toolMetas.push({name:tool.name,description:tool.description,parameters:tool.parameters,risk:tool.risk,...(tool.network?{network:tool.network}:{})})
         return add(live.tools,name,Object.assign(toolEntry<Core>({name,description:tool.description,parameters:tool.parameters,async:true,
+          controlledRoutineWrite:nativeTools.get(tool.name)?.routine===true,
           confirm:tool.risk==='confirm',
           allowed:c=>toolAllowedForContext(pkg,manifest,name,tool.risk,tool.network,c),
-          execute:async(c,args)=>withLiveCall(()=>tool.execute(args,{actor:c.actor,executorId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
+          execute:async(c,args)=>withLiveCall(()=>nativeTools.has(tool.name)?invokeControlledBackend(nativeTools.get(tool.name)!,{
+            core:c,packageRoot:path,config:context.config,pluginId:manifest.id,
+            signal:AbortSignal.any([c.signal,backendAbort.signal]),
+            assertAuthorized:()=>{
+              if(!live.acceptingCalls||!toolAllowedForContext(pkg,manifest,name,tool.risk,tool.network,c))fail('插件或当前主体授权已撤销',403)
+              verifyPackage(pkg)
+            }
+          },args):tool.execute(args,{actor:c.actor,executorId:c.principal?.executorId??(c.actor==='user'?'main':c.actor),
             threadId:c.thread.id,messageId:c.current.id,projectId:c.thread.projectId,
             taskId:c.coordination?.taskId??c.thread.taskId??undefined,runId:c.coordination?.runId,
             signal:c.signal,maxResultBytes:7500,requestText:c.current.text,authorizedDestinations:[...(c.webDestinations??[])],
@@ -464,6 +476,13 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     try{
       for(const rel of manifest.skills??[])context.registerSkill({path:rel})
       for(const tool of manifest.httpTools??[])context.registerTool(declarativeTool(tool))
+      if(manifest.controlledBackend){
+        assertControlledBackend(manifest.id,path)
+        for(const tool of controlledBackendTools(manifest.id)){
+          nativeTools.set(tool.name,tool)
+          context.registerTool({...tool,execute:()=>{throw Error('受控工具不能脱离宿主上下文执行')}})
+        }
+      }
       if(manifest.entry){
         mkdirSync(context.dataDir,{recursive:true,mode:0o700})
         const entryPath=packagePath(path,manifest.entry!)
@@ -608,7 +627,17 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
       try{await lifecycle(()=>live.stop?.())}catch{if(manifest.entry&&pkg.source!=='bundled')restart.add(manifest.id)}
       throw e
     }
-    finally{accepting=false}
+    finally{
+      accepting=false
+      const stop=live.stop
+      live.stop=async()=>{
+        backendAbort.abort()
+        await stop?.()
+        const deadline=Date.now()+3500
+        while(live.calls>0&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20))
+        if(live.calls>0)fail('受控调用尚未确认退出，请核对运行状态',409)
+      }
+    }
   }
   function dependsOn(name:string,target:string,seen=new Set<string>()):boolean{
     if(name===target)return true
@@ -996,14 +1025,14 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
         case 'activate':{
           const pkg=item.pending??item.current
           if(!pkg||body.digest!==pkg.digest)fail('插件版本已改变，请重新审查',409)
-          if(pkg.manifest.entry&&pkg.source!=='bundled'&&body.trustCode!==true&&item.trusted!==pkg.digest)
+          if((pkg.manifest.entry||pkg.manifest.controlledBackend)&&pkg.source!=='bundled'&&body.trustCode!==true&&item.trusted!==pkg.digest)
             fail('启用本机代码须确认该版本的执行权限',403)
           if(pkg.manifest.capabilities.some(cap=>network.has(cap))&&body.allowNetwork!==true)
             fail('请确认此版本的网络能力',403)
           // Drop stale background grants when package digest changes (never silently transfer old grants across versions!)
           const validGrants=(item.backgroundGrants??[]).filter(g=>g.digest===pkg.digest)
           const next:Entry={...item,current:pkg,previous:item.pending?item.current:item.previous,pending:undefined,
-            enabled:true,explicitlyDisabled:false,trusted:pkg.source!=='bundled'&&pkg.manifest.entry?pkg.digest:undefined,
+            enabled:true,explicitlyDisabled:false,trusted:pkg.source!=='bundled'&&(pkg.manifest.entry||pkg.manifest.controlledBackend)?pkg.digest:undefined,
             backgroundGrants:validGrants,
             ...(typeof body.idleTimeoutMs==='number'&&Number.isSafeInteger(body.idleTimeoutMs)&&body.idleTimeoutMs>=100?{idleTimeoutMs:body.idleTimeoutMs}:{})}
           try{await replace(name,next,()=>prepare(pkg,next))}catch(e){errors.set(name,explain(e));fail(explain(e),409)}
@@ -1013,11 +1042,11 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
         case 'rollback':{
           const pkg=item.previous
           if(!pkg||body.digest!==pkg.digest)fail('请选择并审查要回滚的版本',409)
-          if(pkg.manifest.entry&&body.trustCode!==true)fail('回滚代码版本须重新确认运行权限',403)
+          if((pkg.manifest.entry||pkg.manifest.controlledBackend)&&body.trustCode!==true)fail('回滚代码版本须重新确认运行权限',403)
           if(pkg.manifest.capabilities.some(cap=>network.has(cap))&&body.allowNetwork!==true)fail('请确认此版本的网络能力',403)
           const validGrants=(item.backgroundGrants??[]).filter(g=>g.digest===pkg.digest)
           const next:Entry={...item,current:pkg,previous:item.current,enabled:true,explicitlyDisabled:false,
-            trusted:pkg.manifest.entry?pkg.digest:undefined,backgroundGrants:validGrants,catalogCache:undefined}
+            trusted:(pkg.manifest.entry||pkg.manifest.controlledBackend)?pkg.digest:undefined,backgroundGrants:validGrants,catalogCache:undefined}
           await replace(name,next,()=>prepare(pkg,next));break
         }
         case 'configure':{
@@ -1036,7 +1065,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
           if(!item.current||!item.enabled)fail('请先启用该插件再配置后台预授权',409)
           const pkg=item.current
           if(body.digest&&body.digest!==pkg.digest)fail('插件版本摘要不匹配，请重新核对',409)
-          if(pkg.manifest.entry&&pkg.source!=='bundled'&&body.allowExternalCode!==true){
+          if((pkg.manifest.entry||pkg.manifest.controlledBackend)&&pkg.source!=='bundled'&&body.allowExternalCode!==true){
             fail('外部代码插件默认不开放无人值守后台执行，须所有者显式确认 allowExternalCode',403)
           }
           const tools:string[]=Array.isArray(body.tools)&&body.tools.length

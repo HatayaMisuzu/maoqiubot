@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fixture } from './helpers.mjs'
 import { LocalStorageBackend } from '../lib/storage.mjs'
@@ -39,6 +39,19 @@ test('restore rejects implicit latest and existing targets before invoking a CLI
     await assert.rejects(f.backend.restore(repo, 'a'.repeat(64), f.destination), /new directory/)
     f.backend.roots.destination.push(f.source)
     await assert.rejects(f.backend.restore(repo, 'a'.repeat(64), join(f.source, 'nested-restore')), /source roots must not overlap/)
+  } finally { await f.cleanup() }
+})
+
+test('ordinary names cannot use hard links to read files outside the source scope', async () => {
+  const f = await fixture()
+  try {
+    const outside = join(f.root, 'outside.txt')
+    const linked = join(f.source, 'ordinary.txt')
+    await writeFile(outside, 'fixture outside the explicitly granted source')
+    await link(outside, linked)
+    await assert.rejects(f.backend.list(f.source), /AUTHORIZATION_DENIED:.*hard links/)
+    await assert.rejects(f.backend.copy(f.source, join(f.destination, 'new-copy'), { dryRun: false }), /AUTHORIZATION_DENIED:.*hard links/)
+    await rm(linked)
   } finally { await f.cleanup() }
 })
 

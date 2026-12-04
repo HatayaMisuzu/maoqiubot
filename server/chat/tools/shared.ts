@@ -511,6 +511,10 @@ export function file(c: Core, a: any, operation: 'list' | 'read' | 'write' | 'op
 
 export function routineWrite(c: Core, name: string, args: Record<string, unknown>) {
   if (c.actor !== 'user') return false
+  // This bit is assigned by the host's fixed adapters, never copied from worker registrations.
+  if (c.plugins?.tools.get(name)?.controlledRoutineWrite === true) {
+    return chatPolicy(c.dir).routineWrites === true && effectiveRoots(c, 'write').length > 0 && canShareDocuments(c)
+  }
   // High-risk actions NEVER bypass approval via routineWrite.
   if (isHighRiskApprovalTool(name, args)) return false
   const policy = chatPolicy(c.dir)

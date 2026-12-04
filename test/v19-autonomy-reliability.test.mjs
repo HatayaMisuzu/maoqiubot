@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -658,6 +659,8 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
   let approvalCount = 0
   const researchTool = 'web_research__source_table'
   const updateUrl = 'https://models.example.org/2026-update'
+  const researcherReceipts = new Set()
+  const researcherDeliverables = new Set()
 
   const provider = {
     name: 'mock-research-center-e2e',
@@ -674,8 +677,15 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
         if (!listed) return { action: 'tool', tool: 'deliverable_list', arguments: '{"compact":true}' }
         const verified = results.filter(r => r.tool === 'deliverable_verify' && r.ok && r.result?.ok === true)
         if (listed.result.items.length !== 5) return { action: 'block', text: '等待五项实际交付' }
+        for (const receipt of verified) {
+          const item = listed.result.items.find(item => item.id === receipt.result.id)
+          assert.ok(item, '验收回执必须属于本轮列出的交付物')
+          assert.ok(receipt.result.liveVerification.excerpt.includes(item.title), '主毛球必须回读每份实际交付内容，而非只数文件')
+          assert.match(receipt.result.liveVerification.excerpt, /models\.example\.org\/2026-matrix/)
+          assert.match(receipt.result.liveVerification.excerpt, /agents\.example\.org\/2026-arch/)
+        }
         if (verified.length < 5) return { action: 'tool', tool: 'deliverable_verify',
-          arguments: JSON.stringify({ id: listed.result.items[verified.length].id, compact: true }) }
+          arguments: JSON.stringify({ id: listed.result.items[verified.length].id }) }
         return { action: 'tool', tool: 'home_record_save', arguments: JSON.stringify({
           type: 'note', body: listed.result.items.map(item => item.id).join('\n')
         }) }
@@ -706,11 +716,18 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
 
       // Subbot execution branch (researcher subbot runs real web__search when LAN fixture present, writes collection entry & creates 5 deliverables!)
       if (ctx.subbotIdentity?.id) {
+        // The model context intentionally retains only six recent receipts.
+        // Keep this deterministic provider's plan from replaying completed work
+        // when search + collection + five deliverables exceed that window.
+        for (const receipt of results.filter(r => r.ok === true)) {
+          researcherReceipts.add(receipt.tool)
+          if (receipt.tool === 'deliverable_create' && receipt.result?.id) researcherDeliverables.add(receipt.result.id)
+        }
         const searchStepCount = searxEndpoint ? 1 : 0
-        if (searxEndpoint && !results.some(r => r.tool === 'web__search')) {
+        if (searxEndpoint && !researcherReceipts.has('web__search')) {
           return { action: 'tool', tool: 'web__search', arguments: JSON.stringify({ query: '2026 AI models low cost API agent architecture' }) }
         }
-        if (!results.some(r => r.tool === 'home_collection_entries')) {
+        if (!researcherReceipts.has('home_collection_entries')) {
           return {
             action: 'tool',
             tool: 'home_collection_entries',
@@ -740,7 +757,7 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
           '可借鉴技术功能清单',
           '中文综合报告'
         ]
-        const dlvDone = results.filter(r => r.tool === 'deliverable_create' && r.ok === true).length
+        const dlvDone = researcherDeliverables.size
         if (dlvDone < titles.length) {
           return {
             action: 'tool',
@@ -856,7 +873,7 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
   }
 
   let nowMs = Date.parse('2026-12-04T12:15:00+08:00')
-  const { app, api } = await startFixture(t, { chatProvider: provider, clock: () => nowMs })
+  const { app, api, baseUrl } = await startFixture(t, { chatProvider: provider, clock: () => nowMs })
 
   if (searxEndpoint) {
     await api('/chat/plugins', {
@@ -887,6 +904,11 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
   // Verify researcher subbot actually received & completed the delegated task with real web__search, collection upsert, and 5 deliverables!
   await eventually(async () => {
     const row = app.db.prepare('SELECT status FROM tasks WHERE id=?').get(delegatedTaskId)
+    if (row?.status !== 'completed') assert.fail(JSON.stringify({
+      task: app.db.prepare('SELECT status,workThreadId FROM tasks WHERE id=?').get(delegatedTaskId),
+      runs: app.db.prepare('SELECT * FROM runs WHERE taskId=?').all(delegatedTaskId),
+      messages: app.db.prepare('SELECT text,data FROM messages WHERE taskId=? ORDER BY rowid DESC LIMIT 3').all(delegatedTaskId)
+    }))
     return row?.status === 'completed'
   }, 'researcher subbot task completed', 12_000)
 
@@ -898,8 +920,27 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
   const col = space.structure.collections.find(c => c.id === collectionId)
   assert.equal(col.fields.some(f => f.id === 'favorite' || f.id === 'deadline'), false, 'research space must NOT force promo/coupon fields')
 
-  const deliverables = app.db.prepare('SELECT title FROM deliverables WHERE projectId=?').all(projectId)
+  const deliverables = app.db.prepare('SELECT id,title,attachmentId,verificationJson FROM deliverables WHERE projectId=?').all(projectId)
   assert.equal(deliverables.length, 5, 'all 5 required deliverables must be persisted in DB')
+  const downloadedDigests = new Set()
+  for (const item of deliverables) {
+    const inspected = (await api(`/deliverables/${item.id}?content=1`)).body
+    assert.ok(inspected.textPreview.includes(item.title))
+    assert.equal(inspected.projectId, projectId)
+    const response = await fetch(`${baseUrl}/attachments/${item.attachmentId}?download=1`, {
+      headers: { Authorization: `Bearer ${app.auth.cfg.ownerToken}` }
+    })
+    assert.equal(response.status, 200)
+    const bytes = Buffer.from(await response.arrayBuffer())
+    const digest = createHash('sha256').update(bytes).digest('hex')
+    assert.equal(digest, JSON.parse(item.verificationJson).sha256)
+    const content = bytes.toString('utf8')
+    assert.ok(content.includes(item.title))
+    assert.match(content, /models\.example\.org\/2026-matrix/)
+    assert.match(content, /agents\.example\.org\/2026-arch/)
+    downloadedDigests.add(digest)
+  }
+  assert.equal(downloadedDigests.size, 5, '五份交付不能是同一附件的重复引用')
 
   // Deferred schedule MUST still be paused before acceptance!
   const schedBefore = app.db.prepare('SELECT state FROM automation_schedules WHERE id=?').get(deferredScheduleId)

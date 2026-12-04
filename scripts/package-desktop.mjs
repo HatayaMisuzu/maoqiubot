@@ -3,6 +3,8 @@ import { closeSync, cpSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdir
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { packager } from '@electron/packager'
+import { excludedPackFile, packFiles } from '../server/plugins/pack-files.ts'
+import { fingerprint } from '../server/plugins/files.ts'
 
 const root = realpathSync(fileURLToPath(new URL('../', import.meta.url)))
 const name = 'Xiaomaoqiu'
@@ -269,6 +271,21 @@ function assertDesktopPackage(release, runtimePackages) {
   for (const pkg of requiredDependencies) assertFile(join(checkedDirectory(join(app, pkg)), 'package.json'))
 }
 
+export function verifyBundledPluginPacks(app) {
+  const library = join(root, 'plugins', 'packs')
+  let verified = 0
+  for (const batch of ['batch1', 'batch2']) {
+    for (const id of readdirSync(join(library, batch)).sort()) {
+      const original = packFiles(join(library, batch, id))
+      const bundled = packFiles(join(app, 'plugins', 'packs', batch, id))
+      if (fingerprint(original) !== fingerprint(bundled)) throw Error('桌面默认插件库内容不一致：' + id)
+      verified++
+    }
+  }
+  if (verified !== 12) throw Error('桌面默认插件库须包含 12 个插件')
+  return verified
+}
+
 export function publishDesktopPackage({ stagedRelease, out, archiveDir, archiveAll, runtimePackages = [], operations = moveOperations }) {
   out = checkedDirectory(out)
   archiveDir = checkedDirectory(archiveDir)
@@ -308,7 +325,8 @@ function createExclude(runtimePackages, privateLocations) {
       return !packages.has(ownerPath) || file.endsWith('/node_modules')
     }
     if (!runtimeDirectories.has(parts[0]) || privatePaths.test(file) || file === 'connector/native-smoke.ts') return true
-  if (parts[0] === 'plugins' && file !== 'plugins' && file !== 'plugins/README.md' &&
+    if (file.startsWith('plugins/packs/')) return parts.slice(2).some(excludedPackFile)
+  if (parts[0] === 'plugins' && file !== 'plugins' && file !== 'plugins/README.md' && file !== 'plugins/packs' &&
       file !== 'plugins/document-tools' && !/^plugins\/(?:web|examples)(?:\/|$)/.test(file)) return true
     return !(stat.isDirectory() || /\.(?:cjs|mjs|js|ts|html|css|ico|png|svg|webp|woff2)$/.test(file) ||
       parts[0] === 'plugins' && /\.(?:json|md)$/.test(file))
@@ -353,6 +371,7 @@ async function runCli() {
       asar: false, prune: false,
       ignore: createExclude(production.map(([path]) => path), privateLocations)
     })
+    verifyBundledPluginPacks(join(stagedRelease, 'resources', 'app'))
     const { target, archived } = publishDesktopPackage({
       stagedRelease, out, archiveDir, archiveAll: isDefaultDist,
       runtimePackages: production.filter(([, info]) => !info.optional).map(([path]) => path)
