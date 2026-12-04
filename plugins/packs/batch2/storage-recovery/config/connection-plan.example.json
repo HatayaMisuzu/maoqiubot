@@ -1,0 +1,19 @@
+{
+  "status": "B configuration planning only; not a Maoqiu host configuration schema",
+  "rclone": {
+    "version": "1.76.0",
+    "configuredRemoteName": "owner-selected-test-remote",
+    "credentialHandling": "authenticate with official rclone/provider workflow outside model text",
+    "allowedActions": ["lsjson", "copy --dry-run", "copy"],
+    "destructiveActionsEnabled": false
+  },
+  "restic": {
+    "version": "0.20.0",
+    "repository": "owner-selected-explicit-path-or-official-backend",
+    "passwordHandling": "external credential callback; never a model argument",
+    "allowedActions": ["init", "backup", "snapshots", "check --read-data", "restore --verify", "dump"],
+    "retention": "reviewable plan only; forget/prune are not implemented"
+  },
+  "hostGaps": ["file authorization bridge", "credential proxy", "async process ownership", "background authorization"],
+  "cloudConnectivityVerified": false
+}

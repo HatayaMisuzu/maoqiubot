@@ -1,0 +1,20 @@
+{
+  "id": "watch-notify",
+  "name": "Watch & Notify",
+  "version": "0.1.0",
+  "hostApi": 1,
+  "description": "Host metadata event relay and scoped checker, monitoring Skill, plus isolated file-watch and webhook backends pending host authorization bridges.",
+  "entry": "src/host-events.js",
+  "skills": ["skills/watch-notify"],
+  "capabilities": ["skills", "events", "event_adapters", "condition_checkers"],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "forwardedTypes": {
+        "type": "array", "maxItems": 3, "uniqueItems": true,
+        "items": { "enum": ["tool.finished", "task.communication", "task.delivery"] }
+      }
+    }
+  }
+}

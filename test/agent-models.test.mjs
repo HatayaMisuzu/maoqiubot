@@ -243,7 +243,8 @@ test('局部安全应用：写入原子 TOML 保留原段、忙碌挂起 pending
   mkdirSync(join(projDir, '.codex'), { recursive: true })
   writeFileSync(join(projDir, '.codex', 'config.toml'), 'model = "override-model"\n', 'utf8')
   const nativeSummary = readCodexNativeConfig(codexHome, projDir)
-  assert.equal(nativeSummary.projectOverrides.length, 1)
+  assert.equal(nativeSummary.projectOverrides.filter(item => item.path === join(projDir, '.codex', 'config.toml')).length, 1)
+  assert.equal(nativeSummary.projectOverrides[0].path, join(projDir, '.codex', 'config.toml'))
   assert.equal(nativeSummary.projectOverrides[0].model, 'override-model')
 })
 

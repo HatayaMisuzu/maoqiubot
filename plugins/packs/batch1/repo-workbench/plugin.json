@@ -1,0 +1,10 @@
+{
+  "id": "repo-workbench",
+  "name": "仓库与工程工作台",
+  "version": "1.0.1",
+  "hostApi": 1,
+  "description": "A：纯输入 diff 统计；B：现有 GitHub MCP 与仓库工作流；C：独立受限 Git CLI 和 GitHub API 适配器，未接入宿主。",
+  "entry": "index.mjs",
+  "capabilities": ["tools", "skills"],
+  "skills": ["skills/repo-workbench"]
+}

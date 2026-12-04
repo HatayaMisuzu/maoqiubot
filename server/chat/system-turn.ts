@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, must, one, transaction, unpack } from '../db/index.ts'
+import { changed, fail, must, one, owner, transaction, unpack } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
 import { prepareProjectContext, recallMemory } from '../home/index.ts'
 import { routingBots } from '../tasks/bots.ts'
@@ -8,12 +8,12 @@ import { persona } from './persona.ts'
 import { modelSettings, selectedModel } from './model-settings.ts'
 import { compatibleProvider } from './compatible.ts'
 import { codexChat, type ChatProvider, type ToolCall, type ToolExchange } from './provider.ts'
-import { chatPolicy, toolCall, toolsFor, type Core, type ToolServices } from './tools.ts'
+import { chatPolicy, selectActiveTools, toolCall, type Core, type ToolServices } from './tools.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { buildContext } from '../context/builder.ts'
 import { normalizeUsage, specBudgetChars, type NormalizedUsage } from '../context/budget.ts'
 import { contextSettings } from '../context/settings.ts'
-import { defaultScheduleBudget, hydrateSchedule, isScheduleBudgetExceeded, localDateInTimeZone, notifyAutomationOutcome, recordScheduleUsage } from '../automation/index.ts'
+import { assertScheduleAcceptance, defaultScheduleBudget, hydrateSchedule, isScheduleBudgetExceeded, localDateInTimeZone, notifyAutomationOutcome, recordScheduleUsage } from '../automation/index.ts'
 import { computeInitialNextRun } from '../automation/schedule-time.ts'
 import {
   computeGoalCriteriaDigest,
@@ -37,8 +37,21 @@ import { getTeam } from '../subbots/teams.ts'
 import { agedSubbotWork, claimSubbotExecution, describeBudgetSource, resolveEffectiveBudget } from './subbot-execution.ts'
 import { effectiveDataSharing, subbotPrincipal, systemMainPrincipal, type BackgroundAuthorization, type SpaceDeliveryAuth } from './principal.ts'
 import { homeApi } from '../home/index.ts'
-import { owner } from '../db/index.ts'
+import { classifyToolError, emptyExecutionProgress, evaluateLoopGuard, recordToolProgress, type ExecutionProgressState } from './execution-guard.ts'
 
+function backgroundToolFailure(progress: ExecutionProgressState, tool: string, args: string, error: unknown, clock: number) {
+  const reason = error instanceof Error ? error.message : String(error)
+  const { category, hint, capability } = classifyToolError(tool, error)
+  progress.stepsWithoutProgress++
+  const key = JSON.stringify([tool, category, category === 'invalid_arguments' ? args : reason])
+  progress.repeatedErrorCounts[key] = (progress.repeatedErrorCounts[key] ?? 0) + 1
+  progress.consecutiveSameError = progress.repeatedErrorCounts[key]
+  if (capability || category === 'permission_denied') {
+    progress.blockedDependencies = [...progress.blockedDependencies.filter(item => item.tool !== tool),
+      { tool, capability: capability ?? tool, reason, nextAction: hint, at: new Date(clock).toISOString() }].slice(-20)
+  }
+  return { tool, ok: false, error: reason, category, hint }
+}
 type SourceCheckRecord = {
   tool: string
   query?: string
@@ -322,6 +335,15 @@ const allowedGoalWriteTools = new Set([
   'task_delegate', 'task_control', 'home_record_save', 'bot_message_send',
   'deliverable_create', 'deliverable_update', 'document_convert'
 ])
+
+function backgroundToolSelection(coreTools: Set<string>, requested: unknown, plugins?: PluginHost) {
+  if (!Array.isArray(requested)) return coreTools
+  return new Set<string>([
+    'tool_catalog_search', 'tool_schema_read',
+    ...requested.filter((name): name is string => typeof name === 'string' &&
+      (coreTools.has(name) || !name.startsWith('web__') && plugins?.tools.has(name) === true))
+  ])
+}
 
 function resolveSubbotBackgroundProvider(
   dir: string,
@@ -702,6 +724,15 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       db.prepare("UPDATE chat_jobs SET status='cancelled' WHERE id=?").run(job.id)
       return
     }
+    try {
+      assertScheduleAcceptance(db, schedule.authScope, schedule.projectId)
+    } catch (error) {
+      const reason = (error as Error).message
+      db.prepare("UPDATE automation_occurrences SET status='cancelled', finishedAt=?, error=? WHERE id=?")
+        .run(new Date(clock()).toISOString(), reason, occ.id)
+      db.prepare("UPDATE chat_jobs SET status='cancelled' WHERE id=?").run(job.id)
+      return
+    }
     const exceeded = isScheduleBudgetExceeded(schedule.budgetConfig, schedule.budgetUsed)
     if (exceeded) {
       db.prepare("UPDATE automation_occurrences SET status='budget_paused', finishedAt=?, error=? WHERE id=?").run(new Date(clock()).toISOString(), exceeded, occ.id)
@@ -729,10 +760,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       ...(spaceDelivery ? ['home_collection_entries'] : []),
       ...(webSearch ? ['web__search', 'web__read', 'web__read_many'] : [])
     ])
-    const requestedAllowed = Array.isArray(schedule.authScope?.allowedTools)
-      ? new Set<string>(schedule.authScope.allowedTools)
-      : hostPermittedTools
-    const effectiveAllowedTools = new Set<string>([...hostPermittedTools].filter(t => requestedAllowed.has(t)))
+    const effectiveAllowedTools = backgroundToolSelection(hostPermittedTools, schedule.authScope?.allowedTools, opts.plugins)
     const backgroundAuth: BackgroundAuthorization = {
       sourceKind: 'schedule',
       sourceId: schedule.id,
@@ -814,7 +842,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     }
 
     const core: Core = {
-      db, dir, thread, current, model: sharing,
+      db, dir, thread, current: { ...current, text: schedule.instruction }, model: sharing,
       allowedInstances: instances,
       backgroundProjectId: thread.projectId ?? null,
       backgroundAllowedInstanceIds: new Set(instances.map((instance: any) => String(instance.id))),
@@ -824,11 +852,11 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       principal,
       webDestinations,
       webSources,
+      discoveredTools: new Set(),
       onWakeSubbot: opts.onWakeSubbot,
       plugins: opts.plugins,
       ...opts.services
     }
-    const enabledTools = toolsFor(core).filter(t => effectiveAllowedTools.has(t.name))
     const turnInstruction = subbot
       ? `你是小毛球「${subbot.displayName}」（角色设定：${subbot.rolePrompt}）。${automationInstruction.replace('你是毛球，', '')}`
       : automationInstruction
@@ -848,6 +876,8 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     let unknownUsageCalls = 0
     let finalText = ''
     let turnBudgetLimit: string | null = null
+    let toolBlock: string | null = null
+    const progress = emptyExecutionProgress()
     let delegatedTaskId: string | null = null
     let delegatedRunId: string | null = null
     const cumulativeUsage = () => ({
@@ -887,12 +917,18 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     turn.recheck = recheck
 
     while (modelCalls < maxCalls) {
+      const guard = evaluateLoopGuard(progress)
+      if (guard.stop) {
+        finalText = toolBlock = guard.reason
+        break
+      }
       const toolBudgetLimit = isScheduleBudgetExceeded(schedule.budgetConfig, cumulativeUsage())
       if (toolBudgetLimit) {
         finalText = toolBudgetLimit + '；本次执行已停止。'
         break
       }
       recheck()
+      const enabledTools = selectActiveTools(core, { contextWindow: config?.model.contextWindow })
       const built = await runOperation(turn, `context:${turn.ownerId}`, () => buildContext({
         db, dir, thread, current: { id: current.id, text: schedule.instruction, sequence: current.sequence },
         currentEvent: {
@@ -1000,7 +1036,8 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       steps++
       syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
       if (!(config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools).some((t: {name: string}) => t.name === toolName)) {
-        toolResults.push({ tool: toolName, ok: false, error: '该工具不在自动任务授权范围内' })
+        toolResults.push(backgroundToolFailure(progress, toolName, argsStr,
+          Object.assign(new Error('该工具不在自动任务授权范围内'), { status: 403 }), clock()))
         continue
       }
       try {
@@ -1050,6 +1087,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           turn.taskId = delegatedTaskId = String(res.taskId)
           turn.runId = delegatedRunId = res.runId ? String(res.runId) : null
         }
+        progress.consecutiveSameError = 0
+        progress.blockedDependencies = progress.blockedDependencies.filter(item => item.tool !== toolName)
+        if (recordToolProgress(progress, toolName, parsedToolArgs, res)) progress.repeatedErrorCounts = {}
         message(db, thread.id, 'system', 'tool', `${toolName} · 自动任务已执行`, { replyTo: current.id, tool: toolName, ok: true, automation: true })
         const outcome = { tool: toolName, ok: true, result: res }
         if (decision.nativeCall) exchanges.push({ call: decision.nativeCall as ToolCall, result: outcome })
@@ -1074,7 +1114,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           }
         }
         message(db, thread.id, 'system', 'tool', `${toolName} · ${errMsg}`, { replyTo: current.id, tool: toolName, ok: false, error: errMsg, automation: true })
-        toolResults.push({ tool: toolName, ok: false, error: errMsg })
+        toolResults.push(backgroundToolFailure(progress, toolName, argsStr, e, clock()))
       }
     }
 
@@ -1095,14 +1135,15 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       message(db, thread.id, 'assistant', 'message', effectiveSummary, {
         replyTo: current.id, model: provider.name, scheduleId: schedule.id, occurrenceId: occ.id, executorBotId, automation: true,
         ...(deliveryReport ? { delivery: deliveryReport } : {}),
+        ...(progress.blockedDependencies.length ? { blockedDependencies: progress.blockedDependencies } : {}),
         specVersions: specSnapshot?.versions ?? [], specVersionDigest: specSnapshot?.versionDigest ?? null
       }, [], null, subbot ? { sender: { kind: 'subbot', id: subbot.id }, type: 'message' } : undefined)
       recordScheduleUsage(db, schedule.id, { runs: 1, modelCalls, toolSteps: steps, usage: totalUsage, unknownUsageCalls })
       const liveSchedule = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', schedule.id))
       const usageLimit = liveSchedule ? isScheduleBudgetExceeded(liveSchedule.budgetConfig, liveSchedule.budgetUsed) : null
       const budgetReason = usageLimit ?? turnBudgetLimit
-      const occurrenceStatus = budgetReason ? 'budget_paused' : deliveryFailure ? 'failed' : 'completed'
-      const finalError = budgetReason ?? deliveryFailure
+      const occurrenceStatus = budgetReason ? 'budget_paused' : deliveryFailure || toolBlock ? 'failed' : 'completed'
+      const finalError = budgetReason ?? deliveryFailure ?? toolBlock
       db.prepare(`
         UPDATE automation_occurrences
         SET status=?, finishedAt=?, taskId=?, runId=?, resultSummary=?, resultDigest=?, usageJson=?, deliveryJson=?, modelCallsUsed=?, error=?
@@ -1116,7 +1157,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         SET lastRunAt=?, lastOutcome=?, lastError=?,
             nextRunAt=COALESCE(?, nextRunAt), updatedAt=?
         WHERE id=?
-      `).run(endIso, effectiveSummary.slice(0, 500), deliveryFailure, nextRunUpdate, endIso, schedule.id)
+      `).run(endIso, effectiveSummary.slice(0, 500), finalError, nextRunUpdate, endIso, schedule.id)
       db.prepare("UPDATE chat_jobs SET status='done' WHERE id=?").run(job.id)
       notifyAutomationOutcome(db, schedule, {
         id: occ.id,
@@ -1180,8 +1221,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       ...(goalSpaceDelivery ? ['home_collection_entries'] : []),
       ...(goalWebSearch ? ['web__search', 'web__read', 'web__read_many'] : [])
     ])
-    const baseAllowed = new Set<string>(goal.allowedTools ?? [...goalHostPermittedTools])
-    const effectiveGoalTools = new Set<string>([...goalHostPermittedTools].filter(t => baseAllowed.has(t)))
+    const effectiveGoalTools = backgroundToolSelection(goalHostPermittedTools, goal.allowedTools, opts.plugins)
     const goalBackgroundAuth: BackgroundAuthorization = {
       sourceKind: 'goal',
       sourceId: goal.id,
@@ -1254,7 +1294,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const goalWebDestinations = new Set<string>(goalWebSearch?.seedUrls ?? [])
     const goalWebSources = new Map<string, { url: string; title: string; retrievedAt: string; body?: string }>()
     const core: Core = {
-      db, dir, thread, current, model: sharing,
+      db, dir, thread, current: { ...current, text: goal.goalText }, model: sharing,
       allowedInstances: instances,
       backgroundProjectId: thread.projectId ?? null,
       backgroundAllowedInstanceIds: new Set(instances.map((instance: any) => String(instance.id))),
@@ -1265,12 +1305,12 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       principal,
       webDestinations: goalWebDestinations,
       webSources: goalWebSources,
+      discoveredTools: new Set(),
       clock,
       onWakeSubbot: opts.onWakeSubbot,
       plugins: opts.plugins,
       ...opts.services
     }
-    const enabledTools = toolsFor(core).filter(t => effectiveGoalTools.has(t.name))
     const turnGoalInstruction = subbot
       ? `你是小毛球「${subbot.displayName}」（角色设定：${subbot.rolePrompt}）。${goalInstruction.replace('你是毛球，', '')}`
       : goalInstruction
@@ -1332,6 +1372,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     let delegatedRunId: string | null = null
     let delegatedWorkThreadId: string | null = null
     let finalOutcome: GoalTurnOutcome | null = null
+    const progress = emptyExecutionProgress()
     let terminalReply: { text: string; action: string } | undefined
     let contextHitHard = false
     const hostCriteriaDigest = typeof payload.hostCriteriaDigest === 'string' && payload.hostCriteriaDigest.trim()
@@ -1368,6 +1409,13 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const useFreshEpochContext = Boolean(handoff && handoff.contextEpoch > 1)
 
     while (modelCalls < maxCalls) {
+      const guard = evaluateLoopGuard(progress)
+      if (guard.stop) {
+        finalOutcome = { action: 'block', summary: guard.reason, progressed: progress.effectiveProgressCount > 0,
+          evidence: collectedEvidence, spawnedSubgoalIds, modelCallsUsed: modelCalls, toolStepsUsed: steps,
+          usage: totalUsage, unknownUsageCalls, alreadySettledUsage: { ...settledUsage } }
+        break
+      }
       const liveBudget = evaluateGoalEffectiveBudget(db, goal.id, clock())
       if (liveBudget.blockedByParent || liveBudget.cumulativeExceeded || liveBudget.rollingExceeded) {
         const limitReason = liveBudget.blockedByParent ?? liveBudget.cumulativeExceeded ?? liveBudget.rollingExceeded!
@@ -1390,6 +1438,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       const hasExplicitIter = !goal.maintenancePolicy?.enabled ||
         !goal.budgetConfig.cumulativeLimitsExplicit ||
         goal.budgetConfig.cumulativeLimitsExplicit.maxIterations === true
+      const enabledTools = selectActiveTools(core, { contextWindow: config?.model.contextWindow })
       const built = await runOperation(turn, `context:${turn.ownerId}`, () => buildContext({
         db, dir, thread,
         current: { id: current.id, text: goal.goalText, sequence: current.sequence },
@@ -1543,7 +1592,8 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
         flushIncrementalUsage()
         if (!(config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools).some((t: {name: string}) => t.name === toolName)) {
-          toolResults.push({ tool: toolName, ok: false, error: '该工具不在目标授权范围内' })
+          toolResults.push(backgroundToolFailure(progress, toolName, argsStr,
+            Object.assign(new Error('该工具不在目标授权范围内'), { status: 403 }), clock()))
           continue
         }
         try {
@@ -1572,6 +1622,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             return result
           })
           if (call.async) recheck()
+          progress.consecutiveSameError = 0
+          progress.blockedDependencies = progress.blockedDependencies.filter(item => item.tool !== toolName)
+          if (recordToolProgress(progress, toolName, JSON.parse(argsStr), res)) progress.repeatedErrorCounts = {}
           if (toolName === 'goal_maintenance_action' && res?.id) {
             spawnedSubgoalIds.push(String(res.id))
           }
@@ -1636,7 +1689,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           recheck()
           const errMsg = (e as Error).message || '工具执行失败'
           message(db, thread.id, 'system', 'tool', `${toolName} · ${errMsg}`, { replyTo: current.id, tool: toolName, ok: false, error: errMsg, goalId: goal.id })
-          toolResults.push({ tool: toolName, ok: false, error: errMsg })
+          toolResults.push(backgroundToolFailure(progress, toolName, argsStr, e, clock()))
         }
         continue
       }
@@ -1889,7 +1942,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
   return {
     tick, revalidate,
     abort(jobId: number) {
-      activeTurns.get(jobId)?.turn.abort.abort(new Error('后台轮次已由用户停止'))
+      const entry = activeTurns.get(jobId)
+      if (!entry) return false
+      entry.turn.abort.abort(new Error('后台轮次已由用户停止'))
+      return true
     },
     abortExecutor(executorId: string, reason = '绑定小毛球状态或权限已变更，已中止后台轮次') {
       for (const entry of activeTurns.values()) {

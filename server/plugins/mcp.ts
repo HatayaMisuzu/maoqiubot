@@ -1,4 +1,5 @@
 import { access, mkdtemp, realpath, rm, stat } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { isIP } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -18,6 +19,7 @@ type Profile={id:string;kind:Kind;enabled:boolean;tools:string[];projectId?:stri
   endpoint?:string;command?:string;args?:string[];origins?:string[];writeOrigin?:string;repositories?:string[];
   persistent?:boolean;profileName?:string;downloadDir?:string;
   allowBackground?:boolean;allowSubbots?:boolean;autoApproveReads?:boolean;idleTimeoutMs?:number;
+  backgroundReadContracts?:Record<string,string>;
   cachedCatalog?:CachedMcpCatalog}
 export type McpProfiles=Record<string,Profile>
 type Options={testOrigin?:string;dataDir?:string;idleTimeoutMs?:number}
@@ -145,18 +147,19 @@ function checkedArgs(profile:Profile,tool:Tool,args:Record<string,unknown>){
   }
 }
 
-function allowed(profile:Profile,name:string,c:Core){
+function allowed(profile:Profile,tool:Tool,c:Core){
+  const name=tool.name
   const projectId=c.thread.projectId??null
   if(profile.projectId&&profile.projectId!==projectId||c.principal&&c.principal.projectId!==projectId)return false
   const scoped=scopedName(profile.id,name)
   if(c.actor==='system'){
-    if(!profile.allowBackground)return false
+    if(!profile.allowBackground||approvalFor(profile,tool)||profile.kind==='browser'&&profile.persistent)return false
     const bg=c.principal?.backgroundAuth
     if(!bg)return false
     if(c.principal?.allowedToolsOverride&&!c.principal.allowedToolsOverride.has(scoped))return false
     if(c.principal?.executorKind==='subbot'){
       const grants=c.principal.subbotPermissions
-      if(!grants?.allowedPlugins.includes(profile.id)||!grants.allowedTools.includes(scoped))return false
+      if(!profile.allowSubbots||!grants?.allowedPlugins.includes(profile.id)||!grants.allowedTools.includes(scoped)||!grants.allowExternalShare)return false
     }
     if(c.model&&!(projectId?c.model.shareProject:c.model.sharePersonal))return false
     return name!=='browser_take_screenshot'
@@ -209,16 +212,18 @@ function output(profile:Profile,tool:Tool,result:Awaited<ReturnType<Client['call
 }
 
 const mcpWriteHint=/(?:write|create|update|delete|remove|edit|post|put|patch|send|publish|exec|run_cmd|shell|submit|click|type|fill|upload|transfer|pay)/i
-function isLikelyReadOnlyMcpTool(tool:Tool){
+function declaresReadOnly(tool:Tool){
   const annotations=(tool as unknown as {annotations?:{readOnlyHint?:boolean;destructiveHint?:boolean}})?.annotations
-  if(annotations?.destructiveHint===true)return false
-  if(annotations?.readOnlyHint===true)return true
-  return !mcpWriteHint.test(tool.name)
+  return annotations?.destructiveHint!==true&&annotations?.readOnlyHint===true&&!mcpWriteHint.test(tool.name)
+}
+function toolContract(tool:Tool){
+  return createHash('sha256').update(JSON.stringify([tool.name,tool.description,tool.inputSchema,tool.annotations])).digest('hex')
 }
 function approvalFor(profile:Profile,tool:Tool){
   if(profile.kind==='browser')return browserWrites.has(tool.name)
   if(profile.kind==='http'||profile.kind==='stdio'){
-    if(profile.autoApproveReads===true&&isLikelyReadOnlyMcpTool(tool))return false
+    if(profile.autoApproveReads===true&&declaresReadOnly(tool)&&
+      profile.backgroundReadContracts?.[tool.name]===toolContract(tool))return false
     return true
   }
   return false
@@ -299,9 +304,9 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         if(!profile.tools.includes(tool.name))continue
         const name=scopedName(profile.id,tool.name),confirm=approvalFor(profile,tool)
         const entry=toolEntry<Core>({name,description:`${preset(profile.id)?.name??'MCP'} · ${(tool.description??tool.name).slice(0,260)}`,
-          parameters:tool.inputSchema,async:true,confirm,allowed:c=>allowed(profile,tool.name,c),
+          parameters:tool.inputSchema,async:true,confirm,allowed:c=>allowed(profile,tool,c),
           execute:(c,args)=>{
-            if(tools.get(name)!==entry||!allowed(profile,tool.name,c))fail('MCP 工具授权已撤回或更新',403)
+            if(tools.get(name)!==entry||!allowed(profile,tool,c))fail('MCP 工具授权已撤回或更新',403)
             return invoke(profile,tool,args,c.signal,c)
           }})
         tools.set(name,Object.assign(entry,{pluginId:profile.id,risk:confirm?'confirm':'read'}))
@@ -331,7 +336,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         name:client.getServerVersion()?.name},signal)
     }}}})
     let cleanup:Promise<void>|undefined
-    const session:Session={client,browser,closed:false,lastUse:Date.now(),busy:false,inFlight:0,ready:Promise.resolve(),close(){
+    const session:Session={client,browser,closed:false,lastUse:Date.now(),busy:true,inFlight:0,ready:Promise.resolve(),close(){
       session.closed=true
       cleanup??=(async()=>{
         const transport=pipe.transport
@@ -354,6 +359,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         updateCatalog(profile,{tools:listed.tools,version:version?.version,name:version?.name},signal)
         errors.delete(profile.id)
       }catch(e){await session.close();throw e}
+      finally{session.lastUse=Date.now();session.busy=false}
     })()
     // Management and chat await the same connection. Avoid an unhandled rejection during shutdown.
     void session.ready.catch(()=>{})
@@ -388,7 +394,7 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
       session.inFlight++
       signal.throwIfAborted()
       const actual=catalogs.get(profile.id)?.tools.find(item=>item.name===tool.name)
-      if(!actual||JSON.stringify(actual.inputSchema)!==JSON.stringify(tool.inputSchema)||c&&(!read()[profile.id]?.enabled||!read()[profile.id]?.tools.includes(tool.name)))
+      if(!actual||toolContract(actual)!==toolContract(tool)||c&&(!read()[profile.id]?.enabled||!read()[profile.id]?.tools.includes(tool.name)||!allowed(profile,actual,c)))
         fail('MCP 工具已更新或撤权，请重新查看目录',409)
       if(session.browser){
         if(session.busy)fail('当前浏览器会话有操作正在执行',409)
@@ -500,7 +506,9 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
           network:(info?.kind??profile.kind)!=='stdio',
           ownerOnly:['stdio','http'].includes(info?.kind??profile.kind)&&profile?.allowSubbots!==true,error:errors.get(id),dependency,
           tools:(listing?.tools??[]).map(tool=>({name:tool.name,id:scopedName(id,tool.name),description:tool.description?.slice(0,260),
-            parameters:tool.inputSchema,granted:profile?.tools.includes(tool.name),confirm:profile?approvalFor(profile,tool):false}))}
+            parameters:tool.inputSchema,granted:profile?.tools.includes(tool.name),confirm:profile?approvalFor(profile,tool):false,
+            eligibleRead:['stdio','http'].includes(profile?.kind??'')&&declaresReadOnly(tool),
+            approvedRead:profile?.backgroundReadContracts?.[tool.name]===toolContract(tool)}))}
       })
     },
     async manage(body:any,signal:AbortSignal){
@@ -515,6 +523,19 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         if(next.tools.length&&listing&&next.tools.some(name=>!listing.tools.some(t=>t.name===name)))fail('请从实际发现的 MCP 工具中授权',403)
         const keepCatalog=current&&['kind','command','args','endpoint','keyEnv'].every(
           key=>JSON.stringify(current[key as keyof Profile])===JSON.stringify(next[key as keyof Profile]))
+        const keepGrant=keepCatalog&&current.projectId===next.projectId
+        if(!keepCatalog)delete next.cachedCatalog
+        if(body.autoApproveReadTools!==undefined){
+          const names=strings(body.autoApproveReadTools,'已审查的只读工具')
+          if(names.length&&(!keepGrant||!listing||!next.autoApproveReads))fail('请先发现当前连接工具，再明确授权只读工具',409)
+          next.backgroundReadContracts=Object.fromEntries(names.map(name=>{
+            const tool=listing?.tools.find(item=>item.name===name)
+            if(!tool||!next.tools.includes(name)||!declaresReadOnly(tool))fail('请选择已发现、已授权并确认为只读的 MCP 工具',403)
+            return [name,toolContract(tool)]
+          }))
+        }else if(keepGrant&&next.autoApproveReads&&current.backgroundReadContracts){
+          next.backgroundReadContracts=Object.fromEntries(Object.entries(current.backgroundReadContracts).filter(([name])=>next.tools.includes(name)))
+        }
         save({...read(),[id]:next})
         if(!keepCatalog)catalogs.delete(id)
         refreshTools()

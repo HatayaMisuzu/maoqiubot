@@ -1,0 +1,90 @@
+{
+  "archive": "maoqiubot-plugins-batches-1-2-audited-2026-12-04.zip",
+  "sha256": "392e77cb28ac7847228f880ccfa0d3cfc34ce99a7563849d6547dc4100ba32be",
+  "plugins": [
+    {
+      "batch": "batch1",
+      "id": "data-lab",
+      "version": "1.0.0",
+      "input": "batch1-first-batch/data-lab-1.0.0.zip",
+      "sha256": "1bda232458af78a923424123672bb984a672457d8f4fde5f23e3e33d751d8b26"
+    },
+    {
+      "batch": "batch1",
+      "id": "document-studio",
+      "version": "1.0.0",
+      "input": "batch1-first-batch/document-studio-1.0.0.zip",
+      "sha256": "8ba9b0bf91c9267d413d1e98028e86051531b31d34cb0ef978c8fdff2d4b401b"
+    },
+    {
+      "batch": "batch1",
+      "id": "file-workbench",
+      "version": "1.0.0",
+      "input": "batch1-first-batch/file-workbench-1.0.0.zip",
+      "sha256": "7f65d66561fac6db2f335ec69613c2e566e8d415cb8c84aecb5e7456a0a0d392"
+    },
+    {
+      "batch": "batch1",
+      "id": "local-workbench",
+      "version": "1.0.0",
+      "input": "batch1-first-batch/local-workbench-1.0.0.zip",
+      "sha256": "f4a56b38220652d9dd5f1687be6e390bf165d161b3311c3c46a52153626c7400"
+    },
+    {
+      "batch": "batch1",
+      "id": "repo-workbench",
+      "version": "1.0.0",
+      "input": "batch1-first-batch/repo-workbench-1.0.0.zip",
+      "sha256": "e059869c0ea0c9736e27f71d0ca940195eafd0e475c8ad0e4cf86b2bc0fff8a9"
+    },
+    {
+      "batch": "batch1",
+      "id": "web-research",
+      "version": "1.0.0",
+      "input": "batch1-first-batch/web-research-1.0.0.zip",
+      "sha256": "e0e2048dc02970e4481a470e548e9c68f76446ca92fd69b20e8f33d12b8ff6a0"
+    },
+    {
+      "batch": "batch2",
+      "id": "extension-hub",
+      "version": "1.0.0",
+      "input": "batch2-second-batch/extension-hub-1.0.0.zip",
+      "sha256": "cee4090a8a1f36a21ad0fdb8f1d287bd816ae31754e5d2ef954f9bf029c6eb1f"
+    },
+    {
+      "batch": "batch2",
+      "id": "media-lab",
+      "version": "0.1.0",
+      "input": "batch2-second-batch/media-lab-0.1.0.zip",
+      "sha256": "4db565cc63e9f065a0ea5436e45489dbd90917e8555e86cdb18a8c3f3a8e545b"
+    },
+    {
+      "batch": "batch2",
+      "id": "personal-office",
+      "version": "0.1.0",
+      "input": "batch2-second-batch/personal-office-0.1.0.zip",
+      "sha256": "2f46c21969356195eb09bea23d7a9c1622c374f8157d75761b8d2028b3cf4391"
+    },
+    {
+      "batch": "batch2",
+      "id": "service-connect",
+      "version": "1.0.0",
+      "input": "batch2-second-batch/service-connect-1.0.0.zip",
+      "sha256": "68ffb0112323f16320d782c250dda8239c18f955480195622b372d1a418f0497"
+    },
+    {
+      "batch": "batch2",
+      "id": "storage-recovery",
+      "version": "1.0.0",
+      "input": "batch2-second-batch/storage-recovery-1.0.0.zip",
+      "sha256": "963c41d7fbf72e1d470d4946836bcc1d5e9fc7ca6e29a18764bd1d6c82d285e0"
+    },
+    {
+      "batch": "batch2",
+      "id": "watch-notify",
+      "version": "0.1.0",
+      "input": "batch2-second-batch/watch-notify-0.1.0.zip",
+      "sha256": "ae24f53d49e9abd4902ef6de5791e835957d7ef642d32fbcc8f541eff2897fc1"
+    }
+  ]
+}

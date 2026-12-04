@@ -1,0 +1,4 @@
+{
+  "tools": [{"name": "system_summary", "args": {}, "invalidArgs": {"path": "/"}}],
+  "testInput": {}
+}

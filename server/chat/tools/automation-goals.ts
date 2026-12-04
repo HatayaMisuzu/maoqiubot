@@ -78,6 +78,7 @@ export const automationGoalsTools: Tool[] = [
       spaceDelivery: 'object',
       webSearch: 'object',
       paused: 'boolean',
+      deferSchedule: 'boolean',
       deferUntilGoalAccepted: 'string',
       confirm: 'boolean'
     },
@@ -102,7 +103,7 @@ export const automationGoalsTools: Tool[] = [
         if (action === 'history') return listOccurrences(c.db, scheduleId)
         if (action === 'update') return updateSchedule(c.db, scheduleId, a, { dir: c.dir, plugins: c.plugins })
         if (action === 'pause') return pauseSchedule(c.db, scheduleId, a.expectedRevision)
-        if (action === 'resume') return resumeSchedule(c.db, scheduleId, a.expectedRevision)
+        if (action === 'resume') return resumeSchedule(c.db, scheduleId, a.expectedRevision, Date.now(), { dir: c.dir, plugins: c.plugins })
         if (action === 'cancel') return cancelSchedule(c.db, scheduleId, { expectedRevision: a.expectedRevision })
         if (action === 'delete') return deleteSchedule(c.db, scheduleId, a.confirm === true)
         fail('不支持的自动任务操作')
@@ -122,9 +123,11 @@ export const automationGoalsTools: Tool[] = [
       acceptanceChecks: 'array',
       constraints: 'array',
       allowedInstances: 'array',
+      allowedTools: 'array',
       budgetConfig: 'object',
       notifyPolicy: 'string',
       maxNoProgress: 'integer',
+      startImmediately: 'boolean',
       appendInstruction: 'string',
       watchTrigger: 'object',
       maintenancePolicy: 'object',
@@ -238,6 +241,7 @@ export const automationGoalsTools: Tool[] = [
       mode: 'string',
       goalId: 'string',
       taskId: 'string',
+      runId: 'string',
       scheduleId: 'string',
       reason: 'string'
     },
@@ -252,6 +256,7 @@ export const automationGoalsTools: Tool[] = [
           projectId: c.thread.projectId ?? null,
           goalId: typeof a.goalId === 'string' && a.goalId.trim() ? a.goalId.trim() : null,
           taskId: typeof a.taskId === 'string' && a.taskId.trim() ? a.taskId.trim() : null,
+          runId: typeof a.runId === 'string' && a.runId.trim() ? a.runId.trim() : null,
           scheduleId: typeof a.scheduleId === 'string' && a.scheduleId.trim() ? a.scheduleId.trim() : null,
           mode: mode as 'stop' | 'pause',
           reason: typeof a.reason === 'string' ? a.reason : undefined,

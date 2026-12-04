@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 export type ToolErrorCategory =
   | 'invalid_arguments'
   | 'transient'
@@ -34,6 +36,8 @@ export type ExecutionProgressState = {
   effectiveProgressCount: number
   consecutiveEmptyOrReplay: number
   consecutiveSameError: number
+  stepsWithoutProgress: number
+  recentProgressEvidence: string[]
   lastErrorKey?: string
   repeatedErrorCounts: Record<string, number>
   blockedDependencies: BlockedDependencyRecord[]
@@ -50,6 +54,8 @@ export function emptyExecutionProgress(): ExecutionProgressState {
     effectiveProgressCount: 0,
     consecutiveEmptyOrReplay: 0,
     consecutiveSameError: 0,
+    stepsWithoutProgress: 0,
+    recentProgressEvidence: [],
     repeatedErrorCounts: {},
     blockedDependencies: [],
     verifiedArtifacts: []
@@ -68,6 +74,8 @@ export function ensureExecutionProgress(raw: unknown): ExecutionProgressState {
     effectiveProgressCount: Number.isSafeInteger(r.effectiveProgressCount) ? Number(r.effectiveProgressCount) : 0,
     consecutiveEmptyOrReplay: Number.isSafeInteger(r.consecutiveEmptyOrReplay) ? Number(r.consecutiveEmptyOrReplay) : 0,
     consecutiveSameError: Number.isSafeInteger(r.consecutiveSameError) ? Number(r.consecutiveSameError) : 0,
+    stepsWithoutProgress: Number.isSafeInteger(r.stepsWithoutProgress) ? Number(r.stepsWithoutProgress) : 0,
+    recentProgressEvidence: Array.isArray(r.recentProgressEvidence) ? r.recentProgressEvidence.slice(-64) : [],
     ...(typeof r.lastErrorKey === 'string' ? { lastErrorKey: r.lastErrorKey } : {}),
     repeatedErrorCounts:
       r.repeatedErrorCounts && typeof r.repeatedErrorCounts === 'object' && !Array.isArray(r.repeatedErrorCounts)
@@ -202,26 +210,36 @@ const SUBSTANTIVE_PROGRESS_TOOLS = new Set([
   'memory_save',
   'memory_update',
   'plugin_activate',
-  'plugin_switch',
-  'workbench_model_manage'
+  'plugin_switch'
 ])
 
 const READ_ONLY_SUB_ACTIONS = new Set(['list', 'get', 'status', 'history', 'impact', 'memories', 'discover', 'test', 'probe_capability'])
 
-export function isSubstantiveProgress(tool: string, args: Record<string, unknown>, result: unknown, ok: boolean): boolean {
-  if (!ok) return false
+export function recordToolProgress(progress: ExecutionProgressState, tool: string, args: Record<string, unknown>, result: unknown): boolean {
+  progress.stepsWithoutProgress++
+  const data = result && typeof result === 'object' ? result as Record<string, unknown> : null
+  if (isEmptyToolResult(tool, result) || data?.error || data?.changed === false || data?.upsertOutcome === 'unchanged') return false
+  let evidence: unknown
   if (tool.startsWith('web__')) {
-    return !isEmptyToolResult(tool, result)
+    const refs = Array.isArray(data?.references) ? data.references : []
+    evidence = refs.map(ref => ref?.url).filter(Boolean).sort()
+    if (!(evidence as unknown[]).length) return false
+  } else if (tool === 'utility_calculate' || tool === 'local_files_read') {
+    evidence = result
+  } else if (SUBSTANTIVE_PROGRESS_TOOLS.has(tool) && !READ_ONLY_SUB_ACTIONS.has(String(args.action ?? ''))) {
+    const artifact = extractArtifactRef(tool, result)
+    const objectId = artifact?.id ?? data?.id ?? data?.taskId
+    if (!objectId && !data?.path && !data?.attachmentId) return false
+    evidence = [objectId, data?.path, data?.attachmentId, data?.state, data?.status, data?.version]
+  } else {
+    return false
   }
-  if (tool === 'tool_schema_read') {
-    return true
-  }
-  if (SUBSTANTIVE_PROGRESS_TOOLS.has(tool)) {
-    const action = typeof args.action === 'string' ? args.action : ''
-    if (action && READ_ONLY_SUB_ACTIONS.has(action)) return false
-    return true
-  }
-  return false
+  const fingerprint = createHash('sha256').update(JSON.stringify([tool, evidence])).digest('hex')
+  if (progress.recentProgressEvidence.includes(fingerprint)) return false
+  progress.recentProgressEvidence = [...progress.recentProgressEvidence, fingerprint].slice(-64)
+  progress.stepsWithoutProgress = 0
+  progress.effectiveProgressCount++
+  return true
 }
 
 export function extractArtifactRef(tool: string, result: unknown): { kind: string; id: string } | null {
@@ -276,6 +294,17 @@ export function evaluateLoopGuard(
         : `连续 ${progress.consecutiveEmptyOrReplay} 步仅返回空结果或重复缓存回执（已真实执行 ${progress.actualExecutions} 次、重放 ${progress.receiptReplays} 次），没有新的业务进展，已提前中止空转并保留当前进度。`,
       blockedCapability: dep?.capability,
       nextAction: dep?.nextAction
+    }
+  }
+  if (progress.stepsWithoutProgress >= 12) {
+    const dependency = progress.blockedDependencies.at(-1)
+    return {
+      stop: true,
+      reason: dependency
+        ? `多步未取得新成果，当前依赖「${dependency.capability}」仍未解决：${dependency.reason}`
+        : '连续多个步骤未取得可核对的新来源、状态变化或成果，已保留现有回执并停止空转。',
+      blockedCapability: dependency?.capability,
+      nextAction: dependency?.nextAction
     }
   }
   return { stop: false }

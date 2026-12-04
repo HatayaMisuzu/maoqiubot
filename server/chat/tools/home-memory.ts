@@ -682,6 +682,7 @@ export const homeMemoryTools: Tool[] = [
               ...(a.executorBotId !== undefined ? { executorBotId: a.executorBotId } : {}),
               ...(a.budgetConfig !== undefined ? { budgetConfig: a.budgetConfig } : {}),
               ...(a.budgetPreset !== undefined ? { budgetPreset: a.budgetPreset } : {}),
+              ...(a.deferUntilGoalAccepted !== undefined ? { deferUntilGoalAccepted: a.deferUntilGoalAccepted } : {}),
               allowedTools,
               spaceDelivery,
               webSearch
@@ -715,9 +716,9 @@ export const homeMemoryTools: Tool[] = [
               misfirePolicy: 'coalesce',
               overlapPolicy: 'skip',
               notifyPolicy: a.notifyPolicy ?? 'on_change',
-              ...(a.deferSchedule === true ? { deferSchedule: true, paused: true } : {}),
+              ...(a.deferSchedule === true ? { deferSchedule: true } : {}),
               ...(typeof a.deferUntilGoalAccepted === 'string' && a.deferUntilGoalAccepted.trim()
-                ? { deferUntilGoalAccepted: a.deferUntilGoalAccepted.trim(), paused: true }
+                ? { deferUntilGoalAccepted: a.deferUntilGoalAccepted.trim() }
                 : {}),
               ...(a.budgetConfig !== undefined ? { budgetConfig: a.budgetConfig } : {}),
               ...(a.budgetPreset !== undefined ? { budgetPreset: a.budgetPreset } : {}),

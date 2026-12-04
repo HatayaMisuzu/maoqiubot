@@ -900,7 +900,7 @@ export function startServer(opts:{
         }
         let desktopStatus:unknown=null
         if(path==='/workbench/config'&&opts.desktop){try{desktopStatus=opts.desktop.status()}catch{}}
-        const value=route(db,{method,path,query:url.searchParams,body:b,principal,dataDir,localRequest:isLocal(req),plugins,nowMs:clock(),desktopStatus,onWakeSubbot})
+        const value=route(db,{method,path,query:url.searchParams,body:b,principal,dataDir,localRequest:isLocal(req),plugins,nowMs:clock(),desktopStatus,onWakeSubbot,stopScopedWork:toolServices.stopScopeWork})
         if(signature){
           const cached=path==='/grants'&&method==='POST'?{_sensitiveResult:'grant-token'}:value
           db.prepare('INSERT INTO requests VALUES(?,?,?,?)').run(principal.id,b.requestId,signature,JSON.stringify(cached))

@@ -67,22 +67,40 @@ function configureMcp(server, refresh) {
 }
 
 function grantMcp(server, refresh) {
+  const background = el('input');
+  background.type = 'checkbox';
+  background.checked = server.allowBackground;
+  const subbots = el('input');
+  subbots.type = 'checkbox';
+  subbots.checked = server.allowSubbots;
   const checks = server.tools.map(tool => {
     const check = el('input');
     check.type = 'checkbox';
     check.checked = !!tool.granted;
+    const read = el('input');
+    read.type = 'checkbox';
+    read.checked = !!tool.approvedRead;
     const test = tool.granted && (server.kind !== 'browser' || tool.name === 'browser_navigate');
     const row = el('article', 'record', el('label', 'field', check, el('span', 'field-label', tool.name)),
       tool.description ? el('p', 'muted', tool.description) : null,
       tool.confirm ? el('small', 'muted', '调用时确认') : null,
+      tool.eligibleRead ? el('label', 'field', read, el('span', 'field-label', '我已审查此工具，允许在已授予的范围内自动执行只读调用')) : null,
       el('details', 'fold-card', el('summary', '', '参数定义'), el('pre', 'text', JSON.stringify(tool.parameters, null, 2))),
       test ? btn('测试调用', () => testMcp(server, tool, refresh), 'secondary btn-xs') : null);
-    return { check, tool, row };
+    return { check, read, tool, row };
   });
-  displayDialog(server.name + ' 的工具', checks.map(item => item.row), [
+  const settings = server.kind === 'browser' ? [] : [
+    el('label', 'field', background, el('span', 'field-label', '允许明确选择工具的自动计划和目标使用')),
+    el('label', 'field', subbots, el('span', 'field-label', '允许另外获授扩展、工具和资料共享的小毛球使用'))
+  ];
+  displayDialog(server.name + ' 的工具', [...settings, ...checks.map(item => item.row)], [
     btn('保存工具授权', async () => {
       const tools = checks.filter(item => item.check.checked).map(item => item.tool.name);
-      await plug({ action: 'mcp_configure', ...server.config, id: server.id, authorize: true, tools });
+      const autoApproveReadTools = checks.filter(item => item.check.checked && item.tool.eligibleRead && item.read.checked).map(item => item.tool.name);
+      await plug({ action: 'mcp_configure', ...server.config, id: server.id, authorize: true, tools,
+        allowBackground: server.kind !== 'browser' && background.checked,
+        allowSubbots: server.kind !== 'browser' && subbots.checked,
+        autoApproveReads: autoApproveReadTools.length > 0, autoApproveReadTools });
       await refresh();
     }, 'primary')
   ], { back: refresh, wide: true });

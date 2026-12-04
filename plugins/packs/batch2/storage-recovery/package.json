@@ -1,0 +1,13 @@
+{
+  "name": "maoqiu-storage-recovery",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/scope.test.mjs test/integration.test.mjs",
+    "probe:metadata": "node test/metadata-restore-probe.mjs",
+    "check": "node --check lib/storage.mjs && node --check lib/process.mjs"
+  },
+  "engines": { "node": ">=22" },
+  "license": "MIT"
+}

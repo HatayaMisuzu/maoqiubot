@@ -13,7 +13,7 @@ import { codexChat, webResearchInstruction, type ChatProvider, type ToolCall } f
 import { chatPolicy, selectActiveTools, toolCall, type Core, type ToolServices } from './tools.ts'
 import { approvalTtlForTool, approvalTurnScopeKey, checkObjectRevisionMismatch, isHighRiskApprovalTool, proposeOperation, type Operation } from './approval.ts'
 import { emptyCheckpoint, initialBudget, type ChatCheckpoint, type HistorySource } from './budget.ts'
-import { classifyToolError, ensureExecutionProgress, evaluateLoopGuard, isEmptyToolResult, isSubstantiveProgress } from './execution-guard.ts'
+import { classifyToolError, ensureExecutionProgress, evaluateLoopGuard, isEmptyToolResult, recordToolProgress } from './execution-guard.ts'
 import { contextReset } from './context-boundary.ts'
 import { effectiveDataSharing, subbotPrincipal, type InitiatorKind, type InstructionOrigin } from './principal.ts'
 import type { PluginHost } from '../plugins/host.ts'
@@ -558,8 +558,8 @@ export function subbotWorker(
         }
         progress.actualExecutions++
         const emptyResult = isEmptyToolResult(tool, result)
-        if (isSubstantiveProgress(tool, parsedArgs, result, true)) {
-          progress.effectiveProgressCount++
+        progress.blockedDependencies = progress.blockedDependencies.filter(dependency => dependency.tool !== tool)
+        if (recordToolProgress(progress, tool, parsedArgs, result)) {
           progress.consecutiveEmptyOrReplay = 0
           progress.consecutiveSameError = 0
         } else if (emptyResult) {
@@ -579,6 +579,8 @@ export function subbotWorker(
         else { progress.lastErrorKey = errKey; progress.consecutiveSameError = 1 }
         if (classified.category === 'unavailable_or_unconfigured' || classified.category === 'permission_denied') {
           progress.consecutiveEmptyOrReplay++
+          progress.blockedDependencies = [...progress.blockedDependencies.filter(dependency => dependency.tool !== tool),
+            { capability: classified.capability ?? tool, tool, reason: error, nextAction: classified.hint, at: new Date().toISOString() }].slice(-20)
         }
         transaction(db, () => {
           const messageId = message(db, thread.id, 'system', 'tool', `${tool} · ${error}`, {
@@ -637,7 +639,7 @@ export function subbotWorker(
         elapsedMs: previousElapsed + (performance.now() - turnStarted), maxDurationMs: limits.durationMs,
         source: limits.sources.modelCalls, reason: '本轮小毛球模型调用预算已用尽，已保留已有回执'
       }), 409)
-      const enabledTools = plainTextOnly ? [] : selectActiveTools(core)
+      const enabledTools = plainTextOnly ? [] : selectActiveTools(core, { contextWindow: config?.model.contextWindow })
       const ownerReadSet = new Set(policy.readRoots)
       const ownerWriteSet = new Set(policy.writeRoots)
       const effectiveReadRoots = subbot.permissions.readRoots.filter(r => ownerReadSet.has(r))
@@ -1293,9 +1295,14 @@ export function subbotWorker(
     tick,
     wakeSubbotByMessage,
     abort(jobId?: number) {
+      let stopping = false
       for (const entry of active.values()) {
-        if (jobId === undefined || entry.jobId === jobId) entry.abort.abort()
+        if (jobId === undefined || entry.jobId === jobId) {
+          entry.abort.abort()
+          stopping = true
+        }
       }
+      return stopping
     },
     abortSubbot(subbotId: string, reason = '小毛球状态或权限已改变') {
       for (const entry of active.values()) {
@@ -1303,12 +1310,15 @@ export function subbotWorker(
       }
     },
     abortRun(runId: string) {
+      let stopping = false
       for (const entry of active.values()) {
         if (entry.runId === runId) {
           if (entry.cancelByUser) entry.cancelByUser()
           else entry.abort.abort(new Error('任务已停止'))
+          stopping = true
         }
       }
+      return stopping
     },
     revalidate() {
       for (const entry of active.values()) {

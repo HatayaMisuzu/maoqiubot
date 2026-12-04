@@ -9,11 +9,15 @@
 | Playwright MCP | 使用工作台锁定的 `@playwright/mcp` 0.0.86。填写允许访问的公网 HTTPS 站点来源，如 `https://example.org`。可用导航、页面快照、滚动、标签和 PNG 截图。点击和填写需确认，表单提交须另外配置允许提交的站点。依赖匹配的 Chromium 或 Windows 系统 Edge。 [Microsoft Playwright MCP](https://github.com/microsoft/playwright-mcp) |
 | GitHub MCP | 在工作台启动环境中配置 `MAOQIU_MCP_KEY_GITHUB`，连接界面只填变量名。使用只读 PAT，并逐行列出可访问的 `owner/repo`。工具可读取这些仓库的文件、提交、Issue 和 PR。 [GitHub 官方 MCP](https://github.com/github/github-mcp-server) |
 | Context7 MCP | 查询库标识和文档。工具入参限库名或标识、简短技术问题及可选语言。用启动环境的 `MAOQIU_MCP_KEY_CONTEXT7` 提供服务凭据，界面只填变量名。 [Context7 配置文档](https://context7.com/docs/resources/all-clients) |
-| 自配 MCP | 「添加 MCP 服务」支持公网 HTTPS Streamable HTTP 或受信本机 stdio。Windows 的 stdio 需要本机 `.exe` 绝对路径，程序沿用工作台的本机权限。自配服务限所有者调用且逐次确认。 |
+| 自配 MCP | 「添加 MCP 服务」支持公网 HTTPS Streamable HTTP 或受信本机 stdio。Windows 的 stdio 需要本机 `.exe` 绝对路径，程序沿用工作台的本机权限。默认由所有者确认调用。 |
 
 源码环境如需下载匹配的 Chromium，在 `npm.cmd ci` 后运行 `node .\node_modules\@playwright\mcp\node_modules\playwright\cli.js install chromium`。浏览器按 Bot、项目和话题隔离会话，沿授权站点的受控代理联网。本机文件、私网、任意脚本、上传和下载均在此适配范围之外。
 
-MCP 工具支持前台对话与受控后台/小毛球预授权（`allowBackground`、`allowSubbots`、`autoApproveReads`）。小毛球调用预设服务须获得对应扩展、具体工具及外发授权，外部模型也须持有对应数据范围权限。授权范围变化会影响已发现的工具；网页、仓库和服务结果均按外部资料处理。MCP 与外部扩展均采用目录缓存 + 懒启动 + 空闲休眠（宿主启动时不常驻拉起外部子进程），并在主聊按意图预算控制工具暴露，目录末端工具通过 `tool_catalog_search` 与 `tool_schema_read` 按需发现。启动时设置 `MAOQIU_SAFE_PLUGINS=1` 可暂停全部外部扩展与 MCP。
+发现工具后，可在「工具授权」中分别允许后台与小毛球调用。自配服务须逐项审查并勾选允许自动执行的只读工具。API 对应字段为 `allowBackground`、`allowSubbots`、`autoApproveReads` 和 `autoApproveReadTools`。自配服务声明的只读属性只用于筛选可审查项，所有者仍需了解服务和工具的行为。端点、项目或工具契约变化后须重新审查。浏览器会话不支持无人值守调用。
+
+后台计划和目标须在 `allowedTools` 明确列出扩展工具 ID。小毛球还须获授该扩展、具体工具及相应资料共享权限，外部模型也须持有数据范围权限。授权后通过 `tool_catalog_search` 与 `tool_schema_read` 按需发现工具。网页、仓库和服务结果均按外部资料处理。MCP 与外部扩展沿用目录缓存、懒启动与空闲休眠。启动时设置 `MAOQIU_SAFE_PLUGINS=1` 可暂停全部外部扩展与 MCP。
+
+用户提供的两批 SDK v1 扩展及逐包安装说明见[插件包目录](packs/README.md)。
 
 ## 本机文档工具
 

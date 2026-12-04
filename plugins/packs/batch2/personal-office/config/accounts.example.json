@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "notice": "Review worksheet only; this is not a host manifest or executable MCP configuration. Supply credentials through the provider's official user login flow, never in this file.",
+  "accounts": [
+    {
+      "id": "personal-mail",
+      "provider": "gmail-or-outlook-official-connector",
+      "hostConnectionId": "fill-after-owner-connects-service",
+      "enabled": false,
+      "allowedOperations": ["mail.search", "mail.read", "mail.draft"],
+      "writeOperationsRequirePerActionApproval": true,
+      "attachments": "disabled-until-authorized-host-attachment-bridge"
+    },
+    {
+      "id": "work-calendar",
+      "provider": "google-calendar-or-microsoft-graph-official-connector",
+      "hostConnectionId": "fill-after-owner-connects-service",
+      "enabled": false,
+      "allowedOperations": ["calendar.query"],
+      "writeOperationsRequirePerActionApproval": true
+    }
+  ]
+}

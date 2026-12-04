@@ -1,0 +1,4 @@
+{
+  "tools": [{"name": "diff_summary", "args": {"patch": "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n"}, "invalidArgs": {"patch": 10}}],
+  "testInput": {"patch": "diff --git a/a b/a\n-old\n+new\n"}
+}

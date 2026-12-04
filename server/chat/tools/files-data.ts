@@ -323,28 +323,42 @@ export const filesDataTools: Tool[] = [
       }
     }
   ),
-  define('deliverable_verify', '重新从磁盘和附件读取交付物，校验哈希、格式结构及可读内容。', { id: 'string' }, ['id'], {
-    public: true,
-    allowed: c => canShareScope(c) && c.model?.shareAttachments !== false,
-    execute: (c, a) => {
-      const item = scopedDelivery(c, required(a.id, '交付物 ID'))
-      return verifyDeliverableOnDisk(c.db, c.dir, item.id)
+  define(
+    'deliverable_verify',
+    '重新从磁盘和附件读取交付物，校验哈希、格式结构及可读内容。compact 只返回校验摘要。',
+    { id: 'string', compact: 'boolean' },
+    ['id'],
+    {
+      public: true,
+      allowed: c => canShareScope(c) && c.model?.shareAttachments !== false,
+      execute: (c, a) => {
+        const item = scopedDelivery(c, required(a.id, '交付物 ID'))
+        const verified = verifyDeliverableOnDisk(c.db, c.dir, item.id)
+        return a.compact === true
+          ? { id: item.id, ok: verified.ok, sha256: verified.liveVerification.sha256, bytes: verified.liveVerification.bytes }
+          : verified
+      }
     }
-  }),
-  define('deliverable_list', '列出当前范围或任务已生成的交付物及校验状态。', { taskId: 'string', limit: 'integer' }, [], {
-    public: true,
-    allowed: c => canShareScope(c) && c.model?.shareAttachments !== false,
-    execute: (c, a) => {
-      if (a.taskId !== undefined) scopedTask(c, required(a.taskId, '任务 ID'))
-      return {
-        items: listDeliverables(c.db, {
+  ),
+  define(
+    'deliverable_list',
+    '列出当前范围或任务已生成的交付物及校验状态。compact 只返回标识、标题、格式和状态。',
+    { taskId: 'string', limit: 'integer', compact: 'boolean' },
+    [],
+    {
+      public: true,
+      allowed: c => canShareScope(c) && c.model?.shareAttachments !== false,
+      execute: (c, a) => {
+        if (a.taskId !== undefined) scopedTask(c, required(a.taskId, '任务 ID'))
+        const items = listDeliverables(c.db, {
           projectId: scopeId(c),
           hasProjectFilter: true,
           taskId: a.taskId,
           botId: scopeId(c) === null && isSubbot(c) ? c.principal?.executorId : undefined,
           limit: a.limit
         })
+        return { items: a.compact === true ? items.map(({ id, title, format, status }) => ({ id, title, format, status })) : items }
       }
     }
-  })
+  )
 ]

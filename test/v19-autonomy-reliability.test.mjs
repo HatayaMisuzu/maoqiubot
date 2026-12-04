@@ -11,10 +11,11 @@ import { startServer } from '../server/index.ts'
 import { addressAllowed } from '../server/plugins/http.ts'
 import { chatPolicy, migrateLegacyChatPolicy, rollbackLegacyChatPolicy } from '../server/chat/tools/shared.ts'
 import { redactSensitiveText } from '../server/runtime-diagnostics.ts'
-import { activateDeferredSchedulesForGoal, createSchedule } from '../server/automation/index.ts'
+import { createSchedule } from '../server/automation/index.ts'
 import { createGoal } from '../server/goals/index.ts'
 import { stopScopeWork } from '../server/tasks/stop-scope.ts'
 import { updateModelSettings, modelSettings } from '../server/chat/model-settings.ts'
+import { buildPluginPacks } from '../scripts/build-plugin-packs.mjs'
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const serverEntryPath = fileURLToPath(new URL('../server/index.ts', import.meta.url))
@@ -433,7 +434,13 @@ test('R8 & R12: 通用动态空间适配非优惠多类项目；首轮未验收�
   let nowMs = Date.parse('2026-12-04T07:55:00+08:00')
   const { app, api } = await startFixture(t, {
     clock: () => nowMs,
-    chatProvider: { name: 'mock-r8', async generate() { return { action: 'reply', text: 'ok' } } }
+    chatProvider: { name: 'mock-r8', async generate(prompt) {
+      const input = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1))
+      const receipt = input.toolResults?.find(item => item.tool === 'home_record_save' && item.ok)
+      if (!receipt) return { action: 'tool', tool: 'home_record_save',
+        arguments: JSON.stringify({ type: 'note', body: '首轮证据已归档' }) }
+      return { action: 'propose_complete', text: '首轮成果已验收', evidence: [{ evidenceKind: 'home_record', refId: receipt.result.id }] }
+    } }
   })
   const { body: main } = await api('/threads/main')
 
@@ -477,8 +484,10 @@ test('R8 & R12: 通用动态空间适配非优惠多类项目；首轮未验收�
     title: '首轮研究成果验收',
     goalText: '完成首轮调研并交付报告',
     projectId: projTarget.id,
-    originThreadId: tTarget.id
-  })
+    originThreadId: tTarget.id,
+    startImmediately: false,
+    allowedTools: ['home_record_save']
+  }, { nowMs })
   const deferredSched = createSchedule(app.db, app.dataDir, {
     name: '目标项目每日更新',
     projectId: projTarget.id,
@@ -513,8 +522,10 @@ test('R8 & R12: 通用动态空间适配非优惠多类项目；首轮未验收�
   assert.equal(otherOccs.length, 1, 'independent project schedule runs normally')
 
   // First acceptance completes -> activateDeferredSchedulesForGoal activates the daily schedule!
-  const activated = activateDeferredSchedulesForGoal(app.db, goal.id, nowMs)
-  assert.deepEqual(activated, [deferredSched.id])
+  await api(`/automations/schedules/${deferredSched.id}/resume`, {}, { expected: 409 })
+  await api(`/goals/${goal.id}/resume`, {})
+  await app.tickAutomation()
+  await eventually(() => app.db.prepare("SELECT 1 FROM goals WHERE id=? AND status='completed'").get(goal.id), '实际 Goal 验收')
   const schedAfterAccept = app.db.prepare('SELECT state FROM automation_schedules WHERE id=?').get(deferredSched.id)
   assert.equal(schedAfterAccept.state, 'active')
 
@@ -645,13 +656,53 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
   let goalId = ''
   let deferredScheduleId = ''
   let approvalCount = 0
+  const researchTool = 'web_research__source_table'
+  const updateUrl = 'https://models.example.org/2026-update'
 
   const provider = {
     name: 'mock-research-center-e2e',
-    async generate(prompt) {
+    async generate(prompt, _attachments, wire) {
       const ctx = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1))
       const req = String(ctx.currentUserRequest ?? '')
       const results = ctx.toolResults ?? []
+
+      if (ctx.currentEvent?.kind === 'goal_turn') {
+        const record = results.find(r => r.tool === 'home_record_save' && r.ok)
+        if (record) return { action: 'propose_complete', text: '已回读并校验五项成果',
+          evidence: [{ evidenceKind: 'home_record', refId: record.result.id }] }
+        const listed = results.find(r => r.tool === 'deliverable_list' && r.ok)
+        if (!listed) return { action: 'tool', tool: 'deliverable_list', arguments: '{"compact":true}' }
+        const verified = results.filter(r => r.tool === 'deliverable_verify' && r.ok && r.result?.ok === true)
+        if (listed.result.items.length !== 5) return { action: 'block', text: '等待五项实际交付' }
+        if (verified.length < 5) return { action: 'tool', tool: 'deliverable_verify',
+          arguments: JSON.stringify({ id: listed.result.items[verified.length].id, compact: true }) }
+        return { action: 'tool', tool: 'home_record_save', arguments: JSON.stringify({
+          type: 'note', body: listed.result.items.map(item => item.id).join('\n')
+        }) }
+      }
+
+      if (ctx.currentEvent?.kind === 'automation_turn') {
+        const sources = results.find(r => r.tool === researchTool && r.ok)
+        if (!sources) {
+          if (!results.some(r => r.tool === 'tool_schema_read')) {
+            return { action: 'tool', tool: 'tool_schema_read', arguments: JSON.stringify({ name: researchTool }) }
+          }
+          assert.ok(wire.tools.some(tool => tool.name === researchTool))
+          return { action: 'tool', tool: researchTool, arguments: JSON.stringify({ sources: [
+            { url: updateUrl + '?utm_source=fixture', title: '例行研究更新', retrievedAt: '2026-12-04T00:00:00Z' },
+            { url: updateUrl + '#evidence', title: '研究更新副本', retrievedAt: '2026-12-04T00:00:00Z' }
+          ] }) }
+        }
+        assert.equal(sources.result.data.sources.length, 1)
+        const sourceUrl = sources.result.data.sources[0].canonicalUrl
+        assert.equal(sourceUrl, updateUrl)
+        const entry = results.find(r => r.tool === 'home_collection_entries' && r.ok)
+        if (!entry) return { action: 'tool', tool: 'home_collection_entries', arguments: JSON.stringify({
+          action: 'upsert', id: collectionId, sourceKey: sourceUrl,
+          values: { title: '例行研究更新', sourceUrl, status: '已核实' }
+        }) }
+        return { action: 'reply', text: '已核实并入库本日研究更新' }
+      }
 
       // Subbot execution branch (researcher subbot runs real web__search when LAN fixture present, writes collection entry & creates 5 deliverables!)
       if (ctx.subbotIdentity?.id) {
@@ -762,7 +813,9 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
               projectId,
               title: '首轮 AI 模型与 Agent 情报研究与五项交付',
               goalText: '完成首轮调研、情报入库与五项交付验收',
-              executorBotId: 'main'
+              executorBotId: 'main',
+              startImmediately: false,
+              allowedTools: ['deliverable_list', 'deliverable_verify', 'home_record_save']
             })
           }
         }
@@ -852,9 +905,33 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
   const schedBefore = app.db.prepare('SELECT state FROM automation_schedules WHERE id=?').get(deferredScheduleId)
   assert.equal(schedBefore.state, 'paused', 'daily schedule must remain paused prior to first-round acceptance')
 
-  // Activate after acceptance, then stop everything cleanly via natural user stop command!
-  await api(`/automations/schedules/${deferredScheduleId}/resume`, {})
-  assert.equal(app.db.prepare('SELECT state FROM automation_schedules WHERE id=?').get(deferredScheduleId).state, 'active')
+  const releaseOutput = mkdtempSync(join(tmpdir(), 'maoqiu-research-packs-'))
+  t.after(() => rmSync(releaseOutput, { recursive: true, force: true }))
+  const pack = buildPluginPacks(releaseOutput).packages.find(item => item.id === 'web-research')
+  const { body: pending } = await api('/chat/plugins', { action: 'stage', path: pack.path })
+  const { body: review } = await api('/chat/plugins', { action: 'review', id: pack.id, version: 'pending' })
+  assert.equal(review.digest, pending.digest)
+  await api('/chat/plugins', { action: 'activate', id: pack.id, digest: review.digest, trustCode: true })
+  await api('/chat/plugins', { action: 'grant_background', id: pack.id, digest: review.digest,
+    projectId, tools: [researchTool], allowExternalCode: true })
+  await api(`/automations/schedules/${deferredScheduleId}`, {
+    deferUntilGoalAccepted: goalId, allowedTools: ['home_collection_entries', researchTool]
+  }, { method: 'PATCH' })
+  await api(`/automations/schedules/${deferredScheduleId}/resume`, {}, { expected: 409 })
+  await api(`/goals/${goalId}/resume`, {})
+  await app.tickAutomation()
+  await eventually(() => {
+    const goal = app.db.prepare('SELECT status, lastError, pauseReason FROM goals WHERE id=?').get(goalId)
+    assert.ok(!['failed', 'blocked'].includes(goal.status), JSON.stringify(goal))
+    return goal.status === 'completed'
+  }, 'actual deliverable acceptance')
+  const activePlan = app.db.prepare('SELECT state, nextRunAt FROM automation_schedules WHERE id=?').get(deferredScheduleId)
+  assert.equal(activePlan.state, 'active')
+  nowMs = Date.parse(activePlan.nextRunAt) + 1000
+  await app.tickAutomation()
+  await eventually(() => app.db.prepare("SELECT 1 FROM automation_occurrences WHERE scheduleId=? AND status='completed'").get(deferredScheduleId), '实际研究计划运行')
+  assert.ok((await api(`/collections/${collectionId}/entries`)).body.items.some(item =>
+    item.values.title === '例行研究更新' && item.values.sourceUrl === updateUrl))
 
   const stopSent = (await api(`/threads/${main.id}/messages`, { text: '请停止整个研究中心项目任务，保留所有资料。' })).body
   const stopReply = await eventually(async () => {
@@ -863,7 +940,7 @@ test('17.1 全链路 E2E: 脱离 Muse 零逐项审批完成 AI 模型与 Agent �
   }, 'scoped stop reply')
   assert.match(stopReply.text, /verifiedClear=true/)
   assert.equal(app.db.prepare('SELECT state FROM automation_schedules WHERE id=?').get(deferredScheduleId).state, 'cancelled')
-  assert.equal(app.db.prepare('SELECT status FROM goals WHERE id=?').get(goalId).status, 'cancelled')
+  assert.equal(app.db.prepare('SELECT status FROM goals WHERE id=?').get(goalId).status, 'completed')
   assert.equal(app.db.prepare('SELECT count(*) AS n FROM deliverables WHERE projectId=?').get(projectId).n, 5, 'all 5 deliverables preserved after stop')
 })
 

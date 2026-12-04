@@ -1,0 +1,10 @@
+{
+  "id": "service-connect",
+  "name": "Service Connect",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "description": "Read-only OpenAPI operation conversion and reviewed service connection guidance.",
+  "entry": "src/index.js",
+  "skills": ["skills/service-connect"],
+  "capabilities": ["tools", "skills"]
+}

@@ -1,0 +1,13 @@
+{
+  "name": "maoqiu-extension-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/unit.test.mjs test/plugin.test.mjs",
+    "test:live": "node --test test/live.test.mjs",
+    "check": "node --check index.mjs && node --check lib/compatibility.mjs && node --check lib/discovery.mjs"
+  },
+  "engines": { "node": ">=22" },
+  "license": "MIT"
+}

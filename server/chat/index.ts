@@ -20,7 +20,7 @@ import {
   evaluateLoopGuard,
   extractArtifactRef,
   isEmptyToolResult,
-  isSubstantiveProgress
+  recordToolProgress
 } from './execution-guard.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { offerMemory } from './memory.ts'
@@ -242,7 +242,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         }
       }
       const plainExternal=Boolean(config&&!config.model.tools&&!config.model.structured)
-      let enabledTools=plainExternal?[]:selectActiveTools(core)
+      let enabledTools=plainExternal?[]:selectActiveTools(core,{contextWindow:config?.model.contextWindow})
       const memory=[...(thread.projectId?mayShareProject?recallMemory(db,thread.projectId,current.text):[]:
         maySharePersonal?recallMemory(db,null,current.text):[]),
         ...(thread.projectId&&maySharePersonal&&policy.personalInProject?recallMemory(db,null,current.text):[])]
@@ -292,7 +292,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           .run(JSON.stringify(checkpoint),inFlight?JSON.stringify(inFlight):null,Number(clearOperation),job.id)
       }
       persistCheckpoint()
-      const stateRevisionKey=()=>`${plugins?.revision??0}:${policySnapshot.length}:${progress.effectiveProgressCount}:${discoveredTools.size}`
+      const stateRevisionKey=()=>`${plugins?.revision??0}:${policySnapshot.length}:${progress.verifiedArtifacts.length}:${discoveredTools.size}`
       async function execute(tool:string,args:string,step:number,approval=false,nativeCall?:ToolCall,
         pluginAuthorization?:{digest:string;trustCode:boolean;allowNetwork:boolean;pluginRevision?:number}){
         check()
@@ -326,6 +326,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           persistCheckpoint({tool,args,step,fingerprint:signature,nativeCall})
           const save=(result:any)=>{
             const web=tool.startsWith('web__')
+            const createdProjectId=tool==='home_project_create'?result?.projectId??result?.id:undefined
             if(web)captureWeb(result)
             if(tool==='subbot_manage'&&mayShareWork){
               core.allowedInstances=routingBots(db,thread.projectId,dir,plugins)
@@ -336,7 +337,8 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
               {...evidence,ok:true,executed:true,replayed:false,emptyResult,stateRevision:stateRevisionKey(),
                 resultId:result?.id??result?.taskId??result?.task?.id??null,
                 result:smallResult(result),...(web?{webResult:result}:{}),workThreadId:result?.workThreadId??result?.thread?.id,
-                ...(result?.projectId&&result?.spaceId?{projectId:result.projectId,spaceId:result.spaceId,collectionId:result.collectionId??null}:{})})
+                ...(createdProjectId||result?.projectId&&result?.spaceId
+                  ?{projectId:createdProjectId??result.projectId,spaceId:result.spaceId??null,collectionId:result.collectionId??null}:{})})
             plugins?.publish({type:'tool.finished',threadId:thread.id,projectId:thread.projectId,messageId,name:tool,ok:true})
           }
           let result:unknown
@@ -353,8 +355,8 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           })
           progress.actualExecutions++
           const emptyResult=isEmptyToolResult(tool,result)
-          if(isSubstantiveProgress(tool,parsedArgs,result,true)){
-            progress.effectiveProgressCount++
+          progress.blockedDependencies=progress.blockedDependencies.filter(dependency=>dependency.tool!==tool)
+          if(recordToolProgress(progress,tool,parsedArgs,result)){
             progress.consecutiveEmptyOrReplay=0
             progress.consecutiveSameError=0
             progress.stage='executing'
@@ -367,7 +369,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           }
           if(tool==='plugin_activate'||tool==='plugin_switch'||tool==='tool_schema_read'){
             if(tool==='plugin_activate'||tool==='plugin_switch')authorizedPluginRevision=plugins?.revision
-            enabledTools=selectActiveTools(core)
+            enabledTools=selectActiveTools(core,{contextWindow:config?.model.contextWindow})
             meta.availableTools=enabledTools
           }
           if(approval&&['workbench_policy_manage','workbench_model_manage','workbench_persona_manage','workbench_optimization_manage'].includes(tool)){
@@ -406,7 +408,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
               }
             }
             const nextPlainExternal=Boolean(config&&!config.model.tools&&!config.model.structured)
-            enabledTools=nextPlainExternal?[]:selectActiveTools(core)
+            enabledTools=nextPlainExternal?[]:selectActiveTools(core,{contextWindow:config?.model.contextWindow})
             meta.availableTools=enabledTools
             hardStepLimit=Math.min(policy.toolHardLimit??120,Math.max(hardStepLimit,policy.toolBudget??25))
           }
@@ -736,7 +738,11 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       db.prepare("UPDATE chat_jobs SET status='failed',operation=NULL,inFlight=NULL WHERE id=?").run(job.id)
     })}finally{preview?.(job.threadId,job.messageId,'');busy=false;active=null}
   }
-  return {tick,abort(id?:number){if(active&&(id===undefined||active.id===id))active.abort.abort()},
+  return {tick,abort(id?:number){
+      if(!active||(id!==undefined&&active.id!==id))return false
+      active.abort.abort()
+      return true
+    },
     revalidate(){if(!active?.check||active.abort.signal.aborted)return
       try{active.check()}catch(e){active.abort.abort(e)}
     }}

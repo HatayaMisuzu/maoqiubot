@@ -1,0 +1,23 @@
+{
+  "platform": "linux",
+  "arch": "x64",
+  "node": "v24.22.1",
+  "tools": [
+    {
+      "path": "/usr/bin/ffmpeg",
+      "sha256": "940686bbfde1263daf2e0932c467b1c0a09d2f2ede7bc8925896d0ed17fab106",
+      "version": "ffmpeg version 8.1.2 Copyright (c) 2000-2026 the FFmpeg developers"
+    },
+    {
+      "path": "/usr/bin/ffprobe",
+      "sha256": "986e7b21bd15757645dc33297365ee560c66d318eb83160f8098bfe796911518",
+      "version": "ffprobe version 8.1.2 Copyright (c) 2007-2026 the FFmpeg developers"
+    }
+  ],
+  "bundled": false,
+  "optionalUnverified": [
+    "tesseract",
+    "faster-whisper",
+    "model weights"
+  ]
+}

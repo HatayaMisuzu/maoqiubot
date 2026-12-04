@@ -1,0 +1,10 @@
+{
+  "id": "local-workbench",
+  "name": "本机工作台",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "description": "A：脱敏系统摘要；B：现有桌面工具工作流；C：独立授权进程管理和 Windows UIA 后端，尚未接入宿主。",
+  "entry": "index.mjs",
+  "capabilities": ["tools", "skills"],
+  "skills": ["skills/local-workbench"]
+}

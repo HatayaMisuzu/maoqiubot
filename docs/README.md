@@ -31,6 +31,7 @@
 - [多 Bot 体系、协作与工具能力升级验收报告](multibot-upgrade-report.md)
 - [多 Bot 安全、协作与工具能力收尾验收报告](multibot-closeout-report.md)
 - [v19 综合优化与大规模插件架构验收报告](reports/v19-autonomy-plugin-optimization-report.md)
+- [v19 收尾与两批可选插件验收](reports/v19-followup-and-plugin-packs.md)
 
 ## 运行架构（三进程协同 + 原生内置 Agent 模型管理）
 

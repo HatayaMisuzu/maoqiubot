@@ -1,0 +1,1 @@
+{"tools":[{"name":"compare_manifests","args":{"before":[{"path":"a","size":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"after":[]},"invalidArgs":{"before":"not an array","after":[]}}],"testInput":{"before":[],"after":[]}}

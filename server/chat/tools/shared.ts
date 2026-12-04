@@ -546,7 +546,9 @@ export function routineWrite(c: Core, name: string, args: Record<string, unknown
           ...(args.allowDelegate !== undefined ? { allowDelegate: args.allowDelegate } : {}),
           ...(args.allowedTools !== undefined ? { allowedTools: args.allowedTools } : {}),
           ...(args.modelId !== undefined ? { modelId: args.modelId } : {}),
-          ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {})
+          ...(args.expiresAt !== undefined ? { expiresAt: args.expiresAt } : {}),
+          ...(args.spaceDelivery !== undefined ? { spaceDelivery: args.spaceDelivery } : {}),
+          ...(args.webSearch !== undefined ? { webSearch: args.webSearch } : {})
         }
         const change = classifyScheduleChange(current, {
           actionKind: String(args.actionKind ?? current.actionKind),
@@ -560,7 +562,21 @@ export function routineWrite(c: Core, name: string, args: Record<string, unknown
       }
     }
     if (name === 'goal_manage' && ['pause', 'stop'].includes(String(args.action))) return true
-    if (highAutonomy && name === 'goal_manage' && ['create', 'update', 'resume'].includes(String(args.action))) return true
+    if (highAutonomy && name === 'goal_manage' && ['create', 'update', 'resume'].includes(String(args.action))) {
+      if (args.action !== 'update') return true
+      if (args.maintenancePolicy !== undefined || args.budgetConfig !== undefined || args.teamId !== undefined) return false
+      if (args.allowedTools === undefined) return true
+      const row =
+        typeof args.id === 'string'
+          ? one(c.db, 'SELECT allowedTools FROM goals WHERE id=? AND projectId IS ?', args.id, c.thread.projectId ?? null)
+          : null
+      const prior: string[] | null = row?.allowedTools ? JSON.parse(String(row.allowedTools)) : null
+      return (
+        !!row &&
+        Array.isArray(args.allowedTools) &&
+        args.allowedTools.every(tool => typeof tool === 'string' && (prior ? prior.includes(tool) : !tool.includes('__')))
+      )
+    }
   }
   if (!policy.routineWrites) return false
   if (highAutonomy && policy.homeContent && name === 'home_project_create') return true

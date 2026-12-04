@@ -1,0 +1,10 @@
+{
+  "id": "file-workbench",
+  "name": "文件与归档工作台",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "description": "A：对调用方提供的文件清单做纯计算对比。B：复用宿主文件工具的工作流。C：未注册的受限本地文件与 ZIP 后端，等待宿主授权文件桥接。",
+  "entry": "index.mjs",
+  "skills": ["skills/file-workbench"],
+  "capabilities": ["tools", "skills"]
+}

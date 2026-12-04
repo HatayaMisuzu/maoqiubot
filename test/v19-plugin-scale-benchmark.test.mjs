@@ -53,6 +53,10 @@ function createCodePluginDir(root, id, extra = {}) {
   mkdirSync(dir, { recursive: true })
   const toolName = extra.toolName || 'compute'
   const delayMs = extra.delayMs || 0
+  const parameters = extra.parameters ?? {
+    type: 'object', properties: { value: { type: 'string' }, tag: { type: 'string' } },
+    required: ['value'], additionalProperties: false
+  }
   writeFileSync(
     join(dir, 'plugin.json'),
     JSON.stringify({
@@ -74,15 +78,7 @@ export function activate(ctx) {
     name: ${JSON.stringify(toolName)},
     description: 'Worker compute tool for ' + ${JSON.stringify(id)},
     risk: 'read',
-    parameters: {
-      type: 'object',
-      properties: {
-        value: { type: 'string' },
-        tag: { type: 'string' }
-      },
-      required: ['value'],
-      additionalProperties: false
-    },
+    parameters: ${JSON.stringify(parameters)},
     async execute(args) {
       calls++;
       ${delayMs ? `await new Promise(r => setTimeout(r, ${delayMs}));` : ''}
@@ -213,6 +209,16 @@ test('R11 & 第5-10节: 小/中/百插件规模基准、按需工具发现、目
   const nextActive = selectActiveTools(core)
   assert.ok(nextActive.some(t => t.name === 'wk_tail_99__tail_needle_lookup'), 'tool_schema_read must make tool available on next step')
 
+  const requested = toolsFor(core).filter(tool => tool.name.startsWith('decl_p')).slice(0, 70)
+  assert.equal(requested.length, 70)
+  for (const { name } of requested) toolCall(core, 'tool_schema_read', JSON.stringify({ name })).execute()
+  const afterMany = selectActiveTools(core, { contextWindow: 16_000 })
+  assert.ok(afterMany.some(tool => tool.name === requested.at(-1).name))
+  assert.ok(!afterMany.some(tool => tool.name === requested[0].name))
+  assert.ok(afterMany.length <= 24 && JSON.stringify(afterMany).length <= 11_200)
+  toolCall(core, 'tool_schema_read', JSON.stringify({ name: requested[0].name })).execute()
+  assert.ok(selectActiveTools(core, { contextWindow: 16_000 }).some(tool => tool.name === requested[0].name))
+
   // Concurrent first-call single-flight check: 3 parallel invocations must spawn ONLY ONE worker process!
   const coldStart = performance.now()
   const [r1, r2, r3] = await Promise.all([
@@ -247,6 +253,33 @@ test('R11 & 第5-10节: 小/中/百插件规模基准、按需工具发现、目
   // Disable plugin -> immediately blocked from execution
   await host2.manage({ action: 'disable', id: 'wk-tail-99' }, ac.signal)
   assert.throws(() => toolCall(core, 'wk_tail_99__tail_needle_lookup', JSON.stringify({ value: 'after-disable' })), /未授权|不可用/)
+
+  const properties = Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`field_${i}`, {
+    type: 'string', description: `Field ${i}: ` + 'Additional input documentation. '.repeat(8)
+  }]))
+  properties.value = { type: 'string' }
+  const oversized = { type: 'object', properties, required: ['value'], additionalProperties: false }
+  assert.ok(JSON.stringify(oversized).length > 30_000)
+  const oversizedDir = createCodePluginDir(pkgSrc, 'wk-oversized', { parameters: oversized })
+  const reviewed = await host2.manage({ action: 'stage', path: oversizedDir }, ac.signal)
+  await host2.manage({ action: 'activate', id: 'wk-oversized', digest: reviewed.digest, trustCode: true }, ac.signal)
+  const name = 'wk_oversized__compute'
+  const pages = []
+  let offset = 0
+  do {
+    const page = toolCall(core, 'tool_schema_read', JSON.stringify({ name, offset })).execute()
+    assert.equal(page.offset, offset)
+    pages.push(page.schemaJson)
+    offset = page.nextOffset
+  } while (offset !== null)
+  assert.deepEqual(JSON.parse(pages.join('')), oversized)
+  const active = selectActiveTools(core, { contextWindow: 16_000 })
+  assert.ok(JSON.stringify(active).length <= 11_200)
+  assert.deepEqual(active.find(tool => tool.name === name).parameters, { type: 'object', additionalProperties: true })
+  assert.throws(() => toolCall(core, name, '{}'), /参数不符合定义/)
+  assert.equal((await toolCall(core, name, JSON.stringify({ value: 'still-validated' })).execute()).echo, 'still-validated')
+  await host2.manage({ action: 'disable', id: 'wk-oversized' }, ac.signal)
+  assert.ok(!selectActiveTools(core, { contextWindow: 16_000 }).some(tool => tool.name === name))
 
   // Verify env sanitizer strips generic cloud/LLM credentials
   const prevOpenAi = process.env.OPENAI_API_KEY
@@ -308,13 +341,12 @@ test('第7节: 持久后台预授权允许定时任务与小毛球真实调用�
   host = pluginHost(dir, { idleTimeoutMs: 250 })
   await host.ready
 
-  await host.manage(
-    {
+  const profile = {
       action: 'mcp_configure',
       id: 'mcp-lab',
       kind: 'stdio',
       command: process.execPath,
-      args: [mcpFixturePath, 'stdio-fixture'],
+      args: [mcpFixturePath, 'stdio-fixture', '400'],
       projectId: proj.id,
       tools: ['fixture_echo'],
       authorize: true,
@@ -322,10 +354,10 @@ test('第7节: 持久后台预授权允许定时任务与小毛球真实调用�
       allowSubbots: true,
       autoApproveReads: true,
       idleTimeoutMs: 250
-    },
-    ac.signal,
-    true
-  )
+  }
+  await host.manage(profile, ac.signal, true)
+  await host.manage({ action: 'mcp_test', id: 'mcp-lab' }, ac.signal, true)
+  await host.manage({ ...profile, autoApproveReadTools: ['fixture_echo'] }, ac.signal, true)
   await host.manage({ action: 'mcp_enable', id: 'mcp-lab' }, ac.signal, true)
 
   // Create a subbot in proj with mcp-lab + mcp_lab__fixture_echo allowed

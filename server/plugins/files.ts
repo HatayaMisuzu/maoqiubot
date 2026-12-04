@@ -25,13 +25,13 @@ export function packagePath(root:string,path:string){
   return real
 }
 const excluded=(name:string)=>/^(?:\.git|node_modules|\.env(?:\..*)?)$/i.test(name)
-export function tree(root:string){
+export function tree(root:string,skip?:(name:string)=>boolean){
   const base=realpathSync(root)
   const result=new Map<string,Buffer>()
   let total=0
   function visit(dir:string){
     for(const item of readdirSync(dir,{withFileTypes:true})){
-      if(excluded(item.name))continue
+      if(excluded(item.name)||skip?.(item.name))continue
       const path=join(dir,item.name),rel=relativePath(relative(base,path).split(sep).join('/'))
       const stat=lstatSync(path)
       if(stat.isSymbolicLink())fail('插件包不接受符号链接和目录联接')

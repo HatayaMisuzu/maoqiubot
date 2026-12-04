@@ -730,9 +730,12 @@ test('R05/R06/R07 目录严格隔离、跨项目/共享目录越权拦截、无 
     agentModelHooks: { reloadInstance: async () => ({ ok: true }) }
   }
   const routeCall = toolCall(routeCtx, 'agent_model_manage', JSON.stringify({
-    action: 'route', providerId: provB.id, modelId: 'gpt-5-ultra', reasoningEffort: 'ultra'
+    action: 'route', providerId: provB.id, modelId: 'gpt-5-ultra', reasoningEffort: 'ultra', allowLocalSwitch: true
   }))
-  assert.equal(routeCall.confirm, false, 'autonomous route needs no extra confirmation')
+  const readOnlyRoute = toolCall(routeCtx, 'agent_model_manage', JSON.stringify({ action: 'route', providerId: provB.id }))
+  assert.equal(readOnlyRoute.confirm, false, 'routing to a ready instance needs no confirmation')
+  assert.equal((await readOnlyRoute.execute()).ready, false, 'routing alone does not apply a provider change')
+  assert.equal(routeCall.confirm, true, 'switching the provider requires explicit confirmation')
   const routeRes = await routeCall.execute()
   assert.equal(routeRes.ready, true)
   assert.equal(routeRes.switched, true)

@@ -975,6 +975,9 @@ export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { act
       JSON.stringify(acceptanceChecks) !== JSON.stringify(current.acceptanceChecks)
     if (criteriaChanged && current.status === 'completed') fail('已完成目标保留原验收条件，请新建目标核对其他条件', 409)
     const constraints = b.constraints !== undefined ? cleanList(b.constraints) : current.constraints
+    if (b.allowedTools !== undefined && b.allowedTools !== null && !Array.isArray(b.allowedTools)) fail('允许工具须为列表')
+    const allowedTools = b.allowedTools === undefined ? current.allowedTools
+      : b.allowedTools === null ? null : cleanList(b.allowedTools, 40, 80)
     const notifyPolicy = b.notifyPolicy !== undefined ? String(b.notifyPolicy) : current.notifyPolicy
     if (!['always', 'on_complete', 'on_change', 'on_error', 'silent'].includes(notifyPolicy)) fail('通知策略无效')
     const maxNoProgress = b.maxNoProgress !== undefined ? Math.max(1, Math.min(20, Number(b.maxNoProgress) || 3)) : current.maxNoProgress
@@ -1008,12 +1011,13 @@ export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { act
 
     db.prepare(`
       UPDATE goals
-      SET revision=revision+1, title=?, goalText=?, teamId=?, acceptanceCriteria=?, acceptanceChecks=?, acceptanceResults=?, constraints=?,
+      SET revision=revision+1, title=?, goalText=?, teamId=?, acceptanceCriteria=?, acceptanceChecks=?, acceptanceResults=?, constraints=?, allowedTools=?,
           notifyPolicy=?, maxNoProgress=?, budgetConfig=?, maintenancePolicy=?, userNotes=?,
           status=?, pauseReason=?, nextWakeAt=?, updatedAt=?
       WHERE id=?
     `).run(
       title, goalText, teamId, JSON.stringify(acceptanceCriteria), JSON.stringify(acceptanceChecks), JSON.stringify(acceptanceResults), JSON.stringify(constraints),
+      allowedTools ? JSON.stringify(allowedTools) : null,
       notifyPolicy, maxNoProgress, JSON.stringify(budgetConfig), maintenancePolicy ? JSON.stringify(maintenancePolicy) : null, JSON.stringify(userNotes.slice(-40)),
       status, pauseReason, nextWakeAt, nowIso, goalId
     )
@@ -1035,9 +1039,9 @@ export function pauseGoal(db: DatabaseSync, goalId: string, expectedRevision?: n
     if (scheduleState && !['paused', 'completed', 'cancelled'].includes(scheduleState)) {
       pauseSchedule(db, current.scheduleId, undefined, '关联目标已暂停')
     }
-    const activeChildren = db.prepare("SELECT id FROM goals WHERE parentGoalId=? AND status NOT IN ('paused','completed','cancelled','failed')").all(goalId) as { id: string }[]
+    const activeChildren = db.prepare("SELECT id FROM goals WHERE parentGoalId=? AND projectId IS ? AND status NOT IN ('paused','completed','cancelled','failed')").all(goalId, current.projectId) as { id: string }[]
     for (const child of activeChildren) {
-      try { pauseGoal(db, child.id, undefined, '父长期维护委托已暂停') } catch {}
+      pauseGoal(db, child.id, undefined, '父长期维护委托已暂停')
     }
     changed(db, 'goal', { goalId, action: 'paused', status: 'paused', projectId: current.projectId })
     return getGoal(db, goalId)
@@ -1105,9 +1109,9 @@ export function stopGoal(db: DatabaseSync, goalId: string, expectedRevision?: nu
     const scheduleJobs = scheduleState && !['completed', 'cancelled'].includes(scheduleState)
       ? cancelSchedule(db, current.scheduleId, { cancelActiveRun: true }).cancelledJobs : []
     const childCancelledJobs: number[] = []
-    const activeChildren = db.prepare("SELECT id FROM goals WHERE parentGoalId=? AND status NOT IN ('completed','cancelled','failed')").all(goalId) as { id: string }[]
+    const activeChildren = db.prepare("SELECT id FROM goals WHERE parentGoalId=? AND projectId IS ? AND status NOT IN ('completed','cancelled','failed')").all(goalId, current.projectId) as { id: string }[]
     for (const child of activeChildren) {
-      try { childCancelledJobs.push(...stopGoal(db, child.id, undefined, '父长期维护委托已停止').cancelledJobs) } catch {}
+      childCancelledJobs.push(...stopGoal(db, child.id, undefined, '父长期维护委托已停止').cancelledJobs)
     }
     message(db, current.workThreadId, 'system', 'activity', `持续目标已停止：${reason}`, { goalId })
     changed(db, 'goal', { goalId, action: 'cancelled', status: 'cancelled', projectId: current.projectId })
@@ -1822,9 +1826,6 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       const prevHandoff = latestValidGoalHandoff(db, goal.id)
       const currentEpoch = prevHandoff ? prevHandoff.contextEpoch : 1
       let createdHandoffId: string | null = null
-      if (nextStatus === 'completed') {
-        activateDeferredSchedulesForGoal(db, goal.id, nowMs)
-      }
       if (phaseChanged || outcome.handoffRequired || goal.mode === 'iteration' || nextStatus === 'completed') {
         const linkedTaskRows = db.prepare(`
           SELECT t.id, t.workThreadId, th.sessionId,
@@ -2009,6 +2010,9 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
         goal.id
       )
 
+      if (nextStatus === 'completed') {
+        activateDeferredSchedulesForGoal(db, goal.id, nowMs, { dir, plugins: opts.plugins })
+      }
       if (notifyKind !== 'progress' || progressed || goal.notifyPolicy === 'always') {
         notifyGoalUpdate(db, { ...goal, status: nextStatus }, pauseReason ? `${outcome.summary}\n${pauseReason}` : outcome.summary, notifyKind, opts.notify)
       }

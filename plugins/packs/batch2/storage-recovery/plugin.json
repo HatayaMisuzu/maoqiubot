@@ -1,0 +1,9 @@
+{
+  "id": "storage-recovery",
+  "name": "Storage & Recovery",
+  "version": "1.0.1",
+  "hostApi": 1,
+  "description": "Reviewable rclone/restic setup Skill with a separately tested local backend; file and credential bridges are not yet available in SDK v1.",
+  "skills": ["skills/storage-recovery"],
+  "capabilities": ["skills"]
+}

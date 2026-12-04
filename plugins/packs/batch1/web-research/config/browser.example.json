@@ -1,0 +1,5 @@
+{
+  "action": "mcp_configure", "id": "mcp-browser", "kind": "browser",
+  "origins": ["https://example.org"], "tools": [], "persistent": false,
+  "authorize": false
+}

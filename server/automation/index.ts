@@ -420,6 +420,7 @@ export function classifyScheduleChange(current: any, next: {
   const nextTools = Array.isArray(nextAuth.allowedTools) ? nextAuth.allowedTools : null
   if (prevTools && !nextTools) reasons.push('放宽工具白名单限制')
   else if (prevTools && nextTools && nextTools.some((t: string) => !prevTools.has(t))) reasons.push('新增允许工具')
+  else if (!prevTools && nextTools?.some((t: string) => t.includes('__') && !t.startsWith('web__'))) reasons.push('将外部扩展加入后台计划')
 
   const curB = current.budgetConfig ?? {}
   const nxtB = next.budgetConfig ?? {}
@@ -499,6 +500,20 @@ export function ensureAutomationWorkThread(db: DatabaseSync, dir: string, schedu
   return thread.id
 }
 
+function acceptanceGoal(db: DatabaseSync, goalId: string, projectId: string | null) {
+  const goal = one(db, 'SELECT status, projectId FROM goals WHERE id=?', goalId)
+  if (!goal) fail('前置验收目标不存在', 404)
+  if (goal.projectId !== projectId) fail('前置验收目标必须属于同一范围', 403)
+  return goal
+}
+
+export function assertScheduleAcceptance(db: DatabaseSync, authScope: any, projectId: string | null) {
+  const goalId = authScope?.deferUntilGoalAccepted
+  if (goalId && acceptanceGoal(db, goalId, projectId).status !== 'completed') {
+    fail('自动计划正在等待前置目标通过验收', 409)
+  }
+}
+
 export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { nowMs?: number; actor?: 'user' | 'system'; internalGoalWake?: boolean; plugins?: PluginHost } = {}) {
   if (opts.actor === 'system') fail('自动任务执行中不能擅自创建新的周期计划', 403)
   if (b.actionKind === 'goal_wake' && !opts.internalGoalWake) fail('目标唤醒计划须从持续目标创建', 403)
@@ -535,10 +550,10 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
       : 'user_direct'
   const scheduleId = id()
   const created = new Date(nowMs).toISOString()
-  const deferUntilGoalAccepted =
-    typeof b.deferUntilGoalAccepted === 'string' && b.deferUntilGoalAccepted.trim()
-      ? b.deferUntilGoalAccepted.trim()
-      : null
+  const deferUntilGoalAccepted = b.deferUntilGoalAccepted == null
+    ? null : required(b.deferUntilGoalAccepted, '前置验收目标')
+  const waitingForAcceptance = !!deferUntilGoalAccepted &&
+    acceptanceGoal(db, deferUntilGoalAccepted, projectId).status !== 'completed'
   const authScope = {
     actor: 'user',
     approvalOrigin,
@@ -551,10 +566,12 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
     allowDelegate: false,
     expiresAt: null as string | null,
     ...(deferUntilGoalAccepted ? { deferUntilGoalAccepted } : {}),
+    ...(waitingForAcceptance && b.paused !== true ? { awaitingGoalAcceptance: true } : {}),
     ...authorization,
     hardLimits: budgetConfig
   }
-  const initialState = b.paused === true || b.deferSchedule === true || Boolean(deferUntilGoalAccepted) ? 'paused' : 'active'
+  const initialState = b.paused === true || waitingForAcceptance ||
+    (b.deferSchedule === true && !deferUntilGoalAccepted) ? 'paused' : 'active'
 
   return inTransaction(db, () => {
     let workThreadId: string | null = null
@@ -587,17 +604,24 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
   })
 }
 
-export function activateDeferredSchedulesForGoal(db: DatabaseSync, goalId: string, nowMs = Date.now()): string[] {
+export function activateDeferredSchedulesForGoal(db: DatabaseSync, goalId: string, nowMs: number, opts?: { dir?: string; plugins?: PluginHost }): string[] {
   const rows = db.prepare(`
-    SELECT id FROM automation_schedules
+    SELECT id, revision FROM automation_schedules
     WHERE state='paused' AND json_extract(authScope,'$.deferUntilGoalAccepted')=?
-  `).all(goalId) as { id: string }[]
+      AND json_extract(authScope,'$.awaitingGoalAcceptance')=1
+  `).all(goalId) as { id: string; revision: number }[]
   const activated: string[] = []
   for (const row of rows) {
     try {
-      resumeSchedule(db, String(row.id), undefined, nowMs)
+      resumeSchedule(db, row.id, row.revision, nowMs, opts)
       activated.push(String(row.id))
-    } catch {}
+    } catch (error) {
+      // An invalid schedule cannot undo the independently verified acceptance.
+      const reason = error instanceof Error ? error.message : String(error)
+      db.prepare("UPDATE automation_schedules SET lastError=?, updatedAt=? WHERE id=? AND revision=? AND state='paused'")
+        .run(`前置验收已完成，计划未能启用：${reason}`, new Date(nowMs).toISOString(), row.id, row.revision)
+      changed(db, 'automation', { scheduleId: row.id, action: 'deferred_activation_blocked' })
+    }
   }
   return activated
 }
@@ -660,9 +684,18 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
     : currentExecutor
   const editsExecutor = executorBotId !== currentExecutor
   if (editsExecutor && actionKind === 'goal_wake') fail('不能更改目标唤醒计划的执行 Bot', 403)
+  const dependency = b.deferUntilGoalAccepted === undefined ? null : required(b.deferUntilGoalAccepted, '前置验收目标')
+  if (dependency && dependency !== current.authScope?.deferUntilGoalAccepted &&
+      (current.state !== 'paused' || current.authScope?.deferUntilGoalAccepted || actionKind === 'goal_wake')) {
+    fail('只可为已暂停且尚未绑定的计划关联首次验收', 409)
+  }
+  const binding = dependency && !current.authScope?.deferUntilGoalAccepted
+    ? { deferUntilGoalAccepted: dependency, awaitingGoalAcceptance: acceptanceGoal(db, dependency, current.projectId).status !== 'completed' }
+    : {}
   const baseAuthScope = {
     ...current.authScope,
     ...scheduleAuthorization(db, b, current.projectId),
+    ...binding,
     executorBotId,
     actionKind,
     triggerKind,
@@ -704,6 +737,7 @@ export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opt
 
   let nextState = current.state
   if (current.state === 'budget_paused' && b.budgetConfig !== undefined && !isScheduleBudgetExceeded(budgetConfig, current.budgetUsed)) {
+    assertScheduleAcceptance(db, authScope, current.projectId)
     nextState = 'active'
   }
   const terminal = ['completed', 'cancelled'].includes(nextState)
@@ -755,10 +789,10 @@ export function pauseSchedule(db: DatabaseSync, scheduleId: string, expectedRevi
     fail('自动任务版本已变化，请刷新后重试', 409)
   }
   if (['cancelled', 'completed'].includes(current.state)) fail('已结束的计划无法暂停', 409)
-  if (current.state === 'paused') return getSchedule(db, scheduleId)
+  if (current.state === 'paused' && !current.authScope?.awaitingGoalAcceptance) return getSchedule(db, scheduleId)
   return inTransaction(db, () => {
     const pausedAt = now()
-    db.prepare("UPDATE automation_schedules SET state='paused', revision=revision+1, lastError=COALESCE(?, lastError), updatedAt=? WHERE id=?")
+    db.prepare("UPDATE automation_schedules SET state='paused', authScope=json_remove(authScope,'$.awaitingGoalAcceptance'), revision=revision+1, lastError=COALESCE(?, lastError), updatedAt=? WHERE id=?")
       .run(reason ?? null, pausedAt, scheduleId)
     cancelPendingScheduleOccurrences(db, scheduleId, pausedAt, reason ?? '计划已暂停，原轮次已取消')
     changed(db, 'automation', { scheduleId, action: 'paused', projectId: current.projectId })
@@ -772,6 +806,10 @@ export function resumeSchedule(db: DatabaseSync, scheduleId: string, expectedRev
     fail('自动任务版本已变化，请刷新后重试', 409)
   }
   if (!['paused', 'budget_paused', 'failed'].includes(current.state)) fail('当前状态无需恢复', 409)
+  assertScheduleAcceptance(db, current.authScope, current.projectId)
+  if (current.authScope?.expiresAt && Date.parse(current.authScope.expiresAt) <= nowMs) {
+    fail('自动计划的授权已过期', 403)
+  }
   const executorBotId = String(current.executorBotId || 'main')
   if (executorBotId !== 'main') {
     validateScheduleExecutor(db, opts?.dir, executorBotId, current.projectId ?? null, opts?.plugins, current.actionKind)
@@ -786,7 +824,7 @@ export function resumeSchedule(db: DatabaseSync, scheduleId: string, expectedRev
       nextRunAt = computeInitialNextRun(current.triggerKind, current.triggerConfig, current.timezone, nowMs)
     }
   }
-  db.prepare("UPDATE automation_schedules SET state='active', nextRunAt=?, lastError=NULL, revision=revision+1, updatedAt=? WHERE id=?")
+  db.prepare("UPDATE automation_schedules SET state='active', authScope=json_remove(authScope,'$.awaitingGoalAcceptance'), nextRunAt=?, lastError=NULL, revision=revision+1, updatedAt=? WHERE id=?")
     .run(nextRunAt, new Date(nowMs).toISOString(), scheduleId)
   changed(db, 'automation', { scheduleId, action: 'resumed', projectId: current.projectId })
   return getSchedule(db, scheduleId)
@@ -970,6 +1008,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     eventPayload: Record<string, unknown> | null = null
   ): { occurrenceId: string; status: string; schedule: any } | null {
     const nowIso = new Date(clock()).toISOString()
+    if (!canTriggerAfterAcceptance(schedule, nowIso)) return null
     const executorBotId = String(schedule.executorBotId || 'main')
     if (executorBotId !== 'main') {
       try {
@@ -1217,6 +1256,19 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     })
   }
 
+  function canTriggerAfterAcceptance(schedule: any, nowIso: string) {
+    try {
+      assertScheduleAcceptance(db, schedule.authScope, schedule.projectId)
+      return true
+    } catch (error) {
+      const reason = (error as Error).message
+      const paused = db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active' AND revision=?")
+        .run(reason, nowIso, schedule.id, schedule.revision)
+      if (paused.changes) changed(db, 'automation', { scheduleId: schedule.id, action: 'paused', reason })
+      return false
+    }
+  }
+
   async function tick() {
     if (!db.isOpen || abortController.signal.aborted) return
     revalidateDreaming()
@@ -1235,6 +1287,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
 
       for (const schedule of dueRows) {
         if (!db.isOpen || abortController.signal.aborted) break
+        if (!canTriggerAfterAcceptance(schedule, nowIso)) continue
 
         // Condition trigger: run read-only checker outside write lock first
         if (schedule.triggerKind === 'condition') {
@@ -1365,6 +1418,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     const result = transaction(db, () => {
       const schedule = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
       if (['cancelled'].includes(schedule.state)) fail('已取消的计划不能手动触发', 409)
+      assertScheduleAcceptance(db, schedule.authScope, schedule.projectId)
       const manualKey = `manual:${id()}`
       const queued = enqueueOccurrence(schedule, manualKey, nowIso, { manual: true })
       if (!queued) fail('计划已达预算上限或正在运行，未能立即触发', 409)

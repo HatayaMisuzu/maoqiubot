@@ -2,6 +2,7 @@ import { changed, fail, one, required } from '../../db/index.ts'
 import { updateModelSettings } from '../model-settings.ts'
 import { persona, savePersona } from '../persona.ts'
 import { budgetOverride } from '../budget.ts'
+import { isHighRiskApprovalTool } from '../approval.ts'
 import { botSettings, saveBotSettings } from '../../tasks/bots.ts'
 import { registerApiBot } from '../../tasks/api-bots.ts'
 import { agentMonitor } from '../../tasks/agent-monitor.ts'
@@ -208,7 +209,7 @@ export const workbenchTools: Tool[] = [
   ),
   define(
     'agent_model_manage',
-    '毛球原生外接 Agent（Codex / DSH / Hermes）模型与供应商管理工具：route 根据任务需要的 adapterKey/providerId/modelId/reasoningEffort 自动选择已就绪实例，或在授权范围内自主对空闲实例执行局部安全切换（不中断运行中任务、无需频繁向用户确认），返回可直接传给 task_delegate 的参数；list 列出已授权实例与供应商目录；inspect 查看实例绑定、原生配置、模型目录、冲突与状态；discover 发现/刷新可用模型；resolve 预演解析结果；select 设置本次或本话题的模型/供应商/推理强度；apply 执行局部安全应用；rollback 回滚至上一份已应用配置；test 分层验证（config/handshake/discover/inference）；reset 重置话题选择或实例默认；update_defaults 修改长期默认（需确认）。绝不读取或暴露任何 API 密钥或 auth.json 原文。',
+    '外接 Agent 模型与供应商管理。route 选择已就绪的授权空闲实例并返回 task_delegate 参数；allowLocalSwitch=true 请求确认后可切换空闲实例的供应商。list/inspect/discover/resolve 查看或预演配置；select 可选本次运行模型，固定本话题选择需确认；apply/rollback/update_defaults 修改持久配置，需确认；test 检查配置、握手、模型目录或推理；reset 重置话题或实例选择。结果省略密钥和 auth.json 原文。',
     {
       action: 'string',
       adapterKey: 'string',
@@ -227,7 +228,7 @@ export const workbenchTools: Tool[] = [
       public: true,
       allowed: c => c.actor === 'user' || c.actor === 'system',
       async: true,
-      confirm: a => String(a.action) === 'update_defaults' || (String(a.action) === 'reset' && String(a.scope) === 'instance'),
+      confirm: a => isHighRiskApprovalTool('agent_model_manage', a),
       execute: async (c, a) => {
         const action = String(a.action)
         const allowedIds = new Set(c.allowedInstances.map(i => i.id))
@@ -278,7 +279,7 @@ export const workbenchTools: Tool[] = [
               modelId: typeof a.modelId === 'string' && a.modelId ? a.modelId : null,
               reasoningEffort: typeof a.reasoningEffort === 'string' && a.reasoningEffort ? a.reasoningEffort : null,
               preferredInstanceId: preferred,
-              allowLocalSwitch: a.allowLocalSwitch !== false
+              allowLocalSwitch: a.allowLocalSwitch === true
             },
             c.agentModelHooks
           )

@@ -144,20 +144,32 @@ const discoveryTools: Tool[] = [
       }
     }
   ),
-  define('tool_schema_read', '按需读取一个已授权工具的完整参数 Schema 以便在下一步调用。', { name: 'string' }, ['name'], {
+  define('tool_schema_read', '按需读取一个已授权工具的参数 Schema。大型 Schema 按字符分页，使用返回的 nextOffset 继续读取。', { name: 'string', offset: 'integer' }, ['name'], {
     public: true,
     allowed: c => c.actor === 'user' || c.actor === 'subbot' || c.actor === 'system',
     execute: (c, a) => {
       const name = required(a.name, '工具名称')
       const entry = builtin.get(name) ?? c.plugins?.tools.get(name)
       if (!entry || !available(c, entry)) fail('该工具不存在或不在当前授权范围内', 403)
-      c.discoveredTools?.add(name)
+      const discovered = c.discoveredTools
+      if (discovered) {
+        discovered.delete(name)
+        discovered.add(name)
+        if (discovered.size > 24) discovered.delete(discovered.values().next().value!)
+      }
       const ext = entry as RegisteredTool<Core> & { pluginId?: string; risk?: string }
       const pInfo = ext.pluginId ? c.plugins?.list().plugins.find(p => p.id === ext.pluginId) : undefined
+      const schema = JSON.stringify(entry.parameters)
+      const pageSize = 8_000
+      const offset = Math.max(0, Number(a.offset ?? 0))
+      if (offset >= schema.length) fail('Schema 分页偏移超出范围')
+      const nextOffset = offset + pageSize < schema.length ? offset + pageSize : null
       return {
         name: entry.name,
         description: entry.description,
-        parameters: entry.parameters,
+        ...(schema.length <= pageSize && offset === 0 ? { parameters: entry.parameters } : {
+          schemaJson: schema.slice(offset, offset + pageSize), offset, nextOffset, schemaChars: schema.length
+        }),
         ...(ext.pluginId ? { pluginId: ext.pluginId } : {}),
         ...(ext.risk ? { risk: ext.risk } : {}),
         ...(pInfo ? { runtimeState: pInfo.runtimeState } : {})
@@ -267,17 +279,21 @@ const projectWorkCoreTools = new Set([
   'utility_clock', 'utility_calculate', 'bot_memory_manage', 'project_spec_manage', 'bot_message_send', 'bot_messages_list',
   'task_list', 'task_progress', 'task_delegate', 'task_control', 'subbot_manage', 'team_manage',
   'supervision_overview', 'home_search', 'home_get', 'home_project_create', 'home_record_save', 'home_collection_entries',
-  'home_dynamic_space_setup', 'project_work_context', 'automation_manage', 'goal_manage', 'project_work_stop', 'deliverable_create', 'deliverable_verify'
+  'home_dynamic_space_setup', 'project_work_context', 'automation_manage', 'goal_manage', 'project_work_stop',
+  'deliverable_create', 'deliverable_verify', 'local_files_read'
 ])
 
 export type ToolSelectionOptions = {
   maxDirect?: number
   maxSchemaChars?: number
+  contextWindow?: number
 }
 
 export function selectActiveTools(c: Core, maxDirectOrOpts: number | ToolSelectionOptions = 24): ChatToolDefinition[] {
   const maxDirect = typeof maxDirectOrOpts === 'number' ? maxDirectOrOpts : (maxDirectOrOpts.maxDirect ?? 24)
-  const maxSchemaChars = typeof maxDirectOrOpts === 'number' ? 18_000 : (maxDirectOrOpts.maxSchemaChars ?? 18_000)
+  const options = typeof maxDirectOrOpts === 'number' ? {} : maxDirectOrOpts
+  const modelBudget = options.contextWindow ? Math.floor(options.contextWindow * 3.5 / 5) : Infinity
+  const maxSchemaChars = Math.min(options.maxSchemaChars ?? 18_000, modelBudget)
   const all = availableEntries(c)
   const requestText = String(c.current?.text ?? '').trim().toLowerCase()
   const expanded = expandQueryTerms(requestText)
@@ -289,31 +305,37 @@ export function selectActiveTools(c: Core, maxDirectOrOpts: number | ToolSelecti
     /(项目|空间|集合|记录|小毛球|团队|任务|派发|研究|调研|联网|搜索|检索|计划|定时|目标|插件|扩展|模型|配置|交付|文档|报告|读取|写入|文件|记住|忘掉|待办|提醒|计算|project|task|subbot|search|web|plugin|goal|schedule|deliverable|document|model|read|write)/i.test(requestText)
   )
 
-  const chosen: RegisteredTool<Core>[] = []
+  const chosen: ChatToolDefinition[] = []
   const chosenNames = new Set<string>()
-  let usedChars = 0
+  let usedChars = 2
 
-  const tryAdd = (entry: RegisteredTool<Core>, force = false): boolean => {
+  const tryAdd = (entry: ChatToolDefinition, budget = maxSchemaChars): boolean => {
     if (chosenNames.has(entry.name)) return true
     const def: ChatToolDefinition = { name: entry.name, description: entry.description, parameters: entry.parameters }
-    const size = JSON.stringify(def).length
-    if (!force && (chosen.length >= maxDirect || (usedChars + size > maxSchemaChars && chosen.length >= 4))) {
+    const size = JSON.stringify(def).length + Number(chosen.length > 0)
+    if (chosen.length >= maxDirect || usedChars + size > budget) {
       return false
     }
-    chosen.push(entry)
+    chosen.push(def)
     chosenNames.add(entry.name)
     usedChars += size
     return true
   }
 
   // 1. Always-reachable discovery entrypoints (never starved even under tight schema budget).
-  for (const entry of all) {
-    if (alwaysRequiredEntryTools.has(entry.name)) tryAdd(entry, true)
-  }
+  for (const entry of all) if (alwaysRequiredEntryTools.has(entry.name)) tryAdd(entry)
 
-  // 2. Explicitly discovered tools via tool_schema_read in this turn (guaranteed available on next model step).
-  for (const entry of all) {
-    if (c.discoveredTools?.has(entry.name)) tryAdd(entry, true)
+  // Reserve a single larger slot for the most recently requested definition.
+  const byName = new Map(all.map(entry => [entry.name, entry]))
+  const recent = [...(c.discoveredTools ?? [])].slice(-24).reverse()
+  for (const [index, name] of recent.entries()) {
+    const entry = byName.get(name)
+    if (!entry) continue
+    const budget = index === 0 ? Math.min(modelBudget, Math.max(maxSchemaChars, 30_000)) : maxSchemaChars
+    if (!tryAdd(entry, budget) && index === 0) {
+      tryAdd({ name, description: '使用 tool_schema_read 分页读取真实 Schema，并直接传入其原始参数。宿主按真实 Schema 验证。',
+        parameters: { type: 'object', additionalProperties: true } })
+    }
   }
 
   // 3. Task/query-matched tools (including matched plugin tools, ranked by lexical + synonym relevance).
@@ -365,11 +387,11 @@ export function selectActiveTools(c: Core, maxDirectOrOpts: number | ToolSelecti
   if (c.actor !== 'user' && all.length <= effectiveMax) {
     for (const entry of all) {
       if (chosen.length >= effectiveMax) break
-      if (!(entry as RegisteredTool<Core> & { pluginId?: string }).pluginId) tryAdd(entry)
+      tryAdd(entry)
     }
   }
 
-  return chosen.map(({ name, description, parameters }) => ({ name, description, parameters }))
+  return chosen
 }
 
 export function toolSelectionTelemetry(c: Core, selected: ChatToolDefinition[]) {

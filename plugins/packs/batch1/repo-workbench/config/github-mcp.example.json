@@ -1,0 +1,11 @@
+{
+  "action": "mcp_configure",
+  "id": "mcp-github",
+  "kind": "github",
+  "keyEnv": "MAOQIU_MCP_KEY_GITHUB",
+  "repositories": [
+    "example/review-repository"
+  ],
+  "tools": [],
+  "authorize": true
+}

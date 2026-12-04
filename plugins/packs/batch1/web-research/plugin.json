@@ -1,0 +1,5 @@
+{
+  "id": "web-research", "name": "Web & Research", "version": "1.0.1", "hostApi": 1,
+  "description": "复用现有 Web、Playwright MCP 与归档的研究 Skill；纯输入检索计划和来源去重工具。",
+  "entry": "index.mjs", "capabilities": ["tools", "skills"], "skills": ["skills/web-research"]
+}

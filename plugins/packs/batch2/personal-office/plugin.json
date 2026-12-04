@@ -1,0 +1,9 @@
+{
+  "id": "personal-office",
+  "name": "Personal Office",
+  "version": "0.1.0",
+  "hostApi": 1,
+  "description": "Account scoped office workflows for owner configured official connectors, with a standalone authorization adapter pending credential and attachment bridges.",
+  "skills": ["skills/personal-office"],
+  "capabilities": ["skills"]
+}

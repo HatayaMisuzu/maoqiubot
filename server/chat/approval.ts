@@ -16,7 +16,6 @@ const HIGH_RISK_APPROVAL_TOOLS = new Set([
   'plugin_scaffold',
   'plugin_runtime_test',
   'workbench_policy_manage',
-  'workbench_model_manage',
   'workbench_optimization_manage',
   'bot_desktop_save',
   'bot_desktop_reconnect',
@@ -28,6 +27,10 @@ const HIGH_RISK_APPROVAL_TOOLS = new Set([
 
 export function isHighRiskApprovalTool(tool: string, args?: Record<string, unknown>): boolean {
   if (HIGH_RISK_APPROVAL_TOOLS.has(tool)) return true
+  if (tool === 'workbench_model_manage') return !['list', 'test', 'discover', 'probe_capability'].includes(String(args?.action))
+  if (tool === 'agent_model_manage') return ['apply', 'rollback', 'update_defaults'].includes(String(args?.action)) ||
+    args?.action === 'route' && args.allowLocalSwitch === true ||
+    ['select', 'reset'].includes(String(args?.action)) && ['thread', 'instance'].includes(String(args?.scope))
   if (tool === 'utility_daily' && args?.action === 'delete') return true
   if (tool === 'subbot_manage' && args?.action === 'delete') return true
   if (tool === 'automation_manage' && args?.action === 'delete') return true

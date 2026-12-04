@@ -1,0 +1,9 @@
+{
+  "id": "media-lab",
+  "name": "Media Lab",
+  "version": "0.1.1",
+  "hostApi": 1,
+  "description": "Media workflow guidance and an isolated FFmpeg, OCR, and ASR adapter backend.",
+  "skills": ["skills/media-lab"],
+  "capabilities": ["skills"]
+}

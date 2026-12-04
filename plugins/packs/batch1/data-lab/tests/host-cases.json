@@ -1,0 +1,1 @@
+{"tools":[{"name":"chart_spec","args":{"values":[{"label":"a","value":3}],"x":"label","y":"value"},"invalidArgs":{"values":[],"x":"x","y":"y"}}],"testInput":{"values":[{"category":"a","metric":2}],"x":"category","y":"metric"}}

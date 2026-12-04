@@ -158,9 +158,9 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     const projectId=c.thread.projectId??null
     for(const grant of grants){
       if(grant.digest!==pkg.digest)continue
-      if(grant.expiresAt&&Date.parse(grant.expiresAt)<=nowMs)continue
+      if(grant.expiresAt&&!(Date.parse(grant.expiresAt)>nowMs))continue
       if(grant.projectId!==null&&grant.projectId!==projectId)continue
-      if(!grant.tools.includes(toolName)&&!grant.tools.includes('*'))continue
+      if(!grant.tools.includes(toolName))continue
       if(pkg.manifest.entry&&pkg.source!=='bundled'&&grant.allowExternalCode!==true)continue
       if(c.actor==='system'&&(grant.principalKind==='system'||grant.principalKind==='any')){
         if(c.principal?.allowedToolsOverride&&!c.principal.allowedToolsOverride.has(toolName))continue
@@ -174,7 +174,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
   }
   function toolAllowedForContext(pkg:Package,manifest:PluginManifest,toolName:string,toolRisk:'read'|'confirm',toolNet:'network.public'|'network.api'|undefined,c:Core):boolean{
     const liveItem=entry(manifest.id)
-    if(!liveItem.enabled)return false
+    if(!liveItem.enabled||liveItem.current?.digest!==pkg.digest)return false
     if(c.actor==='subbot'){
       const grants=c.principal?.subbotPermissions
       if(!grants?.allowedPlugins.includes(manifest.id))return false
@@ -190,7 +190,11 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
       }else{
         const bgGrant=hasValidBackgroundGrant(liveItem,pkg,toolName,c)
         if(!bgGrant||!c.principal?.backgroundAuth)return false
-        if(toolRisk==='confirm'&&!bgGrant.autoApproveReads)return false
+        if(toolRisk!=='read'||bgGrant.autoApproveReads!==true)return false
+        const permissions=c.principal.subbotPermissions
+        if(c.principal.executorKind==='subbot'&&!permissions?.allowedPlugins.includes(manifest.id))return false
+        if(toolNet&&(manifest.entry||!c.model||!(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)||
+          (c.principal.executorKind==='subbot'&&!permissions?.allowExternalShare)))return false
       }
     }else if(c.actor!=='user')return false
     return (!pkg.projectId||pkg.projectId===c.thread.projectId)&&
@@ -1020,6 +1024,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
           if(!item.current||!object(body.config))fail('插件配置须为对象')
           const current=item.current
           const next:Entry={...item,config:structuredClone(body.config),catalogCache:undefined}
+          if(hashConfig(item.config)!==hashConfig(next.config))next.backgroundGrants=[]
           if(item.current.manifest.configSchema&&!validateSchema(item.current.manifest.configSchema)(next.config))fail('插件配置不符合清单')
           const networkConfig=current.source!=='bundled'&&item.current.manifest.capabilities.some(cap=>network.has(cap))&&
             JSON.stringify(item.config)!==JSON.stringify(next.config)
@@ -1034,12 +1039,19 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
           if(pkg.manifest.entry&&pkg.source!=='bundled'&&body.allowExternalCode!==true){
             fail('外部代码插件默认不开放无人值守后台执行，须所有者显式确认 allowExternalCode',403)
           }
-          const tools=Array.isArray(body.tools)&&body.tools.length
+          const tools:string[]=Array.isArray(body.tools)&&body.tools.length
             ?body.tools.filter((t:unknown):t is string=>typeof t==='string'&&t.trim().length>0)
             :fail('请明确指定需要预授权的工具名称')
+          const catalog=active.get(name)?.toolMetas??dormant.get(name)?.cache.tools??[]
+          const namespace=name.replaceAll('-','_')+'__'
+          if(!tools.length||tools.some(tool=>!catalog.some(meta=>namespace+meta.name===tool&&meta.risk==='read'&&(!meta.network||!pkg.manifest.entry))))
+            fail('请选择已审查的具体只读工具；外部代码网络工具须交互执行',403)
           const principalKind=['system','subbot','any'].includes(String(body.principalKind))
             ?(String(body.principalKind) as 'system'|'subbot'|'any'):'system'
           const projectId=typeof body.projectId==='string'&&body.projectId.trim()?body.projectId.trim():null
+          if(pkg.projectId&&pkg.projectId!==projectId)fail('后台授权项目必须与扩展安装范围一致',403)
+          if(body.expiresAt!==undefined&&(typeof body.expiresAt!=='string'||!(Date.parse(body.expiresAt)>Date.now())))
+            fail('后台授权到期时间须为将来的有效时间')
           const grant:PluginBackgroundGrant={
             id:id(),
             principalKind,

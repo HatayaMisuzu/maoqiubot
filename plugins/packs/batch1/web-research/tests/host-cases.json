@@ -1,0 +1,1 @@
+{"tools":[{"name":"query_plan","args":{"terms":["MaoQiu"],"domains":["example.org"]},"invalidArgs":{"terms":[]}},{"name":"source_table","args":{"sources":[{"url":"https://example.org/report?utm_source=x","title":"Report","retrievedAt":"2026-12-04T00:00:00Z"}]},"invalidArgs":{"sources":"not-array"}}],"testInput":{"terms":["host test"]}}

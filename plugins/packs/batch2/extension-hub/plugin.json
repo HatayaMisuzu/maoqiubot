@@ -1,0 +1,10 @@
+{
+  "id": "extension-hub",
+  "name": "Extension Hub",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "description": "Read-only discovery of public MCP servers and GitHub repositories, plus conservative Maoqiu compatibility checks.",
+  "entry": "index.mjs",
+  "skills": ["skills/extension-discovery"],
+  "capabilities": ["tools", "network.public", "skills"]
+}

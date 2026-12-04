@@ -1,0 +1,1 @@
+# No third-party Python packages. CPython >=3.12, test baseline 3.12.3.

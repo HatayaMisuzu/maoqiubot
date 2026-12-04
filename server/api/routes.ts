@@ -343,14 +343,16 @@ export function route(db:DatabaseSync,ctx:any){
   }
   if(path==='/work/stop'&&method==='POST'){
     if(!localRequest)fail('停止工作范围限本机所有者',403)
-    return stopScopeWork(db,dataDir,{
+    const input = {
       projectId:b.projectId??null,
       goalId:b.goalId??null,
       taskId:b.taskId??null,
+      runId:b.runId??null,
       scheduleId:b.scheduleId??null,
-      mode:b.mode==='pause'?'pause':'stop',
+      mode:b.mode==='pause'?'pause' as const:'stop' as const,
       reason:typeof b.reason==='string'?b.reason:undefined
-    })
+    }
+    return ctx.stopScopedWork ? ctx.stopScopedWork(input) : stopScopeWork(db,dataDir,input)
   }
   if(path==='/chat/approve'&&method==='POST'){
     if(!localRequest)fail('操作确认限本机',403)

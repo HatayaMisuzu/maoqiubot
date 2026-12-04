@@ -70,7 +70,7 @@ test('RPC stdin 断开时终止仍存活的原生 Agent 子进程', async t => {
   const rpc = new Rpc({ id:'stdin-break', name:'DSH fixture', adapterKey:'dsh', workspaceRef:process.cwd(), command:process.execPath,
     args:['-e',script] })
   t.after(() => rpc.close())
-  const closed = once(rpc, 'closed')
+  const exited = once(rpc.process, 'close', { signal: AbortSignal.timeout(5000) })
   const request = rpc.request('trigger', {}, 2000)
   // A real broken pipe emits this event asynchronously. Trigger the same
   // transport error deterministically after the child has started.
@@ -79,8 +79,7 @@ test('RPC stdin 断开时终止仍存活的原生 Agent 子进程', async t => {
   let requestError
   try { await request } catch (error) { requestError = error }
   assert.ok(requestError, 'stdin error should reject the request')
-  await Promise.race([closed, delay(1500)])
-  await Promise.race([once(rpc.process, 'close'), delay(1500)])
+  await exited
   assert.ok(rpc.process.exitCode !== null || rpc.process.signalCode !== null,
     'transport failure must not leave the child alive')
 })
