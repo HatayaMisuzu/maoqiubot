@@ -35,11 +35,13 @@ await jobs.close();
 
 测试 `node --test tests/local.test.mjs`。测试目录位于当前 workspace 的 `.test-local`，运行结束清理每次实例。详见 TEST_REPORT.md、COMPATIBILITY.md、DEPENDENCIES.md。
 
-## v19 受控宿主接入（1.0.1）
+## v19 受控宿主接入（1.0.2）
 
 实际工具：`process_check / run_recipe / uia_operation`，另有 `backend_status`。
 
 真实进程启动、查询、停止使用 ProcessManager；固定 Node 诊断可运行，所有者固定配方仍需前台批准。此处机器指工作台服务器。GUI可继续复用既有desktop/connector；uia_operation现支持前台受控窗口读取与字面填写，仅操作工作台服务器自身交互桌面。
+
+取消、超时及宿主关闭共享同一进程树停止操作，保留首次原因，等待真实进程退出后才返回结束。停止失败经 wait/close 返回，仍运行的句柄不会被当成已结束或释放；恢复条件后可以明确重试回收。
 
 安装、启用、当前摘要授信、文件根授权、网络授权与依赖就绪分别判断。新增能力不会继承旧摘要权限。`controlledBackend` 仅接受与当前发行版审查字节完全一致的包；旧宿主会明确拒绝不支持的字段。停用/撤权即时停止后续执行，升级或回退均需现有宿主流程核对摘要。
 

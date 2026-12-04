@@ -62,6 +62,17 @@ test('authorization: exact recipes, directory boundary, links, handles, missing 
   await assert.rejects(bad.start('missing'), /DEPENDENCY_MISSING/); await bad.close();
   assert.throws(() => new ProcessManager({ roots: [root], recipes: { bad: { executable: 'sh', args: [], cwd: root } } }), /AUTHORIZATION_DENIED/);
 }));
+test('abort and overlapping close share cancellation and retain its first reason', () => withManager(async m => {
+  const controller = new AbortController();
+  const job = await m.start('slow', { signal: controller.signal });
+  const done = m.wait(job.id);
+  controller.abort();
+  const explicit = m.cancel(job.id, 'timeout');
+  const closing = m.close();
+  const [receipt, sameReceipt] = await Promise.all([done, explicit, closing]);
+  assert.equal(receipt.state, 'cancelled');
+  assert.equal(sameReceipt.state, 'cancelled');
+}));
 test('close/release and honest recovery receipts', () => withManager(async m => {
   const j = await m.start('slow');
   const recover = ProcessManager.recovery(m.snapshot()); assert.equal(recover[0].state, 'unavailable-after-restart'); assert.equal(recover[0].resumable, false);

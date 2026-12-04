@@ -23,7 +23,7 @@
 | data-lab 1.0.2 | chart_spec、query_files、export_analysis | CSV/表格只读 SQL、连接/汇总，JSON/PNG/SVG；真实聚合值、PNG 解码、附件回读 | Python 与锁定依赖；图表另需 optional 锁；不开放任意 Python/UDF |
 | document-studio 1.0.1 | inspect_document、create_slides、edit_document、convert_document | PDF/DOCX/XLSX/PPTX 回读，PPTX 生成、局部修订及 PDF 操作；DOCX/XLSX/PDF 生成复用 deliverable_create/update/verify | Office/Poppler 等转换/渲染依赖未在本机就绪；不宣称复杂版式保真或公式重算；OCR 未注册 |
 | file-workbench 1.0.1 | compare_manifests、inventory、plan_batch、apply_batch | 清单/哈希，copy/move/rename 预览、执行与逆向回退；越界拒绝 | Python 标准库；整批非事务；计划一次性且 5 分钟过期；可恢复删除/压缩未接宿主 |
-| local-workbench 1.0.1 | system_summary、backend_status、process_check、run_recipe、uia_operation | 固定 Node 进程诊断、启动/查询/停止、所有者进程配方；Windows 两个自建窗口中文输入、密码保护、跨 PID 和启动身份拒绝 | 工作台服务器桌面；UIA 需锁定 Python 依赖和解锁桌面；无 PTY/持久终端；截图未开放 |
+| local-workbench 1.0.2 | system_summary、backend_status、process_check、run_recipe、uia_operation | 固定 Node 进程诊断、启动/查询/停止、所有者进程配方；Windows 两个自建窗口中文输入、密码保护、跨 PID 和启动身份拒绝 | 工作台服务器桌面；UIA 需锁定 Python 依赖和解锁桌面；无 PTY/持久终端；截图未开放 |
 | repo-workbench 1.0.2 | diff_summary、backend_status、repository_read | 真实临时 Git status/diff/log/branches/remotes；Unicode/C-quoted 敏感路径拒绝 | 只读；GitHub 认证 REST 与 Git 写入不通过此工具开放 |
 | web-research 1.0.2 | query_plan、source_table、backend_status、archive_sources | 复用真实 web__search/read，去重归档仅接受当轮真实来源 ID，生成 JSON 附件 | 关键词/表格本身不联网；生产搜索需既有 Brave/SearXNG 配置；真实公网研究质量未验 |
 | extension-hub 1.0.1 | candidate_check、mcp_registry_search、github_repository_search、backend_status | 固定 Registry/GitHub 发现及兼容检查；2 项实际公网读取；导入/升级/回退复用现有 plugin_* | 发现不授信、不执行候选代码；需对应网络授权 |
@@ -71,9 +71,9 @@ Windows x64，Intel i7-12700H（20 逻辑核），内存约 31.8 GiB，Node 22.2
 
 首轮同时运行完整 Node、E2E 与多个后端套件，并有原聊天遗留测试进程，出现握手/启动/浏览器超时。这轮不计通过；已仅终止核对过命令与 PID 的本任务测试树，再按低并发重跑。未为超时放宽生产保护。
 
-最终完整测试命令 `node --test --test-concurrency=4 "test/*.test.mjs"`：256 项，254 通过、2 跳过、0 失败（138.2 秒）。两项为 Windows 不适用的 POSIX EPIPE 进程测试，以及本机默认 Electron 路径缺失；后者用发行 EXE 补测。`npm.cmd test` 首轮失败结果保留，完整等价测试在修复后通过，不用定向通过冒充完整回归。
+最终完整测试命令 `node --test --test-concurrency=4 "test/*.test.mjs"`：259 项，257 通过、2 跳过、0 失败。两项为 Windows 不适用的 POSIX EPIPE 进程测试，以及本机默认 Electron 路径缺失；后者用发行 EXE 补测。另新增 Windows 取消竞态回归，覆盖并发停止和父进程先退出后重试进程树回收；定向测试 10/10 通过。
 
-`npm.cmd run check`、`npm.cmd run check:unused`、`npm.cmd run format:check`、`git diff --check` 均通过；UI 最终修复后再次类型检查和 JS 语法检查通过。`npm ci` 已在本次连续任务初始化实际执行。最终 `npm.cmd run test:e2e`：31/31 通过（31.5 秒），`npm.cmd run package:desktop` 成功。
+`npm.cmd run check`、`npm.cmd run check:unused`、`npm.cmd run format:check`、`git diff --check` 均通过；UI 最终修复后再次类型检查和 JS 语法检查通过。`npm ci` 已在本次连续任务初始化实际执行。最终 `npm.cmd run test:e2e`：31/31 通过（21.1 秒），`npm.cmd run package:desktop` 成功；随后用新发行 EXE 跑 `scripts/smoke-closeout-desktop.mjs`，打包桌面、中文隔离数据目录、Bot 生命周期、可选依赖、Markdown 预览和 Playwright MCP HTTPS smoke 均通过，退出码 0。
 
 | 同口径单次采样 | 起始源码快照 | 本轮最终完整回归 |
 | --- | ---: | ---: |
@@ -96,9 +96,9 @@ Windows x64，Intel i7-12700H（20 逻辑核），内存约 31.8 GiB，Node 22.2
 
 ## 成品与远端交付
 
-本地桌面包：`E:\xiaomaoqiu\dist\Xiaomaoqiu-win32-x64\Xiaomaoqiu.exe`。`dist/` 只保留这一份完整包，旧包已留档到 `backups/desktop-packages/Xiaomaoqiu-win32-x64-20261205-012439`。发布前比对随包 12 插件内容摘要；使用新 EXE 的 Electron 45.5.0 / Node 24.22.3，在临时数据目录真实启动打包后的 server、读取 12 包目录、暂存/授权 Data Lab、核对三个注册工具并正常关闭。另执行新 EXE 固定 Node 子进程诊断 1/1 通过。这是打包运行时与 HTTP smoke，未宣称完成整个桌面 GUI 人工巡检。
+本地桌面包：`E:\xiaomaoqiu\dist\Xiaomaoqiu-win32-x64\Xiaomaoqiu.exe`。`dist/` 只保留这一份完整包，旧包已留档到 `backups/desktop-packages/Xiaomaoqiu-win32-x64-20261205-020646`。随包包含 12 个插件，`local-workbench` 为 1.0.2；使用新 EXE 的 Electron 45.5.0 / Node 24.22.3，在临时数据目录真实启动打包后的 server，验证 Bot 生命周期、依赖状态、交付物预览与 Playwright MCP HTTPS 流程并正常关闭。这是打包运行时与 UI/HTTP smoke，未宣称完成整个桌面 GUI 人工巡检。
 
-本地插件成品：`E:\xiaomaoqiu\build\plugin-packs\`，恰好 12 个单包、2 个批次 ZIP 和 `plugin-packs.json`。旧生成目录已留档，未混入当前成品。清单含逐文件 SHA-256、来源/版本、SDK/能力、依赖、权限和安装内容摘要。两次独立构建逐字节一致，LF/CRLF checkout 摘要一致；干净宿主从实际 ZIP 安装、旧 `679b548` 升级/撤权/回退均通过。
+本地插件成品：`E:\xiaomaoqiu\build\plugin-packs\`，恰好 12 个单包、2 个批次 ZIP 和 `plugin-packs.json`。旧 `local-workbench-1.0.1.zip` 已留档至 `backups/plugin-packs/before-closeout-20261205-012137/`，未混入当前成品。清单含逐文件 SHA-256、来源/版本、SDK/能力、依赖、权限和安装内容摘要。两次独立构建逐字节一致，LF/CRLF checkout 摘要一致；干净宿主从实际 ZIP 安装、旧 `679b548` 升级/撤权/回退均通过。
 
 远端入口：[Workbench checks](https://github.com/HatayaMisuzu/maoqiubot/actions/workflows/check.yml)。该工作流在成功检查后上传 `maoqiubot-v19-plugin-packs`，保留 30 天，包含上述 15 个文件。实际提交 SHA、运行结果和本次 artifact 的直达下载链接随最终交付回执提供；仅有工作流配置不算远端分发成功。没有覆盖正式 release 或启用生产自动更新。
 
@@ -106,7 +106,7 @@ Windows x64，Intel i7-12700H（20 逻辑核），内存约 31.8 GiB，Node 22.2
 
 | 文件 | SHA-256 |
 | --- | --- |
-| maoqiubot-v19-plugins-batch1.zip | a66fea71dadaa010439a83499429a23e8942c4fb7384e88f5e5aed93e4e2c406 |
+| maoqiubot-v19-plugins-batch1.zip | 953eb34a4dc3315066bfa159787ab94513bbcefa7a84f400e39a99f49c2bd12e |
 | maoqiubot-v19-plugins-batch2.zip | 7cc5a0b5d73a64d42e5dfb07313dac4331a4e2d5975ec4cad71cf45ca489eb50 |
 
 单包 SHA-256：
@@ -116,7 +116,7 @@ Windows x64，Intel i7-12700H（20 逻辑核），内存约 31.8 GiB，Node 22.2
 | data-lab-1.0.2.zip | 9718f89f7f572e9399ba4cc449edd905b2dc85245604081bb170e4a8f3e81e81 |
 | document-studio-1.0.1.zip | 8d96fb3c1c5033823d7f04b5c9bcaf95f1a08d5f1a1a88f5a00c718f542b52bd |
 | file-workbench-1.0.1.zip | a5cf89664d1976e80cbbf8c605d3bdcf72a43beb4cc765f2fbafb5c174878276 |
-| local-workbench-1.0.1.zip | a91915eb6467fdca99775d9276f9a258ffd71d4c41ad75bd98d6261644223111 |
+| local-workbench-1.0.2.zip | f0182fd0b13974fec6c657f7fdf1ca30f76ea180e84b9978618b1fd84fc45eaf |
 | repo-workbench-1.0.2.zip | 4c35dbc9591a807967385dcd5d8550dc3a79c21161e2a27d83862f876fa39327 |
 | web-research-1.0.2.zip | 105a2897676083cda8bff631d8202f856a977df798e6b4b3c31ab16d4438fc79 |
 | extension-hub-1.0.1.zip | aff05ba9ebbd58cb9ad17771db73f40ae452f1c8ae845e4788f0144091a27594 |

@@ -1,5 +1,5 @@
-// C backend only: command grants come from a future owner-authorized host bridge.
-// Nothing in this module is imported by index.mjs. This is not an OS sandbox.
+// Release-reviewed backend: fixed command grants come from the current authorized host bridge.
+// The SDK index.mjs does not import this module. This is not an OS sandbox.
 import { spawn, execFile } from 'node:child_process';
 import { lstat, realpath, statfs } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
@@ -55,6 +55,14 @@ export class ProcessManager {
     const job = { id, recipeId, state: 'running', pid: null, exitCode: null, signal: null, chunks: [], bytes: 0, truncated: false, reason: null, startedAt: new Date().toISOString(), endedAt: null };
     let resolveDone;
     job.done = new Promise(resolve => { resolveDone = resolve; });
+    const resetStopFailure = () => {
+      job.stopFailure = new Promise((_resolve, reject) => { job.rejectStop = reject; });
+      // Event-driven cancellation can fail before anyone calls wait(). Preserve the
+      // failure for wait/close without creating an unhandled event-listener promise.
+      job.stopFailure.catch(() => {});
+    };
+    job.resetStopFailure = resetStopFailure;
+    resetStopFailure();
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => inherited.test(key)));
     // The packaged executable is Electron, not node.exe. Only our own canonical
     // runtime may receive this bootstrap flag; unrelated executables never inherit it.
@@ -68,9 +76,9 @@ export class ProcessManager {
     };
     child.stdout.on('data', bytes => append('stdout', bytes));
     child.stderr.on('data', bytes => append('stderr', bytes));
-    const abort = () => { void this.cancel(id, 'cancelled'); };
+    const abort = () => { void this.cancel(id, 'cancelled').catch(() => {}); };
     signal?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(() => { void this.cancel(id, 'timeout'); }, timeoutMs);
+    const timer = setTimeout(() => { void this.cancel(id, 'timeout').catch(() => {}); }, timeoutMs);
     const finish = (code, exitSignal, error) => {
       if (job.state !== 'running') return;
       clearTimeout(timer); signal?.removeEventListener('abort', abort);
@@ -95,25 +103,56 @@ export class ProcessManager {
     const job = this.#job(id), data = Buffer.concat(job.chunks.map(x => x.data));
     return { ...this.status(id), output: data.subarray(Math.max(0, data.length - maxBytes)).toString('utf8') };
   }
-  wait(id) { return this.#job(id).done; }
+  wait(id) {
+    const job = this.#job(id);
+    return Promise.race([job.done, job.stopFailure]).then(async receipt => {
+      // Parent close may arrive before taskkill finishes checking its descendants.
+      if (job.stopping) await job.stopping;
+      if (job.stopError) throw job.stopError;
+      return receipt;
+    });
+  }
   async cancel(id, reason = 'cancelled') {
     if (!['cancelled', 'timeout', 'disposed'].includes(reason)) throw Error('INVALID_CANCEL_REASON');
     const job = this.#job(id);
-    if (job.state !== 'running') return this.status(id);
-    job.reason = reason;
-    if (job.pid) {
-      if (process.platform === 'win32') {
-        await new Promise((resolve, reject) => execFile('taskkill.exe', ['/PID', String(job.pid), '/T', '/F'], { windowsHide: true }, (error) => {
-          if (error && job.state === 'running') reject(Error('PROCESS_TREE_TERMINATION_FAILED'));
-          else resolve();
-        }));
-      } else {
-        try { process.kill(-job.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    if (job.stopping) return job.stopping;
+    // A process may close just before taskkill reports failure. Its exit does not
+    // prove descendants are gone, so retain the handle and permit another attempt.
+    if (job.state !== 'running' && !job.stopError) return this.status(id);
+    if (job.stopError) job.resetStopFailure();
+    job.reason ??= reason;
+    const stopping = (async () => {
+      if (job.pid) {
+        if (process.platform === 'win32') {
+          await new Promise((resolve, reject) => execFile('taskkill.exe', ['/PID', String(job.pid), '/T', '/F'], { windowsHide: true }, (error) => {
+            // A missing parent PID alone cannot prove its descendants exited.
+            if (error) { reject(Error('PROCESS_TREE_TERMINATION_FAILED')); return; }
+            resolve();
+          }));
+        } else {
+          try { process.kill(-job.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+        }
       }
-    }
-    return job.done;
+      await job.done;
+      job.stopError = null;
+      if (job.error === 'PROCESS_TREE_TERMINATION_FAILED') delete job.error;
+      return this.status(id);
+    })();
+    job.stopping = stopping;
+    stopping.then(() => { job.stopping = null; }, error => {
+      job.error = 'PROCESS_TREE_TERMINATION_FAILED';
+      job.stopError = error;
+      job.rejectStop(error);
+      job.stopping = null; // Retain the running handle and permit an explicit cleanup retry.
+    });
+    return stopping;
   }
-  release(id) { if (this.#job(id).state === 'running') throw Error('PROCESS_STILL_RUNNING'); this.#jobs.delete(id); }
+  release(id) {
+    const job = this.#job(id);
+    if (job.state === 'running' || job.stopping) throw Error('PROCESS_STILL_RUNNING');
+    if (job.stopError) throw job.stopError;
+    this.#jobs.delete(id);
+  }
   snapshot() { return { version: 1, jobs: [...this.#jobs.keys()].map(id => this.status(id)) }; }
   static recovery(snapshot) {
     if (snapshot?.version !== 1 || !Array.isArray(snapshot.jobs)) throw Error('INVALID_SESSION_SNAPSHOT');
@@ -121,7 +160,9 @@ export class ProcessManager {
   }
   async close() {
     this.#closed = true;
-    await Promise.all([...this.#jobs.values()].filter(j => j.state === 'running').map(j => this.cancel(j.id, 'disposed')));
+    await Promise.all([...this.#jobs.values()]
+      .filter(job => job.state === 'running' || job.stopping || job.stopError)
+      .map(job => this.cancel(job.id, 'disposed')));
     this.#jobs.clear();
   }
 }
