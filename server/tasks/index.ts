@@ -311,6 +311,11 @@ export function reportCommunication(db:DatabaseSync,dir:string,runId:string,home
   return {id:msg,taskId:run.taskId,runId,sender,recipient:botAudience(directPeer??'main'),status:'recorded',recordId:archive?.id,
     ...(structured?{botMessageId:structured.message.id,delivery:structured.delivery}:{})}
 }
+export function queuedInputBotAction(payload:any) {
+  const communication=payload.communication
+  return payload.botMessageId||communication?.sender?.kind==='main_bot'||['assignment','task_continue'].includes(communication?.type)
+    ? 'delegate' : 'direct'
+}
 export function checkQueuedInput(db:DatabaseSync,dir:string,c:any,payload:any){
   const thread=getThread(db,c.threadId)
   const inst=instance(db,c.instanceId)
@@ -330,7 +335,7 @@ export function checkQueuedInput(db:DatabaseSync,dir:string,c:any,payload:any){
   if(thread.nativeInvalid&&op?.action!=='release'||thread.state!=='active'&&!['delete','unarchive'].includes(op?.action)&&op?.action!=='release')
     fail('话题已归档、删除或原生绑定失效，已阻止新的执行',409)
   if(c.instanceId!=='main'&&op?.action!=='release'){
-    const action=payload.botMessageId||payload.communication?.sender?.kind==='main_bot'?'delegate':'direct'
+    const action=queuedInputBotAction(payload)
     assertBotAllowed(db,c.instanceId,action,c.projectId??thread.projectId)
   }
   projectWorkspace(db,c.projectId,c.instanceId)
@@ -1262,7 +1267,7 @@ export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
     else db.prepare("UPDATE commands SET status='held' WHERE runId=? AND status='waiting'").run(run.id)
   }
 }
-export function reviewDelivery(db:DatabaseSync,key:string,b:any){
+export function reviewDelivery(db:DatabaseSync,key:string,b:any, source:'user'|'host'='user'){
   const {task,run}=taskView(db,key),criteria=task.brief.doneWhen
   if(!run||b.runId!==run.id||run.status!=='completed')fail('请核对最近已结束的运行',409)
   if(task.projectId&&task.specSnapshot&&JSON.parse(task.specSnapshot).versionDigest!==authoritativeProjectSpecs(db,task.projectId).versionDigest)
@@ -1277,8 +1282,8 @@ export function reviewDelivery(db:DatabaseSync,key:string,b:any){
   const text=checks.map((c:any)=>(c.met?'已验证':'待补齐')+' · '+c.criterion+'：'+c.evidence).join('\n')
   db.prepare('UPDATE tasks SET status=? WHERE id=?').run(status,key)
   onTaskStatusChangedForDependencies(db,key,status)
-  const reviewId=message(db,task.workThreadId,'user','review',text,{checks,runId:run.id,status},[],key)
+  const reviewId=message(db,task.workThreadId,source==='host'?'system':'user','review',text,{checks,runId:run.id,status,source},[],key)
   if(task.originThreadId!==task.workThreadId)message(db,task.originThreadId,'assistant','task_update',text,{workThreadId:task.workThreadId,status},[],key)
-  addTaskRecord(db,task.projectId,key,'result',text,{runId:run.id,instanceId:task.instanceId,status,remaining,verified:checks.filter((c:any)=>c.met),doneWhen:criteria,verificationSource:'user',reviewId})
+  addTaskRecord(db,task.projectId,key,'result',text,{runId:run.id,instanceId:task.instanceId,status,remaining,verified:checks.filter((c:any)=>c.met),doneWhen:criteria,verificationSource:source,reviewId})
   return {taskId:key,status,checks}
 }

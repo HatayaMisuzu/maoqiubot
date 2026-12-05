@@ -12,6 +12,7 @@ export type ToolExchange={call:ToolCall;result:unknown}
 export type Generation={
   signal?:AbortSignal;tools?:ChatToolDefinition[];delta?:(text:string)=>void;plain?:boolean;
   exchanges?:ToolExchange[];systemOverride?:string;decisionMode?:'goal';timeoutMs?:number;maxRetries?:number;
+  recoverInvalidToolArguments?:boolean
 }
 export type ChatProvider={
   name:string

@@ -60,3 +60,19 @@ export function initWorkboardAndModelHub(db: DatabaseSync) {
     db.exec('ALTER TABLE experience_records ADD COLUMN botId TEXT')
   db.exec('CREATE INDEX IF NOT EXISTS experience_bot_scope ON experience_records(botId, projectId, stage)')
 }
+
+export function initModelHubBackgroundCalls(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS model_hub_background_calls (
+      sourceId TEXT NOT NULL, ordinal INTEGER NOT NULL, kind TEXT NOT NULL,
+      channelId TEXT NOT NULL REFERENCES model_hub_channels(id), threadId TEXT,
+      startedAt INTEGER NOT NULL, reservedTokens INTEGER NOT NULL,
+      totalTokens INTEGER, outcome TEXT NOT NULL,
+      PRIMARY KEY(sourceId, ordinal)
+    );
+    CREATE INDEX IF NOT EXISTS model_hub_background_channel ON model_hub_background_calls(channelId, startedAt);
+    CREATE INDEX IF NOT EXISTS model_hub_background_thread ON model_hub_background_calls(threadId);
+  `)
+  if (!db.prepare('PRAGMA table_info(subbot_role_runs)').all().some(c => c.name === 'qualityJson'))
+    db.exec('ALTER TABLE subbot_role_runs ADD COLUMN qualityJson TEXT')
+}

@@ -1,4 +1,5 @@
 import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,14 @@ import { startServer } from '../server/index.ts'
 test('工作台可单独安装任务板和资源中心，实际保存计划和渠道', async ({ page }) => {
   const dir = await mkdtemp(join(tmpdir(), 'maoqiu-workboard-browser-'))
   const app = startServer({ port: 0, dataDir: dir, chat: false })
+  let probes = 0
+  const model = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain the fixture request */ }
+    probes++
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ model: 'browser-worker', choices: [{ message: { content: 'WORKBENCH_OK' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 8, completion_tokens: 3, total_tokens: 11 } }))
+  }).listen(0, '127.0.0.1')
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => {
@@ -15,6 +24,13 @@ test('工作台可单独安装任务板和资源中心，实际保存计划和�
   })
   try {
     await once(app.server, 'listening')
+    if (!model.listening) await once(model, 'listening')
+    const saved = await page.request.post('http://127.0.0.1:' + app.server.address().port + '/api/v1/chat/models', {
+      headers: { Authorization: 'Bearer ' + app.auth.cfg.ownerToken },
+      data: { action: 'save', name: '浏览器独立模型', model: 'browser-worker', sharePersonal: true, structured: true,
+        baseUrl: 'http://127.0.0.1:' + model.address().port + '/v1', apiKey: 'browser-test-only' }
+    })
+    expect(saved.ok()).toBeTruthy()
     await page.goto('http://127.0.0.1:' + app.server.address().port + '/login?ticket=' + app.ticket)
     const dialog = page.locator('#dialog')
     const board = page.getByRole('button', { name: '任务与计划', exact: true })
@@ -77,6 +93,15 @@ test('工作台可单独安装任务板和资源中心，实际保存计划和�
     await dialog.getByRole('button', { name: '保存', exact: true }).click()
     await heading('模型资源中心')
     await expect(dialog.locator('article.record').filter({ hasText: '公开测试权益' })).toContainText('待核验')
+    await dialog.getByRole('button', { name: '测试并绑定工作 API', exact: true }).click()
+    await heading('测试并绑定工作 API')
+    await dialog.getByLabel('组合名称').fill('UI 实测组合')
+    await dialog.getByLabel('已保存的工作模型').selectOption({ label: '浏览器独立模型' })
+    await dialog.getByRole('button', { name: '探测并绑定' }).click()
+    await heading('模型资源中心')
+    await expect(dialog.getByText('UI 实测组合', { exact: true })).toBeVisible()
+    await expect(dialog.getByText('待核验能力', { exact: true })).toBeVisible()
+    expect(probes).toBe(1)
     await expect(dialog.getByRole('button', { name: '高级 Agent 设置' })).toBeVisible()
     await page.setViewportSize({ width: 390, height: 844 })
     const width = await dialog.boundingBox()
@@ -91,6 +116,8 @@ test('工作台可单独安装任务板和资源中心，实际保存计划和�
     const close = app.close()
     app.server.closeAllConnections()
     await close
+    model.closeAllConnections()
+    await new Promise(resolve => model.close(resolve))
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })

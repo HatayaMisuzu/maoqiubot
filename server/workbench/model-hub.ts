@@ -5,8 +5,12 @@ import { modelSettings, selectedModel, type ModelConfig } from '../chat/model-se
 import { getAgentProvider } from '../agent-models/store.ts'
 import { resolveAndValidateDispatch } from '../agent-models/resolver.ts'
 import { resolveSubbotModel } from '../subbots/index.ts'
-import { assertBotAllowed } from '../tasks/bots.ts'
+import { assertBotAllowed, saveBotSettings } from '../tasks/bots.ts'
+import { registerApiBot } from '../tasks/api-bots.ts'
 import { projectWorkspace } from '../tasks/index.ts'
+import { probeHubModel } from '../chat/compatible.ts'
+import { apiResponseUsage } from '../db/bot-usage.ts'
+import { resolveLocalWallTime, zonedParts } from '../automation/schedule-time.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { body, instant, option, publicLink, str, strings, whole } from './inputs.ts'
 
@@ -21,14 +25,15 @@ type Channel = {
   name: string, source: string, sourceUrl: string | null, entitlement: string, notes: string,
   purpose: 'primary' | 'opportunity' | 'reserve', state: 'candidate' | 'available' | 'disabled',
   startsAt: string | null, expiresAt: string | null, timezone: string,
-  concurrency: number | null, windowHours: number | null, limit: number | null, unit: 'runs' | 'calls' | 'tokens',
+  concurrency: number | null, windowHours: number | null, reset?: 'daily' | 'monthly' | 'rolling',
+  limit: number | null, unit: 'runs' | 'calls' | 'tokens',
   rpm: number | null, tpm: number | null, sessionCalls: number | null,
   unitCost: number | null, currency: string, paid: boolean, provenance: 'user' | 'official' | 'local' | 'estimate'
 }
 type Route = {
   name: string, instanceId: string, modelRef: string, providerId: string | null,
   modelVersion: string, effort: string | null, enabled: boolean, taskTypes: string[],
-  restrictions: string, evidence: Evidence[],
+  restrictions: string, evidence: Evidence[], recheckHours?: number | null,
 }
 type RecordRow<T> = { id: string, revision: number, details: T, updatedAt: string }
 type ChannelRow = RecordRow<Channel> & { retryUntil: number }
@@ -65,7 +70,9 @@ function channelDetails(input: Record<string, any>): Channel {
   const startsAt = instant(input.startsAt, '生效时间'), expiresAt = instant(input.expiresAt, '失效时间')
   if (startsAt && expiresAt && startsAt >= expiresAt) fail('失效时间须晚于生效时间')
   const limit = positive(input.limit, '额度上限'), windowHours = positive(input.windowHours, '滚动窗口小时数', 24 * 366)
-  if (windowHours && !limit) fail('设定重置周期时须填写额度上限')
+  const reset = option(input.reset ?? 'rolling', ['daily', 'monthly', 'rolling'], '额度重置周期')
+  if ((windowHours || reset !== 'rolling') && !limit) fail('设定重置周期时须填写额度上限')
+  if (reset !== 'rolling' && windowHours) fail('自然周期与滚动窗口只能选一种')
   const unitCost = input.unitCost == null ? null : (typeof input.unitCost === 'number' && Number.isFinite(input.unitCost) && input.unitCost >= 0
     ? input.unitCost : fail('单价无效'))
   return {
@@ -74,7 +81,7 @@ function channelDetails(input: Record<string, any>): Channel {
     purpose: option(input.purpose ?? 'reserve', ['primary', 'opportunity', 'reserve'], '用途'),
     state: option(input.state ?? 'candidate', ['candidate', 'available', 'disabled'], '渠道状态'),
     startsAt, expiresAt, timezone, concurrency: positive(input.concurrency, '并发', 100_000),
-    limit, windowHours, unit: option(input.unit ?? 'runs', ['runs', 'calls', 'tokens'], '额度单位'),
+    limit, windowHours, reset, unit: option(input.unit ?? 'runs', ['runs', 'calls', 'tokens'], '额度单位'),
     rpm: positive(input.rpm, 'RPM'), tpm: positive(input.tpm, 'TPM'), sessionCalls: positive(input.sessionCalls, '每会话模型调用数'),
     unitCost, currency: short(input.currency, '币种', 12), paid: boolean(input.paid ?? false, '允许额外付费'),
     provenance: option(input.provenance ?? 'user', ['user', 'official', 'local', 'estimate'], '信息来源')
@@ -129,11 +136,21 @@ function resolveBinding(db: DatabaseSync, dir: string, route: RouteRow, checkSco
 }
 
 const live = "('queued','running','waiting_input','cancelling','uncertain','dispatching')"
-const windowStart = (c: Channel, at: number) => Math.max(c.startsAt ? Date.parse(c.startsAt) : 0, c.windowHours ? at - c.windowHours * 3_600_000 : 0)
+function windowStart(c: Channel, at: number) {
+  let start = c.windowHours ? at - c.windowHours * 3_600_000 : 0
+  if (c.reset === 'daily' || c.reset === 'monthly') {
+    const { year, month, day } = zonedParts(at, c.timezone)
+    start = resolveLocalWallTime({ year, month, day: c.reset === 'monthly' ? 1 : day, hour: 0, minute: 0 }, c.timezone).utcMs
+  }
+  return Math.max(start, c.startsAt ? Date.parse(c.startsAt) : 0)
+}
 function observed(db: DatabaseSync, channelId: string, since: number) {
-  return must(db, `SELECT count(*) AS calls, coalesce(sum(coalesce(c.totalTokens,c.reservedTokens)),0) AS tokens,
-    count(c.totalTokens) AS reported FROM model_hub_calls c JOIN model_hub_runs m USING(runId)
-    WHERE m.channelId=? AND c.startedAt>?`, channelId, since)
+  return must(db, `SELECT count(*) AS calls, coalesce(sum(coalesce(totalTokens,reservedTokens)),0) AS tokens,
+    count(totalTokens) AS reported FROM (
+      SELECT c.totalTokens,c.reservedTokens FROM model_hub_calls c JOIN model_hub_runs m USING(runId)
+        WHERE m.channelId=? AND c.startedAt>=?
+      UNION ALL SELECT totalTokens,reservedTokens FROM model_hub_background_calls WHERE channelId=? AND startedAt>=?
+    )`, channelId, since, channelId, since)
 }
 
 function availableChannel(db: DatabaseSync, channel: ChannelRow, at: number, addSlot: boolean) {
@@ -143,8 +160,9 @@ function availableChannel(db: DatabaseSync, channel: ChannelRow, at: number, add
   if (c.expiresAt && Date.parse(c.expiresAt) <= at) fail('渠道已到期', 409)
   if (channel.retryUntil > at) fail('渠道限流，等待至 ' + new Date(channel.retryUntil).toISOString(), 429)
   if (addSlot && c.concurrency != null) {
-    const active = must(db, `SELECT count(*) AS n FROM model_hub_runs m JOIN runs r ON r.id=m.runId
-      WHERE m.channelId=? AND r.status IN ${live}`, channel.id)
+    const active = must(db, `SELECT (SELECT count(*) FROM model_hub_runs m JOIN runs r ON r.id=m.runId
+      WHERE m.channelId=? AND r.status IN ${live}) +
+      (SELECT count(*) FROM model_hub_background_calls WHERE channelId=? AND outcome='submitted') AS n`, channel.id, channel.id)
     if (Number(active.n) >= c.concurrency) fail('渠道并发已占满', 409)
   }
 }
@@ -153,13 +171,15 @@ function capacity(db: DatabaseSync, channel: ChannelRow, at: number, maxTokens: 
   const c = channel.details
   if (c.limit !== null) {
     const usage = c.unit === 'runs'
-      ? Number(must(db, `SELECT count(*) AS n FROM model_hub_runs m JOIN runs r ON r.id=m.runId
-           WHERE channelId=? AND reservedAt>? AND (r.status NOT IN ('cancelled','blocked','failed') OR
+      ? Number(must(db, `SELECT (SELECT count(*) FROM model_hub_runs m JOIN runs r ON r.id=m.runId
+           WHERE channelId=? AND reservedAt>=? AND (r.status NOT IN ('cancelled','blocked','failed') OR
            EXISTS(SELECT 1 FROM commands cmd WHERE cmd.runId=m.runId AND cmd.kind='run' AND cmd.status IN ('done','sent','uncertain')) OR
-           EXISTS(SELECT 1 FROM model_hub_calls ca WHERE ca.runId=m.runId))`, channel.id, windowStart(c, at)).n)
+           EXISTS(SELECT 1 FROM model_hub_calls ca WHERE ca.runId=m.runId))) +
+           (SELECT count(*) FROM model_hub_background_calls WHERE channelId=? AND ordinal=1 AND startedAt>=?) AS n`,
+           channel.id, windowStart(c, at), channel.id, windowStart(c, at)).n)
       : Number(observed(db, channel.id, windowStart(c, at))[c.unit])
     const increment = c.unit === 'runs' ? Number(isStart) : c.unit === 'tokens' ? maxTokens : 1
-    if (usage + increment > c.limit) fail('渠道滚动窗口额度不足', 409)
+    if (usage + increment > c.limit) fail('渠道当前周期额度不足', 409)
   }
   if (c.rpm != null || c.tpm != null) {
     const minute = observed(db, channel.id, at - 60_000)
@@ -174,8 +194,17 @@ function capacity(db: DatabaseSync, channel: ChannelRow, at: number, maxTokens: 
 }
 
 function freshEvidence(route: Route, binding: string, at: number) {
-  return route.evidence.filter(e => e.version === route.modelVersion && (!e.expiresAt || Date.parse(e.expiresAt) > at) &&
-    at - Date.parse(e.at) <= 90 * 86_400_000 && Date.parse(e.at) <= at && (e.kind !== 'local' || e.binding === binding))
+  return route.evidence.filter(e => {
+    const original = Date.parse(e.publishedAt ?? e.at)
+    return e.version === route.modelVersion && (!e.expiresAt || Date.parse(e.expiresAt) > at) &&
+      at - original <= 90 * 86_400_000 && original <= at && Date.parse(e.at) <= at &&
+      (e.kind === 'local' ? e.binding === binding : e.kind === 'user' || e.publishedAt !== null)
+  })
+}
+
+function routingConfiguration(route: Route) {
+  const { evidence, name, recheckHours, ...settings } = route
+  return JSON.stringify(settings)
 }
 
 export function chooseModelHubRoute(db: DatabaseSync, dir: string, need: Need, at = Date.now(), plugins?: PluginHost) {
@@ -201,12 +230,11 @@ export function chooseModelHubRoute(db: DatabaseSync, dir: string, need: Need, a
         fail('已确认的上下文容量不足', 409)
       capacity(db, channel, at, config ? tokenReservation(config) : 0, true, need.previousRunId)
       const evidence = freshEvidence(d, binding, at)
-      if (evidence.some(e => e.result === 'fail' && (e.kind === 'local' || need.capabilities?.includes(e.capability))))
+      if (evidence.some(e => e.result === 'fail' && (e.kind === 'local' && e.capability === 'text' || need.capabilities?.includes(e.capability))))
         fail('近期核验失败或存在冲突，需重新核验', 409)
       const modelCapabilities = new Set(['text', ...(config?.tools && adapter === 'subbot' ? ['tools'] : []),
         ...(config?.vision ? ['vision'] : []), ...(config?.structured && adapter === 'subbot' ? ['structured'] : []),
-        ...evidence.filter(e => e.result === 'pass' && e.confidence !== 'low' &&
-          e.kind !== 'user' && (e.kind === 'local' || e.capability !== 'native_collaboration')).map(e => e.capability)])
+        ...evidence.filter(e => e.result === 'pass' && e.kind === 'local').map(e => e.capability)])
       for (const cap of need.capabilities ?? []) {
         if (!modelCapabilities.has(cap) || cap === 'tools' && config && (!config.tools || adapter !== 'subbot'))
           fail('能力待核验或与执行框架不兼容 · ' + cap, 409)
@@ -234,14 +262,22 @@ export function chooseModelHubRoute(db: DatabaseSync, dir: string, need: Need, a
   return { selected: candidates.at(0) ?? null, excluded }
 }
 
-export function reserveHubRun(db: DatabaseSync, runId: string, candidate: Candidate, at: number) {
+export function reserveHubRun(db: DatabaseSync, runId: string, candidate: Candidate, at: number, workboardGrant = false) {
   db.prepare(`INSERT INTO model_hub_runs(runId,routeId,channelId,routeRevision,channelRevision,binding,reason,reservedAt)
     VALUES(?,?,?,?,?,?,?,?)`).run(runId, candidate.route.id, candidate.channel.id, candidate.route.revision,
-      candidate.channel.revision, candidate.binding, JSON.stringify({ text: candidate.reason, maxCalls: candidate.maxCalls }), at)
+      candidate.channel.revision, candidate.binding, JSON.stringify({ text: candidate.reason, maxCalls: candidate.maxCalls,
+        configuration: routingConfiguration(candidate.route.details), ...(workboardGrant ? { workboardGrant } : {}) }), at)
 }
 
 export function managedWorkThread(db: DatabaseSync, threadId: string) {
-  return Boolean(one(db, 'SELECT 1 FROM model_hub_runs m JOIN runs r ON r.id=m.runId WHERE r.threadId=? LIMIT 1', threadId))
+  return Boolean(one(db, `SELECT 1 FROM model_hub_runs m JOIN runs r ON r.id=m.runId WHERE r.threadId=?
+    UNION ALL SELECT 1 FROM model_hub_background_calls WHERE threadId=? LIMIT 1`, threadId, threadId))
+}
+
+export function assertUnmanagedBackgroundModel(db: DatabaseSync, projectId: string | null, modelId: string) {
+  if (one(db, `SELECT 1 FROM model_hub_routes WHERE projectId IS ? AND json_extract(details,'$.modelRef')=?
+    AND (json_extract(details,'$.providerId') IS NULL OR json_extract(details,'$.providerId')='') LIMIT 1`, projectId, modelId))
+    fail('此工作模型已纳入资源中心，请使用已授权的工作组合', 409)
 }
 
 export function assertHubRun(db: DatabaseSync, dir: string, runId: string, plugins?: PluginHost, at = Date.now()) {
@@ -250,12 +286,22 @@ export function assertHubRun(db: DatabaseSync, dir: string, runId: string, plugi
   if (!plugins?.hasFeature('model-hub')) fail('模型资源中心已停止托管', 409)
   const route = getRoute(db, grant.routeId, grant.projectId)
   const channel = getChannel(db, grant.channelId)
-  if (route.revision !== grant.routeRevision || channel.revision !== grant.channelRevision || !route.details.enabled)
+  const { configuration, workboardGrant, maxCalls } = JSON.parse(String(grant.reason))
+  let callLimit = Number(maxCalls)
+  if (workboardGrant) {
+    const plan = one(db, `SELECT json_extract(w.details,'$.maxCalls') AS maxCalls, json_extract(w.details,'$.allowPaid') AS allowPaid
+      FROM workboard_items w JOIN runs r ON r.taskId=w.taskId
+      WHERE r.id=? AND w.authorized=1 AND w.disposition IN ('open','paused')`, runId)
+    if (!plan || channel.details.paid && plan.allowPaid !== 1) fail('任务板的托管授权已撤销或范围已变化', 409)
+    callLimit = Math.min(callLimit, Number(plan.maxCalls))
+  }
+  if ((configuration ? routingConfiguration(route.details) !== configuration : route.revision !== grant.routeRevision) ||
+      channel.revision !== grant.channelRevision || !route.details.enabled)
     fail('工作资源配置或授权已变化', 409)
   const { binding, config, adapter } = resolveBinding(db, dir, route, true, plugins)
   if (binding !== grant.binding) fail('实际工作模型绑定已改变，请重新核验', 409)
   availableChannel(db, channel, at, false)
-  return { grant, channel, config, adapter }
+  return { grant, channel, config, adapter, callLimit }
 }
 
 export function beginHubCall(db: DatabaseSync, dir: string, runId: string, plugins?: PluginHost, at = Date.now()) {
@@ -263,7 +309,7 @@ export function beginHubCall(db: DatabaseSync, dir: string, runId: string, plugi
     const lease = assertHubRun(db, dir, runId, plugins, at)
     if (!lease?.config) return null
     const ordinal = Number(must(db, 'SELECT count(*) n FROM model_hub_calls WHERE runId=?', runId).n) + 1
-    if (ordinal > JSON.parse(String(lease.grant.reason)).maxCalls) fail('本任务的工作模型额度已用尽', 409)
+    if (ordinal > lease.callLimit) fail('本任务的工作模型额度已用尽', 409)
     // Input character budget is a conservative estimate, not upstream TPM telemetry.
     const ceiling = tokenReservation(lease.config)
     capacity(db, lease.channel, at, ceiling, false, runId)
@@ -279,13 +325,164 @@ export function finishHubCall(db: DatabaseSync, call: ReturnType<typeof beginHub
   db.prepare('UPDATE model_hub_calls SET totalTokens=?,outcome=? WHERE runId=? AND ordinal=?')
     .run(typeof usage === 'number' && Number.isSafeInteger(usage) && usage >= 0 ? usage : null, error ? 'failed_or_uncertain' : 'responded',
       call.runId, call.ordinal)
+  deferChannel(db, call.channelId, error)
+}
+
+function deferChannel(db: DatabaseSync, channelId: string, error?: unknown) {
   const upstream = error as { upstreamStatus?: number, retryAfterMs?: number } | undefined
   if (upstream?.upstreamStatus === 429)
     db.prepare('UPDATE model_hub_channels SET retryUntil=max(retryUntil,?) WHERE id=?')
-      .run(Date.now() + (upstream.retryAfterMs ?? 60_000), call.channelId)
+      .run(Date.now() + (upstream.retryAfterMs ?? 60_000), channelId)
 }
 
-export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHost | undefined, projectId: string | null, input: Record<string, any>, allowed?: ReadonlySet<string>) {
+function beginBackgroundCall(db: DatabaseSync, channel: ChannelRow, config: ModelConfig, sourceId: string,
+  kind: 'schedule' | 'probe', threadId: string | null, at: number) {
+  const ordinal = Number(must(db, 'SELECT count(*) AS n FROM model_hub_background_calls WHERE sourceId=?', sourceId).n) + 1
+  const ceiling = tokenReservation(config)
+  availableChannel(db, channel, at, true)
+  capacity(db, channel, at, ceiling, ordinal === 1)
+  if (threadId && channel.details.sessionCalls != null) {
+    const session = must(db, 'SELECT count(*) AS n FROM model_hub_background_calls WHERE threadId=?', threadId)
+    if (Number(session.n) >= channel.details.sessionCalls) fail('本岗位会话已达到声明的模型调用上限', 409)
+  }
+  db.prepare('INSERT INTO model_hub_background_calls VALUES(?,?,?,?,?,?,?,NULL,?)')
+    .run(sourceId, ordinal, kind, channel.id, threadId, at, ceiling, 'submitted')
+  return { sourceId, ordinal, channelId: channel.id }
+}
+
+type ScheduleRoute = { routeId: string, instanceId: string, modelId: string, projectId: string | null }
+export function hubScheduleBinding(db: DatabaseSync, dir: string, plugins: PluginHost | undefined, input: ScheduleRoute, at = Date.now()) {
+  if (!plugins?.hasFeature('model-hub')) fail('模型资源中心已停止托管', 409)
+  const route = getRoute(db, input.routeId, input.projectId)
+  if (!route.details.enabled || route.details.instanceId !== input.instanceId || route.details.modelRef !== input.modelId ||
+      route.details.taskTypes.length && !route.details.taskTypes.includes('schedule')) fail('组合未授权给当前岗位日程', 409)
+  const channel = getChannel(db, route.channelId)
+  if (channel.details.paid) fail('岗位日程未获新增按量付费授权', 403)
+  const { config, binding } = resolveBinding(db, dir, route, true, plugins)
+  if (!config || freshEvidence(route.details, binding, at).some(e => e.kind === 'local' && e.result === 'fail'))
+    fail('当前岗位组合需要重新核验', 409)
+  const signature = JSON.stringify([channel.id, channel.revision, binding, routingConfiguration(route.details)])
+  return { channel, config, signature, restrictions: route.details.restrictions }
+}
+
+export function beginHubScheduleCall(db: DatabaseSync, dir: string, plugins: PluginHost | undefined,
+  input: ScheduleRoute & { occurrenceId: string, threadId: string, signature: string }, at: number) {
+  return inTransaction(db, () => {
+    const { channel, config, signature } = hubScheduleBinding(db, dir, plugins, input, at)
+    if (signature !== input.signature) fail('岗位工作资源配置已变化', 409)
+    return beginBackgroundCall(db, channel, config, input.occurrenceId, 'schedule', input.threadId, at)
+  })
+}
+
+export function finishHubBackgroundCall(db: DatabaseSync, call: ReturnType<typeof beginBackgroundCall> | null, usage: number | null, error?: unknown) {
+  if (!call || !db.isOpen) return
+  inTransaction(db, () => {
+    db.prepare(`UPDATE model_hub_background_calls SET totalTokens=?,outcome=?
+      WHERE sourceId=? AND ordinal=? AND outcome='submitted'`)
+      .run(usage !== null && Number.isSafeInteger(usage) && usage >= 0 ? usage : null,
+        error ? 'failed_or_uncertain' : 'responded', call.sourceId, call.ordinal)
+    deferChannel(db, call.channelId, error)
+  })
+}
+
+export async function probeModelHub(db: DatabaseSync, dir: string, plugins: PluginHost | undefined,
+  projectId: string | null, input: Record<string, any>, allowed?: ReadonlySet<string>, signal?: AbortSignal, at = Date.now()) {
+  if (!plugins?.hasFeature('model-hub')) fail('请先启用模型资源中心', 409)
+  const provisioning = input.action === 'provision'
+  const details = body(input.details ?? {}, '探测设置')
+  const route = provisioning ? null : getRoute(db, str(input.id, '组合 ID'), projectId)
+  if (route && route.revision !== input.expectedRevision) fail('组合内容已修改，请刷新', 409)
+  const channel = getChannel(db, route?.channelId ?? str(input.channelId, '渠道 ID'))
+  if (channel.details.paid) fail('此入口只探测无需额外付费的渠道', 403)
+  const modelRef = route?.details.modelRef ?? str(details.modelRef, '已保存工作模型 ID')
+  if (modelRef === modelSettings(dir).activeId) fail('探测使用独立工作模型', 409)
+  const config = selectedModel(dir, modelRef)
+  if (!config || !(projectId ? config.model.shareProject : config.model.sharePersonal)) fail('工作模型配置不可用或未获准在当前范围使用', 403)
+  const instanceId = route?.details.instanceId ?? (details.instanceId ? str(details.instanceId, '工作实例') : 'api-' + modelRef)
+  const existing = one(db, 'SELECT 1 FROM instances WHERE id=?', instanceId)
+  if (existing && allowed && !allowed.has(instanceId)) fail('实例不在授权范围', 403)
+  if (!existing && (!provisioning || projectId || details.instanceId || details.createApiBot !== true))
+    fail('请选择已授权实例，或允许在个人范围创建独立 API Bot', 403)
+  const proposed: RouteRow = route ?? { id: '', channelId: channel.id, updatedAt: '', projectId, revision: 0, details: {
+    name: str(details.name, '组合名称', 120), instanceId, modelRef, modelVersion: config.model.model, providerId: null, effort: null,
+    enabled: true, taskTypes: strings(details.taskTypes, '允许任务用途', 30, 60), restrictions: short(details.restrictions, '适用限制', 1200), evidence: []
+  } }
+  if (provisioning && one(db, "SELECT 1 FROM model_hub_routes WHERE projectId IS ? AND channelId=? AND json_extract(details,'$.instanceId')=?", projectId, channel.id, instanceId))
+    fail('渠道已有该工作实例的组合，请核对或更新原组合', 409)
+  const checkInstance = () => {
+    if (!existing) return
+    if (one(db, `SELECT 1 FROM runs WHERE instanceId=? AND status IN ${live} LIMIT 1`, instanceId) ||
+        one(db, "SELECT 1 FROM chat_jobs j JOIN threads t ON t.id=j.threadId WHERE t.instanceId=? AND j.status IN ('queued','working') LIMIT 1", instanceId))
+      fail('工作实例忙，等待空闲后核验', 409)
+    resolveBinding(db, dir, proposed, true, plugins)
+  }
+  checkInstance()
+  const capability = option(details.capability ?? 'text', ['text', 'structured'], '探测能力')
+  if (capability === 'structured' && (!config.model.structured || one(db, "SELECT 1 FROM instances WHERE id=? AND adapterKey<>'subbot'", instanceId) || !existing))
+    fail('结构化探测要求已启用结构化输出的小毛球', 409)
+  signal?.throwIfAborted()
+  const sourceId = id()
+  const call = inTransaction(db, () => {
+    const testing = channel.details.state === 'candidate' ? { ...channel, details: { ...channel.details, state: 'available' as const } } : channel
+    return beginBackgroundCall(db, testing, config.model, sourceId, 'probe', null, at)
+  })
+  let result: Awaited<ReturnType<typeof probeHubModel>> | null = null
+  let error: unknown
+  try { result = await probeHubModel(config, capability, signal) }
+  catch (e) { error = e }
+  finishHubBackgroundCall(db, call, result ? apiResponseUsage(config.model.protocol, result.usage).totalTokens : null, error)
+  if (signal?.aborted || !db.isOpen || !plugins.hasFeature('model-hub')) return { ok: false, reason: '探测已结束，配置未应用' }
+  return inTransaction(db, () => {
+    if (getChannel(db, channel.id).revision !== channel.revision || JSON.stringify(selectedModel(dir, modelRef)) !== JSON.stringify(config) ||
+        modelSettings(dir).activeId === modelRef || route && getRoute(db, route.id, projectId).revision !== route.revision)
+      fail('探测期间配置或授权已变化，请重新核验', 409)
+    checkInstance()
+    const reported = result?.reportedModel ?? null
+    const ok = result?.ok === true && (reported === null || reported === config.model.model)
+    const outcome = { ok, reportedModel: reported, requestedModel: config.model.model,
+      identity: reported === null ? 'unreported' : reported === config.model.model ? 'upstream_reported' : 'mismatch',
+      probeId: sourceId, reason: ok ? null : error ? '工作端点请求失败' : '响应或上游报告的模型与探测条件不符' }
+    if (!ok && provisioning) return outcome
+    if (provisioning && !existing) {
+      if (one(db, 'SELECT 1 FROM instances WHERE id=?', instanceId)) fail('工作实例刚刚被创建，请核对原配置', 409)
+      registerApiBot(db, dir, { modelId: modelRef })
+      saveBotSettings(db, instanceId, { allowDelegate: true, allowDirect: false })
+    }
+    const saved = route ?? modelHubAction(db, dir, plugins, projectId, { action: 'route', channelId: channel.id, details: proposed.details }) as RouteRow
+    const binding = resolveBinding(db, dir, saved, true, plugins).binding
+    const verified = addEvidence(db, saved, {
+      kind: 'local', at: new Date(at).toISOString(), url: null, publishedAt: null, expiresAt: null, capability, version: saved.details.modelVersion,
+      conditions: '持有凭据引用的实际端点 · 固定响应专项检查', confidence: reported === config.model.model ? 'high' : 'medium',
+      result: ok ? 'pass' : 'fail', binding, conclusion: '探测 ' + sourceId + ' · 上游报告 ' + (reported ?? '未提供') + (outcome.reason ? ' · ' + outcome.reason : '')
+    })
+    return { ...outcome, route: verified }
+  })
+}
+
+export async function refreshHubEvidence(db: DatabaseSync, dir: string, plugins: PluginHost, at: number, signal: AbortSignal) {
+  if (!plugins.hasFeature('model-hub') || signal.aborted ||
+      one(db, "SELECT 1 FROM chat_jobs WHERE status IN ('queued','working') LIMIT 1")) return
+  for (const raw of db.prepare(`SELECT * FROM model_hub_routes WHERE json_extract(details,'$.enabled')=1
+    AND json_extract(details,'$.recheckHours') IS NOT NULL ORDER BY updatedAt,id`).all()) {
+    const route: RouteRow = unpack(raw, ['details'])
+    try {
+      const channel = getChannel(db, route.channelId)
+      if (channel.details.state !== 'available' || channel.details.paid) continue
+      const { binding, config } = resolveBinding(db, dir, route, true, plugins)
+      if (!config) continue
+      const previous = route.details.evidence.find(e => e.kind === 'local' && e.capability === 'text' && e.binding === binding)
+      if (previous && at - Date.parse(previous.at) < route.details.recheckHours! * 3_600_000 &&
+          (!previous.expiresAt || Date.parse(previous.expiresAt) > at)) continue
+      await probeModelHub(db, dir, plugins, route.projectId, { action: 'probe', id: route.id, expectedRevision: route.revision },
+        undefined, signal, at)
+      return
+    } catch (e) {
+      if (!(e as { status?: number }).status) throw e
+    }
+  }
+}
+
+export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHost | undefined, projectId: string | null, input: Record<string, any>, allowed?: ReadonlySet<string>, at = Date.now()) {
   if (!plugins?.hasFeature('model-hub')) fail('请在插件管理中启用模型资源中心', 409)
   if (input.action === 'list') {
     const routes: RouteRow[] = db.prepare('SELECT * FROM model_hub_routes WHERE projectId IS ? ORDER BY updatedAt DESC LIMIT 150')
@@ -293,7 +490,16 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
     const ids = new Set(routes.map(r => r.channelId))
     const channels: ChannelRow[] = db.prepare('SELECT * FROM model_hub_channels ORDER BY updatedAt DESC LIMIT 150').all()
       .filter(r => !allowed || ids.has(String(r.id))).map(r => unpack(r, ['details']))
-    return { channels: channels.map(ch => ({ ...ch, observed: observed(db, ch.id, windowStart(ch.details, Date.now())) })), routes,
+    const verification = routes.map(route => {
+      let binding: string
+      try { binding = resolveBinding(db, dir, route, false, plugins).binding }
+      catch (error) { return { routeId: route.id, pending: ['text'], conflicts: [], reason: (error as Error).message } }
+      const fresh = freshEvidence(route.details, binding, at)
+      const pending = capabilities.filter(cap => !fresh.some(e => e.capability === cap && e.kind === 'local' && e.result === 'pass'))
+      const conflicts = capabilities.filter(cap => fresh.some(e => e.capability === cap && e.result === 'fail'))
+      return { routeId: route.id, pending, conflicts }
+    })
+    return { channels: channels.map(ch => ({ ...ch, observed: observed(db, ch.id, windowStart(ch.details, at)) })), routes, verification,
       recent: db.prepare(`SELECT m.runId,m.routeId,m.channelId,m.reason,m.reservedAt,r.status,r.taskId,t.status AS taskStatus,
         u.model AS reportedModel,u.totalTokens,
         (SELECT count(*) FROM model_hub_calls c WHERE c.runId=m.runId) AS calls
@@ -303,7 +509,7 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
   }
   if (input.action === 'choose') {
     const need = body(input.details ?? {}, '任务要求')
-    const result = chooseModelHubRoute(db, dir, { ...need, projectId, allowedInstances: allowed }, Date.now(), plugins)
+    const result = chooseModelHubRoute(db, dir, { ...need, projectId, allowedInstances: allowed }, at, plugins)
     const chosen = result.selected
     return { selected: chosen && (!allowed || allowed.has(chosen.route.details.instanceId))
       ? { routeId: chosen.route.id, instanceId: chosen.route.details.instanceId, reason: chosen.reason, model: chosen.route.details.modelVersion } : null,
@@ -337,7 +543,8 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
         conditions: short(details.conditions, '评估条件'), conclusion: str(details.conclusion, '证据与限制', 1200),
         confidence: option(details.confidence ?? 'low', ['low', 'medium', 'high'], '可信度')
       }
-      if (kind !== 'user' && !evidence.url) fail('外部能力证据须填写来源链接')
+      if (kind !== 'user' && (!evidence.url || !evidence.publishedAt)) fail('外部能力证据须填写来源链接和原始发布日期')
+      if (evidence.publishedAt && Date.parse(evidence.publishedAt) > Date.now()) fail('原始发布日期不能晚于采集日期')
       return addEvidence(db, previous, evidence)
     }
     const merged = { ...previous?.details, ...details }
@@ -349,12 +556,15 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
       providerId: optional(merged.providerId, '供应商 ID', 160), effort: optional(merged.effort, '推理强度'),
       enabled: boolean(merged.enabled ?? false, '启用状态'),
       taskTypes: strings(merged.taskTypes, '允许任务用途', 30, 60), restrictions: short(merged.restrictions, '适用限制', 1200),
+      recheckHours: positive(merged.recheckHours, '自动探测间隔小时', 24 * 90),
       evidence: previous && (['instanceId', 'modelRef', 'modelVersion', 'providerId', 'effort'] as const)
         .every(k => previous.details[k] === (merged[k] || null)) ? previous.details.evidence : []
     }
     if (allowed && !allowed.has(d.instanceId)) fail('实例不在授权范围', 403)
     assertBotAllowed(db, d.instanceId, 'delegate', projectId)
     const row = { id: key, revision: (previous?.revision ?? 0) + 1, details: d, projectId, channelId, updatedAt: now() }
+    if (d.recheckHours && (d.providerId || getChannel(db, channelId).details.paid))
+      fail('自动探测仅适用于无新增费用的工作 API 组合', 409)
     if (d.enabled) resolveBinding(db, dir, row, false, plugins)
     db.prepare(`INSERT INTO model_hub_routes(id,channelId,projectId,revision,details,updatedAt) VALUES(?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,details=excluded.details,updatedAt=excluded.updatedAt`)
@@ -365,6 +575,10 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
 }
 
 function addEvidence(db: DatabaseSync, route: RouteRow, evidence: Evidence) {
+  const previous = route.details.evidence.find(e => e.kind === evidence.kind && e.url === evidence.url &&
+    e.capability === evidence.capability && e.version === evidence.version)
+  if (previous?.publishedAt && evidence.publishedAt !== previous.publishedAt)
+    fail('同一来源和模型版本的原始日期已登记，请使用新版发布的独立链接', 409)
   const list = route.details.evidence.filter(e => !(e.kind === evidence.kind && e.url === evidence.url &&
     e.capability === evidence.capability && e.version === evidence.version))
   const details = { ...route.details, evidence: [...list, evidence].slice(-60) }
@@ -374,15 +588,19 @@ function addEvidence(db: DatabaseSync, route: RouteRow, evidence: Evidence) {
   return getRoute(db, route.id, route.projectId)
 }
 
-export function recordHubVerifiedRun(db: DatabaseSync, dir: string, runId: string, plugins: PluginHost) {
+export function recordHubVerifiedRun(db: DatabaseSync, dir: string, runId: string, plugins: PluginHost, capability: 'text' | 'tools' = 'text') {
   const grant = one(db, `SELECT m.*,t.projectId FROM model_hub_runs m JOIN runs r ON r.id=m.runId
     JOIN tasks t ON t.id=r.taskId WHERE r.id=? AND r.status='completed' AND t.status='completed'`, runId)
   if (!grant) return null
   const route = getRoute(db, grant.routeId, grant.projectId)
-  const binding = resolveBinding(db, dir, route, false, plugins).binding
+  let binding: string
+  try { binding = resolveBinding(db, dir, route, false, plugins).binding }
+  catch (e) { if (capability === 'tools') return null; throw e }
+  if (capability === 'tools' && grant.binding !== binding) return null
   if (grant.binding !== binding) fail('运行使用的模型绑定已变化，证据不能转移到新绑定', 409)
   return addEvidence(db, route, {
-    kind: 'local', at: now(), url: null, publishedAt: null, expiresAt: null, capability: 'text', version: route.details.modelVersion,
-    result: 'pass', conditions: '真实任务且宿主验收通过', conclusion: '运行回执 ' + runId, confidence: 'medium', binding
+    kind: 'local', at: now(), url: null, publishedAt: null, expiresAt: null, capability, version: route.details.modelVersion,
+    result: 'pass', conditions: capability === 'tools' ? '宿主核对任务当次计算工具参数与精确结果' : '真实任务且交付验收通过',
+    conclusion: '运行回执 ' + runId, confidence: 'medium', binding
   })
 }

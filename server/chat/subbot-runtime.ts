@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { assertHubRun, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
+import { assertHubRun, assertUnmanagedBackgroundModel, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
 import { readRole, roleInstructions } from '../workbench/roles.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, must, now, one, transaction, unpack } from '../db/index.ts'
@@ -398,6 +398,8 @@ export function subbotWorker(
 
     const check = () => {
       if (managed && runId) assertHubRun(db, dir, runId, opts.plugins)
+      else if (instructionOrigin !== 'user_direct' && config)
+        assertUnmanagedBackgroundModel(db, thread.projectId ?? null, effectiveModelId)
       if (performance.now() >= deadline) abort.abort(Object.assign(new Error('小毛球单轮执行超出时长上限'), { status: 408 }))
       abort.signal.throwIfAborted()
       if (!db.isOpen || closed) fail('工作台已关闭', 409)
@@ -544,6 +546,7 @@ export function subbotWorker(
         const save = (result: any) => {
           const messageId = message(db, thread.id, 'system', 'tool', `${tool} · 已执行`, {
             ...evidence, ok: true, executedAt: Date.now(), stateRevision: stateRevisionKey(),
+            ...(tool === 'utility_calculate' ? { expression: parsedArgs.expression } : {}),
             resultId: result?.id ?? result?.taskId ?? null, result: smallResult(result)
           }, [], taskId ?? thread.taskId ?? null, {
             sender: { kind: 'tool', id: subbotId },
@@ -742,6 +745,7 @@ export function subbotWorker(
           timeoutMs: Number.isFinite(deadline) ? Math.max(5_000, Math.round(deadline - performance.now())) : undefined,
           tools: config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools,
           exchanges,
+          recoverInvalidToolArguments: true,
           plain: plainTextOnly,
           ...(managed ? { maxRetries: 0 } : {}),
           systemOverride: plainTextOnly ? promptHeader : (config?.model.tools ? promptHeader : undefined),

@@ -7,7 +7,7 @@ type Input = {
   system:string; user:string; images:ChatAttachment[]; tools:ChatToolDefinition[];
   exchanges:ToolExchange[]; stream:boolean; structured?:object
 }
-type Output = {text:string; call?:ToolCall; usage?:unknown}
+type Output = {text:string; call?:ToolCall; usage?:unknown; reportedModel?:unknown}
 const nativeTools=(tools:ChatToolDefinition[])=>tools.map(({name,description,parameters})=>({name,description,parameters}))
 const json=(value:unknown)=>JSON.stringify(value??null)
 const imageUrl=(image:ChatAttachment)=>'data:'+image.contentType+';base64,'+image.data
@@ -133,7 +133,7 @@ export function protocolAnswer(protocol:ModelConfig['protocol'],stream:boolean,d
         if(tool){id=tool.id??'';name=tool.function?.name??'';args=tool.function?.arguments??''}
       }
       if(stream&&!finish||['length','content_filter'].includes(finish??'')||name&&finish!=='tool_calls')incomplete()
-      return {text,usage,call:name?{id,name,arguments:args}:undefined}
+      return {text,usage,reportedModel:response?.model,call:name?{id,name,arguments:args}:undefined}
     }
     if(!response)incomplete()
     if(protocol==='openai-responses'){
@@ -143,7 +143,7 @@ export function protocolAnswer(protocol:ModelConfig['protocol'],stream:boolean,d
       text=output.filter(part=>part.type==='message').flatMap(part=>part.content??[])
         .filter(part=>part.type==='output_text').map(part=>part.text).join('')
       if(tool&&(!tool.call_id||tool.status&&tool.status!=='completed'))incomplete()
-      return {text,usage:response.usage,call:tool?{id:tool.call_id,name:tool.name,arguments:tool.arguments,assistant:output}:undefined}
+      return {text,usage:response.usage,reportedModel:response.model,call:tool?{id:tool.call_id,name:tool.name,arguments:tool.arguments,assistant:output}:undefined}
     }
     if(protocol==='anthropic'){
       const {content,stop_reason,usage}=response
@@ -154,14 +154,14 @@ export function protocolAnswer(protocol:ModelConfig['protocol'],stream:boolean,d
       text=content.filter(part=>part.type==='text').map(part=>part.text).join('')
       const tool=single(content.filter(part=>part.type==='tool_use'))
       if(tool&&(!tool.id||stop_reason!=='tool_use'))incomplete()
-      return {text,usage,call:tool?{id:tool.id,name:tool.name,arguments:json(tool.input),assistant:content}:undefined}
+      return {text,usage,reportedModel:response.model,call:tool?{id:tool.id,name:tool.name,arguments:json(tool.input),assistant:content}:undefined}
     }
     const candidate=response.candidates?.[0]
     if(candidate?.finishReason!=='STOP')incomplete()
     const parts:any[]=candidate.content?.parts??[]
     const tool=single(parts.filter(part=>part.functionCall))?.functionCall
     text=parts.filter(part=>!part.thought&&typeof part.text==='string').map(part=>part.text).join('')
-    return {text,usage:response.usageMetadata,call:tool?{id:tool.id??'',name:tool.name,arguments:json(tool.args??{}),assistant:parts}:undefined}
+    return {text,usage:response.usageMetadata,reportedModel:response.modelVersion,call:tool?{id:tool.id??'',name:tool.name,arguments:json(tool.args??{}),assistant:parts}:undefined}
   }
   return {frame,answer}
 }

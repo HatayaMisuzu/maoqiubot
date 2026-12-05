@@ -3,7 +3,7 @@ import type { IncomingMessage,ServerResponse } from 'node:http'
 import { lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join,resolve,extname,sep } from 'node:path'
 import { pathToFileURL,fileURLToPath } from 'node:url'
-import { openDatabase, transaction, one, fail, owner } from './db/index.ts'
+import { openDatabase, transaction, one, fail, owner, required } from './db/index.ts'
 import { access,hash,same,secret } from './api/auth.ts'
 import {
   clearLocalLoginTicketFile,
@@ -13,6 +13,7 @@ import {
   type RuntimeErrorCategory
 } from './runtime-diagnostics.ts'
 import { route } from './api/routes.ts'
+import { probeModelHub, refreshHubEvidence } from './workbench/model-hub.ts'
 import { attachNodes } from './api/nodes.ts'
 import { mainWorker } from './chat/index.ts'
 import type { ChatProvider } from './chat/provider.ts'
@@ -154,6 +155,7 @@ export function startServer(opts:{
   const hostLock=acquireHostLock(dataDir,host,port)
   let db:ReturnType<typeof openDatabase>
   try{db=openDatabase(dataDir)}catch(e){hostLock.release();throw e}
+  db.exec("UPDATE model_hub_background_calls SET outcome='failed_or_uncertain' WHERE outcome='submitted'")
   let closing=false
   const diagnostics=createRuntimeDiagnostics(dataDir,{
     installProcessMonitor:opts.installProcessMonitor===true,
@@ -513,6 +515,17 @@ export function startServer(opts:{
         return json(res,200,rotateLoginTicket({revoke:bAuth.revoke===true,writeFile:bAuth.writeFile===true,ttlMs:typeof bAuth.ttlMs==='number'?bAuth.ttlMs:undefined}))
       }
       const b=method==='GET'?{}:await body(req)
+      if(path==='/model-hub'&&method==='POST'&&['probe','provision'].includes(b.action)){
+        if(!principal.owner||!isLocal(req))fail('模型资源探测限本机所有者',403)
+        const projectId=b.projectId==null?null:required(b.projectId,'项目')
+        if(projectId)mustProject(projectId)
+        await plugins.ready
+        const ctrl=new AbortController()
+        res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
+        const result=await probeModelHub(db,dataDir,plugins,projectId,b,undefined,ctrl.signal,clock())
+        broadcast()
+        return json(res,200,result)
+      }
       if(path==='/chat/plugins/catalog'&&['GET','POST'].includes(method)){
         if(!principal.owner||!isLocal(req))fail('默认插件库管理限本机所有者',403)
         await plugins.ready
@@ -1020,8 +1033,17 @@ export function startServer(opts:{
       await subbots.tick()
       await coordination.tick()
       archiveCompletedEphemeralSubbots(db,dataDir,plugins)
+      await tickHubEvidence()
     }
     broadcast()
+  }
+  const evidenceSignal=new AbortController()
+  let refreshingEvidence=false
+  async function tickHubEvidence(){
+    if(refreshingEvidence||closing||!db.isOpen)return
+    refreshingEvidence=true
+    try{await refreshHubEvidence(db,dataDir,plugins,clock(),evidenceSignal.signal)}
+    finally{refreshingEvidence=false}
   }
   const interval=setInterval(()=>{
     if(closing||!db.isOpen)return
@@ -1045,6 +1067,7 @@ export function startServer(opts:{
       runAsync('compaction.tick',()=>compaction.tick())
       runAsync('systemTurns.tick',()=>systemTurns.tick())
       runAsync('runPeriodicDreaming',()=>runPeriodicDreaming())
+      runAsync('modelHub.evidence',()=>tickHubEvidence())
     }
   },500)
   const heartbeat=setInterval(()=>{
@@ -1073,7 +1096,7 @@ export function startServer(opts:{
     async close(){
     if(closing)return
     closing=true
-    clearInterval(interval);clearInterval(heartbeat);unsubscribeTaskEvents();compaction.abort();nodes.close();apiBots.close();chat.abort();coordination.abort()
+    clearInterval(interval);clearInterval(heartbeat);unsubscribeTaskEvents();evidenceSignal.abort();compaction.abort();nodes.close();apiBots.close();chat.abort();coordination.abort()
     const closingAutomation=automation.close()
     const closingSystemTurns=systemTurns.close()
     const closingSubbots=subbots.close()

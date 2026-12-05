@@ -5,10 +5,10 @@ import { computeBudget, specBudgetChars } from '../context/budget.ts'
 import { contextSettings } from '../context/settings.ts'
 import { selectedModel } from '../chat/model-settings.ts'
 import { apiResponseUsage } from '../db/bot-usage.ts'
-import { addProjectContext, applyEvent, checkQueuedInput, homeRead, markUncertain, projectWorkspace, stripDraftProjectSpecs } from './index.ts'
+import { addProjectContext, applyEvent, checkQueuedInput, homeRead, markUncertain, projectWorkspace, queuedInputBotAction, stripDraftProjectSpecs } from './index.ts'
 import { assertBotAllowed, saveBotSettings, type BotAction } from './bots.ts'
 import type { NodeEvent } from '../../contracts/node.ts'
-import { assertHubRun, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
+import { assertHubRun, assertUnmanagedBackgroundModel, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
 import type { PluginHost } from '../plugins/host.ts'
 
 // These instances dispatch in-process, using only the owner's saved model configuration.
@@ -51,8 +51,10 @@ export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
         assertBotAllowed(db,cmd.instanceId,action,cmd.projectId)
         projectWorkspace(db,cmd.projectId,cmd.instanceId)
         checkQueuedInput(db,dir,cmd,JSON.parse(cmd.payload))
-        if(!assertHubRun(db,dir,runId,plugins)&&managedWorkThread(db,cmd.threadId))
-          fail('请先核验托管会话的资源授权',409)
+        if(!assertHubRun(db,dir,runId,plugins)){
+          if(managedWorkThread(db,cmd.threadId))fail('请先核验托管会话的资源授权',409)
+          if(action==='delegate')assertUnmanagedBackgroundModel(db,cmd.projectId,cmd.profileId)
+        }
         if(JSON.stringify(selectedModel(dir,cmd.profileId))===snapshot)return
       }catch{}
       signal.abort(new Error('Bot 权限、模型配置或分享权限已变化'))
@@ -69,7 +71,7 @@ export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
     }
     try{
       const payload=JSON.parse(cmd.payload)
-      action=payload.botMessageId||payload.communication?.sender?.kind==='main_bot'?'delegate':'direct'
+      action=queuedInputBotAction(payload)
       checkQueuedInput(db,dir,cmd,payload)
       const cfg=selectedModel(dir,cmd.profileId)
       if(!cfg)fail('API 工作 Bot 的模型配置已失效',409)
@@ -112,7 +114,10 @@ export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
       if(cancelledByUser||signal.signal.aborted)throw signal.signal.reason
       transaction(db,()=>{
         hubCall=beginHubCall(db,dir,runId,plugins)
-        if(!hubCall&&managedWorkThread(db,cmd.threadId))fail('请先核验托管会话的资源授权',409)
+        if(!hubCall){
+          if(managedWorkThread(db,cmd.threadId))fail('请先核验托管会话的资源授权',409)
+          if(action==='delegate')assertUnmanagedBackgroundModel(db,cmd.projectId,cmd.profileId)
+        }
         if(cmd.projectId)addProjectContext(db,cmd,rawText,true,Boolean(home),maxSpecChars)
         db.prepare("UPDATE commands SET status='sent' WHERE id=?").run(cmd.id)
         event(1,'accepted',{})

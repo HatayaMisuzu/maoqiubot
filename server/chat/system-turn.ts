@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { assertIndependentRoleModel, observeRoleRun, readRole, roleInstructions } from '../workbench/roles.ts'
+import { assertUnmanagedBackgroundModel, beginHubScheduleCall, finishHubBackgroundCall, hubScheduleBinding } from '../workbench/model-hub.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, must, one, owner, transaction, unpack } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
@@ -773,8 +774,8 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const rolePrompt = subbot ? roleInstructions(role, subbot.rolePrompt) : ''
     const checkRoleModel = () => {
       if (!roleSchedule) return null
-      if (!readRole(db, roleSchedule.botId, thread.projectId ?? null)?.details.active)
-        fail('岗位已暂停', 409)
+      const liveRole = readRole(db, roleSchedule.botId, thread.projectId ?? null)
+      if (!liveRole?.details.active || liveRole.revision !== roleSchedule.revision) fail('岗位已暂停或配置已变更', 409)
       if (roleSchedule.details.tools.includes('web__search') && !opts.plugins?.webDiagnostics().searchReady)
         fail('岗位搜索工具未就绪，请检查已授权的网页搜索服务', 409)
       if (subbot?.modelMode !== 'explicit' || schedule.authScope?.modelId !== subbot.modelId)
@@ -820,6 +821,12 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const { provider, selectedId, config, model, providerKind } = subbot
       ? resolveSubbotBackgroundProvider(dir, subbot, schedule.authScope?.modelId, opts.providerOverride, opts.plugins)
       : resolveBackgroundProvider(dir, schedule.authScope?.modelId, opts.providerOverride, opts.plugins)
+    const routeInput = roleSchedule?.details.routeId && subbot ? {
+      routeId: roleSchedule.details.routeId, instanceId: subbot.id, modelId: selectedId,
+      projectId: thread.projectId ?? null, occurrenceId: String(occ.id), threadId: thread.id
+    } : null
+    const hub = routeInput ? hubScheduleBinding(db, dir, opts.plugins, routeInput, clock()) : null
+    if (!hub) assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
     const sharing = effectiveDataSharing({ provider: providerKind, model, permissions: subbot?.permissions })
     const { shareProject: mayShareProject, sharePersonal: maySharePersonal, shareAttachments: mayShareAttachments } = sharing
     if (!(thread.projectId ? mayShareProject : maySharePersonal))
@@ -887,9 +894,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       plugins: opts.plugins,
       ...opts.services
     }
-    const turnInstruction = subbot
+    const turnBase = subbot
       ? `你是小毛球「${subbot.displayName}」（角色设定：${rolePrompt}）。${automationInstruction.replace('你是毛球，', '')}`
       : automationInstruction
+    const turnInstruction = hub?.restrictions ? turnBase + '\n工作资源使用限制 · ' + hub.restrictions : turnBase
 
     const schedBudget = resolveEffectiveBudget({
       toolSteps: schedule.budgetConfig?.maxStepsPerRun ?? defaultScheduleBudget.maxStepsPerRun,
@@ -1010,10 +1018,13 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       recheck()
 
       let output: unknown
+      let hubCall: ReturnType<typeof beginHubScheduleCall> | null = null
       const callsBefore = modelCalls
       try {
         output = await runOperation(turn, providerKey(turn, selectedId), () => {
           checkRoleModel()
+          if (routeInput && hub) hubCall = beginHubScheduleCall(db, dir, opts.plugins, { ...routeInput, signature: hub.signature }, clock())
+          else assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
           modelCalls++
           syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
           return provider.generate(turnInstruction + '\n' + JSON.stringify(built.payload), [], {
@@ -1021,11 +1032,13 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             tools: config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools,
             exchanges,
             systemOverride: turnInstruction,
+            recoverInvalidToolArguments: Boolean(subbot),
             ...(roleSchedule ? { maxRetries: 0 } : {}),
             timeoutMs: Math.max(5_000, Math.round(turn.deadline - performance.now()))
           })
         }, true)
       } catch (error) {
+        finishHubBackgroundCall(db, hubCall, null, error)
         // Unissued calls rejected by the in-flight guard have no model cost.
         if (modelCalls > callsBefore) unknownUsageCalls++
         syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
@@ -1033,6 +1046,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       }
       const reported = output && typeof output === 'object' && 'usage' in output
         ? normalizeUsage((output as any).usage) : null
+      finishHubBackgroundCall(db, hubCall, reported?.totalTokens ?? null)
       if (!reported?.reported || reported.inputTokens == null || reported.outputTokens == null || reported.totalTokens == null)
         unknownUsageCalls++
       if (reported) totalUsage = mergeUsage(totalUsage, reported)
@@ -1158,6 +1172,14 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     recheck()
     if (!finalText) finalText = turnBudgetLimit = '自动任务已达到单次模型调用上限。'
     const endIso = new Date(clock()).toISOString()
+    const sourceQuality = roleSchedule?.details.verifySourceLinks ? (() => {
+      const hydrated = new Set([...webSources.values()].filter(source => source.body?.trim()).map(source => canonicalizeOfferUrl(source.url)))
+      const read = new Set(sourcesChecked.filter(s => s.ok && s.url && s.tool !== 'web__search').map(s => canonicalizeOfferUrl(s.url!)))
+      const links = (finalText.match(/https?:\/\/[^\s<>\]\)]+/g) ?? []).map(url => canonicalizeOfferUrl(url.replace(/[。，,；;！!]+$/, '')))
+      const unique = new Set(links)
+      const verified = [...unique].filter(url => hydrated.has(url) && read.has(url)).length
+      return { verified, duplicates: links.length - unique.size, unverified: unique.size - verified }
+    })() : undefined
     const projectLocalDate = localDateInTimeZone(Date.parse(String(payload.plannedAt || occ.plannedAt)) || clock(), schedule.timezone || 'Asia/Shanghai')
     transaction(db, () => {
       let deliveryReport: SpaceDeliveryReport | null = null
@@ -1167,6 +1189,8 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         deliveryReport = verified.report
         deliveryFailure = verified.failedReason
       }
+      if (sourceQuality && (!sourceQuality.verified || sourceQuality.duplicates || sourceQuality.unverified))
+        deliveryFailure ??= '来源核验未通过：需实际读取正文，逐条引用且不重复。'
       const dependencyStatus = backgroundDependencyStatus(progress)
       const verifiedAlternative = dependencyStatus.mayUseVerifiedAlternative && deliveryReport?.verifiedByHost === true &&
         !deliveryFailure && deliveryReport.status === 'delivered'
@@ -1193,7 +1217,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         WHERE id=?
       `).run(occurrenceStatus, endIso, delegatedTaskId, delegatedRunId, effectiveSummary.slice(0, 1000), digest,
         totalUsage ? JSON.stringify(totalUsage) : null, deliveryReport ? JSON.stringify(deliveryReport) : null, modelCalls, finalError, occ.id)
-      if (roleSchedule && roleBinding) observeRoleRun(db, roleSchedule, occ.id, roleBinding, thread.id, current.id, endIso)
+      if (roleSchedule && roleBinding) observeRoleRun(db, roleSchedule, occ.id, roleBinding, thread.id, current.id, endIso, sourceQuality)
       // If intervalMode === 'after_complete', schedule next run relative to completion time
       const nextRunUpdate = liveSchedule ? afterCompleteNextRun(liveSchedule) : null
       db.prepare(`
@@ -1295,6 +1319,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const { provider, selectedId, config, model, providerKind } = subbot
       ? resolveSubbotBackgroundProvider(dir, subbot, goal.modelId, opts.providerOverride, opts.plugins)
       : resolveBackgroundProvider(dir, goal.modelId, opts.providerOverride, opts.plugins)
+    assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
     const sharing = effectiveDataSharing({ provider: providerKind, model, permissions: subbot?.permissions })
     const { shareProject: mayShareProject, sharePersonal: maySharePersonal, shareAttachments: mayShareAttachments } = sharing
     if (!(thread.projectId ? mayShareProject : maySharePersonal))
@@ -1552,6 +1577,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       const callsBefore = modelCalls
       try {
         output = await runOperation(turn, providerKey(turn, selectedId), () => {
+          assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
           modelCalls++
           syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
           return provider.generate(turnGoalInstruction + '\n' + JSON.stringify(built.payload), [], {

@@ -11,7 +11,7 @@ import { initBotUsage } from './bot-usage.ts'
 import { initAgentModelsCloseoutSchema, initAgentModelsSchema, initGoalAcceptanceSchema, initNextGenSchema, initSelfImproveSchema, initV18AutonomousSchema } from './nextgen.ts'
 import { initMultiBotSchema } from './multibot.ts'
 import { initDeliverableVersions } from './deliverable-versions.ts'
-import { initWorkboardAndModelHub } from '../workbench/schema.ts'
+import { initModelHubBackgroundCalls, initWorkboardAndModelHub } from '../workbench/schema.ts'
 import type { Principal } from '../home/common.ts'
 
 export const id = () => randomUUID()
@@ -108,7 +108,7 @@ export function openDatabase(dir: string) {
       ALTER TABLE threads ADD COLUMN nativeRuntimeScopeId TEXT;
       CREATE INDEX threads_native_binding ON threads(sessionId,nativeRuntimeScopeId) WHERE kind='native' AND sessionId IS NOT NULL;
       CREATE TABLE desktop_codex_switch(id TEXT PRIMARY KEY);
-    `),initNextGenSchema,initGoalAcceptanceSchema,initSelfImproveSchema,initMultiBotSchema,initDeliverableVersions,initV18AutonomousSchema,initAgentModelsSchema,initAgentModelsCloseoutSchema,initWorkboardAndModelHub])
+    `),initNextGenSchema,initGoalAcceptanceSchema,initSelfImproveSchema,initMultiBotSchema,initDeliverableVersions,initV18AutonomousSchema,initAgentModelsSchema,initAgentModelsCloseoutSchema,initWorkboardAndModelHub,initModelHubBackgroundCalls])
     db.exec('UPDATE instances SET online=0')
     db.function('maoqiu_fact_key',{deterministic:true},value=>typeof value==='string'?normalizeFactKey(value):null)
     return db

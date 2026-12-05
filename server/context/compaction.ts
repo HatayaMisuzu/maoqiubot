@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { managedWorkThread } from '../workbench/model-hub.ts'
+import { assertUnmanagedBackgroundModel, managedWorkThread } from '../workbench/model-hub.ts'
 import { assertIndependentRoleModel, readRole } from '../workbench/roles.ts'
 import { changed, fail, now, one, transaction } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
@@ -53,6 +53,7 @@ function resolveCompactionProvider(
   const role = chat.subbot && readRole(db, String(thread.instanceId), thread.projectId ?? null)
   if (role) assertIndependentRoleModel(dir, chat.subbot?.modelId ?? null, thread.projectId ?? null)
   const chosenId = role ? chat.activeId : settings.compactionModelId || chat.activeId
+  if (chat.subbot) assertUnmanagedBackgroundModel(db, thread.projectId ?? null, chosenId)
   if (!providerOverride && (!chat.available || chosenId.startsWith('plugin:') || chat.activeId.startsWith('plugin:')))
     fail('当前小毛球模型或压缩模型未具备已确认的历史共享能力', 403)
   const config = providerOverride ? null : selectedModel(dir, chosenId)

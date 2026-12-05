@@ -64,7 +64,7 @@ export function route(db:DatabaseSync,ctx:any){
         if(!plugins?.hasFeature('model-hub'))fail('请启用模型资源中心',409)
         return recordHubVerifiedRun(db,dataDir,required(b.runId,'运行 ID'),plugins)
       }
-      return modelHubAction(db,dataDir,plugins,projectId,b)
+      return modelHubAction(db,dataDir,plugins,projectId,b,undefined,nowMs)
     }
   }
   if(area==='runs'&&key&&sub==='communication'&&method==='POST'){

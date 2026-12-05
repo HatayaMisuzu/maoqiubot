@@ -1,12 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/index.ts'
-import { delegate, getThread, reviewDelivery } from '../tasks/index.ts'
+import { control, delegate, getThread, reviewDelivery } from '../tasks/index.ts'
+import { calculate } from '../chat/daily.ts'
 import { pauseGoal, resumeGoal, stopGoal } from '../goals/index.ts'
 import { checkDelivery } from '../chat/delivery.ts'
 import { chatPolicy } from '../chat/tools/shared.ts'
 import { modelSettings } from '../chat/model-settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
-import { chooseModelHubRoute, reserveHubRun } from './model-hub.ts'
+import { chooseModelHubRoute, recordHubVerifiedRun, reserveHubRun } from './model-hub.ts'
 import { body, instant, option, str, strings, whole } from './inputs.ts'
 
 type Step = { id: string, title: string, dependsOn: string[], executor: string, acceptance: string,
@@ -14,7 +15,8 @@ type Step = { id: string, title: string, dependsOn: string[], executor: string, 
 type Plan = { title: string, objective: string, notes: string, next: string, steps: Step[], criteria: string[],
   dependsOn: string[], kind: 'task' | 'memo' | 'idea', complexity: 'routine' | 'complex' | 'critical',
   taskType: string, capabilities: string[], constraints: string[], instanceId: string,
-  routeId: string, maxCalls: number, contextTokens: number, allowPaid: boolean }
+  routeId: string, maxCalls: number, contextTokens: number, allowPaid: boolean,
+  automation?: { instances: string[] | null, verify: boolean } }
 type Item = {
   id: string, projectId: string | null, originThreadId: string, taskId: string | null, goalId: string | null,
   disposition: 'open' | 'paused' | 'archived' | 'cancelled', authorized: number, revision: number, priority: number,
@@ -75,12 +77,31 @@ function parsePlan(input: Record<string, any>, owner: boolean, old?: Plan): Plan
   }
 }
 
+// A calculation criterion names the input as well as the expected exact result.
+function calculationCriterion(criterion: string) {
+  const match = /^计算\s+(.+?)\s*=\s*(-?\d+(?:\/\d+)?)$/.exec(criterion)
+  if (!match) return null
+  try {
+    return calculate(match[1]).fraction === match[2] ? { expression: match[1], fraction: match[2] } : null
+  } catch { return null }
+}
+
+function preservesAuthorization(old: Plan, next: Plan) {
+  if (next.allowPaid && !old.allowPaid || next.maxCalls > old.maxCalls) return false
+  const execution = (d: Plan) => [d.objective, d.next, d.criteria, d.dependsOn, d.kind, d.complexity, d.taskType,
+    d.capabilities, d.constraints, d.instanceId, d.routeId, d.contextTokens,
+    d.steps.map(s => [s.id, s.title, s.dependsOn, s.executor, s.acceptance, s.state === 'cancelled'])]
+  return JSON.stringify(execution(old)) === JSON.stringify(execution(next))
+}
+
 function taskSummary(db: DatabaseSync, item: Item) {
   const task = item.taskId && one(db, 'SELECT id,status,instanceId,workThreadId FROM tasks WHERE id=? AND projectId IS ?', item.taskId, item.projectId)
   const goal = item.goalId && one(db, 'SELECT id,status,executorBotId,workThreadId FROM goals WHERE id=? AND projectId IS ?', item.goalId, item.projectId)
   const run = task && one(db, 'SELECT id,status,createdAt,nativeRunId FROM runs WHERE taskId=? ORDER BY rowid DESC LIMIT 1', item.taskId)
   const linked = task || goal || null
-  const display = item.disposition !== 'open' ? item.disposition : linked?.status ??
+  const active = run && ['queued', 'running', 'waiting_input', 'dispatching', 'cancelling', 'uncertain'].includes(String(run.status))
+  const display = item.disposition === 'cancelled' && active ? run.status :
+    item.disposition === 'paused' && active ? 'pausing' : item.disposition !== 'open' ? item.disposition : linked?.status ??
     (item.waitReason || item.notBefore && Date.parse(item.notBefore) > Date.now() ? 'waiting' : 'todo')
   return {
     ...item, state: display, task: task || null, goal: goal || null, run: run || null,
@@ -158,7 +179,7 @@ function dispatch(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item
       ...(d.next ? ['下一步 · ' + d.next] : []), ...(plan.length ? ['剩余计划 · ' + plan.join('；').slice(0, 2500)] : [])
     ], priority: item.priority, coordination: 'off', routeReason: candidate?.reason ?? '用户手动选择',
   })
-  if (candidate) reserveHubRun(db, result.runId, candidate, at)
+  if (candidate) reserveHubRun(db, result.runId, candidate, at, !manual && item.authorized === 1)
   db.prepare('UPDATE workboard_items SET taskId=?,waitReason=NULL,revision=revision+1,updatedAt=? WHERE id=?')
     .run(result.taskId, now(), item.id)
   const next = getItem(db, item.projectId, item.id)
@@ -219,7 +240,7 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
       const manual = optional(input.instanceId, '执行者 ID', 160)
       if (actor === 'main' && (manual && !allowed?.has(manual) || !manual && existing.details.instanceId && !allowed?.has(existing.details.instanceId)))
         fail('执行者不在当前授权范围', 403)
-      return dispatch(db, dir, plugins, existing, Date.now(), manual || undefined, allowed)
+      return dispatch(db, dir, plugins, existing, Date.now(), manual || undefined, actor === 'main' ? allowed ?? new Set() : allowed)
     }
     if (input.action === 'continue') {
       if (!existing || actor !== 'owner') fail('须由用户核对并续接原运行', 403)
@@ -261,12 +282,24 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
       if (input.action === 'cancel' && !['completed', 'stopped', 'cancelled'].includes(goal.status))
         stopGoal(db, existing.goalId, goal.revision, '用户取消任务板事项')
     }
-    const samePlan = JSON.stringify(existing?.details) === JSON.stringify(details)
-    // A change in execution intent must not reuse an earlier approval. User can authorize the new revision separately.
-    const authorized = input.action === 'authorize' ? 1 : input.action === 'revoke' || !samePlan ||
-      related.taskId || related.goalId || input.action === 'cancel' || input.action === 'archive' ? 0 : existing?.authorized ?? 0
-    if (authorized && (details.kind !== 'task' || related.taskId || related.goalId || !details.objective || !details.criteria.length))
+    if (existing?.taskId && input.action === 'cancel') {
+      const run = one(db, 'SELECT id,status FROM runs WHERE taskId=? ORDER BY rowid DESC LIMIT 1', existing.taskId)
+      if (run && ['queued', 'running', 'waiting_input', 'dispatching', 'uncertain'].includes(String(run.status)))
+        control(db, dir, String(run.id), { kind: 'cancel' })
+    }
+    const granted = input.action === 'authorize'
+    if (granted && (details.kind !== 'task' || related.taskId || related.goalId || !details.objective || !details.criteria.length))
       fail('只能授权目标及验收条件明确的未派发任务')
+    const linkedNow = related.taskId !== (existing?.taskId ?? null) || related.goalId !== (existing?.goalId ?? null)
+    const authorized = Number(granted || Boolean(existing?.authorized && preservesAuthorization(existing.details, details) &&
+      !linkedNow && !['revoke', 'cancel', 'archive'].includes(input.action)))
+    if (granted) {
+      const verify = input.autoVerify === true
+      if (verify && (details.complexity !== 'routine' || details.allowPaid || !details.criteria.every(calculationCriterion) ||
+          details.steps.some(step => step.state !== 'cancelled' && !details.criteria.includes(step.acceptance))))
+        fail('自动验收仅支持无新增费用的常规任务，且每项条件须为“计算 表达式 = 精确分数”')
+      details.automation = { instances: actor === 'owner' ? null : [...(allowed ?? [])].filter(x => x !== 'main'), verify }
+    } else if (authorized) details.automation = existing?.details.automation
     if (actor === 'main' && details.instanceId && !allowed?.has(details.instanceId)) fail('执行者不在当前授权范围', 403)
     if (actor === 'main' && authorized && details.allowPaid) fail('新增付费授权须由用户在任务板直接设置', 403)
     const payload = JSON.stringify(details)
@@ -287,6 +320,14 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
 export function advanceWorkboard(db: DatabaseSync, dir: string, plugins: PluginHost, at = Date.now()) {
   if (!plugins.hasFeature('workboard')) return null
   if (one(db, "SELECT 1 FROM chat_jobs WHERE status IN ('queued','working') AND kind IN ('user_turn','subbot_turn') LIMIT 1")) return null
+  const reviews = db.prepare(`SELECT w.id,w.projectId FROM workboard_items w JOIN tasks t ON t.id=w.taskId
+    WHERE w.authorized=1 AND w.disposition='open' AND t.status='awaiting_review'
+      AND json_extract(w.details,'$.automation.verify')=1 AND w.waitReason IS NULL
+    ORDER BY w.priority DESC,w.updatedAt LIMIT 10`).all()
+  for (const row of reviews) inTransaction(db, () => {
+    const item = getItem(db, row.projectId as string | null, String(row.id))
+    if (item.authorized && item.disposition === 'open') verifyRoutine(db, dir, plugins, item)
+  })
   const rows = db.prepare(`SELECT id,projectId FROM workboard_items
     WHERE authorized=1 AND disposition='open' AND taskId IS NULL AND goalId IS NULL AND (notBefore IS NULL OR notBefore<=?)
     ORDER BY priority DESC,updatedAt,id`).all(new Date(at).toISOString())
@@ -296,7 +337,12 @@ export function advanceWorkboard(db: DatabaseSync, dir: string, plugins: PluginH
       const attempt = inTransaction(db, () => {
         const item = getItem(db, row.projectId as string | null, String(row.id))
         if (!item.authorized) return null
-        return dispatch(db, dir, plugins, item, at)
+        const scope = item.details.automation?.instances
+        if (scope === undefined) {
+          const original = one(db, "SELECT actor FROM workboard_edits WHERE itemId=? AND reason='授权托管' ORDER BY revision DESC LIMIT 1", item.id)
+          if (original?.actor !== 'owner') return { reason: '旧版托管授权缺少可核对的实例范围，请重新授权' }
+        }
+        return dispatch(db, dir, plugins, item, at, undefined, scope ? new Set(scope) : undefined)
       })
       if (attempt?.result) return attempt.result
       reason = attempt?.reason
@@ -308,4 +354,44 @@ export function advanceWorkboard(db: DatabaseSync, dir: string, plugins: PluginH
     }
   }
   return null
+}
+
+function verifyRoutine(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item) {
+  const { task, run } = taskSummary(db, item)
+  if (!task || task.status !== 'awaiting_review' || !run || run.status !== 'completed') return
+  const wait = (reason: string) => {
+    db.prepare('UPDATE workboard_items SET waitReason=?,revision=revision+1,updatedAt=? WHERE id=?').run(reason, now(), item.id)
+    recordEdit(db, getItem(db, item.projectId, item.id), 'host', reason)
+  }
+  const receipts = db.prepare(`SELECT id,data FROM messages WHERE taskId=? AND threadId=? AND role='system' AND kind='tool'
+    AND json_extract(data,'$.runId')=? AND json_extract(data,'$.tool')='utility_calculate' AND json_extract(data,'$.ok')=1`)
+    .all(task.id, task.workThreadId, run.id).map(r => unpack(r, ['data']))
+  const checks = item.details.criteria.map(criterion => {
+    const expected = calculationCriterion(criterion)
+    const receipt = expected && receipts.find(r => r.data.expression === expected.expression && r.data.result?.fraction === expected.fraction)
+    return { criterion, met: Boolean(receipt), evidence: receipt ? '本次宿主计算回执 ' + receipt.id : '' }
+  })
+  if (!checks.length || checks.some(c => !c.met)) {
+    wait('本次运行缺少对应的计算回执，等待核对')
+    return
+  }
+  try { reviewDelivery(db, String(task.id), { runId: run.id, checks }, 'host') }
+  catch (e) {
+    wait((e as Error).message)
+    return
+  }
+  const details = item.details
+  const verified = new Set<string>()
+  for (let i = 0; i < details.steps.length; i++) for (const step of details.steps) {
+    if (step.state === 'verified' || step.state === 'cancelled' || verified.has(step.id)) continue
+    const check = checks.find(c => c.criterion === step.acceptance)
+    if (check && step.dependsOn.every(key => details.steps.some(s => s.id === key && (s.state === 'verified' || s.state === 'cancelled')))) {
+      step.state = 'verified'
+      step.evidence = check.evidence
+      verified.add(step.id)
+    }
+  }
+  db.prepare('UPDATE workboard_items SET details=?,revision=revision+1,updatedAt=? WHERE id=?').run(JSON.stringify(details), now(), item.id)
+  recordEdit(db, getItem(db, item.projectId, item.id), 'host', '本次运行的宿主计算回执满足验收条件')
+  recordHubVerifiedRun(db, dir, String(run.id), plugins, 'tools')
 }

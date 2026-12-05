@@ -6,6 +6,7 @@ import { assertSubbotScopeAllowed, createSubbot, getSubbot, updateSubbot } from 
 import { getThread } from '../tasks/index.ts'
 import { modelSettings, selectedModel } from '../chat/model-settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
+import { hubScheduleBinding } from './model-hub.ts'
 import { advanceExperienceStage, getExperience, listExperiences, recordExperience } from '../self-improve/experience.ts'
 import { body, publicLink, str, strings } from './inputs.ts'
 
@@ -14,9 +15,13 @@ type Profile = {
   criteria: string[], tools: string[], plugins: string[], skills: string[],
   channels: { name: string, url: string }[], knowledge: string[],
   active: boolean, growth: boolean,
-  trial?: { experienceId: string, beforeRevision: number, baselineId: string }
+  routeId?: string,
+  verifySourceLinks?: boolean,
+  trial?: { experienceId: string, beforeRevision: number, baselineId: string, automatic?: boolean }
 }
 type Role = { botId: string, projectScope: string, revision: number, details: Profile, scheduleId: string | null, updatedAt: string }
+type SourceQuality = { verified: number, duplicates: number, unverified: number }
+const sourceWorkflow = '逐一打开来源并核对正文；同一规范链接只列一次；仅引用本次成功读取的链接，清楚标记无法核实的线索。'
 
 export function readRole(db: DatabaseSync, botId: string, projectId: string | null): Role | null {
   const row = one(db, 'SELECT * FROM subbot_roles WHERE botId=? AND projectScope=?', botId, projectId ?? '')
@@ -60,6 +65,8 @@ function profile(input: Record<string, any>, old?: Profile): Profile {
       return { name: str(c.name, '来源名', 80), url: publicLink(c.url) }
     }),
     active: old?.active ?? true, growth: old?.growth ?? d.growth !== false,
+    ...(d.routeId ? { routeId: str(d.routeId, '岗位工作组合', 160) } : {}),
+    verifySourceLinks: d.verifySourceLinks === true,
     ...(old?.trial ? { trial: old.trial } : {})
   }
 }
@@ -84,19 +91,23 @@ function trialMeasurement(db: DatabaseSync, role: Role, occurrenceId: string) {
 
 function measurement(row: Record<string, any>) {
   return { occurrenceId: row.occurrenceId, revision: row.roleRevision, status: row.status, failedTools: row.failedTools,
-    successfulTools: row.successfulTools, modelCalls: row.modelCallsUsed, usage: JSON.parse(row.usageJson ?? 'null') }
+    successfulTools: row.successfulTools, modelCalls: row.modelCallsUsed, usage: JSON.parse(row.usageJson ?? 'null'),
+    sourceQuality: JSON.parse(row.qualityJson ?? 'null') as SourceQuality | null }
 }
 
-export function observeRoleRun(db: DatabaseSync, role: Role, occurrenceId: string, modelBinding: string, threadId: string, messageId: string, at: string) {
-  if (!role.details.growth) return
+export function observeRoleRun(db: DatabaseSync, role: Role, occurrenceId: string, modelBinding: string, threadId: string, messageId: string, at: string, quality?: SourceQuality) {
   const counts = must(db, `SELECT count(CASE WHEN json_extract(data,'$.ok')=0 THEN 1 END) AS failed,
     count(CASE WHEN json_extract(data,'$.ok')=1 THEN 1 END) AS successful
     FROM messages WHERE threadId=? AND kind='tool' AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.automation')=1`,
   threadId, messageId)
-  db.prepare('INSERT OR IGNORE INTO subbot_role_runs VALUES(?,?,?,?,?,?,?,?)')
-    .run(occurrenceId, role.botId, role.projectScope, role.revision, modelBinding, counts.failed, counts.successful, at)
+  db.prepare(`INSERT OR IGNORE INTO subbot_role_runs(occurrenceId,botId,projectScope,roleRevision,modelBinding,failedTools,successfulTools,finishedAt,qualityJson)
+    VALUES(?,?,?,?,?,?,?,?,?)`)
+    .run(occurrenceId, role.botId, role.projectScope, role.revision, modelBinding, counts.failed, counts.successful, at,
+      quality ? JSON.stringify(quality) : null)
   const current = readRole(db, role.botId, role.projectScope || null)
-  if (!current?.details.growth || current.revision !== role.revision || role.details.trial || !counts.failed) return
+  if (!current?.details.growth || current.revision !== role.revision) return
+  if (quality && adjustSourceWorkflow(db, role, occurrenceId, quality)) return
+  if (role.details.trial || !counts.failed) return
   const measured = db.prepare(`SELECT occurrenceId FROM subbot_role_runs WHERE botId=? AND projectScope=? AND roleRevision=?
     AND modelBinding=? AND failedTools>0 ORDER BY finishedAt DESC LIMIT 2`)
     .all(role.botId, role.projectScope, role.revision, modelBinding)
@@ -107,6 +118,46 @@ export function observeRoleRun(db: DatabaseSync, role: Role, occurrenceId: strin
   recordExperience(db, { botId: role.botId, projectId: role.projectScope || null, fingerprint: signature,
     title: '岗位重复出现工具失败', summary: '对照同岗位同配置下的两次工具回执，找出失败工具并试用针对性的工作流程。',
     condition: '岗位自动任务实际回执', sourceRef: measured.map(m => m.occurrenceId).join(','), outcome: 'failure', stage: 'candidate' })
+}
+
+function adjustSourceWorkflow(db: DatabaseSync, role: Role, occurrenceId: string, quality: SourceQuality) {
+  const { trial, workflow } = role.details
+  const projectId = role.projectScope || null
+  const next = { ...role, updatedAt: now(), revision: role.revision + 1, details: { ...role.details } }
+  if (trial?.automatic) {
+    const before = trialMeasurement(db, role, trial.baselineId)
+    const after = trialMeasurement(db, role, occurrenceId)
+    const baseline = measurement(before).sourceQuality
+    const improved = baseline && before.modelBinding === after.modelBinding && after.status === 'completed' &&
+      quality.verified >= baseline.verified && !quality.duplicates && !quality.unverified &&
+      after.modelCallsUsed <= before.modelCallsUsed
+    const reason = improved ? '同岗位同模型试用，保留来源覆盖并消除重复或未核实引用，模型请求未增加' :
+      '试用缺少可比的来源质量改善，已恢复上一版流程'
+    if (!improved) {
+      const base = unpack(must(db, 'SELECT details FROM subbot_role_revisions WHERE botId=? AND projectScope=? AND revision=?',
+        role.botId, role.projectScope, trial.beforeRevision), ['details'])
+      next.details.workflow = base.details.workflow
+    }
+    advanceExperienceStage(db, trial.experienceId, { botId: role.botId, stage: improved ? 'adopted' : 'reverted',
+      improved: Boolean(improved), afterMetrics: measurement(after), reason })
+    delete next.details.trial
+    writeRole(db, next, reason)
+    return true
+  }
+  if (trial || !quality.verified || !quality.duplicates && !quality.unverified || workflow.includes(sourceWorkflow) || workflow.length >= 12)
+    return false
+  const signature = 'source-review-' + createHash('sha256').update(JSON.stringify(workflow)).digest('hex')
+  if (one(db, 'SELECT 1 FROM experience_records WHERE botId=? AND projectId IS ? AND fingerprint=?', role.botId, projectId, signature))
+    return false
+  const baseline = trialMeasurement(db, role, occurrenceId)
+  const { experience } = recordExperience(db, { botId: role.botId, projectId, fingerprint: signature, title: '岗位来源引用质量',
+    summary: sourceWorkflow, condition: '宿主发现当前报告包含重复或未经正文核对的来源', sourceRef: occurrenceId,
+    outcome: 'mixed', stage: 'candidate' })
+  advanceExperienceStage(db, experience.id, { botId: role.botId, stage: 'trial', beforeMetrics: measurement(baseline), reason: sourceWorkflow })
+  next.details.workflow = [...workflow, sourceWorkflow]
+  next.details.trial = { experienceId: experience.id, beforeRevision: role.revision, baselineId: occurrenceId, automatic: true }
+  writeRole(db, next, '下次正常日程试用来源去重和核对流程')
+  return true
 }
 
 export function subbotRoleAction(db: DatabaseSync, dir: string, plugins: PluginHost | undefined, threadId: string, input: Record<string, any>, actor: 'owner' | 'main', sourceMessageId?: string) {
@@ -143,6 +194,7 @@ export function subbotRoleAction(db: DatabaseSync, dir: string, plugins: PluginH
           modelMode: 'explicit', modelId, projectIds: projectId ? [projectId] : [], personalScope: !projectId, permissions: permission },
         { actor: actor === 'owner' ? 'owner' : 'main_bot', plugins, sourceMessageId })
       const live = getSubbot(db, dir, bot.id, plugins)
+      if (d.routeId) hubScheduleBinding(db, dir, plugins, { routeId: d.routeId, instanceId: bot.id, modelId, projectId })
       if (permission.allowedTools.some(t => !live.permissions.allowedTools.includes(t)) ||
           d.plugins.some(p => !live.permissions.allowedPlugins.includes(p)) ||
           d.tools.some(t => t.includes('__') && !d.plugins.some(p => t.startsWith(p.replaceAll('-', '_') + '__'))))
@@ -187,9 +239,11 @@ export function subbotRoleAction(db: DatabaseSync, dir: string, plugins: PluginH
       if (existing.details.trial) fail('请先结束正在进行的试用')
       const patch = body(input.details, '岗位修改')
       // Tools, scope, model and dates are governed by the existing Bot and Automation authorization surfaces.
-      for (const field of Object.keys(patch)) if (!['workflow','deliverable','criteria','channels','knowledge'].includes(field))
+      for (const field of Object.keys(patch)) if (!['workflow','deliverable','criteria','channels','knowledge','routeId'].includes(field))
         fail('此入口仅调整岗位工作方法及资料')
       next.details = profile(patch, existing.details)
+      if (next.details.routeId) hubScheduleBinding(db, dir, plugins, { routeId: next.details.routeId, instanceId: existing.botId,
+        modelId: getSubbot(db, dir, existing.botId, plugins).modelId ?? '', projectId })
     } else if (input.action === 'trial') {
       if (!existing.details.active || !existing.details.growth || existing.details.trial) fail('岗位当前不能开始新试用', 409)
       const experience = getExperience(db, str(input.experienceId, '经验候选 ID'))

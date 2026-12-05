@@ -5,6 +5,7 @@ const status = {
   todo: '待办', paused: '暂缓', waiting: '等待条件', queued: '已派发', running: '进行中',
   waiting_dependency: '等待依赖', awaiting_review: '待验收', waiting_input: '等待输入', completed: '完成',
   partial: '部分通过', blocked: '阻塞', failed: '失败', cancelled: '取消', archived: '已归档', uncertain: '待核对',
+  pausing: '等当前运行结束后暂停', cancelling: '取消已请求，等待回执',
   active: '已启用', waiting_event: '等待事件', waiting_time: '等待时间', stopped: '已停止', budget_paused: '预算暂停'
 };
 const toOptions = labels => Object.entries(labels).map(([id, name]) => ({ id, name }));
@@ -110,11 +111,15 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
         { key: 'instanceId', label: '执行者', options: [{ id: '', name: '按工作资源自动选择' }, ...state.instances
           .filter(b => b.id !== 'main' && b.online).map(b => ({ id: b.id, name: b.name || b.id }))] }
       ], '派发', v => save('dispatch', v), { back: () => show(id) }), 'secondary') : null,
-      !work && d.kind === 'task' && item.disposition === 'open' ? btn(item.authorized ? '撤销托管' : '授权托管', async () => {
-        if (item.authorized || await confirmDialog({ title: '允许在空闲时执行', body: d.objective + '\n验收条件 · ' + d.criteria.join('；'),
-          confirmLabel: '授权此计划' })) await save(item.authorized ? 'revoke' : 'authorize');
-      }, 'secondary') : null,
-      item.disposition === 'open' ? btn('暂停', () => save('pause'), 'ghost') : btn('恢复', () => save('resume'), 'ghost'),
+      item.authorized ? btn('撤销托管', () => save('revoke'), 'secondary') : null,
+      !item.authorized && !work && d.kind === 'task' && item.disposition === 'open' ? btn('授权托管', () => form('允许在空闲时执行', [
+        { key: 'review', label: '交付验收', options: toOptions({ manual: '由用户核对', host: '宿主核对计算回执' }) }
+      ], '授权此计划', v => save('authorize', { autoVerify: v.review === 'host' }), { back: () => show(id) }), 'secondary') : null,
+      item.disposition === 'open' ? btn('暂停', () => save('pause'), 'ghost') :
+        item.disposition === 'paused' ? btn('恢复', () => save('resume'), 'ghost') : null,
+      !['completed', 'cancelled', 'cancelling', 'archived'].includes(item.state) && item.disposition !== 'cancelled' ? btn('取消事项', async () => {
+        if (await confirmDialog({ title: '取消事项', body: '关联运行会收到取消请求，实际停止状态以回执为准。', confirmLabel: '确认取消' })) await save('cancel');
+      }, 'ghost') : null,
       item.disposition !== 'archived' ? btn('归档', () => save('archive'), 'ghost') : null
     ], { back: list, wide: true });
   };
@@ -147,7 +152,7 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
     }, { back: item ? () => show(item.id) : list, wide: true });
   }
   const groups = [
-    ['待办与备忘', ['todo']], ['执行与核对', ['active', 'queued', 'running', 'awaiting_review', 'partial', 'waiting_input', 'uncertain']],
+    ['待办与备忘', ['todo']], ['执行与核对', ['active', 'queued', 'running', 'awaiting_review', 'partial', 'waiting_input', 'uncertain', 'pausing', 'cancelling']],
     ['等待与暂停', ['waiting', 'waiting_dependency', 'waiting_event', 'waiting_time', 'paused', 'blocked', 'budget_paused']],
     ['已结束', ['completed', 'failed', 'cancelled', 'archived', 'stopped']],
     ['其他状态', items.map(item => item.state).filter(value => !Object.hasOwn(status, value))]
@@ -169,7 +174,7 @@ export async function openModelHub(actions, ctx = context()) {
   if (!flags.modelHub) return pluginEntry('模型资源中心', () => openModelHub(actions), actions.openDesktopSettings);
   const request = data => api('/model-hub', { ...data, projectId: ctx.projectId });
   const list = () => openModelHub(actions, ctx);
-  const { channels, routes, recent } = await request({ action: 'list' });
+  const { channels, routes, recent, verification } = await request({ action: 'list' });
   const channelEditor = channel => {
     const d = channel?.details ?? {};
     const number = (key, label) => ({ key, label, type: 'number', min: 1, value: d[key], advanced: true });
@@ -184,6 +189,7 @@ export async function openModelHub(actions, ctx = context()) {
       { key: 'startsAt', label: '生效时间（含时区的 ISO 时间）', value: d.startsAt, advanced: true },
       { key: 'timezone', label: '渠道时区', value: d.timezone || 'Asia/Shanghai', advanced: true },
       { key: 'unit', label: '额度单位', options: toOptions({ runs: '运行数', calls: '请求数', tokens: 'Token' }), value: d.unit || 'runs', advanced: true },
+      { key: 'reset', label: '额度重置', options: toOptions({ rolling: '滚动窗口或累计', daily: '每天零时', monthly: '每月首日零时' }), value: d.reset || 'rolling', advanced: true },
       number('limit', '额度上限'), number('windowHours', '滚动窗口小时数'), number('concurrency', '并发'),
       number('rpm', 'RPM'), number('tpm', 'TPM'), number('sessionCalls', '每会话模型调用数'),
       { key: 'paid', label: '渠道费用', value: d.paid ? 'yes' : 'no',
@@ -194,6 +200,42 @@ export async function openModelHub(actions, ctx = context()) {
       await request({ action: 'channel', id: channel?.id, expectedRevision: channel?.revision, details: { ...v, ...more, paid: v.paid === 'yes' } });
       await list();
     }, { back: list, wide: true });
+  };
+  const setupApi = async channel => {
+    const { activeId, models } = await api('/chat/models');
+    const known = models.filter(m => m.id !== activeId && m.model && !m.id.startsWith('plugin:'));
+    if (!known.length) return notice('请先在模型设置中保存独立工作模型和凭据。', 'info');
+    form('测试并绑定工作 API', [
+      { key: 'name', label: '组合名称', required: true },
+      { key: 'modelRef', label: '已保存的工作模型', options: known.map(m => ({ id: m.id, name: m.name })) },
+      { key: 'instanceId', label: '执行实例', options: [{ id: '', name: '创建或复用该模型的 API Bot' },
+        ...state.instances.filter(b => b.id !== 'main' && b.online).map(b => ({ id: b.id, name: b.name }))] }
+    ], '探测并绑定', async v => {
+      const result = await request({ action: 'provision', channelId: channel.id, details: { ...v, createApiBot: !v.instanceId } });
+      notice(result.ok ? '探测通过，工作组合已绑定' : result.reason, result.ok ? 'info' : 'error');
+      if (result.ok) await list();
+    }, { back: list });
+  };
+  const addSource = route => form('登记能力证据', [
+    { key: 'kind', label: '来源类型', options: toOptions({ official: '官方', independent: '独立评测', community: '社区', user: '用户说明' }) },
+    { key: 'url', label: '原始链接' },
+    { key: 'publishedAt', label: '原始发布日期（含时区的 ISO 时间）' },
+    { key: 'expiresAt', label: '证据失效时间（含时区的 ISO 时间）' },
+    { key: 'capability', label: '能力', options: toOptions({ text: '文本', code: '代码', reasoning: '推理', research: '研究', tools: '工具', long_context: '长上下文', vision: '图片', structured: '结构化输出', native_collaboration: '原生协作' }) },
+    { key: 'result', label: '结果', options: toOptions({ unknown: '待确认', pass: '通过', fail: '失败' }) },
+    { key: 'conditions', label: '运行环境及评测条件' },
+    { key: 'conclusion', label: '原文依据、限制及适用范围', required: true, type: 'textarea' }
+  ], '保存证据', async details => {
+    await request({ action: 'evidence', id: route.id, expectedRevision: route.revision,
+      details: { ...details, version: route.details.modelVersion } });
+    await list();
+  }, { back: list });
+  const probe = (route, capability) => async () => {
+    const permitted = await confirmDialog({ title: '发起工作模型探测', body: '探测会使用一次渠道调用额度。', confirmLabel: '发起探测' });
+    if (!permitted) return;
+    const result = await request({ action: 'probe', id: route.id, expectedRevision: route.revision, details: { capability } });
+    notice(result.ok ? '专项探测通过' : result.reason, result.ok ? 'info' : 'error');
+    await list();
   };
   const routeEditor = (route, channelId) => {
     const d = route?.details ?? {};
@@ -207,10 +249,11 @@ export async function openModelHub(actions, ctx = context()) {
       { key: 'effort', label: '原生 Agent 推理强度', value: d.effort, advanced: true },
       { key: 'enabled', label: '调度', value: d.enabled ? 'on' : 'off', options: toOptions({ off: '暂停', on: '启用' }) },
       { key: 'taskTypes', label: '允许的任务用途（每行一项）', value: d.taskTypes?.join('\n'), type: 'textarea' },
-      { key: 'restrictions', label: '执行限制', value: d.restrictions, type: 'textarea' }
+      { key: 'restrictions', label: '执行限制', value: d.restrictions, type: 'textarea' },
+      { key: 'recheckHours', label: '自动文本探测间隔（小时，留空停用）', value: d.recheckHours, type: 'number', min: 1, max: 2160, advanced: true }
     ], '保存', async v => {
       await request({ action: 'route', id: route?.id, channelId, expectedRevision: route?.revision,
-        details: { ...v, taskTypes: textList(v.taskTypes), enabled: v.enabled === 'on' } });
+        details: { ...v, taskTypes: textList(v.taskTypes), enabled: v.enabled === 'on', recheckHours: v.recheckHours ? Number(v.recheckHours) : null } });
       await list();
     }, { back: list, wide: true });
   };
@@ -223,17 +266,24 @@ export async function openModelHub(actions, ctx = context()) {
       line('本地观测', ch.observed.calls + ' 次请求 · ' + ch.observed.reported + ' 次上游返回 Token 用量'),
       ch.details.notes ? blank(ch.details.notes) : null,
       actionsRow(!ctx.projectId && btn('编辑渠道', () => channelEditor(ch), 'secondary btn-xs'),
+        !ch.details.paid && ch.details.state !== 'disabled' && btn('测试并绑定工作 API', () => setupApi(ch), 'secondary btn-xs'),
         btn('登记工作组合', () => routeEditor(null, ch.id), 'secondary btn-xs')))),
     ...routes.map(route => card(route.details.name,
       line('实际绑定要求', route.details.modelVersion + ' · ' + route.details.instanceId),
       line('调度状态', route.details.enabled ? '启用' : '暂停'),
+      line('待核验能力', verification.find(v => v.routeId === route.id)?.pending.join('、') || '无'),
+      verification.find(v => v.routeId === route.id)?.conflicts.length ? line('冲突或失败', verification.find(v => v.routeId === route.id).conflicts.join('、')) : null,
       ...route.details.evidence.slice(-8).reverse().map(e => {
         const label = [e.kind, e.version, e.capability, e.result, at(e.at)].join(' · ');
         const source = e.url ? el('a', 'text-link', '查看来源') : null;
         if (source) { source.href = e.url; source.target = '_blank'; source.rel = 'noopener noreferrer'; }
-        return card(label, el('p', '', e.conclusion), source);
+        return card(label, e.publishedAt ? line('原始发布日期', at(e.publishedAt)) : null,
+          e.conditions ? blank(e.conditions) : null, el('p', '', e.conclusion), source);
       }),
-      btn('编辑工作组合', () => routeEditor(route, route.channelId), 'secondary btn-xs'))),
+      actionsRow(btn('编辑工作组合', () => routeEditor(route, route.channelId), 'secondary btn-xs'),
+        btn('登记能力证据', () => addSource(route), 'secondary btn-xs'),
+        !route.details.providerId && btn('探测文本', probe(route, 'text'), 'secondary btn-xs'),
+        !route.details.providerId && !route.details.instanceId.startsWith('api-') && btn('探测结构化输出', probe(route, 'structured'), 'secondary btn-xs')))),
     recent.length ? el('h3', '', '近期工作运行') : null,
     ...recent.map(run => card(run.reportedModel || routes.find(r => r.id === run.routeId)?.details.modelVersion || run.routeId,
       blank(run.reason.text), line('运行与验收', (status[run.status] || run.status) + ' · ' + (status[run.taskStatus] || run.taskStatus)),
