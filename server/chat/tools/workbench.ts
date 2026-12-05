@@ -583,6 +583,7 @@ export const workbenchTools: Tool[] = [
         }
         const expId = required(a.id, 'id')
         const targetExp = getExperience(c.db, expId)
+        if (targetExp.botId) fail('请在所属岗位查询该经验', 403)
         if (fixedProjectId && targetExp.projectId !== fixedProjectId) {
           fail('项目上下文禁止修改其他项目或全局经验记录', 403)
         }

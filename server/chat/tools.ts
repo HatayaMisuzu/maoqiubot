@@ -16,6 +16,7 @@ import { automationGoalsTools } from './tools/automation-goals.ts'
 import { pluginsSkillsTools } from './tools/plugins-skills.ts'
 import { workbenchTools } from './tools/workbench.ts'
 import { subbotsTeamsTools } from './tools/subbots-teams.ts'
+import { workPlanningTools } from './tools/work-planning.ts'
 
 export { chatPolicy, saveChatPolicy, type Core, type DesktopBridge, type ToolServices }
 
@@ -186,6 +187,7 @@ const tools: Tool[] = [
   ...automationGoalsTools,
   ...pluginsSkillsTools,
   ...workbenchTools,
+  ...workPlanningTools,
   ...discoveryTools,
   ...subbotsTeamsTools
 ]
@@ -363,6 +365,9 @@ export function selectActiveTools(c: Core, maxDirectOrOpts: number | ToolSelecti
         if (/(忘掉|遗忘)/i.test(requestText) && entry.name === 'memory_forget') score += 35
         if (/(计算|算)/i.test(requestText) && entry.name === 'utility_calculate') score += 35
         if (/(待办|提醒)/i.test(requestText) && entry.name === 'utility_daily') score += 35
+        if (/(任务板|任务中心|计划中心|任务与计划|工作计划|长期待办|工作现场|workboard)/i.test(requestText) && entry.name === 'workboard_manage') score += 60
+        if (/(模型资源|工作资源|工作模型|资源池|中转|额度|model hub)/i.test(requestText) && entry.name === 'model_hub_manage') score += 60
+        if (/(长期岗位|岗位|羊毛|专职|专业化)/i.test(requestText) && entry.name === 'subbot_role_manage') score += 60
         return { entry, score }
       })
       .filter(item => item.score >= 12)

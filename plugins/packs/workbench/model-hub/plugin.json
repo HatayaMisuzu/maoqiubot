@@ -1,0 +1,10 @@
+{
+  "id": "model-hub",
+  "name": "模型资源中心",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "description": "管理工作模型与 Agent 组合、能力证据、使用限制和工作路由。",
+  "hostFeature": "model-hub",
+  "capabilities": ["skills"],
+  "skills": ["skills/model-hub"]
+}

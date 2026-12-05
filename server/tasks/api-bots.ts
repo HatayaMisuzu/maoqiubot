@@ -8,6 +8,8 @@ import { apiResponseUsage } from '../db/bot-usage.ts'
 import { addProjectContext, applyEvent, checkQueuedInput, homeRead, markUncertain, projectWorkspace, stripDraftProjectSpecs } from './index.ts'
 import { assertBotAllowed, saveBotSettings, type BotAction } from './bots.ts'
 import type { NodeEvent } from '../../contracts/node.ts'
+import { assertHubRun, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
+import type { PluginHost } from '../plugins/host.ts'
 
 // These instances dispatch in-process, using only the owner's saved model configuration.
 export const apiBotNode='@model-api'
@@ -26,7 +28,7 @@ export function registerApiBot(db:DatabaseSync,dir:string,body:any){
   return bot
 }
 
-export function apiBotWorker(db:DatabaseSync,dir:string){
+export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
   const active=new Map<string,{controller:AbortController;revalidate:()=>void;cancel:()=>void}>()
   let closed=false
   db.prepare(`UPDATE instances SET online=1,availableActions='["run","cancel"]' WHERE nodeId=?`).run(apiBotNode)
@@ -49,6 +51,8 @@ export function apiBotWorker(db:DatabaseSync,dir:string){
         assertBotAllowed(db,cmd.instanceId,action,cmd.projectId)
         projectWorkspace(db,cmd.projectId,cmd.instanceId)
         checkQueuedInput(db,dir,cmd,JSON.parse(cmd.payload))
+        if(!assertHubRun(db,dir,runId,plugins)&&managedWorkThread(db,cmd.threadId))
+          fail('请先核验托管会话的资源授权',409)
         if(JSON.stringify(selectedModel(dir,cmd.profileId))===snapshot)return
       }catch{}
       signal.abort(new Error('Bot 权限、模型配置或分享权限已变化'))
@@ -59,6 +63,7 @@ export function apiBotWorker(db:DatabaseSync,dir:string){
     }
     active.set(runId,{controller:signal,revalidate,cancel})
     let submitted=false
+    let hubCall:ReturnType<typeof beginHubCall>=null
     function event(seq:number,kind:NodeEvent['kind'],data:NodeEvent['data']){
       applyEvent(db,apiBotNode,{key:cmd.id+'-'+seq,seq,instanceId:cmd.instanceId,runId:cmd.runId,commandId:cmd.id,kind,data})
     }
@@ -106,6 +111,8 @@ export function apiBotWorker(db:DatabaseSync,dir:string){
       }
       if(cancelledByUser||signal.signal.aborted)throw signal.signal.reason
       transaction(db,()=>{
+        hubCall=beginHubCall(db,dir,runId,plugins)
+        if(!hubCall&&managedWorkThread(db,cmd.threadId))fail('请先核验托管会话的资源授权',409)
         if(cmd.projectId)addProjectContext(db,cmd,rawText,true,Boolean(home),maxSpecChars)
         db.prepare("UPDATE commands SET status='sent' WHERE id=?").run(cmd.id)
         event(1,'accepted',{})
@@ -113,6 +120,8 @@ export function apiBotWorker(db:DatabaseSync,dir:string){
       submitted=true
       const answer=await compatibleProvider({...cfg,model:{...model,structured:false,tools:false,stream:false}})
         .generate(instruction+'\n'+JSON.stringify(context),images,{systemOverride:instruction,signal:signal.signal,maxRetries:0}) as {text?:string;usage?:unknown}
+      finishHubCall(db,hubCall,apiResponseUsage(model.protocol,answer.usage).totalTokens)
+      hubCall=null
       if(!answer.text)throw Error('API 模型缺少回复正文')
       revalidate()
       signal.signal.throwIfAborted()
@@ -124,6 +133,7 @@ export function apiBotWorker(db:DatabaseSync,dir:string){
       })
     }catch(error){
       if(!db.isOpen||closed)return
+      if(submitted)finishHubCall(db,hubCall,null,error)
       if(cancelledByUser){
         transaction(db,()=>{
           event(submitted?2:1,'cancelled',{text:'API 工作 Bot 本地运行已取消，远程执行状态未核对'})

@@ -1,0 +1,292 @@
+import { $, api, at, btn, confirmDialog, displayDialog, el, form, notice, resolveActiveContext, state } from './lib.js';
+import { extensions } from './extensions.js';
+
+const status = {
+  todo: '待办', paused: '暂缓', waiting: '等待条件', queued: '已派发', running: '进行中',
+  waiting_dependency: '等待依赖', awaiting_review: '待验收', waiting_input: '等待输入', completed: '完成',
+  partial: '部分通过', blocked: '阻塞', failed: '失败', cancelled: '取消', archived: '已归档', uncertain: '待核对',
+  active: '已启用', waiting_event: '等待事件', waiting_time: '等待时间', stopped: '已停止', budget_paused: '预算暂停'
+};
+const toOptions = labels => Object.entries(labels).map(([id, name]) => ({ id, name }));
+const textList = text => text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+const line = (label, value) => el('div', 'kv-row', el('span', 'kv-key', label), el('span', 'kv-val', String(value ?? '未知')));
+const blank = hint => el('p', 'muted', hint);
+const actionsRow = (...children) => el('div', 'actions', ...children.filter(Boolean));
+const card = (title, ...children) => el('article', 'record', el('div', 'record-head', el('strong', '', title)), ...children.filter(Boolean));
+
+function context() {
+  const { thread } = resolveActiveContext();
+  const main = thread?.instanceId === 'main' ? thread : state.mainThread;
+  return { threadId: main?.id, projectId: main?.projectId ?? null,
+    scope: state.projects.find(p => p.id === main?.projectId)?.name ?? '个人范围' };
+}
+
+function pluginEntry(title, reopen, advanced) {
+  displayDialog(title, [blank('可从默认可选插件库安装并启用此功能。')], [
+    btn('插件与 Skill', () => extensions(reopen), 'primary'),
+    advanced ? btn('高级 Agent 设置', advanced, 'ghost') : null
+  ]);
+}
+
+function linkToThread(label, id, actions) {
+  return id ? btn(label, async () => {
+    $('dialog').close();
+    await actions.openThread(id);
+  }, 'secondary btn-xs') : null;
+}
+
+export async function openWorkboard(actions, showArchived = false, ctx = context()) {
+  const flags = await api('/workbench-features');
+  if (!flags.workboard) return pluginEntry('任务与计划中心', () => openWorkboard(actions));
+  if (!ctx.threadId) return notice('请先打开主聊会话', 'error');
+  const request = data => api('/workboard', { ...data, threadId: ctx.threadId });
+  const list = () => openWorkboard(actions, showArchived, ctx);
+  const { items } = await request({ action: 'list', includeArchived: showArchived });
+  const show = async id => {
+    const item = await request({ action: 'get', id });
+    const d = item.details;
+    const work = item.task || item.goal;
+    const save = async (action, fields = {}) => {
+      const response = await request({ action, id, expectedRevision: item.revision, ...fields });
+      if (response?.reason) notice(response.reason, 'info');
+      await show(id);
+    };
+    const move = (index, offset) => {
+      const steps = [...d.steps];
+      [steps[index], steps[index + offset]] = [steps[index + offset], steps[index]];
+      return save('update', { details: { steps }, reason: '调整步骤顺序' });
+    };
+    const stepCard = (s, index) => card(s.title,
+      line('步骤状态', { todo: '待办', doing: '进行中', verified: '已核对', cancelled: '已取消' }[s.state]),
+      s.executor ? line('执行者', s.executor) : null, s.acceptance ? line('验收条件', s.acceptance) : null,
+      s.dependsOn.length ? line('依赖', s.dependsOn.map(key => d.steps.find(x => x.id === key)?.title || key).join('、')) : null,
+      s.evidence ? blank(s.evidence) : null,
+      actionsRow(index > 0 && btn('上移', () => move(index, -1), 'ghost btn-xs'),
+        index < d.steps.length - 1 && btn('下移', () => move(index, 1), 'ghost btn-xs'),
+        btn('更新步骤', () => form('更新步骤', [
+          { key: 'title', label: '步骤', value: s.title, required: true },
+          { key: 'state', label: '状态', value: s.state, options: toOptions({ todo: '待办', doing: '进行中', verified: '已核对', cancelled: '已取消' }) },
+          { key: 'executor', label: '执行者', value: s.executor },
+          { key: 'acceptance', label: '验收条件', value: s.acceptance },
+          { key: 'evidence', label: '真实依据或取消原因', value: s.evidence, type: 'textarea' }
+        ], '保存', values => save('update', { details: { steps: d.steps.map(step => step.id === s.id ? { ...step, ...values } : step) } }), { back: () => show(id) }), 'secondary btn-xs')));
+    async function add() {
+      form('添加步骤', [
+        { key: 'title', label: '步骤', required: true },
+        { key: 'executor', label: '执行者' }, { key: 'acceptance', label: '验收条件' },
+        { key: 'dependsOn', label: '前置步骤', options: [{ id: '', name: '无' }, ...d.steps.map(s => ({ id: s.id, name: s.title }))] }
+      ], '添加', v => save('update', { details: { steps: [...d.steps, { ...v, dependsOn: v.dependsOn ? [v.dependsOn] : [] }] } }),
+      { back: () => show(id) });
+    }
+    const review = () => form('用户验收', d.criteria.map((criterion, index) => ({
+      key: 'e' + index, label: criterion, required: true, type: 'textarea', placeholder: '填写已核对的依据，缺失项以「待补」开头'
+    })), '保存验收', async values => save('review', { details: {
+      runId: item.run?.id, checks: d.criteria.map((criterion, index) => ({
+        criterion, evidence: values['e' + index], met: !values['e' + index].startsWith('待补')
+      }))
+    } }), { back: () => show(id) });
+    displayDialog(d.title, [
+      el('div', 'kv-list', line('计划状态', status[item.state] || item.state), line('运行状态', item.run?.status ? status[item.run.status] || item.run.status : '未派发'),
+        line('实际核对步骤', item.progress.verified + ' / ' + item.progress.total),
+        item.nextStep ? line('下一步骤', item.nextStep.title) : null, item.notBefore ? line('下次检查', at(item.notBefore)) : null),
+      d.objective ? el('p', '', d.objective) : null, d.notes ? blank(d.notes) : null,
+      item.waitReason ? el('p', 'muted', item.waitReason) : null,
+      d.criteria.length ? card('验收条件', ...d.criteria.map(c => el('p', '', c))) : null,
+      ...d.steps.map(stepCard), btn('添加步骤', add, 'secondary btn-xs', 'plus'),
+      item.receipts.length ? el('h3', '', '运行证据') : null,
+      ...item.receipts.map(r => card(r.kind, blank(at(r.createdAt)), el('p', '', r.text))),
+      item.edits.length ? el('details', 'form-advanced', el('summary', '', '计划变更'),
+        ...item.edits.map(e => line(at(e.createdAt), e.actor + ' · ' + e.reason))) : null
+    ], [
+      linkToThread('打开工作会话', work?.workThreadId, actions),
+      item.task && item.run?.status === 'completed' && ['awaiting_review', 'partial'].includes(item.task.status) && d.criteria.length
+        ? btn('验收', review, 'primary') : null,
+      item.task && item.disposition === 'open' && ['failed', 'cancelled', 'partial'].includes(item.task.status)
+        ? btn('续接原任务', () => form('续接原任务', [
+          { key: 'reason', label: '本次补做的工作', type: 'textarea', required: true }
+        ], '确认续接', values => save('continue', { reason: values.reason, runId: item.run.id }), { back: () => show(id) }), 'secondary') : null,
+      btn('编辑计划', () => editor(item), 'secondary'),
+      !work && d.kind === 'task' && item.disposition === 'open' ? btn('手动派发', () => form('派发工作任务', [
+        { key: 'instanceId', label: '执行者', options: [{ id: '', name: '按工作资源自动选择' }, ...state.instances
+          .filter(b => b.id !== 'main' && b.online).map(b => ({ id: b.id, name: b.name || b.id }))] }
+      ], '派发', v => save('dispatch', v), { back: () => show(id) }), 'secondary') : null,
+      !work && d.kind === 'task' && item.disposition === 'open' ? btn(item.authorized ? '撤销托管' : '授权托管', async () => {
+        if (item.authorized || await confirmDialog({ title: '允许在空闲时执行', body: d.objective + '\n验收条件 · ' + d.criteria.join('；'),
+          confirmLabel: '授权此计划' })) await save(item.authorized ? 'revoke' : 'authorize');
+      }, 'secondary') : null,
+      item.disposition === 'open' ? btn('暂停', () => save('pause'), 'ghost') : btn('恢复', () => save('resume'), 'ghost'),
+      item.disposition !== 'archived' ? btn('归档', () => save('archive'), 'ghost') : null
+    ], { back: list, wide: true });
+  };
+  function editor(item) {
+    const d = item?.details;
+    form(item ? '编辑计划' : '新建事项', [
+      { key: 'title', label: '标题', value: d?.title, required: true },
+      { key: 'kind', label: '类型', value: d?.kind || 'task', options: toOptions({ task: '任务', memo: '备忘', idea: '想法' }) },
+      { key: 'objective', label: '执行目标', type: 'textarea', value: d?.objective },
+      { key: 'criteria', label: '验收条件（每行一项）', type: 'textarea', value: d?.criteria?.join('\n') },
+      { key: 'notes', label: '备注', type: 'textarea', value: d?.notes },
+      { key: 'next', label: '下一步', value: d?.next },
+      { key: 'priority', label: '优先级', type: 'number', min: -10, max: 10, value: item?.priority ?? 0, advanced: true },
+      { key: 'complexity', label: '复杂度', value: d?.complexity || 'routine', options: toOptions({ routine: '日常', complex: '复杂', critical: '关键' }), advanced: true },
+      { key: 'taskType', label: '任务用途', value: d?.taskType, advanced: true },
+      { key: 'capabilities', label: '所需能力（每行一项）', type: 'textarea', value: d?.capabilities?.join('\n'), advanced: true },
+      { key: 'maxCalls', label: '单次工作模型调用预算', type: 'number', min: 1, max: 1000, value: d?.maxCalls ?? 8, advanced: true },
+      { key: 'allowPaid', label: '额外费用授权', value: d?.allowPaid ? 'on' : 'off',
+        options: toOptions({ off: '仅使用已覆盖费用的资源', on: '允许使用登记为额外付费的渠道' }), advanced: true },
+      { key: 'notBefore', label: '下次检查（含时区的 ISO 时间）', value: item?.notBefore, advanced: true },
+      { key: 'taskId', label: '关联任务 ID', value: item?.taskId, advanced: true },
+      { key: 'goalId', label: '关联目标 ID', value: item?.goalId, advanced: true }
+    ], '保存', async v => {
+      const next = await request({ action: item ? 'update' : 'create', id: item?.id, expectedRevision: item?.revision,
+        notBefore: v.notBefore, taskId: v.taskId, goalId: v.goalId, priority: Number(v.priority),
+        details: { title: v.title, kind: v.kind, objective: v.objective, criteria: textList(v.criteria),
+          notes: v.notes, next: v.next, complexity: v.complexity, taskType: v.taskType, capabilities: textList(v.capabilities),
+          maxCalls: Number(v.maxCalls || 8), allowPaid: v.allowPaid === 'on' } });
+      await show(next.id);
+    }, { back: item ? () => show(item.id) : list, wide: true });
+  }
+  const groups = [
+    ['待办与备忘', ['todo']], ['执行与核对', ['active', 'queued', 'running', 'awaiting_review', 'partial', 'waiting_input', 'uncertain']],
+    ['等待与暂停', ['waiting', 'waiting_dependency', 'waiting_event', 'waiting_time', 'paused', 'blocked', 'budget_paused']],
+    ['已结束', ['completed', 'failed', 'cancelled', 'archived', 'stopped']],
+    ['其他状态', items.map(item => item.state).filter(value => !Object.hasOwn(status, value))]
+  ];
+  displayDialog('任务与计划中心', [
+    blank(ctx.scope),
+    ...groups.flatMap(([label, statuses]) => {
+      const scoped = items.filter(item => statuses.includes(item.state));
+      return scoped.length ? [el('h3', '', label), ...scoped.map(item => card(item.details.title,
+        blank((status[item.state] || item.state) + (item.authorized ? ' · 已授权托管' : '')),
+        item.waitReason ? blank(item.waitReason) : null, btn('查看计划', () => show(item.id), 'secondary btn-xs')))] : [];
+    }),
+    items.length ? null : blank('此范围还没有事项。')
+  ], [btn('新建事项', () => editor(), 'primary', 'plus'), btn(showArchived ? '隐藏归档' : '查看归档', () => openWorkboard(actions, !showArchived, ctx), 'ghost')], { wide: true });
+}
+
+export async function openModelHub(actions, ctx = context()) {
+  const flags = await api('/workbench-features');
+  if (!flags.modelHub) return pluginEntry('模型资源中心', () => openModelHub(actions), actions.openDesktopSettings);
+  const request = data => api('/model-hub', { ...data, projectId: ctx.projectId });
+  const list = () => openModelHub(actions, ctx);
+  const { channels, routes, recent } = await request({ action: 'list' });
+  const channelEditor = channel => {
+    const d = channel?.details ?? {};
+    const number = (key, label) => ({ key, label, type: 'number', min: 1, value: d[key], advanced: true });
+    form(channel ? '编辑资源渠道' : '登记资源渠道', [
+      { key: 'name', label: '渠道名称', required: true, value: d.name },
+      { key: 'source', label: '渠道来源', value: d.source },
+      { key: 'sourceUrl', label: '公开来源链接', value: d.sourceUrl },
+      { key: 'entitlement', label: '套餐或账户权益', value: d.entitlement },
+      { key: 'purpose', label: '用途', options: toOptions({ primary: '主力', opportunity: '机会', reserve: '备用' }), value: d.purpose || 'reserve' },
+      { key: 'state', label: '状态', options: toOptions({ candidate: '待核验', available: '允许派发', disabled: '已停用' }), value: d.state || 'candidate' },
+      { key: 'expiresAt', label: '到期时间（含时区的 ISO 时间）', value: d.expiresAt },
+      { key: 'startsAt', label: '生效时间（含时区的 ISO 时间）', value: d.startsAt, advanced: true },
+      { key: 'timezone', label: '渠道时区', value: d.timezone || 'Asia/Shanghai', advanced: true },
+      { key: 'unit', label: '额度单位', options: toOptions({ runs: '运行数', calls: '请求数', tokens: 'Token' }), value: d.unit || 'runs', advanced: true },
+      number('limit', '额度上限'), number('windowHours', '滚动窗口小时数'), number('concurrency', '并发'),
+      number('rpm', 'RPM'), number('tpm', 'TPM'), number('sessionCalls', '每会话模型调用数'),
+      { key: 'paid', label: '渠道费用', value: d.paid ? 'yes' : 'no',
+        options: toOptions({ no: '费用已覆盖', yes: '会产生额外费用' }), advanced: true },
+      { key: 'notes', label: '使用限制与备注', type: 'textarea', value: d.notes }
+    ], '保存', async v => {
+      const more = Object.fromEntries(['limit','windowHours','concurrency','rpm','tpm','sessionCalls'].map(k => [k, v[k] ? Number(v[k]) : null]));
+      await request({ action: 'channel', id: channel?.id, expectedRevision: channel?.revision, details: { ...v, ...more, paid: v.paid === 'yes' } });
+      await list();
+    }, { back: list, wide: true });
+  };
+  const routeEditor = (route, channelId) => {
+    const d = route?.details ?? {};
+    form(route ? '编辑工作组合' : '登记工作组合', [
+      { key: 'name', label: '组合名称', required: true, value: d.name },
+      { key: 'instanceId', label: '执行实例', required: true, value: d.instanceId,
+        options: [{ id: '', name: '选择已有实例' }, ...state.instances.filter(b => b.id !== 'main').map(b => ({ id: b.id, name: b.name || b.id }))] },
+      { key: 'modelRef', label: '宿主模型配置 ID（原生 Agent 填模型 ID）', required: true, value: d.modelRef },
+      { key: 'modelVersion', label: '准确上游模型 ID', required: true, value: d.modelVersion },
+      { key: 'providerId', label: '原生 Agent 供应商 ID', value: d.providerId },
+      { key: 'effort', label: '原生 Agent 推理强度', value: d.effort, advanced: true },
+      { key: 'enabled', label: '调度', value: d.enabled ? 'on' : 'off', options: toOptions({ off: '暂停', on: '启用' }) },
+      { key: 'taskTypes', label: '允许的任务用途（每行一项）', value: d.taskTypes?.join('\n'), type: 'textarea' },
+      { key: 'restrictions', label: '执行限制', value: d.restrictions, type: 'textarea' }
+    ], '保存', async v => {
+      await request({ action: 'route', id: route?.id, channelId, expectedRevision: route?.revision,
+        details: { ...v, taskTypes: textList(v.taskTypes), enabled: v.enabled === 'on' } });
+      await list();
+    }, { back: list, wide: true });
+  };
+  displayDialog('模型资源中心', [
+    blank(ctx.scope),
+    ...channels.map(ch => card(ch.details.name,
+      line('渠道状态', { candidate: '待核验', available: '可调度', disabled: '已停用' }[ch.details.state]),
+      line('有效期', ch.details.expiresAt ? at(ch.details.expiresAt) : '未提供'),
+      line('额度上限', ch.details.limit == null ? '未知' : ch.details.limit + ' ' + ch.details.unit),
+      line('本地观测', ch.observed.calls + ' 次请求 · ' + ch.observed.reported + ' 次上游返回 Token 用量'),
+      ch.details.notes ? blank(ch.details.notes) : null,
+      actionsRow(!ctx.projectId && btn('编辑渠道', () => channelEditor(ch), 'secondary btn-xs'),
+        btn('登记工作组合', () => routeEditor(null, ch.id), 'secondary btn-xs')))),
+    ...routes.map(route => card(route.details.name,
+      line('实际绑定要求', route.details.modelVersion + ' · ' + route.details.instanceId),
+      line('调度状态', route.details.enabled ? '启用' : '暂停'),
+      ...route.details.evidence.slice(-8).reverse().map(e => {
+        const label = [e.kind, e.version, e.capability, e.result, at(e.at)].join(' · ');
+        const source = e.url ? el('a', 'text-link', '查看来源') : null;
+        if (source) { source.href = e.url; source.target = '_blank'; source.rel = 'noopener noreferrer'; }
+        return card(label, el('p', '', e.conclusion), source);
+      }),
+      btn('编辑工作组合', () => routeEditor(route, route.channelId), 'secondary btn-xs'))),
+    recent.length ? el('h3', '', '近期工作运行') : null,
+    ...recent.map(run => card(run.reportedModel || routes.find(r => r.id === run.routeId)?.details.modelVersion || run.routeId,
+      blank(run.reason.text), line('运行与验收', (status[run.status] || run.status) + ' · ' + (status[run.taskStatus] || run.taskStatus)),
+      line('请求计数', run.calls), line('上游 Token', run.totalTokens),
+      actionsRow(btn('查看任务', async () => { $('dialog').close(); await actions.openTask(run.taskId); }, 'secondary btn-xs'),
+        run.taskStatus === 'completed' && btn('登记实测证据', async () => { await request({ action: 'verify_run', runId: run.runId }); await list(); }, 'secondary btn-xs')))),
+    !channels.length ? blank('还没有可查看的渠道。可在个人主聊说明资源用途、有效期与限制，请毛球登记。') : null
+  ], [
+    !ctx.projectId ? btn('登记渠道', () => channelEditor(), 'primary', 'plus') : null,
+    btn('让毛球管理资源', () => { $('dialog').close(); return actions.promptMainBot('请帮我管理工作模型资源，先查看当前工作配置与渠道。', ctx.threadId); }, 'secondary'),
+    btn('高级 Agent 设置', actions.openDesktopSettings, 'ghost')
+  ], { wide: true });
+}
+
+export async function openRoleDetails(bot, actions, back) {
+  const ctx = context();
+  const candidates = [...state.threads, state.mainThread].filter(Boolean);
+  const threadId = bot.personalScope && !ctx.projectId ? state.mainThread?.id : candidates.find(t =>
+    t.instanceId === 'main' && bot.projectIds?.includes(t.projectId) && (!ctx.projectId || t.projectId === ctx.projectId))?.id;
+  if (!threadId) return notice('请先打开岗位所在项目的主聊', 'error');
+  const request = data => api('/subbot-roles', { ...data, threadId, botId: bot.id });
+  const { role, schedule, experiences, history, runs } = await request({ action: 'get' });
+  const reopen = () => openRoleDetails(bot, actions, back);
+  if (!role) return displayDialog('岗位档案', [blank('此范围尚未初始化长期岗位。')], [
+    btn('让毛球初始化岗位', () => {
+      $('dialog').close();
+      return actions.promptMainBot('请为现有小毛球「' + bot.displayName + '」初始化长期岗位，ID 为 ' + bot.id + '。先核对当前岗位范围与工作资源。', threadId);
+    }, 'primary')
+  ], { back });
+  const d = role.details;
+  const update = async (action, fields) => {
+    await request({ action, expectedRevision: role.revision, ...fields });
+    await reopen();
+  };
+  displayDialog(d.name + ' · 岗位档案', [
+    line('当前版本', role.revision), line('日程', schedule ? schedule.state + (schedule.nextRunAt ? ' · ' + at(schedule.nextRunAt) : '') : '无'),
+    line('自动记录成长线索', d.growth ? '启用' : '暂停'), el('p', '', d.mission),
+    card('岗位工作流', ...d.workflow.map(step => el('p', '', step))),
+    card('交付与验收', el('p', '', d.deliverable), ...d.criteria.map(c => el('p', '', c))),
+    card('工具与来源', line('工具', d.tools.join('、') || '无'), line('Skill', d.skills.join('、') || '无'),
+      ...d.channels.map(c => line(c.name, c.url))),
+    ...runs.map(r => card('自动任务 · ' + r.status, line('岗位版本', r.revision), line('实际调用', r.modelCalls),
+      line('工具成功 / 失败', r.successfulTools + ' / ' + r.failedTools), blank(r.occurrenceId))),
+    ...experiences.map(e => card(e.title, blank(e.stage + ' · ' + at(e.updatedAt)), el('p', '', e.summary), e.sourceRef ? blank(e.sourceRef) : null)),
+    history.length ? el('details', 'form-advanced', el('summary', '', '岗位版本记录'),
+      ...history.map(x => line('v' + x.revision + ' · ' + at(x.createdAt), x.reason))) : null
+  ], [
+    linkToThread('打开岗位工作会话', schedule?.workThreadId, actions),
+    btn(d.active ? '暂停岗位' : '恢复岗位', () => update(d.active ? 'pause' : 'resume', {}), 'secondary'),
+    !d.trial ? btn(d.growth ? '暂停成长' : '恢复成长', () => update('growth', { enabled: !d.growth }), 'ghost') :
+      btn('撤回试用', () => update('revert', { reason: '用户从岗位界面撤回试用' }), 'secondary'),
+    btn('记录反馈', () => form('岗位反馈', [
+      { key: 'title', label: '标题', required: true }, { key: 'feedback', label: '实际成果或障碍', required: true, type: 'textarea' }
+    ], '保存', v => update('feedback', v), { back: reopen }), 'secondary')
+  ], { back, wide: true });
+}

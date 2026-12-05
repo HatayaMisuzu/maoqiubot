@@ -1,4 +1,6 @@
 export const pluginApiVersion=1
+export const workbenchFeatures=['workboard','model-hub'] as const
+export type WorkbenchFeature=typeof workbenchFeatures[number]
 export type PluginCapability=
   |'tools'|'providers'|'skills'|'events'|'network.public'|'network.api'
   |'summarizers'|'embeddings'|'retrievers'|'condition_checkers'|'event_adapters'|'mcp.bridge'
@@ -7,6 +9,7 @@ export type PluginManifest={
   entry?:string; skills?:string[]; requires?:string[]; capabilities:PluginCapability[];
   /** Optional release-reviewed backend. Old hosts reject this explicitly. */
   controlledBackend?:boolean;
+  hostFeature?:WorkbenchFeature;
   configSchema?:object; httpTools?:DeclarativeTool[];
 }
 export type BackgroundWebAuth={

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { assertIndependentRoleModel, observeRoleRun, readRole, roleInstructions } from '../workbench/roles.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, must, one, owner, transaction, unpack } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
@@ -512,14 +513,19 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
   const maxConcurrent = Math.max(1, Math.min(6, opts.maxConcurrent ?? 3))
   let closing = false
   const activeTurns = new Map<number, { turn: ActiveTurn; threadId: string; executorId: string; budgetLedgerKey: string | null; promise: Promise<void> }>()
-  const pendingOperations = new Set<string>()
+  const pendingOperations = new Map<string, Set<ActiveTurn>>()
   const runOperation = <T>(turn: ActiveTurn, key: string, operation: () => T | Promise<T>, mayHaveSideEffects = false) => {
-    if (pendingOperations.has(key)) {
+    const pending = pendingOperations.get(key) ?? new Set<ActiveTurn>()
+    const provider = key.startsWith('provider:')
+    if (pending.size && (!provider || [...pending].some(previous => previous.abort.signal.aborted))) {
       throw Object.assign(new Error('先前中止的后台操作尚未确认结束，请核对实际状态'), { uncertain: mayHaveSideEffects })
     }
     return waitForTurnOperation(turn.abort.signal, async () => {
-      pendingOperations.add(key)
-      try { return await operation() } finally { pendingOperations.delete(key) }
+      pendingOperations.set(key, pending.add(turn))
+      try { return await operation() } finally {
+        pending.delete(turn)
+        if (!pending.size) pendingOperations.delete(key)
+      }
     }, mayHaveSideEffects)
   }
   const providerKey = (turn: ActiveTurn, selectedId: string) => selectedId === 'override'
@@ -762,6 +768,20 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const executorBotId = String(schedule.executorBotId || 'main')
     const subbot = executorBotId !== 'main' ? assertSubbotScopeAllowed(db, executorBotId, thread.projectId ?? null, true) : null
     const subbotRevision = subbot?.revision
+    const role = subbot ? readRole(db, subbot.id, thread.projectId ?? null) : null
+    const roleSchedule = role?.scheduleId === schedule.id ? role : null
+    const rolePrompt = subbot ? roleInstructions(role, subbot.rolePrompt) : ''
+    const checkRoleModel = () => {
+      if (!roleSchedule) return null
+      if (!readRole(db, roleSchedule.botId, thread.projectId ?? null)?.details.active)
+        fail('岗位已暂停', 409)
+      if (roleSchedule.details.tools.includes('web__search') && !opts.plugins?.webDiagnostics().searchReady)
+        fail('岗位搜索工具未就绪，请检查已授权的网页搜索服务', 409)
+      if (subbot?.modelMode !== 'explicit' || schedule.authScope?.modelId !== subbot.modelId)
+        fail('岗位工作模型绑定已变化，请核对定时任务模型授权', 409)
+      return assertIndependentRoleModel(dir, subbot.modelId, thread.projectId ?? null)
+    }
+    const roleBinding = checkRoleModel()
     const spaceDelivery: SpaceDeliveryAuth | null = schedule.authScope?.spaceDelivery ?? null
     const webSearch = schedule.authScope?.webSearch?.enabled ? schedule.authScope.webSearch : null
     const hostPermittedTools = new Set<string>([
@@ -868,7 +888,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       ...opts.services
     }
     const turnInstruction = subbot
-      ? `你是小毛球「${subbot.displayName}」（角色设定：${subbot.rolePrompt}）。${automationInstruction.replace('你是毛球，', '')}`
+      ? `你是小毛球「${subbot.displayName}」（角色设定：${rolePrompt}）。${automationInstruction.replace('你是毛球，', '')}`
       : automationInstruction
 
     const schedBudget = resolveEffectiveBudget({
@@ -966,7 +986,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           eventPayload: mayShareAttachments ? payload.eventPayload ?? null : null,
           originAuthorization: { actor: 'user', grantedAt: schedule.authScope?.grantedAt, projectId: schedule.projectId }
         },
-        persona: subbot ? subbot.rolePrompt : persona(dir).text,
+        persona: subbot ? subbot.displayName : persona(dir).text,
         model: config?.model ?? null,
         modelId: selectedId,
         sharing: {
@@ -981,7 +1001,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         explicitMaterials: [], sharedMaterialIds: [], attachments: [], rawAttachments: [],
         tasks, instances, recentWeb: [],
         experiences: (thread.projectId ? mayShareProject && (!subbot || subbot.permissions.allowHomeRead) : maySharePersonal)
-          ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, query: schedule.instruction, includeGlobal: maySharePersonal, limit: 5 })
+          ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, botId: subbot?.id, query: schedule.instruction, includeGlobal: maySharePersonal, limit: 5 })
           : [],
         resetSequence: resetBoundary.sequence, resetVersion: resetBoundary.version, plugins: opts.plugins, signal: abort.signal, skipAutoRecall: true
       }))
@@ -993,6 +1013,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       const callsBefore = modelCalls
       try {
         output = await runOperation(turn, providerKey(turn, selectedId), () => {
+          checkRoleModel()
           modelCalls++
           syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
           return provider.generate(turnInstruction + '\n' + JSON.stringify(built.payload), [], {
@@ -1000,6 +1021,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             tools: config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools,
             exchanges,
             systemOverride: turnInstruction,
+            ...(roleSchedule ? { maxRetries: 0 } : {}),
             timeoutMs: Math.max(5_000, Math.round(turn.deadline - performance.now()))
           })
         }, true)
@@ -1171,6 +1193,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         WHERE id=?
       `).run(occurrenceStatus, endIso, delegatedTaskId, delegatedRunId, effectiveSummary.slice(0, 1000), digest,
         totalUsage ? JSON.stringify(totalUsage) : null, deliveryReport ? JSON.stringify(deliveryReport) : null, modelCalls, finalError, occ.id)
+      if (roleSchedule && roleBinding) observeRoleRun(db, roleSchedule, occ.id, roleBinding, thread.id, current.id, endIso)
       // If intervalMode === 'after_complete', schedule next run relative to completion time
       const nextRunUpdate = liveSchedule ? afterCompleteNextRun(liveSchedule) : null
       db.prepare(`
@@ -1512,7 +1535,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         toolBudget: { used: steps, softLimit: maxSteps, hardLimit: maxSteps, ...(guard.guidance ? { loopGuard: guard } : {}) },
         toolResults, exchanges, project, memory,
         experiences: (thread.projectId ? mayShareProject && (!subbot || subbot.permissions.allowHomeRead) : maySharePersonal)
-          ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, query: `${goal.title} ${goal.goalText}`, includeGlobal: maySharePersonal, limit: 5 })
+          ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, botId: subbot?.id, query: `${goal.title} ${goal.goalText}`, includeGlobal: maySharePersonal, limit: 5 })
           : [],
         explicitMaterials: [], sharedMaterialIds: [], attachments: [], rawAttachments: [],
         tasks: linkedTasks,

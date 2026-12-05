@@ -36,6 +36,7 @@ export async function extensions(back, expectedView = $('dialog').firstElementCh
       const types = [
         manifest?.entry ? '可执行 JavaScript 扩展' : null,
         manifest?.controlledBackend ? '受控本机后端' : null,
+        manifest?.hostFeature ? '工作台内置功能' : null,
         manifest?.httpTools?.length ? '声明式 API 工具' : null,
         manifest?.skills?.length ? 'Skill 文档' : null
       ].filter(Boolean);

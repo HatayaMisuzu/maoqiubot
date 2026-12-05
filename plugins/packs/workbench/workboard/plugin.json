@@ -1,0 +1,10 @@
+{
+  "id": "workboard",
+  "name": "任务与计划中心",
+  "version": "1.0.0",
+  "hostApi": 1,
+  "description": "维护跨会话的项目计划、待办、资源等待原因与验收。连接工作台原有任务和目标。",
+  "hostFeature": "workboard",
+  "capabilities": ["skills"],
+  "skills": ["skills/workboard"]
+}

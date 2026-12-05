@@ -13,7 +13,7 @@ const source=fileURLToPath(new URL('../../plugins/packs/',import.meta.url))
 type Host=ReturnType<typeof pluginHost>
 
 function packages(){
-  return ['batch1','batch2'].flatMap(batch=>readdirSync(join(source,batch),{withFileTypes:true})
+  return ['batch1','batch2','workbench'].flatMap(batch=>readdirSync(join(source,batch),{withFileTypes:true})
     .filter(entry=>entry.isDirectory()).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0).map(entry=>{
       const path=join(source,batch,entry.name),files=packFiles(path)
       const manifest=JSON.parse(files.get('plugin.json')!.toString('utf8'))
@@ -51,9 +51,10 @@ export function pluginCatalog(host:Host){
 
 export async function managePluginCatalog(host:Host,body:any,signal:AbortSignal){
   if(body.action!=='stage')fail('默认库只支持暂存；启用、信任和网络授权沿用插件审查入口')
-  if(!Array.isArray(body.ids)||body.ids.length<1||body.ids.length>12||body.ids.some((id:unknown)=>typeof id!=='string')||new Set(body.ids).size!==body.ids.length)
-    fail('请选择 1–12 个不同的默认库插件')
-  const catalog=packages(),state=host.list(),selected=body.ids.map((id:string)=>{
+  const catalog=packages()
+  if(!Array.isArray(body.ids)||body.ids.length<1||body.ids.length>catalog.length||body.ids.some((id:unknown)=>typeof id!=='string')||new Set(body.ids).size!==body.ids.length)
+    fail('请选择不同的默认库插件')
+  const state=host.list(),selected=body.ids.map((id:string)=>{
     const pkg=catalog.find(item=>item.id===id)
     if(!pkg)fail('默认库插件不存在',404)
     if(body.expectedDigests?.[id]!==pkg.digest)fail('默认库版本已改变，请刷新后重新审查',409)

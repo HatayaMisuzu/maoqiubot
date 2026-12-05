@@ -144,7 +144,7 @@ test('F12–F15/F17: 两批交付 ZIP 经真实宿主安装、目录发现、Sch
   const packages = []
   const unpacked = join(release, 'unpacked')
   mkdirSync(unpacked)
-  for (const bundle of bundles) {
+  for (const bundle of bundles.filter(bundle => bundle.filename.startsWith('maoqiubot-v19-'))) {
     const files = unzipSync(readFileSync(join(release, bundle.filename)))
     const manifest = JSON.parse(Buffer.from(files['packages.json']).toString('utf8'))
     assert.equal(manifest.length, 6)

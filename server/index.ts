@@ -22,6 +22,7 @@ import { checkQueuedInput, control, createThread, getThread, homeRead, nativeSes
 import { stopScopeWork, type StopScopeInput } from './tasks/stop-scope.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
+import { advanceWorkboard } from './workbench/workboard.ts'
 import { managePluginCatalog, pluginCatalog } from './plugins/catalog.ts'
 import { documentSetup } from './plugins/document-setup.ts'
 import { coordinationWorker } from './chat/coordination.ts'
@@ -173,7 +174,7 @@ export function startServer(opts:{
   const auth=access(dataDir)
   const clock=opts.clock??(()=>Date.now())
   const plugins=pluginHost(dataDir)
-  const apiBots=apiBotWorker(db,dataDir)
+  const apiBots=apiBotWorker(db,dataDir,plugins)
   const coordination=coordinationWorker(db,dataDir,plugins,opts.chatProvider)
   const compaction=compactionWorker(db,dataDir,opts.chatProvider,plugins)
   let systemTurns:ReturnType<typeof systemTurnWorker>
@@ -964,7 +965,7 @@ export function startServer(opts:{
       if(!res.headersSent)json(res,e.status??500,{error:e.status?e.message:'服务端处理失败',current:e.current});else res.end()
     }
   })
-  const nodes=attachNodes(server,db,auth.node,dataDir,opts.desktop?.worktreeSource)
+  const nodes=attachNodes(server,db,auth.node,dataDir,opts.desktop?.worktreeSource,plugins)
   void recoverInterruptedAgentApply(db,dataDir,agentModelHooks).catch(()=>{})
   try{migratePlaintextCredentials(dataDir)}catch{}
   if(!opts.desktop&&lstatSync(join(dataDir,'desktop-connector.json.codex-switch.json'),{throwIfNoEntry:false})){
@@ -1011,6 +1012,7 @@ export function startServer(opts:{
     dueReminders(db,opts.desktop?.notify)
     await automation.tick()
     goals.tick()
+    if(opts.chat!==false)advanceWorkboard(db,dataDir,plugins,clock())
     dispatchPendingBotMessages(db,dataDir,onWakeSubbot,opts.chat!==false)
     if(opts.chat!==false){
       await compaction.tick()
@@ -1032,6 +1034,7 @@ export function startServer(opts:{
     runSync('dueReminders',()=>dueReminders(db,opts.desktop?.notify))
     runAsync('automation.tick',()=>automation.tick())
     runSync('goals.tick',()=>goals.tick())
+    if(opts.chat!==false)runSync('workboard.tick',()=>advanceWorkboard(db,dataDir,plugins,clock()))
     runSync('dispatchPendingBotMessages',()=>dispatchPendingBotMessages(db,dataDir,onWakeSubbot,opts.chat!==false))
     runSync('broadcast',()=>broadcast())
     if(opts.chat!==false){

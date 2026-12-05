@@ -274,7 +274,7 @@ function assertDesktopPackage(release, runtimePackages) {
 export function verifyBundledPluginPacks(app) {
   const library = join(root, 'plugins', 'packs')
   let verified = 0
-  for (const batch of ['batch1', 'batch2']) {
+  for (const batch of ['batch1', 'batch2', 'workbench']) {
     for (const id of readdirSync(join(library, batch)).sort()) {
       const original = packFiles(join(library, batch, id))
       const bundled = packFiles(join(app, 'plugins', 'packs', batch, id))
@@ -282,7 +282,7 @@ export function verifyBundledPluginPacks(app) {
       verified++
     }
   }
-  if (verified !== 12) throw Error('桌面默认插件库须包含 12 个插件')
+  if (verified !== 14) throw Error('桌面默认插件库须包含 14 个插件')
   return verified
 }
 

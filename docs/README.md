@@ -13,6 +13,7 @@
 | [DSH 官方 ACP 接入](../connector/DSH.md) | DSH `dsh --profile acp` 配置、`MAOQIU_DSH_EXECUTABLE`、OpenCode Go / Console 说明与排错 |
 | [Hermes Agent 接入](../connector/HERMES.md) | `hermes acp` 配置、`HERMES_HOME` 与连接超时排查 |
 | [扩展使用与插件 SDK](../plugins/README.md) | Playwright、GitHub、Context7 和自配 MCP、工具授权、插件与 Skill 清单及声明式 API |
+| [任务板、工作资源及长期岗位](workboard-model-hub.md) | 独立插件安装、运行和验收、岗位成长、桌面升级与恢复 |
 | [网页插件说明](../plugins/web/README.md) | Brave / SearXNG 搜索配置、公开网页读取与代理设置 |
 | [本机文档工具指南](../plugins/document-tools/README.md) | MarkItDown、ripgrep、Pandoc、LibreOffice 依赖与交付物历史版本操作 |
 | [第三方许可证声明](../THIRD_PARTY_NOTICES.md) | 运行时依赖、Electron、Orca 复用代码与历史 CC Switch 归属许可信息 |

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { assertHubRun, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
+import { readRole, roleInstructions } from '../workbench/roles.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, must, now, one, transaction, unpack } from '../db/index.ts'
 import { addTaskRecord, prepareProjectContext, recallMemory } from '../home/index.ts'
@@ -307,6 +309,9 @@ export function subbotWorker(
     abort.signal.throwIfAborted()
 
     const subbot = assertSubbotScopeAllowed(db, subbotId, thread.projectId ?? null, true)
+    const managed = managedWorkThread(db, thread.id)
+    if (managed && (!runId || !assertHubRun(db, dir, runId, opts.plugins)))
+      fail('托管会话须使用已预留的工作资源，原现场已保留', 409)
     const { resolved, provider, config, model, plainTextOnly } = resolveProviderForSubbot(subbot)
     let policy = chatPolicy(dir)
 
@@ -392,6 +397,7 @@ export function subbotWorker(
     checkpoint.authStamp = authStamp
 
     const check = () => {
+      if (managed && runId) assertHubRun(db, dir, runId, opts.plugins)
       if (performance.now() >= deadline) abort.abort(Object.assign(new Error('小毛球单轮执行超出时长上限'), { status: 408 }))
       abort.signal.throwIfAborted()
       if (!db.isOpen || closed) fail('工作台已关闭', 409)
@@ -507,6 +513,9 @@ export function subbotWorker(
       const evidence = { replyTo: current.id, tool, step, fingerprint: sig, executorId: subbotId, ...(runId ? { runId } : {}) }
       try {
         const call = toolCall(core, tool, args)
+        if (managed && (call.confirm || ['bot_memory_manage','home_record_save','home_record_update',
+          'bot_message_send','task_delegate','deliverable_create','deliverable_update','document_convert'].includes(tool)))
+          fail('托管任务仅可先提交候选结果，正式写入须另行核对', 403)
         let parsedArgs: Record<string, unknown> = {}
         try { parsedArgs = JSON.parse(args) } catch {}
         const scopeKey = approvalTurnScopeKey(tool, thread.projectId ?? null, subbotId)
@@ -628,7 +637,8 @@ export function subbotWorker(
       }
     }
 
-    const instruction = subbotSystemInstruction(subbot.displayName, subbotId, subbot.rolePrompt, instructionOrigin, plainTextOnly)
+    const rolePrompt = roleInstructions(readRole(db, subbotId, thread.projectId ?? null), subbot.rolePrompt)
+    const instruction = subbotSystemInstruction(subbot.displayName, subbotId, rolePrompt, instructionOrigin, plainTextOnly)
     const promptHeader = instruction + (subbot.permissions.allowedPlugins.includes('web') ? webResearchInstruction : '')
     let finalDecision: SubbotDecision = { action: 'reply', text: '' }
     let streamText = ''
@@ -661,7 +671,7 @@ export function subbotWorker(
           teamId: teamId ?? null,
           specVersionDigest: specSnapshot?.versionDigest ?? null
         },
-        persona: `${subbot.displayName}（内部小毛球）\n${subbot.rolePrompt}`,
+        persona: subbot.displayName + '（内部小毛球）',
         model: config?.model ?? null,
         modelId: effectiveModelId,
         sharing: {
@@ -688,6 +698,7 @@ export function subbotWorker(
         experiences: (thread.projectId ? mayShareProject && subbot.permissions.allowHomeRead : maySharePersonal)
           ? recallExperiencesForTask(db, {
               projectId: thread.projectId ?? null,
+              botId: subbotId,
               query: String(current.text ?? ''),
               includeGlobal: maySharePersonal,
               limit: 5
@@ -706,11 +717,11 @@ export function subbotWorker(
       })
 
       let built = await build(overflowRetryUsed, overflowRetryUsed)
-      if (built.hardExceeded && (built.compactionEligible || built.rollupEligible) && !hardCompactionAttempted && !opts.providerOverride) {
+      if (!managed && built.hardExceeded && (built.compactionEligible || built.rollupEligible) && !hardCompactionAttempted && !opts.providerOverride) {
         hardCompactionAttempted = true
         const compacted = await runCompactionOnce({ db, dir, threadId: thread.id, trigger: 'hard_threshold', providerOverride: opts.providerOverride, plugins: opts.plugins, signal: abort.signal })
         if (compacted.status === 'done') built = await build(overflowRetryUsed, overflowRetryUsed)
-      } else if (built.softExceeded && (built.compactionEligible || built.rollupEligible) && !opts.providerOverride) {
+      } else if (!managed && built.softExceeded && (built.compactionEligible || built.rollupEligible) && !opts.providerOverride) {
         queueCompaction(db, thread.id, 'soft_threshold')
       }
 
@@ -722,6 +733,7 @@ export function subbotWorker(
 
       streamText = ''
       let output: unknown
+      const hubCall = managed && runId ? beginHubCall(db, dir, runId, opts.plugins) : null
       try {
         modelCalls++
         persistCheckpoint()
@@ -731,6 +743,7 @@ export function subbotWorker(
           tools: config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools,
           exchanges,
           plain: plainTextOnly,
+          ...(managed ? { maxRetries: 0 } : {}),
           systemOverride: plainTextOnly ? promptHeader : (config?.model.tools ? promptHeader : undefined),
           delta: delta => {
             if (abort.signal.aborted) return
@@ -743,9 +756,11 @@ export function subbotWorker(
             }
           }
         })
+        finishHubCall(db, hubCall, normalizeUsage((output as { usage?: unknown } | null)?.usage).totalTokens)
       } catch (e) {
+        finishHubCall(db, hubCall, null, e)
         check()
-        if (!overflowRetryUsed && isContextLengthError(e)) {
+        if (!managed && !overflowRetryUsed && isContextLengthError(e)) {
           overflowRetryUsed = true
           if (built.compactionEligible || built.rollupEligible) {
             await runCompactionOnce({ db, dir, threadId: thread.id, trigger: 'overflow_retry', providerOverride: opts.providerOverride, plugins: opts.plugins, signal: abort.signal })

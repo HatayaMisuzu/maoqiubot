@@ -3,6 +3,7 @@ import {
   items, notice, phase, state, url
 } from './lib.js';
 import { renderMarkdown } from './markdown.js';
+import { openRoleDetails } from './work-planning.js';
 
 const lifecycleLabels = {
   persistent: '长期保留',
@@ -265,6 +266,7 @@ export async function openSubbotSettingsDialog(subbotId, actions, back = null) {
       : null,
     el('div', 'actions',
       btn('工作记忆', () => openSubbotMemoriesDialog(sub.id, actions, () => openSubbotSettingsDialog(sub.id, actions, back)), 'secondary btn-xs', 'file'),
+      btn('岗位档案', () => openRoleDetails(sub, actions, () => openSubbotSettingsDialog(sub.id, actions, back)), 'secondary btn-xs', 'task'),
       sub.lifecycleState === 'active'
         ? btn('暂停', async () => {
           await api('/subbots/' + url(sub.id) + '/lifecycle', { action: 'pause', expectedRevision: sub.revision });

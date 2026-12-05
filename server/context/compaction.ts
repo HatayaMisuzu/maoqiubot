@@ -1,4 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { managedWorkThread } from '../workbench/model-hub.ts'
+import { assertIndependentRoleModel, readRole } from '../workbench/roles.ts'
 import { changed, fail, now, one, transaction } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
 import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
@@ -46,8 +48,11 @@ function resolveCompactionProvider(
   plugins?: PluginHost
 ) {
   const settings = contextSettings(dir)
+  if (managedWorkThread(db, thread.id)) fail('托管会话压缩需要单独的工作资源额度，保留原记录待交接', 409)
   const chat = activeChatModel(db, dir, thread, plugins)
-  const chosenId = settings.compactionModelId || chat.activeId
+  const role = chat.subbot && readRole(db, String(thread.instanceId), thread.projectId ?? null)
+  if (role) assertIndependentRoleModel(dir, chat.subbot?.modelId ?? null, thread.projectId ?? null)
+  const chosenId = role ? chat.activeId : settings.compactionModelId || chat.activeId
   if (!providerOverride && (!chat.available || chosenId.startsWith('plugin:') || chat.activeId.startsWith('plugin:')))
     fail('当前小毛球模型或压缩模型未具备已确认的历史共享能力', 403)
   const config = providerOverride ? null : selectedModel(dir, chosenId)

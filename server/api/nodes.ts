@@ -1,4 +1,6 @@
 import { WebSocketServer, WebSocket } from 'ws'
+import { assertHubRun, managedWorkThread } from '../workbench/model-hub.ts'
+import type { PluginHost } from '../plugins/host.ts'
 import type { Server } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'
 import { transaction, changed, now, required, one, must, fail } from '../db/index.ts'
@@ -17,7 +19,7 @@ function localHandshakeError(error:unknown){
 }
 
 export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:string)=>string|undefined,dataDir:string,
-  worktreeSource?:(instance:{id:string;workspaceRef:string;adapterKey:string})=>string|undefined){
+  worktreeSource?:(instance:{id:string;workspaceRef:string;adapterKey:string})=>string|undefined,plugins?:PluginHost){
   const wss=new WebSocketServer({noServer:true,maxPayload:4*1024*1024})
   const online=new Map<string,{ws:WebSocket,sent:Set<string>,lookups:Map<string,number>,missing:Set<string>,receiptLookup:boolean,cancelBeforeStart:boolean,scopedCommands:boolean,alive:boolean,instances:Set<string>}>()
   const catalogs=new Map<string,{ws:WebSocket; type:string; respond:(frame:any)=>void}>()
@@ -211,6 +213,8 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
     const projectRun=c.kind==='run'&&c.projectId
     const binding=projectRun?one(db,'SELECT agentPermission FROM project_workspaces WHERE projectId=? AND instanceId=? AND allowAgentAccess=1',c.projectId,c.instanceId)?.agentPermission??null:null
     if(input)checkQueuedInput(db,dataDir,c,{...rest,attachmentIds,communication,importSessionId})
+    if(input&&managedWorkThread(db,c.threadId)&&!assertHubRun(db,dataDir,c.runId,plugins))
+      fail('托管会话须核验原资源用量和授权后再续接',409)
     if(c.status!=='queued'&&!previous)fail('旧版本发送记录缺少冻结材料，需人工核对',409)
     if(c.adapterKey==='codex'&&(!c.runtimeScopeId||previous&&!previous.runtimeScopeId)||
       previous?.runtimeScopeId&&(!scopedCommands||previous.runtimeScopeId!==c.runtimeScopeId))

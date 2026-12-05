@@ -23,20 +23,20 @@ function temporary(){
 }
 const cleanup=root=>rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:100})
 
-test('N11/N16: 离线默认库与两个独立构建的十二包内容/文件哈希一致；桌面库完整性校验',async t=>{
+test('N11/N16: 离线默认库与两个独立构建的插件包文件一致，且完整进入桌面库',async t=>{
   const root=temporary(),first=join(root,'first'),second=join(root,'second')
   const release=buildPluginPacks(first)
   buildPluginPacks(second)
   const manifest=JSON.parse(readFileSync(join(first,'plugin-packs.json'),'utf8'))
-  assert.equal(manifest.packages.length,12)
-  assert.equal(manifest.bundles.length,2)
+  assert.equal(manifest.packages.length,14)
+  assert.equal(manifest.bundles.length,3)
   assert.deepEqual(readFileSync(join(first,'plugin-packs.json')),readFileSync(join(second,'plugin-packs.json')))
   for(const bundle of manifest.bundles){
     const bytes=readFileSync(join(first,bundle.filename))
     assert.equal(sha(bytes),bundle.sha256)
     assert.deepEqual(bytes,readFileSync(join(second,bundle.filename)))
     const files=unzipSync(bytes),records=JSON.parse(Buffer.from(files['packages.json']).toString('utf8'))
-    assert.equal(records.length,6)
+    assert.equal(records.length,bundle.filename==='maoqiubot-workbench-plugins.zip'?2:6)
     assert.deepEqual(Object.keys(files).sort(),['packages.json',...records.map(record=>record.filename)].sort())
     for(const record of records){
       assert.equal(sha(files[record.filename]),record.sha256)
@@ -47,7 +47,7 @@ test('N11/N16: 离线默认库与两个独立构建的十二包内容/文件哈�
   t.after(async()=>{await host.close();cleanup(root)})
   await host.ready
   const catalog=pluginCatalog(host)
-  assert.equal(catalog.packages.length,12)
+  assert.equal(catalog.packages.length,14)
   assert.ok(catalog.packages.every(pkg=>!pkg.installed&&!pkg.enabled&&pkg.dependencyStatus==='not-probed'))
   const app=join(root,'desktop-app')
   for(const record of manifest.packages){
@@ -69,10 +69,10 @@ test('N11/N16: 离线默认库与两个独立构建的十二包内容/文件哈�
     for(const backend of installed.availableBackendTools)assert.ok(installed.registeredTools.includes(backend.name),backend.name)
     writeTree(join(app,'plugins','packs',record.batch,record.id),files)
   }
-  assert.equal(verifyBundledPluginPacks(app),12)
+  assert.equal(verifyBundledPluginPacks(app),14)
   writeFileSync(join(app,'plugins/packs/batch1/data-lab/README.md'),'changed')
   assert.throws(()=>verifyBundledPluginPacks(app),/内容不一致/)
-  assert.equal(release.packages.length,12)
+  assert.equal(release.packages.length,14)
 })
 
 test('N16: Windows CRLF 与 LF 文本构建内容一致，二进制不变，运行缓存不进入成品',t=>{
@@ -98,7 +98,7 @@ test('N11: 批量安装只暂存；未知/变化摘要与其他待审草稿拒�
   let host=pluginHost(dir)
   t.after(async()=>{await host.close();cleanup(root)})
   await host.ready
-  const catalog=pluginCatalog(host),ids=catalog.packages.map(pkg=>pkg.id)
+  const catalog=pluginCatalog(host),ids=catalog.packages.filter(pkg=>pkg.batch!=='workbench').map(pkg=>pkg.id)
   const expectedDigests=Object.fromEntries(catalog.packages.map(pkg=>[pkg.id,pkg.digest]))
   const stage=body=>managePluginCatalog(host,{action:'stage',ids,expectedDigests,...body},signal)
   await assert.rejects(()=>stage({ids:['../escape']}),/不存在/)
@@ -160,7 +160,7 @@ test('N16: 679b548 真实旧插件成品升级为默认库新包，新增权限�
   t.after(async()=>{await host.close();cleanup(root)})
   await host.ready
   const catalog=pluginCatalog(host)
-  for(const pkg of catalog.packages){
+  for(const pkg of catalog.packages.filter(pkg=>pkg.batch!=='workbench')){
     const old=unzipSync(execFileSync('git',['archive','--format=zip',baseline+':plugins/packs/'+pkg.batch+'/'+pkg.id],{maxBuffer:8*1024*1024,windowsHide:true}))
     const files=Object.fromEntries(Object.entries(old).filter(([path])=>!path.endsWith('/')&&!path.split('/').some(excludedPackFile)).sort(([a],[b])=>a<b?-1:a>b?1:0))
     const path=join(root,pkg.id+'-old.zip')

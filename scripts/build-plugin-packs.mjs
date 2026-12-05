@@ -15,7 +15,7 @@ export function buildPluginPacks(outputDirectory) {
   const packages = []
   const bundles = []
   mkdirSync(outputDirectory, { recursive: true })
-  for (const batch of ['batch1', 'batch2']) {
+  for (const batch of ['batch1', 'batch2', 'workbench']) {
     const entries = {}
     const manifest = []
     for (const name of readdirSync(join(source, batch)).sort()) {
@@ -24,11 +24,11 @@ export function buildPluginPacks(outputDirectory) {
       const { id, version } = plugin
       if (id !== name) throw new Error(`Plugin folder differs from ID: ${name}`)
       const input = original.plugins.find(item => item.batch === batch && item.id === id)
-      if (!input) throw new Error(`Missing original package record: ${id}`)
+      if (!input && !plugin.hostFeature) throw new Error(`Missing original package record: ${id}`)
       const filename = `${id}-${version}.zip`
       const archive = zip(Object.fromEntries(files))
       if (!files.has('LICENSE')) throw new Error(`Missing plugin license: ${id}`)
-      const record = { ...input, originalVersion: input.version, originalSha256: input.sha256,
+      const record = { id, batch, ...(input ? { ...input, originalVersion: input.version, originalSha256: input.sha256 } : { hostFeature: plugin.hostFeature }),
         version, filename, sha256: checksum(archive), bytes: archive.length,
         contentDigest: fingerprint(files), hostApi: plugin.hostApi, capabilities: plugin.capabilities,
         requires: plugin.requires ?? [], skills: plugin.skills ?? [],
@@ -42,7 +42,7 @@ export function buildPluginPacks(outputDirectory) {
       packages.push({ ...record, path: join(outputDirectory, filename) })
     }
     entries['packages.json'] = Buffer.from(JSON.stringify(manifest, null, 2) + '\n')
-    const filename = `maoqiubot-v19-plugins-${batch}.zip`
+    const filename = batch === 'workbench' ? 'maoqiubot-workbench-plugins.zip' : `maoqiubot-v19-plugins-${batch}.zip`
     const archive = zip(entries)
     writeFileSync(join(outputDirectory, filename), archive)
     bundles.push({ filename, sha256: checksum(archive), bytes: archive.length })

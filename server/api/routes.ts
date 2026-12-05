@@ -1,4 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { workboardAction } from '../workbench/workboard.ts'
+import { modelHubAction, recordHubVerifiedRun } from '../workbench/model-hub.ts'
+import { subbotRoleAction } from '../workbench/roles.ts'
 import { homeApi } from '../home/index.ts'
 import { id, required, changed, fail, one, must, unpack } from '../db/index.ts'
 import { createThread, draftDelegate, delegate, sendInput, control, reconcileRun, reportCommunication, taskCommunications, getThread, latestRun, message, messages, messagePage, hasRunArtifacts, taskView, reviewDelivery, modelView, selectModel, prepareModels, importNativeSession, manageCoordination } from '../tasks/index.ts'
@@ -47,6 +50,23 @@ import {
 export function route(db:DatabaseSync,ctx:any){
   const {method,path,body:b,dataDir,principal,localRequest,query,plugins,nowMs}=ctx
   const [,area,key,sub,tail]=path.split('/')
+  if(['workboard','model-hub','workbench-features','subbot-roles'].includes(area)){
+    if(!principal.owner||!localRequest)fail('工作台管理限本机所有者',403)
+    if(path==='/workbench-features'&&method==='GET')return {
+      workboard:plugins?.hasFeature('workboard')??false, modelHub:plugins?.hasFeature('model-hub')??false
+    }
+    if(area==='workboard'&&method==='POST')return workboardAction(db,dataDir,plugins,required(b.threadId,'主聊话题'),b,'owner')
+    if(area==='subbot-roles'&&method==='POST')return subbotRoleAction(db,dataDir,plugins,required(b.threadId,'主聊话题'),b,'owner')
+    if(area==='model-hub'&&method==='POST'){
+      const projectId=b.projectId?required(b.projectId,'项目'):null
+      if(projectId)must(db,'SELECT id FROM projects WHERE id=?',projectId)
+      if(b.action==='verify_run'){
+        if(!plugins?.hasFeature('model-hub'))fail('请启用模型资源中心',409)
+        return recordHubVerifiedRun(db,dataDir,required(b.runId,'运行 ID'),plugins)
+      }
+      return modelHubAction(db,dataDir,plugins,projectId,b)
+    }
+  }
   if(area==='runs'&&key&&sub==='communication'&&method==='POST'){
     if(principal.communicationOnly&&principal.id==='run:'+key+':communication')
       return reportCommunication(db,dataDir,key,undefined,b)

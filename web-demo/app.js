@@ -10,6 +10,7 @@ import { chat } from './chat.js';
 import { home } from './home.js';
 import { automationView } from './automation.js';
 import { agentManagement } from './agent-management.js';
+import { openModelHub, openWorkboard } from './work-planning.js';
 import { desktopSettings, hasDesktopSettings } from './desktop-settings.js';
 import { mainModels } from './main-settings.js';
 import { openSelfOptimizeDialog } from './self-optimize.js';
@@ -80,6 +81,7 @@ const actions = {
   delegateTask: () => chats.delegate(),
   openChatSettings: () => chats.chatSettings(findThreadAny(state.thread)),
   openDesktopSettings,
+  openWorkboard: () => openWorkboard(actions),
   openMainModels: () => mainModels(refresh, load, null, { askBot: () => promptMainBot('请帮我检查当前主聊模型配置，并告诉我是否需要调整参数或切换更合适的模型。') }),
   openSelfOptimize: back => openSelfOptimizeDialog(actions, back),
   openCreateSubbot: opts => openCreateSubbotDialog(actions, opts),
@@ -256,7 +258,9 @@ function renderSessionFooter() {
       authControl
     ),
     el('div', 'session-actions',
-      btn(hasDesktopSettings() ? 'Agent 设置' : 'Bot 监控', openDesktopSettings, 'ghost', 'sliders')
+      btn(hasDesktopSettings() ? 'Agent 设置' : 'Bot 监控', openDesktopSettings, 'ghost', 'sliders'),
+      btn('任务与计划', actions.openWorkboard, 'ghost', 'task'),
+      btn('工作资源', () => openModelHub(actions), 'ghost', 'sliders')
     )
   );
 }
@@ -267,8 +271,8 @@ function openDesktopSettings() {
   });
 }
 
-async function promptMainBot(text) {
-  const mainId = state.mainThread?.id;
+async function promptMainBot(text, threadId = state.mainThread?.id) {
+  const mainId = threadId;
   if (mainId) await openThread(mainId);
   else await go('#chat?instance=main');
   chats.seedDraftText(text);

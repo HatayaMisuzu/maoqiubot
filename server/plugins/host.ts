@@ -1161,6 +1161,10 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     await Promise.all([closingMcp,...stops])
   }
   return {ready,manage,list,tools:registeredTools,closeMcp:mcp.close,close,webDiagnostics,hibernatePlugin,ensureLive,
+    hasFeature(name: import('../../contracts/plugin.ts').WorkbenchFeature) {
+      const item=entry(name)
+      return !closed&&!safe&&item.enabled&&item.current?.manifest.hostFeature===name&&item.current.projectId==null&&active.has(name)
+    },
     stageDraft(files:Map<string,Buffer>,signal:AbortSignal,projectId?:string){
       return exclusive(()=>{signal.throwIfAborted();return stage(files,'creator',projectId)})
     },

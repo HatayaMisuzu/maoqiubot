@@ -22,7 +22,7 @@ test('默认库离线可见，批量暂存和明确代码授权，停用后再�
     const dialog=page.locator('#dialog')
     await dialog.getByRole('button',{name:'插件与 Skill'}).click()
     await dialog.getByRole('button',{name:'默认可选插件库'}).click()
-    await expect(dialog.locator('article.record')).toHaveCount(12)
+    await expect(dialog.locator('article.record')).toHaveCount(14)
     await expect(dialog).toContainText('依赖说明')
     for(const checkbox of await dialog.getByRole('checkbox').all())await checkbox.uncheck()
     await dialog.getByLabel(/Data Lab/).check()
