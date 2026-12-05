@@ -176,6 +176,6 @@ Automation 正常岗位运行 → 真实工具/来源/用量观察 → Experienc
 3. 商业工作 API 的普通任务、公开优惠岗位真实障碍与成长没有完成联机对照。已实现的通用机制和受控故障验证不代替这类效果证据。
 4. 岗位授权替代资源、压缩和重启的联合链路已受控验证。原资源按运行数限制三轮并实际发出七次请求，独立替代资源按会话调用数限制承载两轮加压缩共五次请求；没有跨资源串算、同轮切换或主模型回退。该结论不外推真实商业模型的等效质量。
 5. 真实 DSH 隔离候选已验证但未生产采用；候选保留原版本和回退路径。岗位受控委派与真实 DSH 专业改进不能合并描述成一次真实岗位自治闭环。
-6. Pre-push verification: origin was fetched; the development branch matches its remote at baseline 25e486df99761277ff31931a38600194d4c3c0d8. Source SHA, remote comparison and observed CI status will be recorded after the source push in a report-only follow-up commit. Build artifacts, live data, credentials and native configuration are excluded from Git.
+6. Source delivery verified: commit a3256601bf662e0302143d2de66855906612375d was pushed to codex/workboard-model-hub; git ls-remote returned the same SHA. After fetch, comparison with origin/main (f7f1c7d827fac5a48813c53130fd9f0131bce762) was 0 behind / 3 ahead. No CI run was returned for this exact source commit. The checked workflow triggers on pull requests and pushes to main; no workflow was modified and no PR or merge was created. This verification is added in a separate report-only commit; its final SHA and remote equality are recorded in the delivery response. Build artifacts, live data, credentials and native configuration are excluded from Git.
 
 升级时先保留旧宿主和完整数据备份，验证新包后再切换；如需回退，使用与旧宿主数据库版本兼容的既有快照，不把已经升级的新数据库直接交给旧宿主。此过程使用现有备份/恢复和插件生命周期功能，无新增账本或治理框架。
