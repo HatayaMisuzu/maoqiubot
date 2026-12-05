@@ -13,6 +13,7 @@ import { DEFAULT_CONTEXT_WINDOW, computeBudget, estimateTextTokens, isContextLen
 import { defaultContextSettings } from '../server/context/settings.ts'
 import { buildContext, groupMessagesIntoTurns, selectDynamicRecentTurns } from '../server/context/builder.ts'
 import { runCompactionOnce } from '../server/context/compaction.ts'
+import { runDreamingPass } from '../server/context/dreaming.ts'
 import { listActiveSegments, saveSegment } from '../server/context/segments.ts'
 
 async function eventually(fn, timeoutMs = 4000) {
@@ -63,6 +64,26 @@ async function mockHttpModel(t, handler) {
   await once(srv, 'listening')
   t.after(() => new Promise(r => { srv.closeAllConnections(); srv.close(r) }))
   return `http://127.0.0.1:${srv.address().port}/v1`
+}
+
+async function prepareBackgroundModelHub(api, endpoint, name, options = {}) {
+  const catalog = await api('/chat/plugins/catalog')
+  await api('/chat/plugins/catalog', { action: 'stage', ids: ['model-hub'],
+    expectedDigests: Object.fromEntries(catalog.packages.map(item => [item.id, item.digest])) })
+  const review = await api('/chat/plugins', { action: 'review', id: 'model-hub' })
+  await api('/chat/plugins', { action: 'activate', id: 'model-hub', digest: review.digest })
+  const saved = await api('/chat/models', { action: 'save', name: `${name} 独立后台模型`, model: `${name}/background`,
+    baseUrl: endpoint, apiKey: 'fixture-background-key', inputChars: 8000, contextWindow: 8192, outputTokens: 1000,
+    sharePersonal: true, shareProject: true, shareAttachments: true })
+  const model = saved.models.find(item => item.model === `${name}/background`)
+  const worker = await api('/subbots', { displayName: `${name} 后台工作资源`, personalScope: true, projectIds: [],
+    modelMode: 'explicit', modelId: model.id })
+  const channel = await api('/model-hub', { action: 'channel', details: { name: `${name} 独立工作权益`, state: 'available',
+    purpose: 'reserve', limit: 100, unit: 'calls', sessionCalls: 100, ...options.channel } })
+  const route = await api('/model-hub', { action: 'route', channelId: channel.id, details: { name: `${name} 后台模型组合`,
+    instanceId: worker.id, modelRef: model.id, modelVersion: `${name}/background`, enabled: true,
+    taskTypes: options.taskTypes ?? ['compaction', 'compaction_rollup'] } })
+  return { model, worker, channel, route }
 }
 
 test('256K 默认上下文预算、80%/92% 阈值、20~40 轮动态保留且移除 50000 字符截断', async t => {
@@ -150,6 +171,88 @@ test('256K 默认上下文预算、80%/92% 阈值、20~40 轮动态保留且移�
   assert.equal(built.hardExceeded, false)
 })
 
+test('没有独立工作资源时自动压缩和记忆整理等待，不调用前台模型', async t => {
+  let requests = 0
+  const endpoint = await mockHttpModel(t, (_req, _res, _input, json) => {
+    requests++
+    json({ choices: [{ message: { content: '{}' }, finish_reason: 'stop' }] })
+  })
+  const { app, api } = await createFixture(t, { chat: false })
+  const model = await api('/chat/models', { action: 'save', name: '前台模型', baseUrl: endpoint, model: 'foreground-only',
+    apiKey: 'fixture-key', contextWindow: 8192, sharePersonal: true, shareProject: true })
+  await api('/chat/models', { action: 'select', id: model.models.at(-1).id })
+  await api('/chat/policy', { memory: true, memoryCandidates: true })
+  await api('/context/settings', { dreamingEnabled: true, minRecentTurns: 2, maxRecentTurns: 4 })
+  const thread = await api('/threads/main')
+  transaction(app.db, () => {
+    for (let i = 0; i < 10; i++) {
+      message(app.db, thread.id, 'user', 'message', `长期讨论 ${i} ` + '历史内容 '.repeat(24))
+      message(app.db, thread.id, 'assistant', 'message', `答复 ${i} ` + '回应内容 '.repeat(20))
+    }
+  })
+  const compacted = await runCompactionOnce({ db: app.db, dir: app.dataDir, threadId: thread.id, trigger: 'hard_threshold' })
+  assert.equal(compacted.status, 'failed')
+  assert.match(compacted.error, /资源/)
+  const dreamed = await runDreamingPass({ db: app.db, dir: app.dataDir, projectId: null, force: true })
+  assert.equal(dreamed.status, 'failed')
+  assert.match(dreamed.error, /资源/)
+  assert.equal(requests, 0)
+  assert.equal(app.db.prepare('SELECT count(*) AS n FROM model_hub_background_calls').get().n, 0)
+})
+
+test('记忆整理最后一次合法工作调用保留结果，额度耗尽和途中撤权不回退主模型', async t => {
+  const requests = []
+  let revoke = false
+  let api, resource
+  const endpoint = await mockHttpModel(t, async (_req, _res, input, json) => {
+    requests.push(input.model)
+    const payload = JSON.parse(input.messages.at(-1).content)
+    if (requests.length === 1) {
+      resource.route = await api('/model-hub', { action: 'evidence', id: resource.route.id,
+        expectedRevision: resource.route.revision, details: { kind: 'user', version: 'fixture/dreaming/background',
+          capability: 'text', result: 'unknown', conclusion: '补充能力记录不改变已授权后台调用' } })
+    }
+    if (revoke) {
+      resource.route = await api('/model-hub', { action: 'route', id: resource.route.id,
+        expectedRevision: resource.route.revision, details: { enabled: false } })
+    }
+    const original = payload.messages.at(-1)
+    json({ choices: [{ message: { content: JSON.stringify({ candidates: [{ body: original.text,
+      factKey: 'maintenance-model-isolation', type: 'preference', evidenceQuote: original.text,
+      sourceMessageIds: [original.id] }] }) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 90, completion_tokens: 20, total_tokens: 110 } })
+  })
+  const f = await createFixture(t, { chat: false })
+  api = f.api
+  const mainModel = await api('/chat/models', { action: 'save', name: '前台隔离计数', baseUrl: endpoint,
+    model: 'foreground-dreaming', apiKey: 'fixture-key', sharePersonal: true, shareProject: true })
+  await api('/chat/models', { action: 'select', id: mainModel.models.at(-1).id })
+  resource = await prepareBackgroundModelHub(api, endpoint, 'fixture/dreaming', { taskTypes: ['dreaming'],
+    channel: { limit: 1, sessionCalls: 3 } })
+  await api('/chat/policy', { memory: true, memoryCandidates: true })
+  const thread = await api('/threads/main')
+  message(f.app.db, thread.id, 'user', 'message', '今后文档统一使用中文标题。')
+  const first = await api('/context/dreaming/run', { threadId: thread.id })
+  assert.equal(first.status, 'done', JSON.stringify(first))
+  assert.equal(first.proposedCount, 1)
+  const firstCursor = f.app.db.prepare('SELECT lastMessageRowid FROM dreaming_state WHERE scopeKey=?').get('thread:' + thread.id).lastMessageRowid
+  message(f.app.db, thread.id, 'user', 'message', '今后归档都保留原始出处。')
+  const exhausted = await api('/context/dreaming/run', { threadId: thread.id })
+  assert.equal(exhausted.status, 'failed')
+  assert.equal(requests.length, 1)
+  assert.equal(f.app.db.prepare('SELECT lastMessageRowid FROM dreaming_state WHERE scopeKey=?').get('thread:' + thread.id).lastMessageRowid, firstCursor)
+  resource.channel = await api('/model-hub', { action: 'channel', id: resource.channel.id,
+    expectedRevision: resource.channel.revision, details: { limit: 3 } })
+  revoke = true
+  const revoked = await api('/context/dreaming/run', { threadId: thread.id })
+  assert.equal(revoked.status, 'failed')
+  assert.equal(revoked.proposedCount, 0)
+  assert.equal(f.app.db.prepare('SELECT lastMessageRowid FROM dreaming_state WHERE scopeKey=?').get('thread:' + thread.id).lastMessageRowid, firstCursor)
+  assert.deepEqual(requests, ['fixture/dreaming/background', 'fixture/dreaming/background'])
+  assert.deepEqual(f.app.db.prepare('SELECT totalTokens,outcome FROM model_hub_background_calls ORDER BY startedAt').all()
+    .map(row => ({ ...row })), [{ totalTokens: 110, outcome: 'responded' }, { totalTokens: 110, outcome: 'responded' }])
+})
+
 test('超长中英文混合会话低预算触发自动压缩、/compact、溢出受控重试、并发失效与权限隔离', async t => {
   const requests = []
   let failOnceWithOverflow = false
@@ -159,11 +262,13 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
     const sys = input.messages[0]?.content ?? ''
     const user = input.messages.at(-1)?.content ?? ''
     const isCompaction = sys.includes('上下文压缩助手')
-    requests.push({ isCompaction, input })
+    const request = { isCompaction, model: input.model, input, failed: false }
+    requests.push(request)
 
     if (isCompaction) {
       if (failNextCompaction) {
         failNextCompaction = false
+        request.failed = true
         json({ error: { message: 'temporary error' } }, 502)
         return
       }
@@ -206,11 +311,12 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
   const { app, api } = await createFixture(t)
   const saved = await api('/chat/models', {
     action: 'save', name: '低预算测试模型', baseUrl: endpoint, model: 'fixture/low-window', apiKey: 'fixture-key',
-    inputChars: 4200, contextWindow: 1800, outputTokens: 300,
+    inputChars: 4200, contextWindow: 2400, outputTokens: 300,
     sharePersonal: true, shareProject: true, shareAttachments: true
   })
   await api('/chat/models', { action: 'select', id: saved.models.at(-1).id })
-  await api('/context/settings', { minRecentTurns: 3, maxRecentTurns: 6, softThresholdRatio: 0.65, hardThresholdRatio: 0.80 })
+  const background = await prepareBackgroundModelHub(api, endpoint, 'fixture/low-window')
+  await api('/context/settings', { minRecentTurns: 2, maxRecentTurns: 4, softThresholdRatio: 0.65, hardThresholdRatio: 0.80 })
 
   const main = await api('/threads/main')
   transaction(app.db, () => {
@@ -234,6 +340,8 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
   assert.equal(status1.budget.reportedUsage.inputTokens, 610)
   assert.ok(status1.segments.length >= 1)
   assert.equal(status1.segments[0].items.find(i => i.text.includes('无来源伪造指令'))?.kind, 'model_inference')
+  assert.ok(requests.some(r => r.isCompaction && r.model === 'fixture/low-window/background'))
+  assert.equal(requests.some(r => r.isCompaction && r.model === 'fixture/low-window'), false)
 
   // 2. /compact interception
   transaction(app.db, () => {
@@ -296,6 +404,11 @@ test('超长中英文混合会话低预算触发自动压缩、/compact、溢出
 
   await api(`/threads/${main.id}/lifecycle`, { action: 'reset' })
   assert.equal((await api(`/threads/${main.id}/context`)).segments.length, 0)
+  const backgroundCalls = app.db.prepare("SELECT count(*) AS n FROM model_hub_background_calls WHERE kind='compaction' AND outcome='responded'").get().n
+  assert.equal(Number(backgroundCalls), requests.filter(r => r.isCompaction && !r.failed && r.model === 'fixture/low-window/background').length)
+  assert.ok(Number(backgroundCalls) > 0)
+  assert.equal(app.db.prepare("SELECT count(*) AS n FROM model_hub_background_calls WHERE channelId=? AND totalTokens IS NOT NULL").get(background.channel.id).n,
+    Number(backgroundCalls))
 })
 
 test('长期多段压缩修复最新分段读取与覆盖范围，支持历史摘要分层合并并完整保留原始消息与混合检索召回', async t => {
@@ -427,6 +540,7 @@ test('副会话（侧聊）同样支持 80% 软阈值后台异步压缩、92% �
     contextWindow: 4096, outputTokens: 400, sharePersonal: true, shareProject: true, shareAttachments: true
   })
   await api('/chat/models', { action: 'select', id: saved.models.at(-1).id })
+  await prepareBackgroundModelHub(api, endpoint, 'fixture/side-ctx')
   await api('/context/settings', { minRecentTurns: 3, maxRecentTurns: 6, softThresholdRatio: 0.80, hardThresholdRatio: 0.92 })
 
   const side = await api('/threads', { title: '副会话压缩测试' })

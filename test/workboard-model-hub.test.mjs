@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { connect } from 'node:net'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { startServer } from '../server/index.ts'
+import { message } from '../server/tasks/index.ts'
 
 async function eventually(read, ready, message) {
   let value
@@ -64,9 +66,9 @@ async function fixture(t, decision) {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
   await open()
-  async function api(path, body, status = 200) {
+  async function api(path, body, status = 200, method = body ? 'POST' : 'GET') {
     const response = await fetch('http://127.0.0.1:' + app.server.address().port + '/api/v1' + path, {
-      method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + app.auth.cfg.ownerToken,
+      method, headers: { Authorization: 'Bearer ' + app.auth.cfg.ownerToken,
         'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined
     })
     const result = await response.json()
@@ -370,9 +372,13 @@ test('计算回执推进多步计划，坏 JSON 能修复，伪造完成保留�
   await f.hub({ action: 'evidence', id: route.id, expectedRevision: route.revision, details: { ...source, publishedAt: new Date().toISOString() } }, 409)
   assert.equal((await f.hub({ action: 'choose', details: { complexity: 'critical', capabilities: ['tools'] } })).selected, null)
   const criterion = '计算 1+2 = 3'
+  const toolCriterion = '本次工具回执含精确分数'
   const create = async title => {
-    const item = await f.work({ action: 'create', details: { title, objective: title, criteria: [criterion], steps: [
-      { id: 'calc', title: '计算', acceptance: criterion }, { id: 'check', title: '核对', acceptance: criterion, dependsOn: ['calc'] }
+    const item = await f.work({ action: 'create', details: { title, objective: title, criteria: [criterion, toolCriterion], acceptanceChecks: [
+      { criterion: toolCriterion, kind: 'tool', tool: 'utility_calculate', matches: [{ path: '/fraction', equals: '3' }] }
+    ], steps: [
+      { id: 'calc', title: '计算', acceptance: criterion }, { id: 'check', title: '核对', acceptance: criterion, dependsOn: ['calc'] },
+      { id: 'evidence', title: '核对实际工具结果', acceptance: toolCriterion, dependsOn: ['calc'] }
     ] } })
     return f.work({ action: 'authorize', id: item.id, expectedRevision: item.revision, autoVerify: true })
   }
@@ -385,7 +391,7 @@ test('计算回执推进多步计划，坏 JSON 能修复，伪造完成保留�
   await f.tick()
   const done = await f.work({ action: 'get', id: good.id })
   assert.equal(done.state, 'completed')
-  assert.equal(done.progress.verified, 2)
+  assert.equal(done.progress.verified, 3)
   assert.match(done.details.steps[0].evidence, /宿主计算回执/)
   assert.equal(done.receipts.filter(r => r.kind === 'tool').length, 2)
   assert.equal(attempts, 3)
@@ -400,6 +406,286 @@ test('计算回执推进多步计划，坏 JSON 能修复，伪造完成保留�
   assert.match(pending.waitReason, /缺少对应/)
   assert.equal(f.calls.filter(c => c.model === 'main-fixture').length, 0)
   assert.equal((await f.hub({ action: 'list' })).channels[0].observed.calls, 4)
+})
+
+test('客观验收未通过时复用原任务和工作区自动续接，无进展则跨重启保持等待', async t => {
+  let toolAttempts = 0
+  let recoverySucceeds = true
+  const f = await fixture(t, request => {
+    if (request.model === 'main-fixture') return { action: 'reply', text: '收到' }
+    const messages = request.messages
+    if (messages.some(message => message.role === 'tool')) return { action: 'reply', text: '已完成计算并补充验收证据' }
+    toolAttempts++
+    const repair = JSON.stringify(messages).includes('只修复未通过项')
+    return { native: true, tool: 'utility_calculate', arguments: JSON.stringify({ expression: repair && recoverySucceeds ? '2+2' : '1+2' }) }
+  })
+  await f.install(['workboard', 'model-hub'])
+  const nativeModel = await f.save('tool-recovery-fixture', { structured: false, tools: true })
+  const worker = await f.api('/subbots', { displayName: '自动验收续接', rolePrompt: '执行并补齐客观验收证据',
+    modelMode: 'explicit', modelId: nativeModel, permissions: { allowedTools: ['utility_calculate'] } })
+  const channel = await f.hub({ action: 'channel', details: { name: '验收续接资源', state: 'available', limit: 30, unit: 'calls' } })
+  await f.hub({ action: 'route', channelId: channel.id, details: { name: '验收续接组合', instanceId: worker.id,
+    modelRef: nativeModel, modelVersion: 'tool-recovery-fixture', enabled: true } })
+  const baselineCriterion = '计算 1+2 = 3'
+  const criterion = '计算结果须为 4'
+  const draft = await f.work({ action: 'create', details: { title: '自动补齐计算证据', objective: '计算 1+2 和 2+2 并提供工具回执',
+    requiredTools: ['utility_calculate'],
+    criteria: [baselineCriterion, criterion], acceptanceChecks: [{ criterion, kind: 'tool', tool: 'utility_calculate',
+      matches: [{ path: '/fraction', equals: '4' }] }], steps: [
+      { id: 'preserve', title: '保留已核实计算', acceptance: baselineCriterion },
+      { id: 'repair', title: '补齐遗漏计算', acceptance: criterion, dependsOn: ['preserve'] }
+    ] } })
+  await f.work({ action: 'authorize', id: draft.id, expectedRevision: draft.revision,
+    autoVerify: true, autoRecover: true, autoArchive: true })
+  await f.tick()
+  const complete = await eventually(() => f.work({ action: 'get', id: draft.id }),
+    item => item.disposition === 'archived' && item.task?.status === 'completed', '自动验收未在原任务续接后完成')
+  assert.equal(complete.task.id, complete.taskId)
+  assert.equal(complete.state, 'archived')
+  assert.equal(complete.progress.verified, 2)
+  assert.match(complete.details.steps[0].evidence, /复核原运行/)
+  assert.deepEqual(complete.details.requiredTools, ['utility_calculate'])
+  assert.equal(f.calls.filter(call => call.model === 'main-fixture').length, 0)
+  assert.equal(toolAttempts, 2, '恢复只应执行遗漏的计算，不重复已成功的步骤')
+  assert.equal(f.app.db.prepare('SELECT count(*) AS n FROM runs WHERE taskId=?').get(complete.taskId).n, 2,
+    '恢复须在保留的原任务上仅创建一次补证运行')
+  assert.ok((await f.hub({ action: 'list' })).channels[0].observed.calls >= toolAttempts)
+
+  recoverySucceeds = false
+  const stalled = await f.work({ action: 'create', details: { ...draft.details, title: '修复仍缺少证据' } })
+  await f.work({ action: 'authorize', id: stalled.id, expectedRevision: stalled.revision,
+    autoVerify: true, autoRecover: true, autoArchive: true })
+  await f.tick()
+  const waiting = await eventually(() => f.work({ action: 'get', id: stalled.id }), item => Boolean(item.waitReason),
+    '无进展修复没有进入等待')
+  assert.equal(waiting.disposition, 'open')
+  assert.equal(waiting.state, 'awaiting_review')
+  assert.match(waiting.waitReason, /工具回执未满足指定结果字段/)
+  assert.ok(waiting.details.automation.lastRecoveryEvidence)
+  const runs = f.app.db.prepare('SELECT id,threadId FROM runs WHERE taskId=? ORDER BY rowid').all(waiting.taskId)
+  assert.equal(runs.length, 2, '初次执行和一次无进展修复应复用同一任务')
+  assert.equal(runs[0].threadId, runs[1].threadId, '自动续接须保留原工作会话')
+  const calls = f.calls.length
+  for (let i = 0; i < 3; i++) await f.tick()
+  await f.reopen()
+  for (let i = 0; i < 3; i++) await f.tick()
+  const stillWaiting = await f.work({ action: 'get', id: stalled.id })
+  assert.equal(f.app.db.prepare('SELECT count(*) AS n FROM runs WHERE taskId=?').get(waiting.taskId).n, 2)
+  assert.equal(f.calls.length, calls, '无新验收进展时不应继续消耗工作模型或主模型请求')
+  assert.equal(stillWaiting.waitReason, waiting.waitReason)
+  assert.equal(stillWaiting.details.automation.lastRecoveryEvidence, waiting.details.automation.lastRecoveryEvidence)
+})
+
+test('变更已托管事项所需工具会撤销原托管授权', async t => {
+  const f = await fixture(t)
+  await f.install(['workboard'])
+  let item = await f.work({ action: 'create', details: { title: '授权边界', objective: '执行计划',
+    criteria: ['返回结果'], requiredTools: ['utility_calculate'] } })
+  item = await f.work({ action: 'authorize', id: item.id, expectedRevision: item.revision })
+  const updated = await f.work({ action: 'update', id: item.id, expectedRevision: item.revision,
+    details: { requiredTools: ['local_files_write'] }, reason: '需要不同工具' })
+  assert.equal(updated.authorized, 0)
+  assert.deepEqual(updated.details.requiredTools, ['local_files_write'])
+})
+
+test('文档整理与结构化数据任务使用同一通用验收入口，真实产物通过后归档，错误正文保留待审', async t => {
+  let replacementScenario = false
+  let staleToolScenario = false
+  const f = await fixture(t, request => {
+    const prompt = request.messages.find(message => message.role === 'user').content
+    const payload = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1))
+    const task = JSON.parse(payload.currentUserRequest)
+    const objective = String(task.goal)
+    const repairing = objective.includes('只修复未通过项')
+    if (objective.includes('同次替换文档')) {
+      const count = (payload.toolResults ?? []).filter(receipt => receipt.tool === 'deliverable_create').length
+      if (count < 2) return { action: 'tool', tool: 'deliverable_create', arguments: JSON.stringify({ format: 'md', title: '日常摘要',
+        content: count ? '# 结论\n\n内容尚未核实。' : '# 结论\n\n本次核实三项资料。\n\n## 限制\n\n仅覆盖当前样本。' }) }
+      return { action: 'reply', text: '已生成同名替换版本，须以最新正文核对。' }
+    }
+    if (staleToolScenario && objective.includes('工具末次状态失败')) {
+      const count = (payload.toolResults ?? []).filter(receipt => receipt.tool === 'data_process').length
+      if (count === 0) return { action: 'tool', tool: 'data_process', arguments: JSON.stringify({
+        format: 'csv', data: 'item,amount\nA,2\nB,3', aggregate: { field: 'amount', op: 'sum' }
+      }) }
+      if (count === 1) return { action: 'tool', tool: 'data_process', arguments: JSON.stringify({
+        format: 'csv', data: 'item,amount\nA,2\nB,3', aggregate: { field: 'amount', op: 'count' }
+      }) }
+      return { action: 'reply', text: '第二次工具结果已返回，请检查最终回执。' }
+    }
+    if (replacementScenario && repairing && payload.toolResults?.length === 1 || !replacementScenario && !payload.toolResults?.length && objective.includes('结构化数据'))
+      return { action: 'tool', tool: 'data_process', arguments: JSON.stringify({
+      format: 'csv', data: 'item,amount\nA,2\nB,3', aggregate: { field: 'amount', op: 'sum' }
+    }) }
+    if (payload.toolResults?.length) return { action: 'reply', text: '已根据实际工具结果交接，正文仍须按原验收规则核对。' }
+    return { action: 'tool', tool: 'deliverable_create', arguments: JSON.stringify({ format: 'md', title: '日常摘要',
+      content: objective.includes('错误正文') || replacementScenario && repairing ? '# 结论\n\n内容尚未核实。' : '# 结论\n\n本次核实三项资料。\n\n## 限制\n\n仅覆盖当前样本。' }) }
+  })
+  await f.install(['workboard', 'model-hub'])
+  await f.api('/chat/policy', { homeContent: true })
+  const worker = await f.api('/subbots', { displayName: '通用日常执行', rolePrompt: '按当前任务和工具回执执行。',
+    modelMode: 'explicit', modelId: f.workerModel, permissions: { allowedTools: ['deliverable_create', 'data_process'] } })
+  const channel = await f.hub({ action: 'channel', details: { name: '普通工作资源', state: 'available', limit: 20, unit: 'calls' } })
+  await f.hub({ action: 'route', channelId: channel.id, details: { name: '同一工作模型', instanceId: worker.id,
+    modelRef: f.workerModel, modelVersion: 'worker-fixture', enabled: true } })
+  const create = async (objective, check, requiredTool) => {
+    const criterion = '产物须通过明确的内容和结构检查'
+    let item = await f.work({ action: 'create', details: { title: objective, objective, criteria: [criterion],
+      requiredTools: [requiredTool], acceptanceChecks: [{ ...check, criterion }],
+      steps: [{ id: 'produce', title: '执行并核对实际产物', acceptance: criterion }] } })
+    item = await f.work({ action: 'authorize', id: item.id, expectedRevision: item.revision, autoVerify: true, autoArchive: true })
+    await f.tick()
+    return item
+  }
+  const documentRule = { kind: 'deliverable', format: 'md', title: '日常摘要', contains: ['本次核实三项资料', '限制'], minimum: { headings: 2 } }
+  const doc = await create('整理日常资料文档', documentRule, 'deliverable_create')
+  const complete = await eventually(async () => {
+    const item = await f.work({ action: 'get', id: doc.id })
+    if (item.run?.status === 'failed') assert.fail('文档运行失败 · ' + JSON.stringify({ fixtureError: f.calls.at(-1)?.fixtureError, count: f.calls.length,
+      calls: f.calls.slice(-1).map(call => call.messages.at(-1)?.content),
+      messages: f.app.db.prepare('SELECT kind,text,data FROM messages WHERE threadId=? ORDER BY rowid DESC LIMIT 5').all(item.task.workThreadId) }).slice(0, 5000))
+    return item
+  }, item => item.disposition === 'archived', '真实文档未自动归档')
+  assert.equal(complete.task.status, 'completed')
+  assert.equal(complete.progress.verified, 1)
+  assert.match(complete.details.steps[0].evidence, /实际格式、内容及结构/)
+  const data = await create('核查结构化数据汇总', { kind: 'tool', tool: 'data_process', matches: [
+    { path: '/totalInputRows', equals: 2 }, { path: '/aggregate/value', equals: 5 }
+  ] }, 'data_process')
+  const dataDone = await eventually(() => f.work({ action: 'get', id: data.id }), item => item.disposition === 'archived', '结构化结果未自动归档')
+  assert.equal(dataDone.task.status, 'completed')
+  assert.match(dataDone.details.steps[0].evidence, /宿主工具实际结果/)
+  const bad = await create('整理错误正文文档', documentRule, 'deliverable_create')
+  const candidate = await eventually(() => f.work({ action: 'get', id: bad.id }), item => Boolean(item.waitReason), '错误正文没有保留待审')
+  assert.equal(candidate.task.status, 'awaiting_review')
+  assert.equal(candidate.disposition, 'open')
+  assert.equal(candidate.progress.verified, 0)
+  assert.ok(f.calls.every(call => call.model === 'worker-fixture'))
+  assert.equal((await f.hub({ action: 'list' })).channels[0].observed.calls, 6)
+
+  const sameRunReplacement = await create('同次替换文档：先生成合格摘要，再生成错误同名摘要。', documentRule, 'deliverable_create')
+  const latestDocument = await eventually(() => f.work({ action: 'get', id: sameRunReplacement.id }), item => Boolean(item.waitReason),
+    '同次运行的新错误同名文档不能被旧合格文档掩盖')
+  assert.equal(latestDocument.disposition, 'open')
+  assert.equal(latestDocument.task.status, 'awaiting_review')
+  assert.equal(f.app.db.prepare('SELECT count(*) n FROM deliverables WHERE taskId=?').get(latestDocument.task.id).n, 2)
+  assert.match(latestDocument.waitReason, /缺少满足指定内容和结构/)
+
+  staleToolScenario = true
+  const latestCriterion = '当前运行最后一次汇总须为五'
+  let staleTool = await f.work({ action: 'create', details: { title: '同次运行最后一次工具状态',
+    objective: '工具末次状态失败：先成功汇总，再运行错误汇总。', criteria: [latestCriterion],
+    requiredTools: ['data_process'], acceptanceChecks: [{ criterion: latestCriterion, kind: 'tool', tool: 'data_process',
+      matches: [{ path: '/aggregate/value', equals: 5 }] }] } })
+  staleTool = await f.work({ action: 'authorize', id: staleTool.id, expectedRevision: staleTool.revision,
+    autoVerify: true, autoArchive: true })
+  await f.tick()
+  const staleCandidate = await eventually(() => f.work({ action: 'get', id: staleTool.id }), item => Boolean(item.waitReason),
+    '同次运行的新失败工具结果不能被早先成功结果掩盖')
+  assert.equal(staleCandidate.disposition, 'open')
+  assert.equal(staleCandidate.task.status, 'awaiting_review')
+  assert.match(staleCandidate.waitReason, /工具回执未满足指定结果字段/)
+
+  // A newly produced bad replacement must not be hidden by the good document
+  // from a previous host-reviewed run of the same task.
+  replacementScenario = true
+  const docCriterion = '摘要须符合原始正文及结构要求', dataCriterion = '汇总须含两行且总和为五'
+  let replacement = await f.work({ action: 'create', details: { title: '补齐汇总时仍须核对新文档',
+    objective: '创建摘要并汇总两行数据，后续执行保持已验证的正文。', maxCalls: 12,
+    criteria: [docCriterion, dataCriterion], requiredTools: ['deliverable_create', 'data_process'], acceptanceChecks: [
+      { ...documentRule, criterion: docCriterion }, { criterion: dataCriterion, kind: 'tool', tool: 'data_process',
+        matches: [{ path: '/aggregate/value', equals: 5 }] }
+    ] } })
+  replacement = await f.work({ action: 'authorize', id: replacement.id, expectedRevision: replacement.revision,
+    autoVerify: true, autoRecover: true, autoArchive: true })
+  await f.tick()
+  const invalidReplacement = await eventually(() => f.work({ action: 'get', id: replacement.id }),
+    item => Boolean(item.waitReason), '错误替换不能被前轮已通过的旧文档掩盖')
+  assert.equal(invalidReplacement.disposition, 'open')
+  assert.equal(invalidReplacement.task.status, 'awaiting_review')
+  assert.match(invalidReplacement.waitReason, /缺少满足指定内容和结构/)
+  assert.equal(f.calls.filter(call => call.model === 'main-fixture').length, 0)
+})
+
+test('资料核查逐页面匹配原文与原始日期后自动归档，跨页混证、错日期和重复引用不能通过', async t => {
+  const origin = 'http://93.184.215.14', source = origin + '/terms', other = origin + '/other'
+  const publicationDate = new Date(Date.now() - 86400000).toISOString()
+  const quote = '本活动只适用于现有订阅用户。', otherQuote = '此项仅适用于另一渠道。'
+  const fetched = []
+  const proxy = createServer((req, res) => {
+    const url = new URL(req.url, origin)
+    fetched.push(url.pathname)
+    if (url.pathname === '/robots.txt') return res.writeHead(404).end()
+    const body = url.pathname === '/terms' ? quote : otherQuote
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end('<html><head><title>活动原始条款</title>' +
+      '<meta property="article:published_time" content="' + publicationDate + '"></head><body><article><h1>资格与限制</h1><p>' +
+      (body + ' 样本的资格和渠道限制须分别核实，不得以其他网页代替。').repeat(16) + '</p></article></body></html>')
+  }).listen(0, '127.0.0.1')
+  const sockets = new Set()
+  proxy.on('connect', (_req, socket, head) => {
+    const target = connect(proxy.address().port, '127.0.0.1')
+    sockets.add(socket)
+    socket.once('close', () => { sockets.delete(socket); target.destroy() })
+    target.once('error', () => socket.destroy())
+    target.once('connect', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head.length) target.write(head)
+      socket.pipe(target).pipe(socket)
+    })
+  })
+  await once(proxy, 'listening')
+  t.after(() => new Promise(resolve => {
+    for (const socket of sockets) socket.destroy()
+    proxy.closeAllConnections(); proxy.close(resolve)
+  }))
+  const f = await fixture(t, request => {
+    const prompt = request.messages.find(message => message.role === 'user').content
+    const payload = JSON.parse(prompt.slice(prompt.indexOf('\n{') + 1))
+    const task = JSON.parse(payload.currentUserRequest)
+    if (!payload.toolResults?.length) return { action: 'tool', tool: 'web__read_many',
+      arguments: JSON.stringify({ urls: [source, other], maxChars: 3000 }) }
+    assert.ok(payload.toolResults.some(receipt => receipt.ok && JSON.stringify(receipt.result).includes(quote)))
+    return { action: 'reply', text: '已核对当次条款及原始日期，来源 ' + source + (task.goal.includes('重复引用') ? ' 重复 ' + source : '') }
+  })
+  await f.install(['workboard', 'model-hub'])
+  const web = (await f.api('/chat/plugins')).plugins.find(plugin => plugin.id === 'web')
+  await f.api('/chat/plugins', { action: 'configure', id: 'web', config: { proxy: 'environment',
+    proxyUrl: 'http://127.0.0.1:' + proxy.address().port } })
+  await f.api('/chat/plugins', { action: 'activate', id: 'web', digest: web.current.digest, allowNetwork: true })
+  const worker = await f.api('/subbots', { displayName: '通用资料核查', modelMode: 'explicit', modelId: f.workerModel,
+    permissions: { allowedTools: [], allowedPlugins: ['web'] } })
+  const channel = await f.hub({ action: 'channel', details: { name: '资料工作资源', state: 'available', unit: 'calls', limit: 12 } })
+  await f.hub({ action: 'route', channelId: channel.id, details: { name: '资料核查组合', instanceId: worker.id,
+    modelRef: f.workerModel, modelVersion: 'worker-fixture', enabled: true } })
+  const create = async (name, claim) => {
+    const criterion = '当次成功读取且引用的条款、原文和日期均须匹配'
+    let item = await f.work({ action: 'create', details: { title: name, objective: name + '；实际读取 ' + source + ' 和 ' + other,
+      criteria: [criterion], requiredTools: ['web__read_many'], acceptanceChecks: [{ criterion, kind: 'sources', claims: [claim] }],
+      steps: [{ id: 'verify', title: '读取并核查条款', acceptance: criterion }] } })
+    item = await f.work({ action: 'authorize', id: item.id, expectedRevision: item.revision, autoVerify: true, autoArchive: true })
+    await f.tick()
+    return item
+  }
+  const good = await create('核查正确来源', { url: source, quote, publishedAt: publicationDate })
+  const complete = await eventually(() => f.work({ action: 'get', id: good.id }), item => item.disposition === 'archived', '来源任务未自动归档')
+  assert.equal(complete.task.status, 'completed')
+  assert.equal(complete.progress.verified, 1)
+  for (const [name, claim] of [
+    ['跨页混证', { url: source, quote: otherQuote, publishedAt: publicationDate }],
+    ['错误日期', { url: source, quote, publishedAt: new Date(Date.now() - 172800000).toISOString() }],
+    ['重复引用', { url: source, quote, publishedAt: publicationDate }]
+  ]) {
+    const item = await create(name, claim)
+    const pending = await eventually(() => f.work({ action: 'get', id: item.id }), item => Boolean(item.waitReason), name + '没有被拒绝')
+    assert.equal(pending.task.status, 'awaiting_review')
+    assert.equal(pending.disposition, 'open')
+    assert.equal(pending.progress.verified, 0)
+    assert.match(pending.waitReason, /来源原文、日期或实际引用不匹配/)
+  }
+  assert.ok(fetched.includes('/terms') && fetched.includes('/other'))
+  assert.ok(f.calls.every(call => call.model === 'worker-fixture'))
+  assert.equal(f.calls.length, 8)
+  assert.equal((await f.hub({ action: 'list' })).channels[0].observed.calls, 8)
 })
 
 test('岗位日程和 Workboard 共用渠道请求限额，自然周期重置后恢复且重启保留计量', async t => {
@@ -429,6 +715,320 @@ test('岗位日程和 Workboard 共用渠道请求限额，自然周期重置后
   await eventually(readRole, result => result.runs.length === 2, '自然日重置未恢复工作模型')
   assert.equal(f.calls.length, 3)
   assert.ok(f.calls.every(c => c.model === 'worker-fixture'))
+})
+
+test('岗位通过自有成长工具按真实错误试用知识和提示资产，自动采纳或回退，保持岗位隔离与重启记录', async t => {
+  let f
+  const occurrences = new Map()
+  const runCounts = new Map()
+  f = await fixture(t, request => {
+    const system = request.messages.find(m => m.role === 'system')?.content ?? ''
+    const name = system.includes('档案格式岗') ? '档案格式岗' : '监督参数岗'
+    const role = f.app.db.prepare("SELECT * FROM subbot_roles WHERE json_extract(details,'$.name')=?").get(name)
+    const running = f.app.db.prepare("SELECT id FROM automation_occurrences WHERE scheduleId=? AND status='running' ORDER BY rowid DESC LIMIT 1").get(role.scheduleId)
+    let state = occurrences.get(running.id)
+    if (!state) {
+      const run = (runCounts.get(name) ?? 0) + 1
+      runCounts.set(name, run)
+      state = { run, step: 0 }
+      occurrences.set(running.id, state)
+    }
+    const step = state.step++
+    if (state.run === 3 && step < 2) {
+      if (!step) return { action: 'tool', tool: 'subbot_role_improve', arguments: JSON.stringify({ action: 'inspect' }) }
+      const candidate = f.app.db.prepare("SELECT id FROM experience_records WHERE botId=? AND stage='candidate'").get(role.botId)
+      const baseline = f.app.db.prepare('SELECT occurrenceId FROM subbot_role_runs WHERE botId=? AND roleRevision=? ORDER BY finishedAt DESC LIMIT 1').get(role.botId, role.revision)
+      return { action: 'tool', tool: 'subbot_role_improve', arguments: JSON.stringify({ action: 'propose', experienceId: candidate.id,
+        baselineId: baseline.occurrenceId, expectedRevision: role.revision,
+        patch: name === '档案格式岗' ? { knowledge: ['结构化档案正文须用合法 JSON 数组传入 data_process。'] } : { prompt: '继续保留原有参数，观察是否有改善。' },
+        metric: 'tool_reliability', validation: '同岗位同模型下原失败工具取得真实成功，保留成功工具和来源质量。' }) }
+    }
+    const toolStep = state.run === 3 ? 2 : 0
+    if (step !== toolStep) return { action: 'reply', text: '据本轮实际工具回执报告档案或监督状态，失败时不声称完成。' }
+    if (name === '档案格式岗') {
+      const correct = system.includes('结构化档案正文须用合法 JSON 数组传入 data_process。')
+      return { action: 'tool', tool: 'data_process', arguments: JSON.stringify({ format: 'json', data: correct ? '[{"count":3}]' : '{bad-json' }) }
+    }
+    return { action: 'tool', tool: 'utility_calculate', arguments: JSON.stringify({ expression: '(2+' }) }
+  })
+  const schedule = { triggerKind: 'interval', triggerConfig: { intervalMs: 10000 }, notifyPolicy: 'silent' }
+  const create = (name, tools) => f.role({ action: 'create', modelId: f.workerModel,
+    details: { name, mission: name + '独立处理日常任务', workflow: ['检查输入并执行已授权工具'], deliverable: '真实状态与工具依据',
+      criteria: ['实际回执与报告一致'], tools }, schedule })
+  const archive = await create('档案格式岗', ['data_process'])
+  const monitor = await create('监督参数岗', ['utility_calculate'])
+  const get = bot => f.role({ action: 'get', botId: bot.bot.id })
+  const run = async count => {
+    await f.tick(11000)
+    await eventually(() => get(archive), state => state.runs.length >= count, '档案岗位未完成日程')
+    return eventually(() => get(monitor), state => state.runs.length >= count, '监督岗位未完成日程')
+  }
+  await run(1)
+  const baseline = await run(2)
+  assert.ok(baseline.experiences.some(e => e.stage === 'candidate'))
+  await run(3)
+  const trial = await get(archive)
+  assert.deepEqual(trial.role.details.trial.assets, ['knowledge'])
+  assert.ok(trial.role.details.knowledge.some(k => k.includes('合法 JSON 数组')))
+  await f.reopen()
+  await run(4)
+  const adopted = await get(archive), reverted = await get(monitor)
+  assert.ok(adopted.experiences.some(e => e.stage === 'adopted'))
+  assert.equal(adopted.runs[0].failedTools, 0)
+  assert.equal(adopted.runs[0].successfulTools, 1)
+  assert.ok(reverted.experiences.some(e => e.stage === 'reverted'))
+  assert.equal(reverted.role.details.prompt, undefined)
+  assert.deepEqual(reverted.role.details.knowledge, [])
+  assert.deepEqual(adopted.role.details.workflow, ['检查输入并执行已授权工具'])
+  assert.deepEqual(adopted.role.details.criteria, ['实际回执与报告一致'])
+  assert.ok(f.calls.every(c => c.model === 'worker-fixture'))
+  assert.ok(f.app.db.prepare("SELECT count(*) AS n FROM messages WHERE kind='tool' AND json_extract(data,'$.tool')='subbot_role_improve' AND json_extract(data,'$.ok')=1").get().n >= 4)
+  for (const bot of [archive, monitor]) {
+    const state = await get(bot)
+    await f.role({ action: 'pause', botId: bot.bot.id, expectedRevision: state.role.revision })
+  }
+})
+
+test('岗位委派复用原生工作组合和任务板，实际补丁验收后才能试用，失败及篡改产物保持候选', async t => {
+  let f
+  const occurrences = new Map(), runCounts = new Map()
+  f = await fixture(t, request => {
+    const system = request.messages.find(m => m.role === 'system')?.content ?? ''
+    const name = system.includes('格式修复岗') ? '格式修复岗' : '格式阻塞岗'
+    const role = f.app.db.prepare("SELECT * FROM subbot_roles WHERE json_extract(details,'$.name')=?").get(name)
+    const running = f.app.db.prepare("SELECT id FROM automation_occurrences WHERE scheduleId=? AND status='running' ORDER BY rowid DESC LIMIT 1").get(role.scheduleId)
+    let state = occurrences.get(running.id)
+    if (!state) {
+      state = { run: (runCounts.get(name) ?? 0) + 1, step: 0 }
+      runCounts.set(name, state.run); occurrences.set(running.id, state)
+    }
+    const step = state.step++, assets = JSON.parse(role.details)
+    if (state.run >= 3 && !step && !assets.knowledge.length) {
+      const experience = f.app.db.prepare("SELECT id,trialMetricsJson FROM experience_records WHERE botId=? AND stage='candidate' ORDER BY updatedAt DESC LIMIT 1").get(role.botId)
+      const development = JSON.parse(experience.trialMetricsJson || '{}').roleDevelopment
+      const baselineId = development?.baselineId ?? f.app.db.prepare('SELECT occurrenceId FROM subbot_role_runs WHERE botId=? AND roleRevision=? ORDER BY finishedAt DESC LIMIT 1').get(role.botId, role.revision).occurrenceId
+      return { action: 'tool', tool: 'subbot_role_improve', arguments: JSON.stringify({
+        action: development ? 'propose' : 'delegate', experienceId: experience.id, baselineId, expectedRevision: role.revision,
+        metric: 'tool_reliability', validation: '原失败工具使用经专业验收的知识补丁成功，并保留岗位验收与权限。',
+        // A direct model-authored patch must never bypass the delegated file.
+        patch: { knowledge: ['未经核验的内联补丁不可采纳'] },
+        patchPath: name === '格式修复岗' ? 'format-good.json' : 'format-missing.json',
+        task: { objective: '为' + name + '修复结构化资料参数方法，输出只含 knowledge:string[] 的岗位补丁；保留实际交付路径。',
+          complexity: 'routine', criteria: [], maxCalls: 4, routeId: nativeRoute.id }
+      }) }
+    }
+    const toolStep = state.run >= 3 && !assets.knowledge.length ? 1 : 0
+    if (step === toolStep) return { action: 'tool', tool: 'data_process', arguments: JSON.stringify({ format: 'json',
+      data: system.includes('结构化资料必须使用合法 JSON 数组') ? '[{"count":3}]' : '{bad-json' }) }
+    return { action: 'reply', text: '根据实际工具回执交接，未验收的专业改进保持候选。' }
+  })
+  await f.install(['workboard', 'model-hub'])
+  const root = await mkdtemp(join(tmpdir(), 'maoqiu-role-delegate-'))
+  const workspace = join(root, 'workspace'), home = join(root, 'native')
+  await mkdir(workspace); await mkdir(join(home, 'profiles', 'acp'), { recursive: true })
+  await writeFile(join(home, 'profiles', 'acp', 'cordis.patch.yml'), '[]\n')
+  await f.api('/chat/policy', { readRoots: [workspace] })
+  // This local protocol fixture exercises real Tasks -> connector -> ACP ->
+  // communication bridge -> file verification. It is not commercial inference.
+  const native = String.raw`
+    const {createInterface}=require('node:readline'),{randomUUID}=require('node:crypto');
+    const {writeFileSync}=require('node:fs'),{join}=require('node:path'),{spawnSync}=require('node:child_process');
+    const send=x=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...x})+'\n');
+    const options={configOptions:[{id:'model',category:'model',type:'select',currentValue:'work-mini',options:[{value:'work-mini',name:'work-mini'}]}]};
+    for await(const line of createInterface({input:process.stdin})){
+      const q=JSON.parse(line),p=q.params??{},reply=result=>send({id:q.id,result});
+      if(q.method==='initialize')reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{resume:true}}});
+      if(q.method==='session/new')reply({sessionId:randomUUID(),...options});
+      if(q.method==='session/resume')reply({sessionId:p.sessionId,...options});
+      if(q.method==='session/set_config_option')reply(options);
+      if(q.method==='session/prompt'){
+        const text=p.prompt.filter(c=>c.type==='text').map(c=>c.text).join('\n');
+        const path=text.includes('格式修复岗')?'format-good.json':'format-missing.json';
+        if(path==='format-good.json')writeFileSync(join(process.cwd(),path),JSON.stringify({knowledge:['结构化资料必须使用合法 JSON 数组，再调用 data_process。']}));
+        const m=/向小毛球报告：node "([^"]+)" "([^"]+)" POST (\/runs\/[^ ]+\/communication)/.exec(text);
+        if(!m)throw Error('Missing production communication grant');
+        const report=spawnSync(process.execPath,[m[1],m[2],'POST',m[3],JSON.stringify({kind:'delivery',text:'专业任务保留实际文件交付路径；宿主须读取核验。',paths:[path],requestId:randomUUID()})],{encoding:'utf8',windowsHide:true});
+        if(report.status!==0)throw Error(report.stderr||report.stdout);
+        send({method:'session/update',params:{sessionId:p.sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'专业任务已交接，等待宿主核验。'}}}});
+        reply({stopReason:'end_turn'});
+      }
+    }`
+  const config = join(root, 'connector.json')
+  await writeFile(config, JSON.stringify({ url: 'ws://127.0.0.1:' + f.app.server.address().port + '/api/v1/node',
+    nodeId: 'local', stateDir: join(root, 'node'), instances: [{ id: 'role-specialist', name: '岗位专业工作者',
+      adapterKey: 'dsh', workspaceRef: workspace, env: { DSH_HOME: home }, command: process.execPath,
+      args: ['--input-type=commonjs', '-e', '(async()=>{' + native + '})()'] }] }))
+  const child = spawn(process.execPath, ['connector/index.ts', config], { windowsHide: true,
+    env: { ...process.env, NODE_TOKEN: f.app.auth.cfg.nodes.local }, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+  const exited = once(child, 'exit')
+  t.after(async () => {
+    if (child.connected) child.disconnect()
+    await Promise.race([exited, delay(2000)])
+    if (child.exitCode === null && child.signalCode === null) child.kill()
+    await exited
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  })
+  await eventually(() => f.api('/instances'), rows => rows.some(i => i.id === 'role-specialist' && i.online), '专业原生实例未连接')
+  const channel = await f.hub({ action: 'channel', details: { name: '岗位专业资源', state: 'available', unit: 'runs', limit: 2 } })
+  const registration = await f.hub({ action: 'provision_native', channelId: channel.id, details: { instanceId: 'role-specialist' } })
+  const nativeRoute = registration.route
+  const create = async name => {
+    const bot = await f.api('/subbots', { displayName: name, rolePrompt: '检查结构化资料参数', modelMode: 'explicit', modelId: f.workerModel,
+      permissions: { allowedTools: ['data_process'], allowDelegate: true, allowedDelegateIds: ['role-specialist'] } })
+    const role = await f.role({ action: 'create', botId: bot.id, expectedBotRevision: bot.revision, modelId: f.workerModel,
+      details: { name, mission: name + '独立整理结构化资料', workflow: ['核对参数并整理资料'], deliverable: '真实数据处理结果',
+        criteria: ['报告与实际工具结果一致'], tools: ['data_process'] },
+      schedule: { triggerKind: 'interval', triggerConfig: { intervalMs: 10000 }, notifyPolicy: 'silent' } })
+    await f.api('/automations/schedules/' + role.schedule.id, { expectedRevision: role.schedule.revision, allowDelegate: true }, 200, 'PATCH')
+    return role
+  }
+  const good = await create('格式修复岗'), bad = await create('格式阻塞岗')
+  const get = role => f.role({ action: 'get', botId: role.bot.id })
+  const run = async count => {
+    await f.tick(11000)
+    for (const role of [good, bad]) await eventually(() => get(role), view => view.runs.length >= count, '岗位日程未结束 · ' + role.role.details.name)
+  }
+  await run(1); await run(2); await run(3)
+  const development = role => f.app.db.prepare("SELECT id,trialMetricsJson FROM experience_records WHERE botId=? AND json_extract(trialMetricsJson,'$.roleDevelopment.itemId') IS NOT NULL").get(role.bot.id)
+  const goodExperience = development(good), badExperience = development(bad)
+  const goodItemId = JSON.parse(goodExperience.trialMetricsJson).roleDevelopment.itemId
+  const badItemId = JSON.parse(badExperience.trialMetricsJson).roleDevelopment.itemId
+  const completed = await eventually(() => f.work({ action: 'get', id: goodItemId }), item => item.disposition === 'archived', '实际岗位补丁未通过专业任务验收')
+  const blocked = await eventually(() => f.work({ action: 'get', id: badItemId }), item => Boolean(item.waitReason), '缺失补丁未阻止专业任务验收')
+  assert.equal(completed.task.status, 'completed')
+  assert.equal(blocked.disposition, 'open')
+  assert.equal(blocked.task.status, 'awaiting_review')
+  for (const role of [good, bad]) assert.equal((await get(role)).role.details.trial, undefined)
+  const file = join(workspace, 'format-good.json'), original = await readFile(file, 'utf8')
+  await writeFile(file, '{"knowledge":["宿主验收之后被替换的内容"]}')
+  await run(4)
+  const tampered = await get(good), rejected = await get(bad)
+  assert.equal(tampered.role.details.trial, undefined)
+  assert.deepEqual(tampered.role.details.knowledge, [])
+  assert.equal(rejected.role.details.trial, undefined)
+  assert.deepEqual(rejected.role.details.knowledge, [])
+  assert.ok(rejected.experiences.every(e => e.stage === 'candidate'))
+  const growthErrors = f.app.db.prepare("SELECT json_extract(data,'$.error') AS error FROM messages WHERE kind='tool' AND json_extract(data,'$.tool')='subbot_role_improve' AND json_extract(data,'$.ok')=0").all().map(row => row.error)
+  assert.ok(growthErrors.some(error => error.includes('岗位补丁与本次验收的实际文件不一致')))
+  assert.ok(growthErrors.some(error => error.includes('尚未通过宿主客观验收')))
+  await writeFile(file, original)
+  await run(5)
+  const trial = await get(good)
+  assert.deepEqual(trial.role.details.trial.assets, ['knowledge'])
+  assert.ok(trial.role.details.knowledge[0].includes('合法 JSON 数组'))
+  assert.ok(!JSON.stringify(trial.role.details).includes('未经核验的内联补丁'))
+  await f.reopen()
+  await run(6)
+  const adopted = await get(good), stillBlocked = await get(bad)
+  assert.ok(adopted.experiences.some(e => e.stage === 'adopted'))
+  assert.equal(adopted.runs[0].failedTools, 0)
+  assert.equal(adopted.runs[0].successfulTools, 1)
+  assert.deepEqual(stillBlocked.role.details.knowledge, [])
+  assert.ok(stillBlocked.experiences.every(e => e.stage === 'candidate'))
+  assert.equal(f.app.db.prepare("SELECT count(*) AS n FROM model_hub_runs WHERE routeId=?").get(nativeRoute.id).n, 2)
+  assert.equal(f.app.db.prepare("SELECT count(*) AS n FROM tasks WHERE instanceId='role-specialist'").get().n, 2)
+  assert.ok(f.calls.every(call => call.model === 'worker-fixture'))
+  assert.ok(f.calls.every(call => !call.fixtureError), '所有模拟上游请求均须正常处理，不能由fixture异常替代岗位错误')
+  assert.equal(f.app.db.prepare("SELECT count(*) AS n FROM experience_records WHERE skillId IS NOT NULL").get().n, 0)
+  for (const role of [good, bad]) {
+    const current = await get(role)
+    await f.role({ action: 'pause', botId: role.bot.id, expectedRevision: current.role.revision })
+  }
+})
+
+test('岗位仅在轮次间按授权资源替代，同轮多请求共用run额度且独立渠道会话不串算，跨模型试用及压缩重启保留岗位资产', async t => {
+  let f
+  const occurrences = new Map(), contexts = []
+  let count = 0
+  f = await fixture(t, request => {
+    const system = request.messages.find(m => m.role === 'system')?.content ?? ''
+    if (system.includes('上下文压缩助手')) return { plain: JSON.stringify({ topic: '结构化资料工作记录',
+      brief: '保留实际历史；岗位配置由独立档案提供，不从摘要重建。', userIntent: '核对档案',
+      decisions: [], constraints: [], importantFacts: [], unresolvedQuestions: [], taskRefs: [], recentState: '已整理', items: [] }) }
+    const role = f.app.db.prepare("SELECT * FROM subbot_roles WHERE json_extract(details,'$.name')='资源替代岗位'").get()
+    const running = f.app.db.prepare("SELECT id FROM automation_occurrences WHERE scheduleId=? AND status='running' ORDER BY rowid DESC LIMIT 1").get(role.scheduleId)
+    let state = occurrences.get(running.id)
+    if (!state) { state = { run: ++count, step: 0, models: [] }; occurrences.set(running.id, state) }
+    state.models.push(request.model)
+    contexts.push({ run: state.run, model: request.model, system })
+    const step = state.step++
+    if (state.run === 3 && !step) {
+      const candidate = f.app.db.prepare("SELECT id FROM experience_records WHERE botId=? AND stage='candidate'").get(role.botId)
+      const baseline = f.app.db.prepare('SELECT occurrenceId FROM subbot_role_runs WHERE botId=? AND roleRevision=? ORDER BY finishedAt DESC LIMIT 1').get(role.botId, role.revision)
+      return { action: 'tool', tool: 'subbot_role_improve', arguments: JSON.stringify({ action: 'propose', experienceId: candidate.id,
+        baselineId: baseline.occurrenceId, expectedRevision: role.revision, patch: { knowledge: ['原有岗位知识：金额单位为元。', '结构化资料必须使用合法 JSON 数组。'] },
+        metric: 'tool_reliability', validation: '须与同模型基线比较，跨模型成功不能证明资产有效。' }) }
+    }
+    if (step === (state.run === 3 ? 1 : 0)) return { action: 'tool', tool: 'data_process', arguments: JSON.stringify({ format: 'json',
+      data: system.includes('结构化资料必须使用合法 JSON 数组。') ? '[{"amount":3}]' : '{bad-json' }) }
+    return { action: 'reply', text: '按实际数据处理回执报告；保留失败与缺失。' }
+  })
+  await f.install(['workboard', 'model-hub'])
+  const alternate = await f.save('worker-alternate-fixture')
+  const addRoute = async (modelId, model, name, purpose, limit, unit = 'calls', sessionCalls = null) => {
+    const worker = await f.api('/subbots', { displayName: name, rolePrompt: '后台工作资源', modelMode: 'explicit', modelId })
+    const channel = await f.hub({ action: 'channel', details: { name, state: 'available', purpose, limit, unit, sessionCalls } })
+    const route = await f.hub({ action: 'route', channelId: channel.id, details: { name, instanceId: worker.id,
+      modelRef: modelId, modelVersion: model, enabled: true } })
+    return { route, channel }
+  }
+  const first = await addRoute(f.workerModel, 'worker-fixture', '优先资源 A', 'opportunity', 3, 'runs')
+  const second = await addRoute(alternate, 'worker-alternate-fixture', '备用资源 B', 'reserve', 30, 'calls', 5)
+  const assets = { workflow: ['按原有工作流核对资料'], knowledge: ['原有岗位知识：金额单位为元。'],
+    channels: [{ name: '既有资料来源', url: 'https://example.org/approved' }], skills: ['workboard/workboard'] }
+  const created = await f.role({ action: 'create', modelId: f.workerModel, details: { name: '资源替代岗位',
+    mission: '独立处理结构化资料', deliverable: '真实数据核对记录', criteria: ['报告与实际回执一致'], tools: ['data_process'], ...assets,
+    resourceRoutes: [{ routeId: first.route.id, modelId: f.workerModel }, { routeId: second.route.id, modelId: alternate }] },
+    schedule: { triggerKind: 'interval', triggerConfig: { intervalMs: 10000 }, notifyPolicy: 'silent' } })
+  const get = () => f.role({ action: 'get', botId: created.bot.id })
+  const run = async n => { await f.tick(11000); return eventually(get, data => data.runs.length >= n, '岗位资源日程未完成第 ' + n + ' 轮') }
+  await run(1); await run(2)
+  const trial = await run(3)
+  assert.deepEqual(trial.role.details.trial.assets, ['knowledge'])
+  assert.equal((await f.hub({ action: 'list' })).channels.find(c => c.id === first.channel.id).observed.calls, 7)
+  assert.equal(f.app.db.prepare('SELECT count(DISTINCT sourceId) AS n FROM model_hub_background_calls WHERE channelId=?').get(first.channel.id).n, 3)
+  const switched = await run(4)
+  assert.equal(switched.runs[0].failedTools, 0)
+  assert.equal(switched.runs[0].successfulTools, 1)
+  assert.ok(switched.experiences.some(e => e.stage === 'reverted'), '跨模型成功不能被当作岗位资产改善而采纳')
+  assert.ok(!switched.experiences.some(e => e.stage === 'adopted'))
+  assert.deepEqual(switched.role.details.knowledge, assets.knowledge)
+  assert.equal(contexts.find(c => c.run === 4).model, 'worker-alternate-fixture')
+  for (const state of occurrences.values()) assert.equal(new Set(state.models).size, 1, '同一运行不能切换工作模型')
+  const bot = await f.api('/subbots/' + created.bot.id)
+  assert.equal(bot.modelId, f.workerModel, '替代资源不改岗位 Bot 固定模型配置')
+  assert.equal((await f.api('/chat/models')).activeId, f.mainModel)
+  const workThreadId = switched.schedule.workThreadId
+  await f.api('/context/settings', { minRecentTurns: 2, maxRecentTurns: 4, autoRecall: false, compactionModelId: alternate })
+  for (let i = 0; i < 8; i++) {
+    message(f.app.db, workThreadId, 'user', 'message', '历史资料核查 ' + i + '，该消息不包含岗位专业资产。')
+    message(f.app.db, workThreadId, 'assistant', 'message', '保留本次历史事实 ' + i + '，专业岗位配置独立存储。')
+  }
+  const compacted = await f.api('/threads/' + workThreadId + '/context/compact', {})
+  assert.equal(compacted.status, 'done', JSON.stringify(compacted))
+  assert.ok(compacted.segment.segmentId)
+  const compactionCalls = f.app.db.prepare("SELECT count(*) AS n FROM model_hub_background_calls WHERE threadId=? AND kind='compaction' AND outcome='responded'").get(workThreadId).n
+  assert.ok(compactionCalls > 0, '压缩须实际调用独立工作资源并记账')
+  await f.reopen()
+  assert.ok((await f.api('/threads/' + workThreadId + '/context')).segments.length > 0)
+  const restarted = await run(5)
+  assert.equal(restarted.role.botId, created.bot.id)
+  assert.equal(restarted.schedule.workThreadId, workThreadId)
+  for (const key of ['workflow', 'knowledge', 'channels', 'skills']) assert.deepEqual(restarted.role.details[key], assets[key])
+  const after = contexts.find(c => c.run === 5)
+  for (const value of [assets.workflow[0], assets.knowledge[0], assets.channels[0].url, assets.skills[0]]) assert.ok(after.system.includes(value))
+  assert.ok(!after.system.includes('结构化资料必须使用合法 JSON 数组。'))
+  const channelB = (await f.hub({ action: 'list' })).channels.find(c => c.id === second.channel.id)
+  assert.equal(channelB.observed.calls, 5, '渠道B仅统计自身两轮岗位及压缩请求，不继承渠道A的七次会话调用')
+  await f.hub({ action: 'channel', id: channelB.id, expectedRevision: channelB.revision, details: { state: 'disabled' } })
+  const calls = f.calls.length
+  await f.tick(11000)
+  await eventually(() => f.app.db.prepare('SELECT lastError FROM automation_schedules WHERE id=?').get(created.schedule.id).lastError,
+    error => Boolean(error), '无授权替代资源时应保存等待理由')
+  assert.equal(f.calls.length, calls)
+  assert.ok(f.calls.every(c => c.model !== 'main-fixture' && !c.fixtureError))
+  const paused = await get()
+  await f.role({ action: 'pause', botId: created.bot.id, expectedRevision: paused.role.revision })
 })
 
 test('自动专项探测只按授权间隔消耗额度，禁止对停用渠道探测并保留失败依据', async t => {

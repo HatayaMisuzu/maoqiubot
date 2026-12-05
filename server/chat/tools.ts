@@ -17,6 +17,8 @@ import { pluginsSkillsTools } from './tools/plugins-skills.ts'
 import { workbenchTools } from './tools/workbench.ts'
 import { subbotsTeamsTools } from './tools/subbots-teams.ts'
 import { workPlanningTools } from './tools/work-planning.ts'
+import { roleGrowthTools } from './tools/role-growth.ts'
+import { modelEvidenceTools } from './tools/model-evidence.ts'
 
 export { chatPolicy, saveChatPolicy, type Core, type DesktopBridge, type ToolServices }
 
@@ -188,6 +190,8 @@ const tools: Tool[] = [
   ...pluginsSkillsTools,
   ...workbenchTools,
   ...workPlanningTools,
+  ...roleGrowthTools,
+  ...modelEvidenceTools,
   ...discoveryTools,
   ...subbotsTeamsTools
 ]
@@ -228,6 +232,8 @@ function subbotEntryAuthorized(c: Core, entry: RegisteredTool<Core>): boolean {
   const perms = c.principal?.subbotPermissions
   if (!perms || forbiddenSubbotTools.has(entry.name)) return false
   if (c.principal?.allowedToolsOverride && !c.principal.allowedToolsOverride.has(entry.name)) return false
+  // Enabling a persistent role's growth authorizes only its own bounded asset proposals.
+  if (entry.name === 'subbot_role_improve' || entry.name === 'model_hub_record_evidence') return entry.allowed?.(c) !== false
   const pluginId = (entry as RegisteredTool<Core> & { pluginId?: string }).pluginId
   if (pluginId) return perms.allowedPlugins.includes(pluginId)
   return perms.allowedTools.includes(entry.name)

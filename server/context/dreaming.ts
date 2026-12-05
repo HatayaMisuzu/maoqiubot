@@ -4,7 +4,9 @@ import { memoryFact } from '../home/index.ts'
 import { modelSettings, selectedModel } from '../chat/model-settings.ts'
 import { effectiveDataSharing } from '../chat/principal.ts'
 import { compatibleProvider } from '../chat/compatible.ts'
-import { codexChat, type ChatProvider } from '../chat/provider.ts'
+import { type ChatProvider } from '../chat/provider.ts'
+import { hubBackgroundBinding, assertHubBackgroundBinding, beginHubBackgroundWork, finishHubBackgroundCall } from '../workbench/model-hub.ts'
+import { normalizeUsage } from './budget.ts'
 import { chatPolicy } from '../chat/tools.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { contextSettings } from './settings.ts'
@@ -44,25 +46,33 @@ function parseDreamingCandidates(raw: unknown): any[] {
   return []
 }
 
-function resolveDreamingProvider(dir: string, projectId: string | null, providerOverride?: ChatProvider, modelId?: string) {
+function resolveDreamingProvider(db: DatabaseSync, dir: string, projectId: string | null, providerOverride?: ChatProvider,
+  modelId?: string, plugins?: PluginHost, pinnedHub?: ReturnType<typeof hubBackgroundBinding> | null) {
   const settings = contextSettings(dir)
   const activeId = modelSettings(dir).activeId
-  const targetId = modelId || settings.compactionModelId || activeId
+  let hub: ReturnType<typeof hubBackgroundBinding> | null = null
+  let reason = ''
+  const preferred = modelId || (settings.compactionModelId !== activeId ? settings.compactionModelId : null) || undefined
+  if (!providerOverride) try { hub = pinnedHub === undefined
+    ? hubBackgroundBinding(db, dir, plugins, { projectId, modelId: preferred, taskType: 'dreaming' }) : pinnedHub }
+  catch (error) { reason = (error as Error).message }
+  const targetId = providerOverride ? modelId || settings.compactionModelId || activeId : hub?.modelRef ?? ''
   let config: ReturnType<typeof selectedModel> = null
   try {
-    if (!providerOverride && !targetId.startsWith('plugin:')) config = selectedModel(dir, targetId)
+    if (!providerOverride && hub) config = selectedModel(dir, hub.modelRef)
   } catch {
-    return { provider: null, shareAttachments: false, snapshot: '' }
+    return { provider: null, shareAttachments: false, snapshot: '', hub, reason: '工作资源配置不可用' }
   }
   const sharing = effectiveDataSharing({
-    provider: providerOverride ? 'fixture' : targetId.startsWith('plugin:') ? 'plugin' : config ? 'configured' : 'codex',
+    provider: providerOverride ? 'fixture' : config ? 'configured' : 'unknown',
     model: config?.model
   })
   const allowed = projectId ? sharing.shareProject && (!chatPolicy(dir).personalInProject || sharing.sharePersonal) : sharing.sharePersonal
   return {
-    provider: allowed ? providerOverride ?? (config ? compatibleProvider(config) : codexChat) : null,
+    provider: allowed ? providerOverride ?? (config ? compatibleProvider(config) : null) : null,
     shareAttachments: sharing.shareAttachments,
-    snapshot: JSON.stringify([targetId, config, sharing, allowed])
+    snapshot: JSON.stringify([targetId, config, sharing, allowed, hub?.signature ?? null]), hub,
+    reason: reason || '当前工作资源未获准访问该范围历史'
   }
 }
 
@@ -99,7 +109,7 @@ export async function runDreamingPass(params: {
     return { scopeKey, scannedMessages: 0, proposedCount: 0, skippedDuplicate: 0, skippedSensitive: 0,
       status: 'failed', error: '记忆整理仅可读取指定范围中毛球的真实用户留言', candidateIds: [] }
   }
-  const resolved = resolveDreamingProvider(dir, projectId, providerOverride, params.modelId)
+  const resolved = resolveDreamingProvider(db, dir, projectId, providerOverride, params.modelId, params.plugins)
   const cursorRow = one(db, 'SELECT * FROM dreaming_state WHERE scopeKey=?', scopeKey)
   const lastRowid = Number(cursorRow?.lastMessageRowid ?? 0)
   const limit = Math.max(4, Math.min(80, params.limit ?? 30))
@@ -128,7 +138,7 @@ export async function runDreamingPass(params: {
   }
 
   if (!resolved.provider) {
-    const err = '当前整理模型未获准访问该范围历史'
+    const err = resolved.reason
     db.prepare(`
       INSERT INTO dreaming_state(scopeKey, lastMessageRowid, lastRunAt, lastStatus, lastError, extractedCount)
       VALUES(?,?,?,'failed',?,0)
@@ -156,16 +166,21 @@ export async function runDreamingPass(params: {
       scope: projectId ? { projectId } : { personal: true },
       messages: safeMessages.map(m => ({ id: String(m.id), threadId: String(m.threadId), createdAt: String(m.createdAt), text: String(m.text).slice(0, 1200) }))
     })
-    params.onModelCall?.()
-    const output = await resolved.provider.generate(dreamingPrompt + '\n' + payload, [], {
-      plain: true,
-      systemOverride: dreamingPrompt,
-      tools: [],
-      signal
-    })
+    const call = resolved.hub ? beginHubBackgroundWork(db, dir, params.plugins, { projectId, modelId: resolved.hub.modelRef,
+      taskType: 'dreaming', sourceId: 'dreaming:' + scopeKey + ':' + id(), threadId: params.threadId ?? null, signature: resolved.hub.signature }) : null
+    let output: unknown
+    try {
+      params.onModelCall?.()
+      output = await resolved.provider.generate(dreamingPrompt + '\n' + payload, [], {
+        plain: true, systemOverride: dreamingPrompt, tools: [], signal, maxRetries: 0
+      })
+      finishHubBackgroundCall(db, call, normalizeUsage((output as { usage?: unknown })?.usage)?.totalTokens ?? null)
+    } catch (error) { finishHubBackgroundCall(db, call, null, error); throw error }
     signal?.throwIfAborted()
     if (params.isCurrent && !params.isCurrent()) throw new Error('计划已修改，原记忆整理轮次已中止')
-    if (resolveDreamingProvider(dir, projectId, providerOverride, params.modelId).snapshot !== resolved.snapshot || !chatPolicy(dir).memory)
+    if (resolved.hub) assertHubBackgroundBinding(db, dir, params.plugins, { projectId, modelId: resolved.hub.modelRef,
+      routeId: resolved.hub.routeId, taskType: 'dreaming', signature: resolved.hub.signature })
+    if (resolveDreamingProvider(db, dir, projectId, providerOverride, params.modelId, params.plugins, resolved.hub).snapshot !== resolved.snapshot || !chatPolicy(dir).memory)
       throw new Error('记忆整理期间模型或资料授权已变化')
 
     const rawCandidates = parseDreamingCandidates(output).slice(0, 12)

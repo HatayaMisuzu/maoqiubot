@@ -313,6 +313,7 @@ export function subbotWorker(
     if (managed && (!runId || !assertHubRun(db, dir, runId, opts.plugins)))
       fail('托管会话须使用已预留的工作资源，原现场已保留', 409)
     const { resolved, provider, config, model, plainTextOnly } = resolveProviderForSubbot(subbot)
+    if (!managed && config) assertUnmanagedBackgroundModel(db, thread.projectId ?? null, resolved.effectiveModelId)
     let policy = chatPolicy(dir)
 
     // Effective data sharing intersection
@@ -378,6 +379,29 @@ export function subbotWorker(
     const progress = ensureExecutionProgress(checkpoint.progress)
     const webSources = new Map<string, { url: string; title: string; retrievedAt: string; body?: string }>()
     const webDestinations = new Set<string>()
+    const captureWeb = (result: any) => {
+      const pages = Array.isArray(result?.results) ? result.results : [result]
+      for (const page of pages) {
+        if (page?.error) continue
+        for (const link of Array.isArray(page?.links) ? page.links : []) {
+          if (typeof link?.url === 'string') webDestinations.add(link.url)
+        }
+      }
+      for (const ref of Array.isArray(result?.references) ? result.references : []) {
+        if (typeof ref?.id !== 'string' || typeof ref.url !== 'string' || typeof ref.title !== 'string' || typeof ref.retrievedAt !== 'string') continue
+        webDestinations.add(ref.url)
+        const page = pages.find((page: any) => page?.id === ref.id && !page.error)
+        if (!webSources.get(ref.id)?.body || typeof page?.body === 'string') webSources.set(ref.id, { ...ref, body: page?.body })
+      }
+    }
+    // Only successful receipts from this exact user message are rehydrated.
+    // Resuming a paused turn retains discovered URLs without granting an
+    // unrelated task or an older conversation's destinations.
+    for (const row of db.prepare(`SELECT data FROM messages WHERE threadId=? AND kind='tool'
+      AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.ok')=1
+      AND json_extract(data,'$.tool') IN ('web__search','web__read','web__read_many') ORDER BY rowid`).all(thread.id, current.id)) {
+      captureWeb(JSON.parse(String(row.data)).result)
+    }
     const remainingDurationMs = Math.max(0, limits.durationMs - previousElapsed)
     const deadline = turnStarted + remainingDurationMs
     const deadlineTimer = Number.isFinite(remainingDurationMs)
@@ -398,7 +422,7 @@ export function subbotWorker(
 
     const check = () => {
       if (managed && runId) assertHubRun(db, dir, runId, opts.plugins)
-      else if (instructionOrigin !== 'user_direct' && config)
+      else if (config)
         assertUnmanagedBackgroundModel(db, thread.projectId ?? null, effectiveModelId)
       if (performance.now() >= deadline) abort.abort(Object.assign(new Error('小毛球单轮执行超出时长上限'), { status: 408 }))
       abort.signal.throwIfAborted()
@@ -515,9 +539,9 @@ export function subbotWorker(
       const evidence = { replyTo: current.id, tool, step, fingerprint: sig, executorId: subbotId, ...(runId ? { runId } : {}) }
       try {
         const call = toolCall(core, tool, args)
-        if (managed && (call.confirm || ['bot_memory_manage','home_record_save','home_record_update',
-          'bot_message_send','task_delegate','deliverable_create','deliverable_update','document_convert'].includes(tool)))
-          fail('托管任务仅可先提交候选结果，正式写入须另行核对', 403)
+        // Managed work uses the same effective tool, file and approval permissions
+        // as other delegated work. Objective acceptance below decides completion;
+        // resource metering must not revoke an otherwise authorized operation.
         let parsedArgs: Record<string, unknown> = {}
         try { parsedArgs = JSON.parse(args) } catch {}
         const scopeKey = approvalTurnScopeKey(tool, thread.projectId ?? null, subbotId)
@@ -569,6 +593,9 @@ export function subbotWorker(
             save(out)
             return out
           })
+        }
+        if (tool === 'web__search' || tool === 'web__read' || tool === 'web__read_many') {
+          captureWeb(result)
         }
         progress.actualExecutions++
         const emptyResult = isEmptyToolResult(tool, result)

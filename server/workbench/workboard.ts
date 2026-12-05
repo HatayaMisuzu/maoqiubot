@@ -1,7 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/index.ts'
 import { control, delegate, getThread, reviewDelivery } from '../tasks/index.ts'
-import { calculate } from '../chat/daily.ts'
 import { pauseGoal, resumeGoal, stopGoal } from '../goals/index.ts'
 import { checkDelivery } from '../chat/delivery.ts'
 import { chatPolicy } from '../chat/tools/shared.ts'
@@ -9,6 +8,8 @@ import { modelSettings } from '../chat/model-settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { chooseModelHubRoute, recordHubVerifiedRun, reserveHubRun } from './model-hub.ts'
 import { body, instant, option, str, strings, whole } from './inputs.ts'
+import { calculationCriterion, canAutoVerify, evaluateWorkAcceptance, parseWorkAcceptanceChecks, workEvidenceBlocker,
+  workAcceptanceScope, type WorkAcceptanceCheck } from './acceptance.ts'
 
 type Step = { id: string, title: string, dependsOn: string[], executor: string, acceptance: string,
   state: 'todo' | 'doing' | 'verified' | 'cancelled', evidence: string }
@@ -16,7 +17,9 @@ type Plan = { title: string, objective: string, notes: string, next: string, ste
   dependsOn: string[], kind: 'task' | 'memo' | 'idea', complexity: 'routine' | 'complex' | 'critical',
   taskType: string, capabilities: string[], constraints: string[], instanceId: string,
   routeId: string, maxCalls: number, contextTokens: number, allowPaid: boolean,
-  automation?: { instances: string[] | null, verify: boolean } }
+  requiredTools?: string[],
+  acceptanceChecks: WorkAcceptanceCheck[],
+  automation?: { instances: string[] | null, verify: boolean, archive?: boolean, recover?: boolean, lastRecoveryEvidence?: string } }
 type Item = {
   id: string, projectId: string | null, originThreadId: string, taskId: string | null, goalId: string | null,
   disposition: 'open' | 'paused' | 'archived' | 'cancelled', authorized: number, revision: number, priority: number,
@@ -45,6 +48,7 @@ function validateDeps(graph: Map<string, string[]>, root: string) {
 const optional = (value: unknown, caption: string, max = 1600) => value == null || value === '' ? '' : str(value, caption, max)
 function parsePlan(input: Record<string, any>, owner: boolean, old?: Plan): Plan {
   const d = { ...old, ...input }
+  const criteria = strings(d.criteria, '验收条件')
   if (d.steps !== undefined && (!Array.isArray(d.steps) || d.steps.length > 30)) fail('步骤须为有效列表')
   const steps: Step[] = (d.steps ?? []).map((raw: unknown) => {
     const s = body(raw, '步骤')
@@ -65,10 +69,11 @@ function parsePlan(input: Record<string, any>, owner: boolean, old?: Plan): Plan
   return {
     title: str(d.title, '事项标题', 200), objective: optional(d.objective, '执行目标', 3800),
     notes: optional(d.notes, '备注'), next: optional(d.next, '下一步', 750), steps,
-    criteria: strings(d.criteria, '验收条件'), dependsOn: strings(d.dependsOn, '事项依赖'),
+    criteria, acceptanceChecks: parseWorkAcceptanceChecks(d.acceptanceChecks, criteria), dependsOn: strings(d.dependsOn, '事项依赖'),
     kind: option(d.kind ?? 'task', ['task', 'memo', 'idea'], '事项类型'),
     complexity: option(d.complexity ?? 'routine', ['routine', 'complex', 'critical'], '任务复杂度'),
     taskType: optional(d.taskType, '任务类型', 60), capabilities: strings(d.capabilities, '所需能力', 12, 70),
+    requiredTools: strings(d.requiredTools, '必要工具', 30, 120),
     constraints: strings(d.constraints, '执行限制'), instanceId: optional(d.instanceId, '指定执行者', 160),
     routeId: optional(d.routeId, '指定资源组合', 160),
     maxCalls: whole(d.maxCalls ?? 8, '任务调用预算', 1, 1000),
@@ -77,19 +82,10 @@ function parsePlan(input: Record<string, any>, owner: boolean, old?: Plan): Plan
   }
 }
 
-// A calculation criterion names the input as well as the expected exact result.
-function calculationCriterion(criterion: string) {
-  const match = /^计算\s+(.+?)\s*=\s*(-?\d+(?:\/\d+)?)$/.exec(criterion)
-  if (!match) return null
-  try {
-    return calculate(match[1]).fraction === match[2] ? { expression: match[1], fraction: match[2] } : null
-  } catch { return null }
-}
-
 function preservesAuthorization(old: Plan, next: Plan) {
   if (next.allowPaid && !old.allowPaid || next.maxCalls > old.maxCalls) return false
   const execution = (d: Plan) => [d.objective, d.next, d.criteria, d.dependsOn, d.kind, d.complexity, d.taskType,
-    d.capabilities, d.constraints, d.instanceId, d.routeId, d.contextTokens,
+    d.capabilities, d.requiredTools ?? [], d.constraints, d.instanceId, d.routeId, d.contextTokens, d.acceptanceChecks ?? [],
     d.steps.map(s => [s.id, s.title, s.dependsOn, s.executor, s.acceptance, s.state === 'cancelled'])]
   return JSON.stringify(execution(old)) === JSON.stringify(execution(next))
 }
@@ -97,7 +93,7 @@ function preservesAuthorization(old: Plan, next: Plan) {
 function taskSummary(db: DatabaseSync, item: Item) {
   const task = item.taskId && one(db, 'SELECT id,status,instanceId,workThreadId FROM tasks WHERE id=? AND projectId IS ?', item.taskId, item.projectId)
   const goal = item.goalId && one(db, 'SELECT id,status,executorBotId,workThreadId FROM goals WHERE id=? AND projectId IS ?', item.goalId, item.projectId)
-  const run = task && one(db, 'SELECT id,status,createdAt,nativeRunId FROM runs WHERE taskId=? ORDER BY rowid DESC LIMIT 1', item.taskId)
+  const run = task && one(db, 'SELECT id,status,createdAt,nativeRunId,instanceId FROM runs WHERE taskId=? ORDER BY rowid DESC LIMIT 1', item.taskId)
   const linked = task || goal || null
   const active = run && ['queued', 'running', 'waiting_input', 'dispatching', 'cancelling', 'uncertain'].includes(String(run.status))
   const display = item.disposition === 'cancelled' && active ? run.status :
@@ -176,6 +172,7 @@ function dispatch(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item
     ...candidate?.params, instanceId: manual ?? candidate!.route.details.instanceId, originThreadId: item.originThreadId,
     projectId: item.projectId, goal: d.objective, doneWhen: d.criteria, constraints: [
       ...d.constraints, ...(candidate?.route.details.restrictions ? [candidate.route.details.restrictions] : []),
+      ...(d.acceptanceChecks?.length ? ['客观验收规则（须产生实际工具、文件或原生命令回执） · ' + JSON.stringify(d.acceptanceChecks)] : []),
       ...(d.next ? ['下一步 · ' + d.next] : []), ...(plan.length ? ['剩余计划 · ' + plan.join('；').slice(0, 2500)] : [])
     ], priority: item.priority, coordination: 'off', routeReason: candidate?.reason ?? '用户手动选择',
   })
@@ -187,7 +184,7 @@ function dispatch(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item
   return { result, item: taskSummary(db, next) }
 }
 
-function continueWork(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item, input: Record<string, any>) {
+function continueWork(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item, input: Record<string, any>, automatic = false) {
   if (!chatPolicy(dir).task || !item.taskId || item.disposition !== 'open') fail('此事项当前无法续接', 409)
   const task = must(db, 'SELECT id,status,instanceId,workThreadId FROM tasks WHERE id=? AND projectId IS ?', item.taskId, item.projectId)
   const previous = must(db, `SELECT r.id,r.status,m.routeId,m.binding FROM runs r
@@ -204,18 +201,22 @@ function continueWork(db: DatabaseSync, dir: string, plugins: PluginHost, item: 
   let selected: ReturnType<typeof chooseModelHubRoute>['selected'] = null
   if (previous.routeId) {
     if (!plugins.hasFeature('model-hub')) fail('请先启用模型资源中心', 409)
-    const choice = chooseModelHubRoute(db, dir, { ...item.details, projectId: item.projectId, routeId: String(previous.routeId),
-      instanceId: String(task.instanceId), previousRunId: String(previous.id) }, at, plugins)
+    const consumed = Number(must(db, `SELECT count(*) AS n FROM model_hub_calls c JOIN runs r ON r.id=c.runId WHERE r.taskId=?`, task.id).n)
+    const remaining = item.details.maxCalls - consumed
+    if (automatic && remaining <= 0) fail('本任务已用尽授权调用预算，等待调整资源或预算', 409)
+    const choice = chooseModelHubRoute(db, dir, { ...item.details, ...(automatic ? { maxCalls: remaining } : {}),
+      projectId: item.projectId, routeId: String(previous.routeId), instanceId: String(task.instanceId), previousRunId: String(previous.id),
+      ...(automatic && item.details.automation?.instances ? { allowedInstances: new Set(item.details.automation.instances) } : {}) }, at, plugins)
     selected = choice.selected
     if (!selected) fail(choice.excluded[0]?.reason ?? '原工作组合不可用', 409)
     if (selected.binding !== previous.binding) fail('原工作会话的模型绑定已变化，请先核对现场', 409)
   } else return { reason: '请在原工作会话中续接手动派发的任务' }
   const result = delegate(db, dir, { ...selected.params, originThreadId: item.originThreadId, projectId: item.projectId,
     instanceId: task.instanceId, taskId: task.id, goal, coordination: 'off', routeReason: selected.reason })
-  reserveHubRun(db, result.runId, selected, at)
-  db.prepare('UPDATE workboard_items SET revision=revision+1,updatedAt=? WHERE id=?').run(now(), item.id)
+  reserveHubRun(db, result.runId, selected, at, automatic)
+  db.prepare('UPDATE workboard_items SET waitReason=NULL,revision=revision+1,updatedAt=? WHERE id=?').run(now(), item.id)
   const next = getItem(db, item.projectId, item.id)
-  recordEdit(db, next, 'owner', '续接原工作会话 · ' + goal)
+  recordEdit(db, next, automatic ? 'host' : 'owner', '续接原工作会话 · ' + goal)
   return { result, item: taskSummary(db, next) }
 }
 
@@ -295,10 +296,11 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
       !linkedNow && !['revoke', 'cancel', 'archive'].includes(input.action)))
     if (granted) {
       const verify = input.autoVerify === true
-      if (verify && (details.complexity !== 'routine' || details.allowPaid || !details.criteria.every(calculationCriterion) ||
+      if (verify && (!canAutoVerify(details.criteria, details.acceptanceChecks) ||
           details.steps.some(step => step.state !== 'cancelled' && !details.criteria.includes(step.acceptance))))
-        fail('自动验收仅支持无新增费用的常规任务，且每项条件须为“计算 表达式 = 精确分数”')
-      details.automation = { instances: actor === 'owner' ? null : [...(allowed ?? [])].filter(x => x !== 'main'), verify }
+        fail('自动验收须为每项条件及步骤指定可核对的计算、文件、交付物、来源、工具结果或命令规则')
+      details.automation = { instances: actor === 'owner' ? null : [...(allowed ?? [])].filter(x => x !== 'main'), verify,
+        archive: verify && input.autoArchive === true, recover: verify && input.autoRecover === true }
     } else if (authorized) details.automation = existing?.details.automation
     if (actor === 'main' && details.instanceId && !allowed?.has(details.instanceId)) fail('执行者不在当前授权范围', 403)
     if (actor === 'main' && authorized && details.allowPaid) fail('新增付费授权须由用户在任务板直接设置', 403)
@@ -321,8 +323,9 @@ export function advanceWorkboard(db: DatabaseSync, dir: string, plugins: PluginH
   if (!plugins.hasFeature('workboard')) return null
   if (one(db, "SELECT 1 FROM chat_jobs WHERE status IN ('queued','working') AND kind IN ('user_turn','subbot_turn') LIMIT 1")) return null
   const reviews = db.prepare(`SELECT w.id,w.projectId FROM workboard_items w JOIN tasks t ON t.id=w.taskId
-    WHERE w.authorized=1 AND w.disposition='open' AND t.status='awaiting_review'
-      AND json_extract(w.details,'$.automation.verify')=1 AND w.waitReason IS NULL
+    WHERE w.authorized=1 AND w.disposition='open' AND t.status IN ('awaiting_review','partial')
+      AND json_extract(w.details,'$.automation.verify')=1
+      AND (w.waitReason IS NULL OR json_extract(w.details,'$.automation.recover')=1)
     ORDER BY w.priority DESC,w.updatedAt LIMIT 10`).all()
   for (const row of reviews) inTransaction(db, () => {
     const item = getItem(db, row.projectId as string | null, String(row.id))
@@ -357,25 +360,48 @@ export function advanceWorkboard(db: DatabaseSync, dir: string, plugins: PluginH
 }
 
 function verifyRoutine(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item) {
-  const { task, run } = taskSummary(db, item)
-  if (!task || task.status !== 'awaiting_review' || !run || run.status !== 'completed') return
+  const { task: summary, run } = taskSummary(db, item)
+  if (!summary || !['awaiting_review', 'partial'].includes(String(summary.status)) || !run || run.status !== 'completed') return
+  const task = unpack(must(db, 'SELECT * FROM tasks WHERE id=? AND projectId IS ?', summary.id, item.projectId), ['brief', 'supervisionState'])
   const wait = (reason: string) => {
+    if (item.waitReason === reason) return
     db.prepare('UPDATE workboard_items SET waitReason=?,revision=revision+1,updatedAt=? WHERE id=?').run(reason, now(), item.id)
     recordEdit(db, getItem(db, item.projectId, item.id), 'host', reason)
   }
-  const receipts = db.prepare(`SELECT id,data FROM messages WHERE taskId=? AND threadId=? AND role='system' AND kind='tool'
-    AND json_extract(data,'$.runId')=? AND json_extract(data,'$.tool')='utility_calculate' AND json_extract(data,'$.ok')=1`)
-    .all(task.id, task.workThreadId, run.id).map(r => unpack(r, ['data']))
-  const checks = item.details.criteria.map(criterion => {
-    const expected = calculationCriterion(criterion)
-    const receipt = expected && receipts.find(r => r.data.expression === expected.expression && r.data.result?.fraction === expected.fraction)
-    return { criterion, met: Boolean(receipt), evidence: receipt ? '本次宿主计算回执 ' + receipt.id : '' }
-  })
+  const blocker = workEvidenceBlocker(db, task, String(run.id))
+  if (blocker) { wait(blocker); return }
+  const checks = evaluateWorkAcceptance(db, dir, task, run, item.details.criteria, item.details.acceptanceChecks ?? [])
+  const review = () => {
+    reviewDelivery(db, String(task.id), { runId: run.id, checks }, 'host')
+    db.prepare(`UPDATE messages SET data=json_set(data,'$.workboardScope',?) WHERE id=(
+      SELECT id FROM messages WHERE taskId=? AND threadId=? AND kind='review' AND role='system'
+      AND json_extract(data,'$.runId')=? AND json_extract(data,'$.source')='host' ORDER BY rowid DESC LIMIT 1)`)
+      .run(workAcceptanceScope(item.details), task.id, task.workThreadId, run.id)
+  }
   if (!checks.length || checks.some(c => !c.met)) {
-    wait('本次运行缺少对应的计算回执，等待核对')
+    if (item.details.automation?.recover && checks.length) {
+      const signature = JSON.stringify(checks.map(check => [check.criterion, check.met]))
+      // A completed execution with missing objective evidence is recoverable
+      // even when every check failed and no tool itself threw a retryable
+      // error. workEvidenceBlocker above has already stopped uncertain and
+      // unrecovered write failures; persist the exact evidence signature so
+      // an unchanged result cannot trigger an automatic loop.
+      if (signature !== item.details.automation.lastRecoveryEvidence) {
+        try {
+          if (task.status === 'awaiting_review') review()
+          continueWork(db, dir, plugins, item, { runId: run.id, reason: '保留原任务、工作区和已验证成果，只修复未通过项；不得重复已成功的写入或对外操作。' +
+            checks.filter(check => !check.met).map(check => check.criterion + '：' + check.evidence).join('；').slice(0, 1500) }, true)
+          const fresh = getItem(db, item.projectId, item.id)
+          fresh.details.automation!.lastRecoveryEvidence = signature
+          db.prepare('UPDATE workboard_items SET details=? WHERE id=?').run(JSON.stringify(fresh.details), item.id)
+          return
+        } catch (error) { wait((error as Error).message); return }
+      }
+    }
+    wait(checks.filter(check => !check.met).map(check => check.evidence).join('；').slice(0, 500) || '本次运行缺少对应的验收回执，等待核对')
     return
   }
-  try { reviewDelivery(db, String(task.id), { runId: run.id, checks }, 'host') }
+  try { review() }
   catch (e) {
     wait((e as Error).message)
     return
@@ -391,7 +417,9 @@ function verifyRoutine(db: DatabaseSync, dir: string, plugins: PluginHost, item:
       verified.add(step.id)
     }
   }
-  db.prepare('UPDATE workboard_items SET details=?,revision=revision+1,updatedAt=? WHERE id=?').run(JSON.stringify(details), now(), item.id)
-  recordEdit(db, getItem(db, item.projectId, item.id), 'host', '本次运行的宿主计算回执满足验收条件')
-  recordHubVerifiedRun(db, dir, String(run.id), plugins, 'tools')
+  db.prepare(`UPDATE workboard_items SET details=?,waitReason=NULL,disposition=?,revision=revision+1,updatedAt=? WHERE id=?`)
+    .run(JSON.stringify(details), details.automation?.archive ? 'archived' : 'open', now(), item.id)
+  recordEdit(db, getItem(db, item.projectId, item.id), 'host', '本次运行的实际回执满足全部客观验收条件' + (details.automation?.archive ? '，按授权自动归档' : ''))
+  if (item.details.criteria.every(calculationCriterion) || item.details.acceptanceChecks?.some(check => check.kind === 'tool'))
+    recordHubVerifiedRun(db, dir, String(run.id), plugins, 'tools')
 }

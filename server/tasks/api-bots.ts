@@ -53,7 +53,7 @@ export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
         checkQueuedInput(db,dir,cmd,JSON.parse(cmd.payload))
         if(!assertHubRun(db,dir,runId,plugins)){
           if(managedWorkThread(db,cmd.threadId))fail('请先核验托管会话的资源授权',409)
-          if(action==='delegate')assertUnmanagedBackgroundModel(db,cmd.projectId,cmd.profileId)
+          assertUnmanagedBackgroundModel(db,cmd.projectId,cmd.profileId)
         }
         if(JSON.stringify(selectedModel(dir,cmd.profileId))===snapshot)return
       }catch{}
@@ -116,7 +116,7 @@ export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
         hubCall=beginHubCall(db,dir,runId,plugins)
         if(!hubCall){
           if(managedWorkThread(db,cmd.threadId))fail('请先核验托管会话的资源授权',409)
-          if(action==='delegate')assertUnmanagedBackgroundModel(db,cmd.projectId,cmd.profileId)
+          assertUnmanagedBackgroundModel(db,cmd.projectId,cmd.profileId)
         }
         if(cmd.projectId)addProjectContext(db,cmd,rawText,true,Boolean(home),maxSpecChars)
         db.prepare("UPDATE commands SET status='sent' WHERE id=?").run(cmd.id)

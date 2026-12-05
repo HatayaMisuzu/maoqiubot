@@ -315,7 +315,7 @@ export function recallExperiencesForTask(
     .sort((a, b) => b.total - a.total)
     .slice(0, limit)
     .map(({ exp }) => {
-      const verified = exp.stage === 'adopted' || exp.stage === 'trial' || exp.verifiedCount > 0
+      const verified = exp.stage === 'adopted' || exp.verifiedCount > 0
       return {
         id: exp.id,
         scope: exp.scope,
@@ -325,7 +325,7 @@ export function recallExperiencesForTask(
         outcome: exp.outcome,
         stage: exp.stage,
         verified,
-        statusLabel: exp.stage === 'adopted' ? exp.botId ? '已验证的岗位方法' : '已验证并合并至 Skill' : verified ? '已验证经验' : '候选经验（尚未充分验证）',
+        statusLabel: exp.stage === 'adopted' ? exp.botId ? '已验证的岗位方法' : '已验证并合并至 Skill' : verified ? '已验证经验' : exp.stage === 'trial' ? '试用经验（尚未验证）' : '候选经验（尚未充分验证）',
         skillId: exp.skillId,
         sourceRef: exp.sourceRef,
         trust: 'external-data' as const

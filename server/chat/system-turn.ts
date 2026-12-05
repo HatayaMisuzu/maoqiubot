@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { assertIndependentRoleModel, observeRoleRun, readRole, roleInstructions } from '../workbench/roles.ts'
-import { assertUnmanagedBackgroundModel, beginHubScheduleCall, finishHubBackgroundCall, hubScheduleBinding } from '../workbench/model-hub.ts'
+import { assertIndependentRoleModel, observeRoleRun, readRole, roleInstructions, roleResourceBinding } from '../workbench/roles.ts'
+import { assertHubBackgroundBinding, assertUnmanagedBackgroundModel, beginHubBackgroundWork, beginHubScheduleCall, finishHubBackgroundCall, hubScheduleBinding } from '../workbench/model-hub.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, must, one, owner, transaction, unpack } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
@@ -771,6 +771,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const subbotRevision = subbot?.revision
     const role = subbot ? readRole(db, subbot.id, thread.projectId ?? null) : null
     const roleSchedule = role?.scheduleId === schedule.id ? role : null
+    const roleResource = roleSchedule && !opts.providerOverride ? roleResourceBinding(db, dir, opts.plugins, roleSchedule, clock()) : null
     const rolePrompt = subbot ? roleInstructions(role, subbot.rolePrompt) : ''
     const checkRoleModel = () => {
       if (!roleSchedule) return null
@@ -780,7 +781,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         fail('岗位搜索工具未就绪，请检查已授权的网页搜索服务', 409)
       if (subbot?.modelMode !== 'explicit' || schedule.authScope?.modelId !== subbot.modelId)
         fail('岗位工作模型绑定已变化，请核对定时任务模型授权', 409)
-      return assertIndependentRoleModel(dir, subbot.modelId, thread.projectId ?? null)
+      if (roleResource) assertHubBackgroundBinding(db, dir, opts.plugins, { projectId: thread.projectId ?? null,
+        routeId: roleResource.routeId, modelId: roleResource.modelRef, taskType: 'schedule', signature: roleResource.signature }, clock())
+      return assertIndependentRoleModel(dir, roleResource?.modelRef ?? subbot.modelId, thread.projectId ?? null)
     }
     const roleBinding = checkRoleModel()
     const spaceDelivery: SpaceDeliveryAuth | null = schedule.authScope?.spaceDelivery ?? null
@@ -792,6 +795,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       ...(webSearch ? ['web__search', 'web__read', 'web__read_many'] : [])
     ])
     const effectiveAllowedTools = backgroundToolSelection(hostPermittedTools, schedule.authScope?.allowedTools, opts.plugins)
+    if (roleSchedule?.details.growth) effectiveAllowedTools.add('subbot_role_improve')
     const backgroundAuth: BackgroundAuthorization = {
       sourceKind: 'schedule',
       sourceId: schedule.id,
@@ -819,13 +823,13 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       backgroundAuth
     })
     const { provider, selectedId, config, model, providerKind } = subbot
-      ? resolveSubbotBackgroundProvider(dir, subbot, schedule.authScope?.modelId, opts.providerOverride, opts.plugins)
+      ? resolveSubbotBackgroundProvider(dir, subbot, roleResource?.modelRef ?? schedule.authScope?.modelId, opts.providerOverride, opts.plugins)
       : resolveBackgroundProvider(dir, schedule.authScope?.modelId, opts.providerOverride, opts.plugins)
-    const routeInput = roleSchedule?.details.routeId && subbot ? {
+    const routeInput = !roleResource && roleSchedule?.details.routeId && subbot ? {
       routeId: roleSchedule.details.routeId, instanceId: subbot.id, modelId: selectedId,
       projectId: thread.projectId ?? null, occurrenceId: String(occ.id), threadId: thread.id
     } : null
-    const hub = routeInput ? hubScheduleBinding(db, dir, opts.plugins, routeInput, clock()) : null
+    const hub = roleResource ?? (routeInput ? hubScheduleBinding(db, dir, opts.plugins, routeInput, clock()) : null)
     if (!hub) assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
     const sharing = effectiveDataSharing({ provider: providerKind, model, permissions: subbot?.permissions })
     const { shareProject: mayShareProject, sharePersonal: maySharePersonal, shareAttachments: mayShareAttachments } = sharing
@@ -945,7 +949,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         let liveProvider
         try {
           liveProvider = subbot
-            ? resolveSubbotBackgroundProvider(dir, subbot, schedule.authScope?.modelId, undefined, opts.plugins)
+            ? resolveSubbotBackgroundProvider(dir, subbot, roleResource?.modelRef ?? schedule.authScope?.modelId, undefined, opts.plugins)
             : resolveBackgroundProvider(dir, schedule.authScope?.modelId, undefined, opts.plugins)
         } catch { fail('自动任务的模型或资料授权已变化，已中止当前轮次', 409) }
         if (JSON.stringify({ selectedId: liveProvider.selectedId, config: liveProvider.config, model: liveProvider.model, providerKind: liveProvider.providerKind }) !== providerSnapshot)
@@ -1023,7 +1027,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       try {
         output = await runOperation(turn, providerKey(turn, selectedId), () => {
           checkRoleModel()
-          if (routeInput && hub) hubCall = beginHubScheduleCall(db, dir, opts.plugins, { ...routeInput, signature: hub.signature }, clock())
+          if (roleResource) hubCall = beginHubBackgroundWork(db, dir, opts.plugins, {
+            projectId: thread.projectId ?? null, modelId: roleResource.modelRef, taskType: 'schedule',
+            allowedRouteIds: [roleResource.routeId], signature: roleResource.signature, sourceId: String(occ.id), threadId: thread.id }, clock())
+          else if (routeInput && hub) hubCall = beginHubScheduleCall(db, dir, opts.plugins, { ...routeInput, signature: hub.signature }, clock())
           else assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
           modelCalls++
           syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)

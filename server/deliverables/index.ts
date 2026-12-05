@@ -932,10 +932,10 @@ function checkStored(item: Deliverable, bytes: Buffer, previewLimit = 600) {
   return verifyDeliverableBytes(item.format, bytes, previewLimit)
 }
 
-export function verifyDeliverableOnDisk(db: DatabaseSync, dir: string, deliverableId: string) {
+export function verifyDeliverableOnDisk(db: DatabaseSync, dir: string, deliverableId: string, previewLimit = 600) {
   const item = getDeliverable(db, deliverableId)
   const bytes = storedBytes(dir, item.attachmentId)
-  const check = checkStored(item, bytes)
+  const check = checkStored(item, bytes, previewLimit)
   let localDiskMatches: boolean | null = null
   if (item.localPath) {
     try {

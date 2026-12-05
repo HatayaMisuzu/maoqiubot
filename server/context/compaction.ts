@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { assertUnmanagedBackgroundModel, managedWorkThread } from '../workbench/model-hub.ts'
+import { assertUnmanagedBackgroundModel, hubBackgroundBinding, assertHubBackgroundBinding, beginHubBackgroundWork, finishHubBackgroundCall } from '../workbench/model-hub.ts'
 import { assertIndependentRoleModel, readRole } from '../workbench/roles.ts'
 import { changed, fail, now, one, transaction } from '../db/index.ts'
 import { getThread, message } from '../tasks/index.ts'
@@ -13,7 +13,7 @@ import { codexChat, type ChatProvider } from '../chat/provider.ts'
 import { chatPolicy } from '../chat/tools.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { contextSettings } from './settings.ts'
-import { computeBudget } from './budget.ts'
+import { computeBudget, normalizeUsage } from './budget.ts'
 import { groupMessagesIntoTurns, selectDynamicRecentTurns } from './builder.ts'
 import { latestActiveSegmentRowid, listActiveSegments, saveSegment, shareScopeFor, validateSegmentPayload, type ContextSegmentRecord } from './segments.ts'
 import { indexSegment } from './index-store.ts'
@@ -45,18 +45,36 @@ function resolveCompactionProvider(
   dir: string,
   thread: any,
   providerOverride?: ChatProvider,
-  plugins?: PluginHost
+  plugins?: PluginHost,
+  automatic = true,
+  pinnedHub?: ReturnType<typeof hubBackgroundBinding> | null
 ) {
   const settings = contextSettings(dir)
-  if (managedWorkThread(db, thread.id)) fail('托管会话压缩需要单独的工作资源额度，保留原记录待交接', 409)
   const chat = activeChatModel(db, dir, thread, plugins)
   const role = chat.subbot && readRole(db, String(thread.instanceId), thread.projectId ?? null)
   if (role) assertIndependentRoleModel(dir, chat.subbot?.modelId ?? null, thread.projectId ?? null)
   const chosenId = role ? chat.activeId : settings.compactionModelId || chat.activeId
-  if (chat.subbot) assertUnmanagedBackgroundModel(db, thread.projectId ?? null, chosenId)
-  if (!providerOverride && (!chat.available || chosenId.startsWith('plugin:') || chat.activeId.startsWith('plugin:')))
+  const explicitManualModel = !automatic && Boolean(settings.compactionModelId || chat.subbot?.modelMode === 'explicit')
+  const manualPluginSummarizer = !automatic && !chat.subbot && settings.summarizerId && plugins?.summarizer?.(settings.summarizerId)
+  let hub = pinnedHub ?? null
+  if (pinnedHub === undefined && !providerOverride) {
+    try {
+      hub = hubBackgroundBinding(db, dir, plugins, { projectId: thread.projectId ?? null,
+        ...((settings.compactionModelId || (!automatic && chat.subbot && chat.activeId !== modelSettings(dir).activeId))
+          ? { modelId: settings.compactionModelId || chat.activeId } : {}), taskType: 'compaction' })
+    } catch (error) {
+      // Automatic compaction is ordinary background maintenance. It must wait
+      // for a separately authorized resource instead of silently spending the
+      // foreground model. Manual selection remains available for an explicitly
+      // configured, non-Hub model.
+      if (automatic || !explicitManualModel && !manualPluginSummarizer) throw error
+    }
+  }
+  const effectiveId = hub?.modelRef ?? chosenId
+  if (!hub && (explicitManualModel || chat.subbot)) assertUnmanagedBackgroundModel(db, thread.projectId ?? null, effectiveId)
+  if (!providerOverride && (automatic && !hub || !hub && !chat.available || effectiveId.startsWith('plugin:') || chat.activeId.startsWith('plugin:')))
     fail('当前小毛球模型或压缩模型未具备已确认的历史共享能力', 403)
-  const config = providerOverride ? null : selectedModel(dir, chosenId)
+  const config = providerOverride ? null : selectedModel(dir, effectiveId)
   const sharing = effectiveDataSharing({
     provider: providerOverride ? 'fixture' : config ? 'configured' : 'codex',
     model: config?.model,
@@ -71,29 +89,57 @@ function resolveCompactionProvider(
       (thread.instanceId === 'main' && thread.projectId && chatPolicy(dir).personalInProject && !sharing.sharePersonal))
     fail('所选压缩模型未获准访问当前会话范围的历史，已拒绝压缩', 403)
 
-  const snapshot = JSON.stringify([chat, chosenId, config, sharing, settings.summarizerId, plugins?.revision])
-  const mayUsePluginSummarizer = Boolean(!chat.subbot && settings.summarizerId && sharing.shareAttachments)
+  const snapshot = JSON.stringify([chat, effectiveId, config, sharing, settings.summarizerId, plugins?.revision, automatic,
+    hub?.signature ?? null])
+  const mayUsePluginSummarizer = Boolean(!automatic && !chat.subbot && settings.summarizerId && sharing.shareAttachments)
   return {
     provider: providerOverride ?? (config ? compatibleProvider(config) : codexChat),
-    modelId: providerOverride ? 'override' : chosenId,
+    modelId: providerOverride ? 'override' : effectiveId,
     model: config?.model ?? null,
     chatModel: chat.config?.model ?? null,
     mayShareAttachments: sharing.shareAttachments,
     maySharePersonal: sharing.sharePersonal,
     mayShareProject: sharing.shareProject,
     mayUsePluginSummarizer,
+    hub,
+    automatic,
     snapshot
   }
 }
 
+async function generateCompaction(resolved: ReturnType<typeof resolveCompactionProvider>, input: {
+  db: DatabaseSync; dir: string; thread: any; plugins?: PluginHost; signal: AbortSignal;
+  taskType: 'compaction' | 'compaction_rollup'; sourceId: string; prompt: string
+}) {
+  const call = resolved.hub ? beginHubBackgroundWork(input.db, input.dir, input.plugins, {
+    projectId: input.thread.projectId ?? null, modelId: resolved.hub.modelRef,
+    taskType: input.taskType, sourceId: input.sourceId, threadId: String(input.thread.id), signature: resolved.hub.signature
+  }) : null
+  try {
+    const output = await resolved.provider.generate(input.prompt, [], {
+      plain: true, systemOverride: input.prompt.startsWith(rollupPrompt) ? rollupPrompt : compactionPrompt,
+      tools: [], signal: input.signal, maxRetries: 0
+    })
+    finishHubBackgroundCall(input.db, call, normalizeUsage((output as { usage?: unknown })?.usage)?.totalTokens ?? null)
+    return output
+  } catch (error) {
+    finishHubBackgroundCall(input.db, call, null, error)
+    throw error
+  }
+}
+
 async function withLiveCompaction<T>(input: {
-  db: DatabaseSync; dir: string; thread: any; providerOverride?: ChatProvider; plugins?: PluginHost; signal?: AbortSignal
+  db: DatabaseSync; dir: string; thread: any; providerOverride?: ChatProvider; plugins?: PluginHost; signal?: AbortSignal;
+  resolved: ReturnType<typeof resolveCompactionProvider>
 }, snapshot: string, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const { db, dir, thread, providerOverride, plugins, signal } = input
   const abort = new AbortController()
   const current = () => {
     if (!db.isOpen) fail('工作台已关闭', 409)
-    if (resolveCompactionProvider(db, dir, thread, providerOverride, plugins).snapshot !== snapshot)
+    if (input.resolved.hub) assertHubBackgroundBinding(db, dir, plugins, { projectId: thread.projectId ?? null,
+      routeId: input.resolved.hub.routeId, modelId: input.resolved.hub.modelRef,
+      taskType: 'compaction', signature: input.resolved.hub.signature })
+    if (resolveCompactionProvider(db, dir, thread, providerOverride, plugins, input.resolved.automatic, input.resolved.hub).snapshot !== snapshot)
       fail('压缩期间模型或资料授权已变化', 409)
     const live = one(db, 'SELECT projectId,state,contextRevision FROM threads WHERE id=?', thread.id)
     if (!live || live.projectId !== thread.projectId || !['active','archived'].includes(String(live.state)) ||
@@ -313,7 +359,7 @@ async function rollupSegmentsOnce(params: {
     const pluginSummarizer = resolved.mayUsePluginSummarizer && settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
     let rawOutput: unknown
     if (pluginSummarizer) {
-      rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal }, resolved.snapshot, liveSignal => pluginSummarizer.summarize({
+      rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal, resolved }, resolved.snapshot, liveSignal => pluginSummarizer.summarize({
         threadId,
         projectId: thread.projectId ?? null,
         messages: compatMessages,
@@ -329,13 +375,9 @@ async function rollupSegmentsOnce(params: {
         segments: serializedForPrompt,
         messages: compatMessages
       })
-      rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal }, resolved.snapshot, liveSignal => resolved.provider.generate(rollupPrompt + '\n' + payload, [], {
-        plain: true,
-        systemOverride: rollupPrompt,
-        tools: [],
-        signal: liveSignal,
-        maxRetries: 0
-      }))
+      rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal, resolved }, resolved.snapshot, liveSignal =>
+        generateCompaction(resolved, { db, dir, thread, plugins, signal: liveSignal, taskType: 'compaction_rollup',
+          sourceId: `compaction-rollup:${threadId}:${first.segmentId}:${last.segmentId}`, prompt: rollupPrompt + '\n' + payload }))
     }
     signal?.throwIfAborted()
     const parsed = parseCompactionOutput(rawOutput)
@@ -463,7 +505,7 @@ export async function runCompactionOnce(params: {
 
   let resolved: ReturnType<typeof resolveCompactionProvider>
   try {
-    resolved = resolveCompactionProvider(db, dir, thread, providerOverride, plugins)
+    resolved = resolveCompactionProvider(db, dir, thread, providerOverride, plugins, trigger !== 'manual')
   } catch (e) {
     const err = (e as Error).message
     if (params.jobId) {
@@ -509,7 +551,7 @@ export async function runCompactionOnce(params: {
       signal?.throwIfAborted()
       const pluginSummarizer = resolved.mayUsePluginSummarizer && settings.summarizerId ? plugins?.summarizer?.(settings.summarizerId) : undefined
       if (pluginSummarizer) {
-        rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal }, resolved.snapshot, liveSignal => pluginSummarizer.summarize({
+        rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride: params.providerOverride, plugins, signal, resolved }, resolved.snapshot, liveSignal => pluginSummarizer.summarize({
           threadId,
           projectId: thread.projectId ?? null,
           messages: serializedMessages,
@@ -523,13 +565,10 @@ export async function runCompactionOnce(params: {
           messageCount: serializedMessages.length,
           messages: serializedMessages
         })
-        rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride, plugins, signal }, resolved.snapshot, liveSignal => resolved.provider.generate(compactionPrompt + '\n' + payload, [], {
-          plain: true,
-          systemOverride: compactionPrompt,
-          tools: [],
-          signal: liveSignal,
-          maxRetries: 0
-        }))
+        rawOutput = await withLiveCompaction({ db, dir, thread, providerOverride, plugins, signal, resolved }, resolved.snapshot, liveSignal =>
+          generateCompaction(resolved, { db, dir, thread, plugins, signal: liveSignal, taskType: 'compaction',
+            sourceId: `compaction:${threadId}:${params.jobId ?? `${startRevision}:${pass}`}:${fromMsg.id}:${throughMsg.id}`,
+            prompt: compactionPrompt + '\n' + payload }))
       }
       signal?.throwIfAborted()
       const parsed = parseCompactionOutput(rawOutput)

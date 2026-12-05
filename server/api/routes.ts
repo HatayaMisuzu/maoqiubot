@@ -435,7 +435,8 @@ export function route(db:DatabaseSync,ctx:any){
   }
   if(path==='/threads'&&method==='POST'){
     const instanceId=b.instanceId??'main'
-    const thread=createThread(db,dataDir,{instanceId,projectId:b.projectId,title:b.title,modelId:b.modelId})
+    const thread=createThread(db,dataDir,{instanceId,projectId:b.projectId,title:b.title,modelId:b.modelId,
+      providerId:b.providerId,reasoningEffort:b.reasoningEffort,selectionScope:b.selectionScope})
     if(b.firstMessage===undefined)return thread
     if(!b.firstMessage||typeof b.firstMessage!=='object'||Array.isArray(b.firstMessage))fail('首条消息格式无效')
     executionAccess(instanceId)

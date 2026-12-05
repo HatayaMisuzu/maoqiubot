@@ -6,8 +6,9 @@ import { canPreauthorizeFactCoordination,getSubbot,isSubbotId } from '../subbots
 import { sendBotMessage } from '../subbots/teams.ts'
 import { compatibleProvider } from './compatible.ts'
 import { modelSettings,selectedModel } from './model-settings.ts'
-import { codexChat } from './provider.ts'
 import type { ChatProvider, ToolExchange } from './provider.ts'
+import { hubBackgroundBinding, assertHubBackgroundBinding, beginHubBackgroundWork, finishHubBackgroundCall } from '../workbench/model-hub.ts'
+import { normalizeUsage } from '../context/budget.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { chatPolicy, toolCall, toolsFor } from './tools.ts'
 import type { Core } from './tools.ts'
@@ -83,12 +84,12 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
         finish('cancelled');return
       }
       const policy=chatPolicy(dir),version=contextVersion(db,job.threadId),pluginRevision=plugins.revision
-      const selected=modelSettings(dir).activeId
+      let hub:ReturnType<typeof hubBackgroundBinding>|null=null
+      if(!override)try{hub=hubBackgroundBinding(db,dir,plugins,{projectId:task.projectId??null,taskType:'coordination'})}catch{}
+      const selected=override?'override':hub?.modelRef??''
       let config:ReturnType<typeof selectedModel>=null
-      let available=true
-      if(!override&&!selected.startsWith('plugin:')){
-        try{config=selectedModel(dir)}catch{available=false}
-      }
+      let available=Boolean(override||hub)
+      if(!override&&hub)config=selectedModel(dir,hub.modelRef)
       const snapshot=JSON.stringify(config)
       const internal=isSubbotId(db,task.instanceId)
       const sub=internal?getSubbot(db,dir,task.instanceId,plugins):null
@@ -103,8 +104,10 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
           plugins.revision!==pluginRevision||JSON.stringify(chatPolicy(dir))!==JSON.stringify(policy)||
           sub&&getSubbot(db,dir,sub.id,plugins).revision!==sub.revision)
           fail('协调授权已改变，请重新核对工作报告',409)
-        if(!override&&available&&(modelSettings(dir).activeId!==selected||!selected.startsWith('plugin:')&&JSON.stringify(selectedModel(dir))!==snapshot))
+        if(!override&&available&&(modelSettings(dir).activeId===selected||JSON.stringify(selectedModel(dir,selected))!==snapshot))
           fail('协调模型授权已改变',409)
+        if(hub)assertHubBackgroundBinding(db,dir,plugins,{projectId:task.projectId??null,routeId:hub.routeId,
+          modelId:hub.modelRef,taskType:'coordination',signature:hub.signature})
       }
       active.check=check
       let text:string, action:string|undefined
@@ -135,7 +138,7 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
         const facts=(project?.facts??[]).filter(f=>f.confirmation==='user').slice(0,10)
         text=evidence?deliveryText(name,source,task,evidence):name+' 提出需要处理的事项。\n'+source.text
         if(eligible){
-          const provider=override??(config?compatibleProvider(config):codexChat)
+          const provider=override??compatibleProvider(config!)
           const stepTimeoutMs=override?60_000:config?.model.timeoutMs??300_000
           const jobTimeoutMs=override?Math.max(stepTimeoutMs,120_000):Math.min(1_800_000,Math.max(stepTimeoutMs*2,300_000))
           const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(jobTimeoutMs)])
@@ -152,8 +155,13 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
           for(let step=0;step<=3;step++){
             check()
             const stepSignal=AbortSignal.any([signal,AbortSignal.timeout(stepTimeoutMs)])
-            output=await provider.generate(prompt+'\n'+JSON.stringify({...data,toolResults}),[],{
-              plain:!config?.model.tools,systemOverride:prompt,signal:stepSignal,tools:enabledTools,exchanges,timeoutMs:stepTimeoutMs})
+            const call=hub?beginHubBackgroundWork(db,dir,plugins,{projectId:task.projectId??null,
+              modelId:hub.modelRef,taskType:'coordination',sourceId:'coordination:'+job.id,threadId:String(job.threadId),signature:hub.signature}):null
+            try{
+              output=await provider.generate(prompt+'\n'+JSON.stringify({...data,toolResults}),[],{
+                plain:!config?.model.tools,systemOverride:prompt,signal:stepSignal,tools:enabledTools,exchanges,timeoutMs:stepTimeoutMs,maxRetries:0})
+              finishHubBackgroundCall(db,call,normalizeUsage(output?.usage)?.totalTokens??null)
+            }catch(error){finishHubBackgroundCall(db,call,null,error);throw error}
             signal.throwIfAborted()
             check()
             if(config&&output?.action==='reply'){

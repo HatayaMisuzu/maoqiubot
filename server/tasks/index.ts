@@ -58,7 +58,7 @@ export const latestRun = (db: DatabaseSync,key:string) => unpack(one(db,`SELECT 
   FROM runs r WHERE threadId=? AND (r.status NOT IN ('completed','failed','cancelled','blocked') OR NOT EXISTS(
     SELECT 1 FROM commands c WHERE c.runId=r.id AND json_extract(c.payload,'$.nativeOperation.action') IS NOT NULL))
     ORDER BY r.rowid DESC LIMIT 1`,key),['pendingRequest','recovery'])
-export function modelView(db:DatabaseSync,thread:any){
+export function modelView(db:DatabaseSync,thread:any,requestedProviderId?:string|null){
   const saved=unpack(one(db,'SELECT selected,current,options,selectedProviderId,selectedEffort,currentEffort,selectionScope,effectiveSource FROM thread_models WHERE threadId=?',thread.id),['options'])
   const caps=thread.instanceId==='main'?null:unpack(instance(db,thread.instanceId),['capabilities']).capabilities
   const run=latestRun(db,thread.id)
@@ -74,7 +74,7 @@ export function modelView(db:DatabaseSync,thread:any){
     if(binding?.appliedBindingJson){
       try{appliedProviderId=JSON.parse(String(binding.appliedBindingJson))?.providerId??null}catch{}
     }
-    const providerId=saved?.selectedProviderId??appliedProviderId??null
+    const providerId=requestedProviderId??saved?.selectedProviderId??appliedProviderId??null
     if(providerId){
       const prov=one(db,'SELECT modelsJson,cachedModelsJson,supportedEffortsJson FROM agent_providers WHERE id=?',providerId)
       if(prov){
@@ -111,7 +111,7 @@ export function selectModel(
   if(thread.instanceId==='main')fail('主聊使用本机 Codex 配置')
   const active=latestRun(db,thread.id)
   if(active&&!terminal.has(active.status))fail('请在当前运行结束后选择下一轮模型',409)
-  const view=modelView(db,thread)
+  const view=modelView(db,thread,opts?.providerId)
   if(value!==null && value!==undefined){
     if(typeof value!=='string'||!value.trim()||value.length>256||/[\r\n\0]/.test(value))fail('原生会话未提供该模型',409)
     const instRow=one(db,'SELECT adapterKey FROM instances WHERE id=?',thread.instanceId)
@@ -1097,9 +1097,22 @@ export function goalRunSource(db:DatabaseSync,taskId:string,runId?:string) {
     ORDER BY c.rowid LIMIT 1`,taskId,runId??null,runId??null)
 }
 function goalCommandResult(db:DatabaseSync,task:any,runId:string,raw:any):NativeCommandResult|undefined {
-  if(!task?.brief?.goalId)return
+  if(!task)return
   const result=nativeCommandResult(raw)
   if(!result)return
+  if(!task.brief?.goalId){
+    // Reuse the same connector provenance and metric allowlist for authorized
+    // task-board checks; native commands are not limited to Goal iterations.
+    const rules=db.prepare(`SELECT rule.value FROM workboard_items w, json_each(w.details,'$.acceptanceChecks') rule
+      WHERE w.taskId=? AND w.projectId IS ? AND w.originThreadId=? AND w.authorized=1
+        AND json_extract(w.details,'$.automation.verify')=1
+        AND json_extract(rule.value,'$.kind') IN ('test','metric') AND json_extract(rule.value,'$.command')=?`)
+      .all(task.id,task.projectId,task.originThreadId,result.command).map(row=>JSON.parse(String(row.value)))
+    if(!rules.length)return
+    const metrics=Object.fromEntries(rules.flatMap(rule=>rule.kind==='metric'&&typeof rule.metric==='string'&&
+      Object.hasOwn(result.metrics,rule.metric)?[[rule.metric,result.metrics[rule.metric]]]:[]))
+    return {...result,metrics}
+  }
   const source=goalRunSource(db,task.id,runId)
   if(source?.goalId!==task.brief.goalId||source.threadId!==task.originThreadId)return
   const bindings=db.prepare(`SELECT json_extract(rule.value,'$.metric') AS name

@@ -857,9 +857,11 @@ export function updateProviderDiscoveryCache(
   const nextCached = update.models !== undefined ? normalizeModelEntries(update.models, 'discovered') : current.cachedModels
   const nextCachedAt = update.models !== undefined ? ts : current.cachedAt
   const nextError = update.error !== undefined ? (update.error ? update.error.slice(0, 500) : null) : current.lastDiscoveryError
+  // cachedAt records observation time. A catalog refresh is not a credential
+  // or provider configuration change and must not invalidate in-flight routes.
   db.prepare(`
-    UPDATE agent_providers SET cachedModelsJson=?, cachedAt=?, lastDiscoveryError=?, updatedAt=? WHERE id=?
-  `).run(JSON.stringify(nextCached), nextCachedAt, nextError, ts, providerId)
+    UPDATE agent_providers SET cachedModelsJson=?, cachedAt=?, lastDiscoveryError=? WHERE id=?
+  `).run(JSON.stringify(nextCached), nextCachedAt, nextError, providerId)
   changed(db, 'agent_provider', { providerId, action: 'discovery_updated' })
   return getAgentProvider(db, dir, providerId)
 }

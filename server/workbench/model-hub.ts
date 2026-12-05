@@ -4,25 +4,27 @@ import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/
 import { modelSettings, selectedModel, type ModelConfig } from '../chat/model-settings.ts'
 import { getAgentProvider } from '../agent-models/store.ts'
 import { resolveAndValidateDispatch } from '../agent-models/resolver.ts'
-import { resolveSubbotModel } from '../subbots/index.ts'
+import { getSubbot, resolveSubbotModel } from '../subbots/index.ts'
 import { assertBotAllowed, saveBotSettings } from '../tasks/bots.ts'
 import { registerApiBot } from '../tasks/api-bots.ts'
 import { projectWorkspace } from '../tasks/index.ts'
-import { probeHubModel } from '../chat/compatible.ts'
+import { probeCapability, probeHubModel } from '../chat/compatible.ts'
 import { apiResponseUsage } from '../db/bot-usage.ts'
 import { resolveLocalWallTime, zonedParts } from '../automation/schedule-time.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { body, instant, option, publicLink, str, strings, whole } from './inputs.ts'
 
 const capabilities = ['text', 'code', 'reasoning', 'research', 'tools', 'long_context', 'vision', 'structured', 'native_collaboration'] as const
-type Evidence = {
+export type Evidence = {
   kind: 'user' | 'official' | 'independent' | 'community' | 'local', url: string | null,
   at: string, publishedAt: string | null, expiresAt: string | null,
   version: string, capability: typeof capabilities[number], result: 'pass' | 'fail' | 'unknown',
-  conditions: string, conclusion: string, confidence: 'low' | 'medium' | 'high', binding?: string
+  conditions: string, conclusion: string, confidence: 'low' | 'medium' | 'high', binding?: string,
+  receiptId?: string, researchRunId?: string
 }
 type Channel = {
   name: string, source: string, sourceUrl: string | null, entitlement: string, notes: string,
+  quotaOwner?: string | null,
   purpose: 'primary' | 'opportunity' | 'reserve', state: 'candidate' | 'available' | 'disabled',
   startsAt: string | null, expiresAt: string | null, timezone: string,
   concurrency: number | null, windowHours: number | null, reset?: 'daily' | 'monthly' | 'rolling',
@@ -30,10 +32,25 @@ type Channel = {
   rpm: number | null, tpm: number | null, sessionCalls: number | null,
   unitCost: number | null, currency: string, paid: boolean, provenance: 'user' | 'official' | 'local' | 'estimate'
 }
+export type HubResearch = { enabled: boolean, capabilities: string[], originThreadId: string, instances: string[], maxCalls: number,
+  itemId?: string, binding?: string, requestedAt?: string }
+
+function researchAuthorization(db: DatabaseSync, projectId: string | null, input: Record<string, any>,
+  value: unknown, instanceId: string, allowed?: ReadonlySet<string>): HubResearch {
+  const details = body(value, '研究授权')
+  const origin = must(db, "SELECT id FROM threads WHERE instanceId='main' AND projectId IS ? AND state<>'deleted' AND (? IS NULL OR id=?) ORDER BY rowid DESC LIMIT 1",
+    projectId, input.originThreadId ?? input.threadId ?? null, input.originThreadId ?? input.threadId ?? null)
+  const requested = strings(details.capabilities ?? ['text'], '待研究能力', capabilities.length, 60)
+  if (!requested.length || requested.some(c => !capabilities.includes(c as typeof capabilities[number]))) fail('待研究能力无效')
+  const instances = [...new Set([instanceId, ...db.prepare('SELECT details FROM model_hub_routes WHERE projectId IS ?').all(projectId)
+    .map(r => String(JSON.parse(String(r.details)).instanceId))].filter(key => key !== 'main' && (!allowed || allowed.has(key))))]
+  return { enabled: boolean(details.enabled ?? true, '研究启用状态'), capabilities: requested, originThreadId: String(origin.id),
+    instances, maxCalls: whole(details.maxCalls ?? 8, '研究任务调用预算', 1, 1000) }
+}
 type Route = {
   name: string, instanceId: string, modelRef: string, providerId: string | null,
   modelVersion: string, effort: string | null, enabled: boolean, taskTypes: string[],
-  restrictions: string, evidence: Evidence[], recheckHours?: number | null,
+  restrictions: string, evidence: Evidence[], recheckHours?: number | null, research?: HubResearch,
 }
 type RecordRow<T> = { id: string, revision: number, details: T, updatedAt: string }
 type ChannelRow = RecordRow<Channel> & { retryUntil: number }
@@ -49,15 +66,17 @@ type Need = {
   maxCalls?: number, allowPaid?: boolean
   previousRunId?: string
   allowedInstances?: ReadonlySet<string>
+  requiredTools?: string[]
 }
 
 function getChannel(db: DatabaseSync, key: string): ChannelRow {
   return unpack(must(db, 'SELECT * FROM model_hub_channels WHERE id=?', key), ['details'])
 }
 
-function getRoute(db: DatabaseSync, key: string, projectId: string | null): RouteRow {
+export function getHubRoute(db: DatabaseSync, key: string, projectId: string | null): RouteRow {
   return unpack(must(db, 'SELECT * FROM model_hub_routes WHERE id=? AND projectId IS ?', key, projectId), ['details'])
 }
+const getRoute = getHubRoute
 
 const positive = (v: unknown, label: string, high = 1_000_000_000) => v == null ? null : whole(v, label, 1, high)
 const optional = (v: unknown, label: string, max = 120) => v == null || v === '' ? null : str(v, label, max)
@@ -78,6 +97,7 @@ function channelDetails(input: Record<string, any>): Channel {
   return {
     name: str(input.name, '渠道名称', 100), source: short(input.source, '渠道出处'), entitlement: short(input.entitlement, '套餐或账户权益'),
     sourceUrl: input.sourceUrl ? publicLink(input.sourceUrl) : null, notes: short(input.notes, '备注', 1600),
+    quotaOwner: optional(input.quotaOwner, '共享额度归属', 160),
     purpose: option(input.purpose ?? 'reserve', ['primary', 'opportunity', 'reserve'], '用途'),
     state: option(input.state ?? 'candidate', ['candidate', 'available', 'disabled'], '渠道状态'),
     startsAt, expiresAt, timezone, concurrency: positive(input.concurrency, '并发', 100_000),
@@ -95,7 +115,7 @@ function publicBinding(config: ModelConfig | undefined): string | null {
     contextWindow, inputChars, outputTokens, sharePersonal, shareProject, shareAttachments])).digest('hex')
 }
 
-function resolveBinding(db: DatabaseSync, dir: string, route: RouteRow, checkScope = true, plugins?: PluginHost) {
+export function resolveHubBinding(db: DatabaseSync, dir: string, route: RouteRow, checkScope = true, plugins?: PluginHost) {
   const d = route.details
   const inst = must(db, 'SELECT id,adapterKey,profileId,online,capabilities FROM instances WHERE id=?', d.instanceId)
   const adapter = String(inst.adapterKey)
@@ -134,6 +154,7 @@ function resolveBinding(db: DatabaseSync, dir: string, route: RouteRow, checkSco
     instanceId: d.instanceId, providerId: d.providerId, modelId: d.modelRef, reasoningEffort: d.effort ?? undefined, selectionScope: 'run'
   } }
 }
+const resolveBinding = resolveHubBinding
 
 const live = "('queued','running','waiting_input','cancelling','uncertain','dispatching')"
 function windowStart(c: Channel, at: number) {
@@ -144,13 +165,31 @@ function windowStart(c: Channel, at: number) {
   }
   return Math.max(start, c.startsAt ? Date.parse(c.startsAt) : 0)
 }
+function quotaChannels(db: DatabaseSync, channelId: string): string[] {
+  const owner = getChannel(db, channelId).details.quotaOwner
+  return owner ? db.prepare("SELECT id FROM model_hub_channels WHERE json_extract(details,'$.quotaOwner')=?").all(owner)
+    .map(row => String(row.id)) : [channelId]
+}
+function quotaScope(db: DatabaseSync, channelId: string) {
+  const ids = quotaChannels(db, channelId)
+  return { ids, sql: ids.map(() => '?').join(',') }
+}
 function observed(db: DatabaseSync, channelId: string, since: number) {
-  return must(db, `SELECT count(*) AS calls, coalesce(sum(coalesce(totalTokens,reservedTokens)),0) AS tokens,
+  const { ids, sql } = quotaScope(db, channelId)
+  const api = must(db, `SELECT count(*) AS calls, coalesce(sum(coalesce(totalTokens,reservedTokens)),0) AS tokens,
     count(totalTokens) AS reported FROM (
       SELECT c.totalTokens,c.reservedTokens FROM model_hub_calls c JOIN model_hub_runs m USING(runId)
-        WHERE m.channelId=? AND c.startedAt>=?
-      UNION ALL SELECT totalTokens,reservedTokens FROM model_hub_background_calls WHERE channelId=? AND startedAt>=?
-    )`, channelId, since, channelId, since)
+        WHERE m.channelId IN (${sql}) AND c.startedAt>=?
+      UNION ALL SELECT totalTokens,reservedTokens FROM model_hub_background_calls WHERE channelId IN (${sql}) AND startedAt>=?
+    )`, ...ids, since, ...ids, since)
+  const native = must(db, `SELECT count(*) AS runs,count(u.totalTokens) AS reported,coalesce(sum(u.totalTokens),0) AS tokens
+    FROM model_hub_runs m JOIN runs r ON r.id=m.runId JOIN instances i ON i.id=r.instanceId
+    LEFT JOIN bot_usage_receipts u ON u.runId=r.id WHERE m.channelId IN (${sql}) AND m.reservedAt>=?
+    AND i.adapterKey NOT IN ('subbot','model-api')`, ...ids, since)
+  return { ...api, tokens: Number(api.tokens) + Number(native.tokens), nativeRuns: Number(native.runs),
+    reported: Number(api.reported) + Number(native.reported),
+    callsKnown: Number(native.runs) === 0, tokensKnown: Number(native.runs) === Number(native.reported) && Number(api.calls) === Number(api.reported),
+    quotaChannels: ids }
 }
 
 function availableChannel(db: DatabaseSync, channel: ChannelRow, at: number, addSlot: boolean) {
@@ -160,24 +199,30 @@ function availableChannel(db: DatabaseSync, channel: ChannelRow, at: number, add
   if (c.expiresAt && Date.parse(c.expiresAt) <= at) fail('渠道已到期', 409)
   if (channel.retryUntil > at) fail('渠道限流，等待至 ' + new Date(channel.retryUntil).toISOString(), 429)
   if (addSlot && c.concurrency != null) {
+    const { ids, sql } = quotaScope(db, channel.id)
     const active = must(db, `SELECT (SELECT count(*) FROM model_hub_runs m JOIN runs r ON r.id=m.runId
-      WHERE m.channelId=? AND r.status IN ${live}) +
-      (SELECT count(*) FROM model_hub_background_calls WHERE channelId=? AND outcome='submitted') AS n`, channel.id, channel.id)
+      WHERE m.channelId IN (${sql}) AND r.status IN ${live}) +
+      (SELECT count(*) FROM model_hub_background_calls WHERE channelId IN (${sql}) AND outcome='submitted') AS n`, ...ids, ...ids)
     if (Number(active.n) >= c.concurrency) fail('渠道并发已占满', 409)
   }
 }
 
 function capacity(db: DatabaseSync, channel: ChannelRow, at: number, maxTokens: number, isStart: boolean, sessionRun?: string) {
   const c = channel.details
+  const { ids, sql } = quotaScope(db, channel.id)
+  const current = observed(db, channel.id, windowStart(c, at))
+  if ((!current.callsKnown && (c.rpm != null || c.limit != null && c.unit === 'calls')) ||
+      (!current.tokensKnown && current.nativeRuns > 0 && (c.tpm != null || c.limit != null && c.unit === 'tokens')))
+    fail('共享权益包含无法准确观测的原生消耗，不能按可见的零值继续使用受限额度', 409)
   if (c.limit !== null) {
     const usage = c.unit === 'runs'
       ? Number(must(db, `SELECT (SELECT count(*) FROM model_hub_runs m JOIN runs r ON r.id=m.runId
-           WHERE channelId=? AND reservedAt>=? AND (r.status NOT IN ('cancelled','blocked','failed') OR
+           WHERE channelId IN (${sql}) AND reservedAt>=? AND (r.status NOT IN ('cancelled','blocked','failed') OR
            EXISTS(SELECT 1 FROM commands cmd WHERE cmd.runId=m.runId AND cmd.kind='run' AND cmd.status IN ('done','sent','uncertain')) OR
            EXISTS(SELECT 1 FROM model_hub_calls ca WHERE ca.runId=m.runId))) +
-           (SELECT count(*) FROM model_hub_background_calls WHERE channelId=? AND ordinal=1 AND startedAt>=?) AS n`,
-           channel.id, windowStart(c, at), channel.id, windowStart(c, at)).n)
-      : Number(observed(db, channel.id, windowStart(c, at))[c.unit])
+           (SELECT count(*) FROM model_hub_background_calls WHERE channelId IN (${sql}) AND ordinal=1 AND startedAt>=?) AS n`,
+           ...ids, windowStart(c, at), ...ids, windowStart(c, at)).n)
+      : Number(current[c.unit])
     const increment = c.unit === 'runs' ? Number(isStart) : c.unit === 'tokens' ? maxTokens : 1
     if (usage + increment > c.limit) fail('渠道当前周期额度不足', 409)
   }
@@ -187,8 +232,9 @@ function capacity(db: DatabaseSync, channel: ChannelRow, at: number, maxTokens: 
     if (c.tpm != null && Number(minute.tokens) + maxTokens > c.tpm) fail('渠道 TPM 暂无余量', 429)
   }
   if (sessionRun && c.sessionCalls != null) {
-    const session = must(db, `SELECT count(*) AS n FROM model_hub_calls c JOIN runs old ON old.id=c.runId JOIN runs cur
-      ON cur.threadId=old.threadId WHERE cur.id=?`, sessionRun)
+    const session = must(db, `SELECT count(*) AS n FROM model_hub_calls c JOIN model_hub_runs h ON h.runId=c.runId
+      JOIN runs old ON old.id=c.runId JOIN runs cur ON cur.threadId=old.threadId
+      WHERE cur.id=? AND h.channelId IN (${sql})`, sessionRun, ...ids)
     if (Number(session.n) >= c.sessionCalls) fail('本上游会话已达到声明的模型调用上限，续接前须按供应商规则交接', 409)
   }
 }
@@ -203,7 +249,7 @@ function freshEvidence(route: Route, binding: string, at: number) {
 }
 
 function routingConfiguration(route: Route) {
-  const { evidence, name, recheckHours, ...settings } = route
+  const { evidence, name, recheckHours, research, ...settings } = route
   return JSON.stringify(settings)
 }
 
@@ -224,6 +270,16 @@ export function chooseModelHubRoute(db: DatabaseSync, dir: string, need: Need, a
           one(db, `SELECT 1 FROM chat_jobs j JOIN threads t ON t.id=j.threadId
             WHERE t.instanceId=? AND j.status IN ('queued','working') LIMIT 1`, d.instanceId)) fail('实例正在处理其他工作', 409)
       const { binding, adapter, config, params } = resolveBinding(db, dir, route, true, plugins)
+      if (need.requiredTools?.length) {
+        if (adapter !== 'subbot') fail('此任务需要宿主工具，当前执行载体无法核对这些工具的权限', 409)
+        const permissions = getSubbot(db, dir, d.instanceId, plugins).permissions
+        for (const tool of need.requiredTools) {
+          const plugin = plugins?.tools.get(tool) as { pluginId?: string } | undefined
+          if (plugin?.pluginId ? !permissions.allowedPlugins.includes(plugin.pluginId) : !permissions.allowedTools.includes(tool))
+            fail('执行者缺少任务所需工具授权 · ' + tool, 409)
+          if (tool.includes('__') && !plugin) fail('任务所需插件工具尚未启用 · ' + tool, 409)
+        }
+      }
       if (!config && (c.sessionCalls || c.rpm || c.tpm || c.limit && c.unit !== 'runs'))
         fail('原生框架无法核实该渠道要求的逐次调用或会话限制', 409)
       if (need.contextTokens && (!config?.contextWindow || config.contextWindow < need.contextTokens))
@@ -274,10 +330,11 @@ export function managedWorkThread(db: DatabaseSync, threadId: string) {
     UNION ALL SELECT 1 FROM model_hub_background_calls WHERE threadId=? LIMIT 1`, threadId, threadId))
 }
 
-export function assertUnmanagedBackgroundModel(db: DatabaseSync, projectId: string | null, modelId: string) {
-  if (one(db, `SELECT 1 FROM model_hub_routes WHERE projectId IS ? AND json_extract(details,'$.modelRef')=?
-    AND (json_extract(details,'$.providerId') IS NULL OR json_extract(details,'$.providerId')='') LIMIT 1`, projectId, modelId))
-    fail('此工作模型已纳入资源中心，请使用已授权的工作组合', 409)
+export function assertUnmanagedBackgroundModel(db: DatabaseSync, _projectId: string | null, modelId: string) {
+  // Saved API credentials are shared across projects; callers enforce access to the current project separately.
+  if (one(db, `SELECT 1 FROM model_hub_routes WHERE json_extract(details,'$.modelRef')=?
+    AND (json_extract(details,'$.providerId') IS NULL OR json_extract(details,'$.providerId')='') LIMIT 1`, modelId))
+    fail('此工作模型已纳入资源中心，直接会话和派发不会绕过共享额度；请通过已授权的 Model Hub 或 Workboard 执行', 409)
 }
 
 export function assertHubRun(db: DatabaseSync, dir: string, runId: string, plugins?: PluginHost, at = Date.now()) {
@@ -330,19 +387,22 @@ export function finishHubCall(db: DatabaseSync, call: ReturnType<typeof beginHub
 
 function deferChannel(db: DatabaseSync, channelId: string, error?: unknown) {
   const upstream = error as { upstreamStatus?: number, retryAfterMs?: number } | undefined
-  if (upstream?.upstreamStatus === 429)
-    db.prepare('UPDATE model_hub_channels SET retryUntil=max(retryUntil,?) WHERE id=?')
-      .run(Date.now() + (upstream.retryAfterMs ?? 60_000), channelId)
+  if (upstream?.upstreamStatus === 429) {
+    const { ids, sql } = quotaScope(db, channelId)
+    db.prepare(`UPDATE model_hub_channels SET retryUntil=max(retryUntil,?) WHERE id IN (${sql})`)
+      .run(Date.now() + (upstream.retryAfterMs ?? 60_000), ...ids)
+  }
 }
 
 function beginBackgroundCall(db: DatabaseSync, channel: ChannelRow, config: ModelConfig, sourceId: string,
-  kind: 'schedule' | 'probe', threadId: string | null, at: number) {
+  kind: string, threadId: string | null, at: number) {
   const ordinal = Number(must(db, 'SELECT count(*) AS n FROM model_hub_background_calls WHERE sourceId=?', sourceId).n) + 1
   const ceiling = tokenReservation(config)
   availableChannel(db, channel, at, true)
   capacity(db, channel, at, ceiling, ordinal === 1)
   if (threadId && channel.details.sessionCalls != null) {
-    const session = must(db, 'SELECT count(*) AS n FROM model_hub_background_calls WHERE threadId=?', threadId)
+    const { ids, sql } = quotaScope(db, channel.id)
+    const session = must(db, `SELECT count(*) AS n FROM model_hub_background_calls WHERE threadId=? AND channelId IN (${sql})`, threadId, ...ids)
     if (Number(session.n) >= channel.details.sessionCalls) fail('本岗位会话已达到声明的模型调用上限', 409)
   }
   db.prepare('INSERT INTO model_hub_background_calls VALUES(?,?,?,?,?,?,?,NULL,?)')
@@ -385,6 +445,67 @@ export function finishHubBackgroundCall(db: DatabaseSync, call: ReturnType<typeo
   })
 }
 
+type BackgroundNeed = { projectId: string | null, modelId?: string, taskType: string, allowedRouteIds?: readonly string[], sourceId?: string }
+/** Background inference uses existing scoped API routes, not the foreground model.
+ * The API is called directly, so the route's instance need not be idle. Account
+ * concurrency is still reserved atomically immediately before every request. */
+export function hubBackgroundBinding(db: DatabaseSync, dir: string, plugins: PluginHost | undefined,
+  input: BackgroundNeed, at = Date.now()) {
+  if (!plugins?.hasFeature('model-hub')) fail('等待模型资源中心及独立工作资源，未调用主模型', 409)
+  const rows = db.prepare('SELECT * FROM model_hub_routes WHERE projectId IS ? ORDER BY id').all(input.projectId)
+  const candidates: { routeId: string, modelRef: string, channel: ChannelRow, config: ModelConfig, signature: string, restrictions: string, score: number }[] = []
+  for (const raw of rows) {
+    const route: RouteRow = unpack(raw, ['details']), d = route.details
+    if (!d.enabled || d.providerId || input.modelId && d.modelRef !== input.modelId ||
+        input.allowedRouteIds && !input.allowedRouteIds.includes(route.id) ||
+        d.taskTypes.length && !d.taskTypes.includes(input.taskType)) continue
+    try {
+      const channel = getChannel(db, route.channelId)
+      if (channel.details.paid) continue
+      const { config, binding } = resolveBinding(db, dir, route, true, plugins)
+      if (!config || freshEvidence(d, binding, at).some(e => e.kind === 'local' && e.result === 'fail' && e.capability === 'text')) continue
+      availableChannel(db, channel, at, true)
+      const isStart = !input.sourceId || !one(db, 'SELECT 1 FROM model_hub_background_calls WHERE sourceId=? LIMIT 1', input.sourceId)
+      capacity(db, channel, at, tokenReservation(config), isStart)
+      candidates.push({ routeId: route.id, modelRef: d.modelRef, channel, config,
+        signature: JSON.stringify([route.id, channel.id, channel.revision, binding, routingConfiguration(d)]),
+        restrictions: d.restrictions, score: channel.details.purpose === 'opportunity' ? 2 : channel.details.purpose === 'reserve' ? 1 : 0 })
+    } catch (error) { if (!(error as { status?: number }).status) throw error }
+  }
+  candidates.sort((a, b) => b.score - a.score || a.routeId.localeCompare(b.routeId))
+  const selected = candidates[0]
+  if (!selected) fail('没有满足范围、用途、额度和模型隔离要求的工作资源，保留待办且不回退主模型', 409)
+  return selected
+}
+
+/** Re-check a background resource after inference without reserving quota a
+ * second time. Capability evidence refresh is deliberately excluded: it does
+ * not change the selected binding or authorization for an in-flight call. */
+export function assertHubBackgroundBinding(db: DatabaseSync, dir: string, plugins: PluginHost | undefined,
+  input: BackgroundNeed & { routeId: string, signature: string }, at = Date.now()) {
+  if (!plugins?.hasFeature('model-hub')) fail('模型资源中心已停止托管', 409)
+  const route = getRoute(db, input.routeId, input.projectId)
+  if (!route.details.enabled || route.details.providerId ||
+      route.details.taskTypes.length && !route.details.taskTypes.includes(input.taskType))
+    fail('后台工作资源授权已变化', 409)
+  const channel = getChannel(db, route.channelId)
+  if (channel.details.paid) fail('后台工作资源权益已变化', 409)
+  const { config, binding } = resolveBinding(db, dir, route, true, plugins)
+  const signature = JSON.stringify([route.id, channel.id, channel.revision, binding, routingConfiguration(route.details)])
+  if (!config || signature !== input.signature) fail('后台工作资源配置或授权已变化', 409)
+  availableChannel(db, channel, at, false)
+  return { routeId: route.id, modelRef: route.details.modelRef, channel, config, signature, restrictions: route.details.restrictions }
+}
+
+export function beginHubBackgroundWork(db: DatabaseSync, dir: string, plugins: PluginHost | undefined,
+  input: BackgroundNeed & { sourceId: string, threadId: string | null, signature: string }, at = Date.now()) {
+  return inTransaction(db, () => {
+    const current = hubBackgroundBinding(db, dir, plugins, input, at)
+    if (current.signature !== input.signature) fail('后台工作资源或授权已变化，等待重新选择', 409)
+    return beginBackgroundCall(db, current.channel, current.config, input.sourceId, input.taskType, input.threadId, at)
+  })
+}
+
 export async function probeModelHub(db: DatabaseSync, dir: string, plugins: PluginHost | undefined,
   projectId: string | null, input: Record<string, any>, allowed?: ReadonlySet<string>, signal?: AbortSignal, at = Date.now()) {
   if (!plugins?.hasFeature('model-hub')) fail('请先启用模型资源中心', 409)
@@ -417,20 +538,43 @@ export async function probeModelHub(db: DatabaseSync, dir: string, plugins: Plug
     resolveBinding(db, dir, proposed, true, plugins)
   }
   checkInstance()
-  const capability = option(details.capability ?? 'text', ['text', 'structured'], '探测能力')
+  const capability = option(details.capability ?? 'text', ['text', 'structured', 'tools'], '探测能力')
   if (capability === 'structured' && (!config.model.structured || one(db, "SELECT 1 FROM instances WHERE id=? AND adapterKey<>'subbot'", instanceId) || !existing))
     fail('结构化探测要求已启用结构化输出的小毛球', 409)
+  if (capability === 'tools' && (!config.model.tools || !existing || !one(db, "SELECT 1 FROM instances WHERE id=? AND adapterKey='subbot'", instanceId)))
+    fail('工具专项探测要求已启用工具调用的小毛球', 409)
   signal?.throwIfAborted()
   const sourceId = id()
-  const call = inTransaction(db, () => {
+  const begin = () => inTransaction(db, () => {
+    if (!plugins.hasFeature('model-hub') || getChannel(db, channel.id).revision !== channel.revision ||
+        JSON.stringify(selectedModel(dir, modelRef)) !== JSON.stringify(config) || modelSettings(dir).activeId === modelRef ||
+        route && getRoute(db, route.id, projectId).revision !== route.revision) fail('探测期间资源配置或授权已变化', 409)
+    checkInstance()
     const testing = channel.details.state === 'candidate' ? { ...channel, details: { ...channel.details, state: 'available' as const } } : channel
     return beginBackgroundCall(db, testing, config.model, sourceId, 'probe', null, at)
   })
+  // Reject unavailable capacity before issuing any inference, retaining the
+  // public API's actionable 409/429 result rather than a failed probe report.
+  const firstCall = begin()
   let result: Awaited<ReturnType<typeof probeHubModel>> | null = null
   let error: unknown
-  try { result = await probeHubModel(config, capability, signal) }
+  try {
+    if (capability === 'tools') {
+      let first = true
+      const tested = await probeCapability(config, capability, signal, { begin: () => {
+        if (first) { first = false; return firstCall }
+        return begin()
+      },
+        finish: (call, usage, error) => finishHubBackgroundCall(db, call as ReturnType<typeof begin>,
+          apiResponseUsage(config.model.protocol, usage).totalTokens, error) })
+      result = { ok: tested.ok, reportedModel: null, usage: null }
+    } else {
+      try { result = await probeHubModel(config, capability, signal) }
+      catch (e) { error = e }
+      finishHubBackgroundCall(db, firstCall, result ? apiResponseUsage(config.model.protocol, result.usage).totalTokens : null, error)
+    }
+  }
   catch (e) { error = e }
-  finishHubBackgroundCall(db, call, result ? apiResponseUsage(config.model.protocol, result.usage).totalTokens : null, error)
   if (signal?.aborted || !db.isOpen || !plugins.hasFeature('model-hub')) return { ok: false, reason: '探测已结束，配置未应用' }
   return inTransaction(db, () => {
     if (getChannel(db, channel.id).revision !== channel.revision || JSON.stringify(selectedModel(dir, modelRef)) !== JSON.stringify(config) ||
@@ -448,7 +592,9 @@ export async function probeModelHub(db: DatabaseSync, dir: string, plugins: Plug
       registerApiBot(db, dir, { modelId: modelRef })
       saveBotSettings(db, instanceId, { allowDelegate: true, allowDirect: false })
     }
-    const saved = route ?? modelHubAction(db, dir, plugins, projectId, { action: 'route', channelId: channel.id, details: proposed.details }) as RouteRow
+    const saved = route ?? modelHubAction(db, dir, plugins, projectId, { action: 'route', channelId: channel.id,
+      originThreadId: input.originThreadId, details: { ...proposed.details, research: details.research } },
+      allowed && !existing ? new Set([...allowed, instanceId]) : allowed) as RouteRow
     const binding = resolveBinding(db, dir, saved, true, plugins).binding
     const verified = addEvidence(db, saved, {
       kind: 'local', at: new Date(at).toISOString(), url: null, publishedAt: null, expiresAt: null, capability, version: saved.details.modelVersion,
@@ -521,17 +667,39 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
       if (projectId) fail('跨项目共享的渠道须在主聊个人范围管理', 403)
       const previous = input.id ? getChannel(db, str(input.id, '渠道 ID')) : null
       if (previous && previous.revision !== input.expectedRevision) fail('渠道内容已修改，请刷新', 409)
-      const row = channelDetails({ ...previous?.details, ...details })
+      const owner = details.quotaOwner === undefined ? previous?.details.quotaOwner : details.quotaOwner
+      const shared = owner ? db.prepare("SELECT id,details FROM model_hub_channels WHERE json_extract(details,'$.quotaOwner')=?").all(owner)
+        .map(row => unpack(row, ['details'])) : []
+      const policyFields = ['limit','unit','windowHours','reset','timezone','concurrency','rpm','tpm','sessionCalls'] as const
+      const inherited = Object.fromEntries(policyFields.map(field => [field, shared.length ? shared[0].details[field] : previous?.details[field]]))
+      const row = channelDetails({ ...previous?.details, ...inherited, ...details })
       const key = previous?.id ?? id()
       db.prepare(`INSERT INTO model_hub_channels(id,revision,details,updatedAt) VALUES(?,1,?,?)
         ON CONFLICT(id) DO UPDATE SET revision=revision+1,details=excluded.details,updatedAt=excluded.updatedAt`).run(key, JSON.stringify(row), now())
+      // Explicitly linked channels represent one entitlement. Keep the policy
+      // coherent when a user changes it from any channel, preserving metadata.
+      const quotaPolicy = Object.fromEntries(policyFields.map(field => [field, row[field]]))
+      for (const peer of shared) if (peer.id !== key) {
+        const next = { ...peer.details, ...quotaPolicy }
+        if (JSON.stringify(next) !== JSON.stringify(peer.details)) db.prepare(`UPDATE model_hub_channels
+          SET details=?,revision=revision+1,updatedAt=? WHERE id=?`).run(JSON.stringify(next), now(), peer.id)
+      }
       changed(db, 'model_hub', { channelId: key })
       return getChannel(db, key)
     }
-    if (!['route', 'evidence'].includes(input.action)) fail('未知模型资源操作')
+    if (!['route', 'evidence', 'research'].includes(input.action)) fail('未知模型资源操作')
     const previous = input.id ? getRoute(db, str(input.id, '组合 ID'), projectId) : null
     if (previous && previous.revision !== input.expectedRevision) fail('组合内容已修改，请刷新', 409)
     const key = previous?.id ?? id()
+    if (input.action === 'research') {
+      if (!previous) fail('请先登记工作组合')
+      if (allowed && !allowed.has(previous.details.instanceId)) fail('实例不在授权范围', 403)
+      const research = researchAuthorization(db, projectId, input, details, previous.details.instanceId, allowed)
+      const next = { ...previous.details, research }
+      db.prepare('UPDATE model_hub_routes SET details=?,revision=revision+1,updatedAt=? WHERE id=?').run(JSON.stringify(next), now(), key)
+      changed(db, 'model_hub', { routeId: key, projectId })
+      return getRoute(db, key, projectId)
+    }
     if (input.action === 'evidence') {
       if (!previous) fail('请先登记工作组合')
       if (allowed && !allowed.has(previous.details.instanceId)) fail('实例不在授权范围', 403)
@@ -543,7 +711,7 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
         conditions: short(details.conditions, '评估条件'), conclusion: str(details.conclusion, '证据与限制', 1200),
         confidence: option(details.confidence ?? 'low', ['low', 'medium', 'high'], '可信度')
       }
-      if (kind !== 'user' && (!evidence.url || !evidence.publishedAt)) fail('外部能力证据须填写来源链接和原始发布日期')
+      if (kind !== 'user' && !evidence.url) fail('外部能力证据须填写来源链接；没有原始日期时保留未知，不延长有效期')
       if (evidence.publishedAt && Date.parse(evidence.publishedAt) > Date.now()) fail('原始发布日期不能晚于采集日期')
       return addEvidence(db, previous, evidence)
     }
@@ -557,6 +725,8 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
       enabled: boolean(merged.enabled ?? false, '启用状态'),
       taskTypes: strings(merged.taskTypes, '允许任务用途', 30, 60), restrictions: short(merged.restrictions, '适用限制', 1200),
       recheckHours: positive(merged.recheckHours, '自动探测间隔小时', 24 * 90),
+      research: details.research === undefined ? previous?.details.research :
+        researchAuthorization(db, projectId, input, details.research, str(merged.instanceId, '实例 ID', 160), allowed),
       evidence: previous && (['instanceId', 'modelRef', 'modelVersion', 'providerId', 'effort'] as const)
         .every(k => previous.details[k] === (merged[k] || null)) ? previous.details.evidence : []
     }
@@ -574,7 +744,7 @@ export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHos
   })
 }
 
-function addEvidence(db: DatabaseSync, route: RouteRow, evidence: Evidence) {
+export function addHubEvidence(db: DatabaseSync, route: RouteRow, evidence: Evidence) {
   const previous = route.details.evidence.find(e => e.kind === evidence.kind && e.url === evidence.url &&
     e.capability === evidence.capability && e.version === evidence.version)
   if (previous?.publishedAt && evidence.publishedAt !== previous.publishedAt)
@@ -587,6 +757,7 @@ function addEvidence(db: DatabaseSync, route: RouteRow, evidence: Evidence) {
   changed(db, 'model_hub', { routeId: route.id, projectId: route.projectId })
   return getRoute(db, route.id, route.projectId)
 }
+const addEvidence = addHubEvidence
 
 export function recordHubVerifiedRun(db: DatabaseSync, dir: string, runId: string, plugins: PluginHost, capability: 'text' | 'tools' = 'text') {
   const grant = one(db, `SELECT m.*,t.projectId FROM model_hub_runs m JOIN runs r ON r.id=m.runId

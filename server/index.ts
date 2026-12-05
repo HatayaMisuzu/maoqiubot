@@ -14,6 +14,8 @@ import {
 } from './runtime-diagnostics.ts'
 import { route } from './api/routes.ts'
 import { probeModelHub, refreshHubEvidence } from './workbench/model-hub.ts'
+import { nativeHubResource } from './workbench/native-resource.ts'
+import { advanceHubResearch } from './workbench/evidence-research.ts'
 import { attachNodes } from './api/nodes.ts'
 import { mainWorker } from './chat/index.ts'
 import type { ChatProvider } from './chat/provider.ts'
@@ -515,14 +517,16 @@ export function startServer(opts:{
         return json(res,200,rotateLoginTicket({revoke:bAuth.revoke===true,writeFile:bAuth.writeFile===true,ttlMs:typeof bAuth.ttlMs==='number'?bAuth.ttlMs:undefined}))
       }
       const b=method==='GET'?{}:await body(req)
-      if(path==='/model-hub'&&method==='POST'&&['probe','provision'].includes(b.action)){
+      if(path==='/model-hub'&&method==='POST'&&['probe','provision','discover_native','provision_native','configure_native'].includes(b.action)){
         if(!principal.owner||!isLocal(req))fail('模型资源探测限本机所有者',403)
         const projectId=b.projectId==null?null:required(b.projectId,'项目')
         if(projectId)mustProject(projectId)
         await plugins.ready
         const ctrl=new AbortController()
         res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
-        const result=await probeModelHub(db,dataDir,plugins,projectId,b,undefined,ctrl.signal,clock())
+        const result=['discover_native','provision_native','configure_native'].includes(b.action)
+          ? await nativeHubResource(db,dataDir,plugins,projectId,b,undefined,ctrl.signal,agentModelHooks)
+          : await probeModelHub(db,dataDir,plugins,projectId,b,undefined,ctrl.signal,clock())
         broadcast()
         return json(res,200,result)
       }
@@ -1042,7 +1046,7 @@ export function startServer(opts:{
   async function tickHubEvidence(){
     if(refreshingEvidence||closing||!db.isOpen)return
     refreshingEvidence=true
-    try{await refreshHubEvidence(db,dataDir,plugins,clock(),evidenceSignal.signal)}
+    try{advanceHubResearch(db,dataDir,plugins,clock());await refreshHubEvidence(db,dataDir,plugins,clock(),evidenceSignal.signal)}
     finally{refreshingEvidence=false}
   }
   const interval=setInterval(()=>{

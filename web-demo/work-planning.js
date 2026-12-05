@@ -113,8 +113,10 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
       ], '派发', v => save('dispatch', v), { back: () => show(id) }), 'secondary') : null,
       item.authorized ? btn('撤销托管', () => save('revoke'), 'secondary') : null,
       !item.authorized && !work && d.kind === 'task' && item.disposition === 'open' ? btn('授权托管', () => form('允许在空闲时执行', [
-        { key: 'review', label: '交付验收', options: toOptions({ manual: '由用户核对', host: '宿主核对计算回执' }) }
-      ], '授权此计划', v => save('authorize', { autoVerify: v.review === 'host' }), { back: () => show(id) }), 'secondary') : null,
+        { key: 'review', label: '交付验收', options: toOptions({ manual: '由用户核对', host: '按客观规则自动验收' }) },
+        { key: 'archive', label: '通过后归档', options: toOptions({ no: '保留在已完成', yes: '自动归档' }) },
+        { key: 'recover', label: '验收未通过', options: toOptions({ no: '等待核对', yes: '自动续接原工作现场修复' }) }
+      ], '授权此计划', v => save('authorize', { autoVerify: v.review === 'host', autoArchive: v.archive === 'yes', autoRecover: v.recover === 'yes' }), { back: () => show(id) }), 'secondary') : null,
       item.disposition === 'open' ? btn('暂停', () => save('pause'), 'ghost') :
         item.disposition === 'paused' ? btn('恢复', () => save('resume'), 'ghost') : null,
       !['completed', 'cancelled', 'cancelling', 'archived'].includes(item.state) && item.disposition !== 'cancelled' ? btn('取消事项', async () => {
@@ -130,12 +132,14 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
       { key: 'kind', label: '类型', value: d?.kind || 'task', options: toOptions({ task: '任务', memo: '备忘', idea: '想法' }) },
       { key: 'objective', label: '执行目标', type: 'textarea', value: d?.objective },
       { key: 'criteria', label: '验收条件（每行一项）', type: 'textarea', value: d?.criteria?.join('\n') },
+      { key: 'acceptanceChecks', label: '自动验收规则 JSON 数组（可选；例如 {"criterion":"生成可读摘要","kind":"deliverable","format":"md","contains":["结论"],"minimum":{"headings":2}}）', type: 'textarea', value: d?.acceptanceChecks?.length ? JSON.stringify(d.acceptanceChecks, null, 2) : '', advanced: true },
       { key: 'notes', label: '备注', type: 'textarea', value: d?.notes },
       { key: 'next', label: '下一步', value: d?.next },
       { key: 'priority', label: '优先级', type: 'number', min: -10, max: 10, value: item?.priority ?? 0, advanced: true },
       { key: 'complexity', label: '复杂度', value: d?.complexity || 'routine', options: toOptions({ routine: '日常', complex: '复杂', critical: '关键' }), advanced: true },
       { key: 'taskType', label: '任务用途', value: d?.taskType, advanced: true },
       { key: 'capabilities', label: '所需能力（每行一项）', type: 'textarea', value: d?.capabilities?.join('\n'), advanced: true },
+      { key: 'requiredTools', label: '必要工具（每行一项）', type: 'textarea', value: d?.requiredTools?.join('\n'), advanced: true },
       { key: 'maxCalls', label: '单次工作模型调用预算', type: 'number', min: 1, max: 1000, value: d?.maxCalls ?? 8, advanced: true },
       { key: 'allowPaid', label: '额外费用授权', value: d?.allowPaid ? 'on' : 'off',
         options: toOptions({ off: '仅使用已覆盖费用的资源', on: '允许使用登记为额外付费的渠道' }), advanced: true },
@@ -143,10 +147,17 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
       { key: 'taskId', label: '关联任务 ID', value: item?.taskId, advanced: true },
       { key: 'goalId', label: '关联目标 ID', value: item?.goalId, advanced: true }
     ], '保存', async v => {
+      let acceptanceChecks = [];
+      if (v.acceptanceChecks?.trim()) {
+        try { acceptanceChecks = JSON.parse(v.acceptanceChecks); }
+        catch { return notice('自动验收规则须为有效 JSON 数组。', 'error'); }
+      }
+      if (!Array.isArray(acceptanceChecks)) return notice('自动验收规则须为 JSON 数组。', 'error');
       const next = await request({ action: item ? 'update' : 'create', id: item?.id, expectedRevision: item?.revision,
         notBefore: v.notBefore, taskId: v.taskId, goalId: v.goalId, priority: Number(v.priority),
-        details: { title: v.title, kind: v.kind, objective: v.objective, criteria: textList(v.criteria),
+        details: { title: v.title, kind: v.kind, objective: v.objective, criteria: textList(v.criteria), acceptanceChecks,
           notes: v.notes, next: v.next, complexity: v.complexity, taskType: v.taskType, capabilities: textList(v.capabilities),
+          requiredTools: textList(v.requiredTools),
           maxCalls: Number(v.maxCalls || 8), allowPaid: v.allowPaid === 'on' } });
       await show(next.id);
     }, { back: item ? () => show(item.id) : list, wide: true });
@@ -172,9 +183,18 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
 export async function openModelHub(actions, ctx = context()) {
   const flags = await api('/workbench-features');
   if (!flags.modelHub) return pluginEntry('模型资源中心', () => openModelHub(actions), actions.openDesktopSettings);
-  const request = data => api('/model-hub', { ...data, projectId: ctx.projectId });
+  const request = data => api('/model-hub', { ...data, projectId: ctx.projectId, threadId: ctx.threadId });
   const list = () => openModelHub(actions, ctx);
-  const { channels, routes, recent, verification } = await request({ action: 'list' });
+  const [{ channels, routes, recent, verification }, native, hostModels] = await Promise.all([
+    request({ action: 'list' }), api('/agent-models/overview'), api('/chat/models')
+  ]);
+  const researchItems = flags.workboard && ctx.threadId && routes.some(route => route.details.research)
+    ? (await api('/workboard', { action: 'list', threadId: ctx.threadId, includeArchived: true })).items : [];
+  const nativeStates = { unconfigured: '未绑定', saved: '已保存待应用', pending_apply: '运行中，等待空闲后应用',
+    applied: '已应用', verified: '已实测验证', failed: '应用失败，须核对恢复状态' };
+  const nativeInstances = native.instances.filter(plan => plan.nodeId === 'local' && plan.online);
+  const capabilityLabels = { text: '文本', code: '代码', reasoning: '推理', research: '研究', tools: '工具',
+    long_context: '长上下文', vision: '图片', structured: '结构化输出', native_collaboration: '原生协作' };
   const channelEditor = channel => {
     const d = channel?.details ?? {};
     const number = (key, label) => ({ key, label, type: 'number', min: 1, value: d[key], advanced: true });
@@ -183,6 +203,7 @@ export async function openModelHub(actions, ctx = context()) {
       { key: 'source', label: '渠道来源', value: d.source },
       { key: 'sourceUrl', label: '公开来源链接', value: d.sourceUrl },
       { key: 'entitlement', label: '套餐或账户权益', value: d.entitlement },
+      { key: 'quotaOwner', label: '共享额度归属（同一账户或权益填写相同标识）', value: d.quotaOwner, advanced: true },
       { key: 'purpose', label: '用途', options: toOptions({ primary: '主力', opportunity: '机会', reserve: '备用' }), value: d.purpose || 'reserve' },
       { key: 'state', label: '状态', options: toOptions({ candidate: '待核验', available: '允许派发', disabled: '已停用' }), value: d.state || 'candidate' },
       { key: 'expiresAt', label: '到期时间（含时区的 ISO 时间）', value: d.expiresAt },
@@ -199,7 +220,7 @@ export async function openModelHub(actions, ctx = context()) {
       const more = Object.fromEntries(['limit','windowHours','concurrency','rpm','tpm','sessionCalls'].map(k => [k, v[k] ? Number(v[k]) : null]));
       await request({ action: 'channel', id: channel?.id, expectedRevision: channel?.revision, details: { ...v, ...more, paid: v.paid === 'yes' } });
       await list();
-    }, { back: list, wide: true });
+    }, { back: list, wide: true, description: '共享额度归属仅按明确登记关联。同一归属的渠道共享计量与额度规则；未知上游余额不会视为无限额度。' });
   };
   const setupApi = async channel => {
     const { activeId, models } = await api('/chat/models');
@@ -216,6 +237,85 @@ export async function openModelHub(actions, ctx = context()) {
       if (result.ok) await list();
     }, { back: list });
   };
+  const showNativeResult = (result, channel) => {
+    const c = result.configuration;
+    displayDialog(result.ok ? '原生资源核对结果' : '原生配置尚未生效', [
+      line('实例', result.instanceId), line('供应商', result.providerId),
+      c ? line('配置状态', nativeStates[c.applyState] || c.applyState) : null,
+      c?.message ? blank(c.message) : null,
+      c?.rolledBack ? line('失败恢复', '已回滚到原配置') : null,
+      c?.recoveryRequired ? line('失败恢复', '自动回滚未完成，实例已隔离；请在高级 Agent 设置核对恢复') : null,
+      c?.busyInstances?.length ? line('等待实例', c.busyInstances.join('、')) : null,
+      result.state === 'pending_apply' ? blank('配置已保存，等待现有运行结束后应用；尚未登记新组合。空闲后刷新并重新发现目录。') : null,
+      result.route ? line('工作组合', result.route.details.name) : null,
+      result.currentModel ? line('会话当前模型', result.currentModel) : null,
+      result.currentEffort ? line('会话推理强度', result.currentEffort) : null,
+      ...(result.models || []).map(model => line(model.label || model.id,
+        model.id + (model.supportedEfforts?.length ? ' · ' + model.supportedEfforts.join('、') : ''))),
+      result.ok ? blank('本次仅核对真实原生目录和配置，尚不证明推理能力；调用数、Token、费用和账户余额以实际回执为准，缺失项保持未知。') : null
+    ], [
+      result.ok && !result.route ? btn('登记已发现组合', () => form('登记原生工作组合', [
+        { key: 'name', label: '组合名称', value: state.instances.find(b => b.id === result.instanceId)?.name, required: true },
+        { key: 'modelRef', label: '本次真实会话模型', value: result.currentModel,
+          options: result.models.map(model => ({ id: model.id, name: model.label || model.id })) },
+        { key: 'effort', label: '推理强度（可选，须为所选模型支持的值）', advanced: true },
+        { key: 'taskTypes', label: '允许的任务用途（每行一项）', type: 'textarea', advanced: true }
+      ], '登记组合', async v => {
+        notice('正在重新核对原生目录并登记组合…', 'info');
+        const next = await request({ action: 'provision_native', channelId: channel.id,
+          details: { ...v, instanceId: result.instanceId, providerId: result.providerId, taskTypes: textList(v.taskTypes) } });
+        showNativeResult(next, channel);
+      }, { back: () => showNativeResult(result, channel) }), 'primary') : null,
+      btn('刷新资源中心', list, 'secondary'),
+      c?.recoveryRequired ? btn('高级 Agent 设置', actions.openDesktopSettings, 'ghost') : null
+    ], { back: list });
+  };
+  const nativeConfiguration = (channel, plan, route) => {
+    const providers = native.providers.filter(provider => provider.adapterKey === plan.adapterKey && provider.enabled);
+    if (!providers.length) return notice('此实例尚无可用供应商，请通过高级 Agent 设置保存供应商与安全凭据。', 'info');
+    form('配置并登记原生资源', [
+      { key: 'providerId', label: '已保存的兼容供应商', value: route?.details.providerId || plan.savedIntent?.providerId || plan.activeProviderId,
+        options: providers.map(provider => ({ id: provider.id, name: provider.name })) },
+      { key: 'name', label: '组合名称', value: route?.details.name || plan.instanceName, required: true },
+      { key: 'modelRef', label: '准确模型 ID（留空使用真实会话当前模型）', value: route?.details.modelRef, advanced: true },
+      { key: 'effort', label: '推理强度（须为真实会话支持的值）', value: route?.details.effort, advanced: true },
+      { key: 'taskTypes', label: '允许的任务用途（每行一项）', value: route?.details.taskTypes?.join('\n'), type: 'textarea', advanced: true },
+      { key: 'restrictions', label: '执行限制', value: route?.details.restrictions, type: 'textarea', advanced: true }
+    ], '应用并登记', async v => {
+      notice('正在应用原生配置并读取真实目录…', 'info');
+      const result = await request({ action: 'configure_native', channelId: channel.id, id: route?.id,
+        expectedRevision: route?.revision, details: { ...v, instanceId: plan.instanceId,
+          enabled: route ? route.details.enabled : true, taskTypes: textList(v.taskTypes) } });
+      showNativeResult(result, channel);
+    }, { back: list, description: plan.instanceName + '：复用现有 Agent 配置、待生效与失败回滚流程。忙实例会等待；登记时只接受真实会话目录中的模型。' });
+  };
+  const setupNative = (channel, configure) => {
+    if (!nativeInstances.length) return notice('当前没有在线的本地原生实例，请先在高级 Agent 设置核对连接器与实例。', 'info');
+    form(configure ? '选择原生执行实例' : '发现原生资源', [
+      { key: 'instanceId', label: '原生执行实例', options: nativeInstances.map(plan => ({
+        id: plan.instanceId, name: plan.instanceName + ' · ' + plan.adapterKey + (plan.busy ? '（运行中）' : '')
+      })) }
+    ], configure ? '下一步' : '读取真实目录', async v => {
+      const plan = nativeInstances.find(item => item.instanceId === v.instanceId);
+      if (configure) return nativeConfiguration(channel, plan);
+      notice('正在通过原生会话读取目录，不发起模型推理…', 'info');
+      showNativeResult(await request({ action: 'discover_native', details: { instanceId: v.instanceId } }), channel);
+    }, { back: list, description: '沿用现有工作实例。目录发现需要空闲实例，不会抢占正在执行的工作。' });
+  };
+  const researchEditor = route => {
+    const d = route.details.research;
+    if (!flags.workboard || !ctx.threadId) return notice('请先启用任务与计划中心并打开所在范围的主聊。', 'info');
+    form('能力研究设置', [
+      { key: 'enabled', label: '公开资料研究授权', value: d?.enabled ? 'on' : 'off',
+        options: toOptions({ off: '停止新增研究任务', on: '授权使用工作资源研究' }) },
+      { key: 'capabilities', label: '研究能力（每行一项能力代码）', value: (d?.capabilities || ['text']).join('\n'), type: 'textarea', required: true },
+      { key: 'maxCalls', label: '研究任务模型调用预算', value: d?.maxCalls ?? 8, type: 'number', min: 1, max: 1000, advanced: true }
+    ], '保存研究设置', async v => {
+      await request({ action: 'research', id: route.id, expectedRevision: route.revision,
+        details: { enabled: v.enabled === 'on', capabilities: textList(v.capabilities), maxCalls: Number(v.maxCalls) } });
+      await list();
+    }, { back: list, description: '使用已授权工作资源搜索、读取并归档公开来源，无适用资源时等待。关闭只停止新增研究；已有任务请在任务与计划中心暂停或取消。能力代码：' + Object.keys(capabilityLabels).join('、') });
+  };
   const addSource = route => form('登记能力证据', [
     { key: 'kind', label: '来源类型', options: toOptions({ official: '官方', independent: '独立评测', community: '社区', user: '用户说明' }) },
     { key: 'url', label: '原始链接' },
@@ -231,7 +331,7 @@ export async function openModelHub(actions, ctx = context()) {
     await list();
   }, { back: list });
   const probe = (route, capability) => async () => {
-    const permitted = await confirmDialog({ title: '发起工作模型探测', body: '探测会使用一次渠道调用额度。', confirmLabel: '发起探测' });
+    const permitted = await confirmDialog({ title: '发起工作模型探测', body: '探测按实际模型请求消耗渠道额度；工具调用探测可能需要多次请求。', confirmLabel: '发起探测' });
     if (!permitted) return;
     const result = await request({ action: 'probe', id: route.id, expectedRevision: route.revision, details: { capability } });
     notice(result.ok ? '专项探测通过' : result.reason, result.ok ? 'info' : 'error');
@@ -262,17 +362,57 @@ export async function openModelHub(actions, ctx = context()) {
     ...channels.map(ch => card(ch.details.name,
       line('渠道状态', { candidate: '待核验', available: '可调度', disabled: '已停用' }[ch.details.state]),
       line('有效期', ch.details.expiresAt ? at(ch.details.expiresAt) : '未提供'),
+      line('额度归属', ch.details.quotaOwner ? ch.details.quotaOwner + '（关联渠道合并计量）' : '独立登记，未关联共享权益'),
       line('额度上限', ch.details.limit == null ? '未知' : ch.details.limit + ' ' + ch.details.unit),
-      line('本地观测', ch.observed.calls + ' 次请求 · ' + ch.observed.reported + ' 次上游返回 Token 用量'),
+      line('额度周期', { rolling: '滚动窗口或累计', daily: '每天零时', monthly: '每月首日零时' }[ch.details.reset || 'rolling'] +
+        (ch.details.windowHours ? ' · ' + ch.details.windowHours + ' 小时' : '') + ' · ' + ch.details.timezone),
+      line('API 请求观测', ch.observed.calls + ' 次' + (ch.observed.callsKnown ? '' : '；原生逐次请求数未知')),
+      line('原生运行观测', ch.observed.nativeRuns + ' 次运行（不等于模型请求数）'),
+      line('上游 Token', !ch.observed.calls && !ch.observed.nativeRuns ? '尚无本地调用记录' :
+        ch.observed.tokensKnown ? ch.observed.tokens + '（完整用量回执）' :
+        '总量未知；' + ch.observed.reported + ' 笔用量回执，账本包含保守预留'),
+      line('上游账户余额', '未知；本地观测不包含账户在工作台之外的消耗'),
+      [ch.details.concurrency != null && '并发 ' + ch.details.concurrency, ch.details.rpm != null && 'RPM ' + ch.details.rpm,
+        ch.details.tpm != null && 'TPM ' + ch.details.tpm, ch.details.sessionCalls != null && '每会话请求 ' + ch.details.sessionCalls]
+        .some(Boolean) ? line('执行约束', [ch.details.concurrency != null && '并发 ' + ch.details.concurrency,
+          ch.details.rpm != null && 'RPM ' + ch.details.rpm, ch.details.tpm != null && 'TPM ' + ch.details.tpm,
+          ch.details.sessionCalls != null && '每会话请求 ' + ch.details.sessionCalls].filter(Boolean).join(' · ')) : null,
       ch.details.notes ? blank(ch.details.notes) : null,
       actionsRow(!ctx.projectId && btn('编辑渠道', () => channelEditor(ch), 'secondary btn-xs'),
         !ch.details.paid && ch.details.state !== 'disabled' && btn('测试并绑定工作 API', () => setupApi(ch), 'secondary btn-xs'),
-        btn('登记工作组合', () => routeEditor(null, ch.id), 'secondary btn-xs')))),
-    ...routes.map(route => card(route.details.name,
+        ch.details.state !== 'disabled' && btn('发现原生资源', () => setupNative(ch, false), 'secondary btn-xs'),
+        ch.details.state !== 'disabled' && btn('配置并登记原生', () => setupNative(ch, true), 'secondary btn-xs'),
+        btn('登记工作组合', () => routeEditor(null, ch.id), 'ghost btn-xs')))),
+    native.instances.length ? el('details', 'form-advanced', el('summary', '', '原生配置状态'),
+      ...native.instances.map(plan => card(plan.instanceName,
+        line('配置状态', nativeStates[plan.status] || plan.status),
+        line('当前生效供应商', plan.activeProviderId || '未知'),
+        plan.savedIntent?.hasUnappliedChanges ? line('待应用供应商', plan.savedIntent.providerId || '未知') : null,
+        plan.busy ? blank('实例正在工作；配置应用沿用待生效策略，目录发现需等待空闲。') : null,
+        plan.isolatedReason ? line('恢复隔离原因', plan.isolatedReason) : null,
+        plan.status === 'failed' && !plan.isolatedReason ? blank('上次应用失败，请核对当前生效配置；可在高级 Agent 设置查看回滚与诊断。') : null))) : null,
+    ...routes.map(route => {
+      const check = verification.find(v => v.routeId === route.id);
+      const instance = state.instances.find(item => item.id === route.details.instanceId);
+      const model = hostModels.models.find(item => item.id === route.details.modelRef);
+      const apiBot = !route.details.providerId && instance?.adapterKey === 'subbot';
+      const plan = native.instances.find(item => item.instanceId === route.details.instanceId);
+      const research = route.details.research;
+      const item = researchItems.find(item => item.id === research?.itemId);
+      return card(route.details.name,
       line('实际绑定要求', route.details.modelVersion + ' · ' + route.details.instanceId),
       line('调度状态', route.details.enabled ? '启用' : '暂停'),
-      line('待核验能力', verification.find(v => v.routeId === route.id)?.pending.join('、') || '无'),
-      verification.find(v => v.routeId === route.id)?.conflicts.length ? line('冲突或失败', verification.find(v => v.routeId === route.id).conflicts.join('、')) : null,
+      plan ? line('原生配置', nativeStates[plan.status] || plan.status) : null,
+      line('待核验能力', check?.pending.map(cap => capabilityLabels[cap] || cap).join('、') || '无'),
+      check?.reason ? line('等待或不可调度原因', check.reason) : null,
+      check?.conflicts.length ? line('冲突或失败', check.conflicts.map(cap => capabilityLabels[cap] || cap).join('、')) : null,
+      line('能力研究授权', research?.enabled ? '已授权工作资源' : '未授权新增研究'),
+      research ? line('研究范围', research.capabilities.map(cap => capabilityLabels[cap] || cap).join('、') + ' · 调用预算 ' + research.maxCalls) : null,
+      item ? line('研究任务状态', (status[item.state] || item.state) + (item.authorized ? ' · 已授权托管' : ' · 未托管')) : null,
+      item?.waitReason ? line('研究等待原因', item.waitReason) : null,
+      item?.notBefore ? line('研究下次检查', at(item.notBefore)) : null,
+      research?.enabled && !item ? blank(!flags.workboard ? '研究等待启用任务与计划中心。' :
+        research.itemId ? '关联研究任务不在当前列表，可到任务与计划中心核对。' : '尚无关联研究任务，宿主会按证据缺失或过期情况创建。') : null,
       ...route.details.evidence.slice(-8).reverse().map(e => {
         const label = [e.kind, e.version, e.capability, e.result, at(e.at)].join(' · ');
         const source = e.url ? el('a', 'text-link', '查看来源') : null;
@@ -281,18 +421,26 @@ export async function openModelHub(actions, ctx = context()) {
           e.conditions ? blank(e.conditions) : null, el('p', '', e.conclusion), source);
       }),
       actionsRow(btn('编辑工作组合', () => routeEditor(route, route.channelId), 'secondary btn-xs'),
+        plan && btn('配置原生组合', () => nativeConfiguration(channels.find(ch => ch.id === route.channelId), plan, route), 'secondary btn-xs'),
         btn('登记能力证据', () => addSource(route), 'secondary btn-xs'),
+        btn('能力研究', () => researchEditor(route), 'secondary btn-xs'),
+        research?.itemId && btn('查看研究任务', () => openWorkboard(actions, true, ctx), 'ghost btn-xs'),
         !route.details.providerId && btn('探测文本', probe(route, 'text'), 'secondary btn-xs'),
-        !route.details.providerId && !route.details.instanceId.startsWith('api-') && btn('探测结构化输出', probe(route, 'structured'), 'secondary btn-xs')))),
+        apiBot && model?.structured && btn('探测结构化输出', probe(route, 'structured'), 'secondary btn-xs'),
+        apiBot && model?.tools && btn('探测工具调用', probe(route, 'tools'), 'secondary btn-xs')));
+    }),
     recent.length ? el('h3', '', '近期工作运行') : null,
     ...recent.map(run => card(run.reportedModel || routes.find(r => r.id === run.routeId)?.details.modelVersion || run.routeId,
       blank(run.reason.text), line('运行与验收', (status[run.status] || run.status) + ' · ' + (status[run.taskStatus] || run.taskStatus)),
-      line('请求计数', run.calls), line('上游 Token', run.totalTokens),
+      line('模型请求计数', ['subbot', 'model-api'].includes(state.instances.find(item => item.id ===
+        routes.find(route => route.id === run.routeId)?.details.instanceId)?.adapterKey) ? run.calls : '未知（原生运行不等于模型请求数）'),
+      line('上游 Token', run.totalTokens == null ? '未知（无上游回执）' : run.totalTokens),
       actionsRow(btn('查看任务', async () => { $('dialog').close(); await actions.openTask(run.taskId); }, 'secondary btn-xs'),
         run.taskStatus === 'completed' && btn('登记实测证据', async () => { await request({ action: 'verify_run', runId: run.runId }); await list(); }, 'secondary btn-xs')))),
     !channels.length ? blank('还没有可查看的渠道。可在个人主聊说明资源用途、有效期与限制，请毛球登记。') : null
   ], [
     !ctx.projectId ? btn('登记渠道', () => channelEditor(), 'primary', 'plus') : null,
+    btn('刷新', list, 'ghost'),
     btn('让毛球管理资源', () => { $('dialog').close(); return actions.promptMainBot('请帮我管理工作模型资源，先查看当前工作配置与渠道。', ctx.threadId); }, 'secondary'),
     btn('高级 Agent 设置', actions.openDesktopSettings, 'ghost')
   ], { wide: true });
@@ -322,6 +470,9 @@ export async function openRoleDetails(bot, actions, back) {
     line('当前版本', role.revision), line('日程', schedule ? schedule.state + (schedule.nextRunAt ? ' · ' + at(schedule.nextRunAt) : '') : '无'),
     line('自动记录成长线索', d.growth ? '启用' : '暂停'), el('p', '', d.mission),
     card('岗位工作流', ...d.workflow.map(step => el('p', '', step))),
+    d.prompt ? card('岗位补充方法', el('p', '', d.prompt)) : null,
+    d.knowledge.length ? card('专业知识与资料', ...d.knowledge.map(entry => el('p', '', entry))) : null,
+    d.trial ? line('当前试用资产', (d.trial.assets || ['workflow']).join('、')) : null,
     card('交付与验收', el('p', '', d.deliverable), ...d.criteria.map(c => el('p', '', c))),
     card('工具与来源', line('工具', d.tools.join('、') || '无'), line('Skill', d.skills.join('、') || '无'),
       ...d.channels.map(c => line(c.name, c.url))),

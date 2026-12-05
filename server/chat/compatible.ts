@@ -290,7 +290,9 @@ export async function probeHubModel(config: Settings, capability: 'text' | 'stru
   const reportedModel = typeof result.reportedModel === 'string' ? result.reportedModel.slice(0, 160) : null
   return { ok, reportedModel, usage: result.usage }
 }
-export async function probeCapability(config:Settings,capability:unknown,signal?:AbortSignal){
+export async function probeCapability(config:Settings,capability:unknown,signal?:AbortSignal,meter?:{
+  begin:()=>unknown; finish:(receipt:unknown,usage:unknown,error?:unknown)=>void
+}){
   const model=config.model
   const tool={name:'probe_echo',description:'Echo a fixed value',parameters:{type:'object',properties:{value:{type:'string'}},required:['value']}}
   const images=capability==='vision'?[{id:'probe',name:'pixel.png',contentType:'image/png',
@@ -301,7 +303,12 @@ export async function probeCapability(config:Settings,capability:unknown,signal?
     user:'Reply with OK.',images,tools:capability==='tools'?[tool]:[],exchanges:[],stream:capability==='stream',structured}
   const send=async(i:Parameters<typeof generationRequest>[1])=>{
     const {path,body}=generationRequest(model,i)
-    return request(config,path,body,signal,undefined,{probe:true})
+    const receipt=meter?.begin()
+    try{
+      const result=await request(config,path,body,signal,undefined,{probe:true})
+      meter?.finish(receipt,result.usage)
+      return result
+    }catch(error){meter?.finish(receipt,null,error);throw error}
   }
   const first=await send(input)
   let ok=Boolean(first.text?.trim())
@@ -310,8 +317,8 @@ export async function probeCapability(config:Settings,capability:unknown,signal?
   if(capability==='tools'){
     const call=first.call
     if(!call||call.name!==tool.name||model.protocol!=='gemini'&&!call.id||parseJson(call.arguments)?.value!=='OK')ok=false
-    else ok=Boolean((await send({...input,system:input.system+' After the function result, finish with plain text OK.',
-      exchanges:[{call,result:'OK'}]})).text?.trim())
+    else ok=(await send({...input,system:input.system+' After the function result, finish with plain text OK.',
+      exchanges:[{call,result:'OK'}]})).text?.trim()==='OK'
   }
   return {ok,capability,model:model.model,testedAt:new Date().toISOString()}
 }
