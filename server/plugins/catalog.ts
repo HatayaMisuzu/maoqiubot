@@ -5,15 +5,22 @@ import { fileURLToPath } from 'node:url'
 import { zipSync } from 'fflate'
 import { fail } from '../db/index.ts'
 import { fingerprint } from './files.ts'
-import { packFiles } from './pack-files.ts'
+import { excludedPackFile, packFiles } from './pack-files.ts'
 import type { pluginHost } from './host.ts'
 import { controlledBackendTools } from './controlled-backend.ts'
 
 const source=fileURLToPath(new URL('../../plugins/packs/',import.meta.url))
 type Host=ReturnType<typeof pluginHost>
 
+function catalogBatches(root = source){
+  return readdirSync(root,{withFileTypes:true})
+    .filter(entry=>entry.isDirectory()&&!entry.name.startsWith('.')&&!excludedPackFile(entry.name))
+    .map(entry=>entry.name)
+    .sort((a,b)=>a<b?-1:a>b?1:0)
+}
+
 function packages(){
-  return ['batch1','batch2','workbench'].flatMap(batch=>readdirSync(join(source,batch),{withFileTypes:true})
+  return catalogBatches(source).flatMap(batch=>readdirSync(join(source,batch),{withFileTypes:true})
     .filter(entry=>entry.isDirectory()).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0).map(entry=>{
       const path=join(source,batch,entry.name),files=packFiles(path)
       const manifest=JSON.parse(files.get('plugin.json')!.toString('utf8'))

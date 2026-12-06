@@ -4,10 +4,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { pluginManifest } from '../server/plugins/manifest.ts';
 import { skillMetadata } from '../server/plugins/files.ts';
+import { excludedPackFile } from '../server/plugins/pack-files.ts';
 
 const REQUIRED_GITIGNORE = ['dist/', 'build/', 'backups/', 'data/', '.env', '*.local.json'];
 const FORBIDDEN_TRACKED = /^(?:dist|build|backups|data)\/|^(?:\.env(?:\..*)?)$|\.local\.json$/i;
 const FORBIDDEN_PACK_TRACKED = /(?:^|\/)(?:__pycache__|\.venv|venv|node_modules)(?:\/|$)|\.pyc$/i;
+const MAX_AGENTS_MD_BYTES = 1024;
 const REQUIRED_PACKAGE_SCRIPTS = ['check', 'check:unused', 'check:invariants', 'format:check', 'test', 'test:e2e', 'package:desktop'];
 const REQUIRED_CI_STEPS = [
   'npm run check',
@@ -118,19 +120,27 @@ export function checkPluginManifestsAndSkills(root) {
   const controlledDeclared = [];
   const packsRoot = join(root, 'plugins/packs');
   if (existsSync(packsRoot)) {
-    for (const batch of ['batch1', 'batch2', 'workbench']) {
+    const batches = readdirSync(packsRoot, { withFileTypes: true })
+      .filter(item => item.isDirectory() && !item.name.startsWith('.') && !excludedPackFile(item.name))
+      .map(item => item.name)
+      .sort((a, b) => a.localeCompare(b));
+    for (const batch of batches) {
       const batchDir = join(packsRoot, batch);
-      if (!existsSync(batchDir)) continue;
-      for (const entry of readdirSync(batchDir, { withFileTypes: true }).filter(item => item.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+      for (const entry of readdirSync(batchDir, { withFileTypes: true }).filter(item => item.isDirectory() && !item.name.startsWith('.') && !excludedPackFile(item.name)).sort((a, b) => a.name.localeCompare(b.name))) {
         const pkgDir = join(batchDir, entry.name);
         const relPkg = `plugins/packs/${batch}/${entry.name}`;
-        if (!existsSync(join(pkgDir, 'LICENSE'))) errors.push(`${relPkg} is missing LICENSE`);
+        const licensePath = join(pkgDir, 'LICENSE');
+        if (!existsSync(licensePath) || !readFileSync(licensePath, 'utf8').trim()) errors.push(`${relPkg} is missing non-empty LICENSE`);
         try {
           const manifest = pluginManifest(pkgDir);
           if (manifest.id !== entry.name) errors.push(`${relPkg}/plugin.json id "${manifest.id}" differs from folder "${entry.name}"`);
           if (manifest.controlledBackend) controlledDeclared.push(`${batch}/${entry.name}`);
           for (const skillDir of manifest.skills ?? []) {
             const skillPath = join(pkgDir, skillDir, 'SKILL.md');
+            if (!existsSync(skillPath)) {
+              errors.push(`${relPkg}: missing declared skill file ${skillDir}/SKILL.md`);
+              continue;
+            }
             const text = readFileSync(skillPath, 'utf8');
             skillMetadata(text, skillDir);
           }
@@ -195,6 +205,10 @@ export function checkScriptsAndCi(root) {
 
 export function checkMarkdownHygiene(root, tracked) {
   const errors = [];
+  const agentsPath = join(root, 'AGENTS.md');
+  if (existsSync(agentsPath) && statSync(agentsPath).size > MAX_AGENTS_MD_BYTES) {
+    errors.push(`AGENTS.md exceeds ${MAX_AGENTS_MD_BYTES} bytes (${statSync(agentsPath).size} B); move enforceable rules into code/tests/CI instead of prose`);
+  }
   const repoDocs = tracked.filter(file =>
     file.endsWith('.md') &&
     !file.startsWith('plugins/packs/') &&
@@ -210,6 +224,9 @@ export function checkMarkdownHygiene(root, tracked) {
     }
     if (/(?:127\.0\.0\.1|localhost):4177\b/u.test(text)) {
       errors.push(`${rel} references stale port 4177 instead of default port 4317`);
+    }
+    if (/\bagent-manager\.exe\b/iu.test(text)) {
+      errors.push(`${rel} references retired standalone binary agent-manager.exe`);
     }
     for (const match of stripped.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/gu)) {
       const rawTarget = match[1].trim().split(/\s+/u)[0];
@@ -227,19 +244,20 @@ export function checkMarkdownHygiene(root, tracked) {
 
 export function checkRepoInvariants(root, options = {}) {
   const tracked = options.tracked ?? trackedFiles(root);
+  const checkDocs = options.checkDocs ?? true;
   const errors = [
     ...checkGitignoreAndTracked(root, tracked),
     ...checkDesktopPackagingContract(root),
     ...checkPluginManifestsAndSkills(root),
     ...checkScriptsAndCi(root),
-    ...(options.checkDocs ? checkMarkdownHygiene(root, tracked) : [])
+    ...(checkDocs ? checkMarkdownHygiene(root, tracked) : [])
   ];
   return { ok: errors.length === 0, errors };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const root = resolve(fileURLToPath(new URL('../', import.meta.url)));
-  const checkDocs = process.argv.includes('--docs');
+  const checkDocs = !process.argv.includes('--no-docs');
   const result = checkRepoInvariants(root, { checkDocs });
   if (!result.ok) {
     for (const error of result.errors) process.stderr.write(`INVARIANT VIOLATION: ${error}\n`);

@@ -285,6 +285,7 @@ export function updateProjectSpec(
         if (status !== 'active') {
           db.prepare('UPDATE records SET forgotten=1, updated_at=? WHERE id=?').run(ts, rec.id)
         } else {
+          const recordKind = category === 'decision' ? 'decision' : 'requirement'
           const nextRev = Number(rec.revision) + 1
           const snapshot = {
             body: `[${title}] ${body}`,
@@ -298,7 +299,7 @@ export function updateProjectSpec(
             shareDerived: true,
             independentKnowledge: false
           }
-          db.prepare('UPDATE records SET revision=?, forgotten=0, updated_at=? WHERE id=?').run(nextRev, ts, rec.id)
+          db.prepare('UPDATE records SET kind=?, revision=?, forgotten=0, updated_at=? WHERE id=?').run(recordKind, nextRev, ts, rec.id)
           db.prepare('INSERT INTO record_revisions VALUES(?,?,?,?)').run(rec.id, nextRev, JSON.stringify(snapshot), ts)
         }
       }
