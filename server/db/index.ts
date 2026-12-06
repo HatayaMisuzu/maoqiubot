@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { initHome } from '../home/index.ts'
-import { initSearch } from '../home/search.ts'
+import { initSearch, upgradeHomeSearchIndex } from '../home/search.ts'
 import { initSessions } from './sessions.ts'
 import { initChatBudget } from './chat-budget.ts'
 import { initBotSchema } from '../tasks/bots.ts'
@@ -95,7 +95,12 @@ export function openDatabase(dir: string) {
       ALTER TABLE threads ADD COLUMN nativeRuntimeScopeId TEXT;
       CREATE INDEX threads_native_binding ON threads(sessionId,nativeRuntimeScopeId) WHERE kind='native' AND sessionId IS NOT NULL;
       CREATE TABLE desktop_codex_switch(id TEXT PRIMARY KEY);
-    `),initNextGenSchema,initGoalAcceptanceSchema,initSelfImproveSchema,initMultiBotSchema,initDeliverableVersions,initV18AutonomousSchema,initAgentModelsSchema,initAgentModelsCloseoutSchema,initWorkboardAndModelHub,initModelHubBackgroundCalls])
+    `),initNextGenSchema,initGoalAcceptanceSchema,initSelfImproveSchema,initMultiBotSchema,initDeliverableVersions,initV18AutonomousSchema,initAgentModelsSchema,initAgentModelsCloseoutSchema,initWorkboardAndModelHub,initModelHubBackgroundCalls,db=>{
+      const cols = new Set((db.prepare('PRAGMA table_info(collection_entries)').all() as any[]).map(c => String(c.name)))
+      if (!cols.has('updated_by')) db.exec('ALTER TABLE collection_entries ADD COLUMN updated_by TEXT')
+      if (!cols.has('updated_origin')) db.exec('ALTER TABLE collection_entries ADD COLUMN updated_origin TEXT')
+      upgradeHomeSearchIndex(db)
+    }])
     db.exec('UPDATE instances SET online=0')
     db.function('maoqiu_fact_key',{deterministic:true},value=>typeof value==='string'?normalizeFactKey(value):null)
     return db

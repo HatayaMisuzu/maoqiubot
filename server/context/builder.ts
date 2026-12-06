@@ -325,11 +325,24 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
       allowExternalQuery: input.sharing.mayShareAttachments || !(input.current.data?.attachmentIds?.length || input.explicitMaterials?.length),
       signal: input.signal
     })
-    // Deduplicate against already injected memories and active segments
+    // Deduplicate against already injected memories, project facts, authoritative specs, and active segments
+    const projectFactIds = new Set(
+      Array.isArray((input.project as any)?.facts)
+        ? ((input.project as any).facts as any[]).map((f: any) => String(f.id))
+        : []
+    )
+    const specKeys = new Set(
+      Array.isArray(input.authoritativeSpecs?.specs)
+        ? (input.authoritativeSpecs!.specs as any[]).map((s: any) => 'spec:' + String(s.id).toLowerCase())
+        : []
+    )
     const memoryIds = new Set((input.memory ?? []).map((m: any) => String(m.id)))
     const segmentIdSet = new Set(history.activeSegments.map(s => s.segmentId))
     recalled = recall.items.filter(item => {
-      if (item.kind === 'memory' && memoryIds.has(item.id)) return false
+      if (item.kind === 'memory') {
+        if (memoryIds.has(item.id) || projectFactIds.has(item.id)) return false
+        if (item.factKey && specKeys.has(String(item.factKey).toLowerCase())) return false
+      }
       if (item.kind === 'segment' && segmentIdSet.has(item.id)) return false
       return true
     })
@@ -419,8 +432,57 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
   add('recent', history.recent, true)
 
   // L5/L1 explicit user materials, attachments, project, memory
-  add('memory', input.memory)
-  add('project', input.project)
+  const projectFactIdSet = new Set(
+    Array.isArray((input.project as any)?.facts)
+      ? ((input.project as any).facts as any[]).map((f: any) => String(f.id))
+      : []
+  )
+  const specKeySet = new Set(
+    Array.isArray(input.authoritativeSpecs?.specs)
+      ? (input.authoritativeSpecs!.specs as any[]).map((s: any) => 'spec:' + String(s.id).toLowerCase())
+      : []
+  )
+  const dedupedMemory = (input.memory ?? []).filter((m: any) => {
+    if (projectFactIdSet.has(String(m?.id))) return false
+    if (m?.factKey && specKeySet.has(String(m.factKey).toLowerCase())) return false
+    return true
+  })
+  add('memory', dedupedMemory)
+  if (input.project && typeof input.project === 'object' && !Array.isArray(input.project)) {
+    if (fits({ ...out, project: input.project })) {
+      out.project = input.project
+    } else {
+      // Graceful budget-aware degradation: trim optional facts/handoffs/openItems rather than silently dropping project metadata.
+      const proj = input.project as Record<string, any>
+      const compact: Record<string, any> = {
+        project: proj.project,
+        facts: [],
+        handoffs: [],
+        openItems: [],
+        pendingVerification: [],
+        ...(Array.isArray(proj.conflicts) && proj.conflicts.length ? { conflicts: proj.conflicts.slice(0, 4) } : {}),
+        moreFacts: true,
+        degradedByBudget: true,
+        hint: '项目普通资料超出当前剩余上下文预算，已按预算精简；可调用 home_search / home_get 按需读取更多细节'
+      }
+      if (fits({ ...out, project: compact })) {
+        const fillArr = (key: string, source: any[]) => {
+          for (const item of source) {
+            const next = { ...compact, [key]: [...compact[key], item] }
+            if (!fits({ ...out, project: next })) break
+            compact[key] = next[key]
+          }
+        }
+        if (Array.isArray(proj.handoffs)) fillArr('handoffs', proj.handoffs)
+        if (Array.isArray(proj.facts)) fillArr('facts', proj.facts)
+        if (Array.isArray(proj.openItems)) fillArr('openItems', proj.openItems)
+        if (Array.isArray(proj.pendingVerification)) fillArr('pendingVerification', proj.pendingVerification)
+        out.project = compact
+      }
+    }
+  } else {
+    add('project', input.project)
+  }
   add('explicitMaterials', input.explicitMaterials)
   add('sharedMaterialIds', input.sharedMaterialIds)
   add('attachments', input.attachments)

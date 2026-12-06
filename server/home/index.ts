@@ -7,7 +7,9 @@ import { memoryCandidates, search } from './search.ts';
 import { resetChatContext, sharedRecordSql } from './visibility.ts';
 import { authoritativeProjectSpecs } from '../subbots/specs.ts';
 
-const recordTypes = ['requirement','decision','preference','note','conclusion','handoff','comment','reply','todo','result','progress','start','artifact','verified','next','blocked','failure','stopped','partial','completed'];
+const recordTypes = ['requirement','decision','preference','note','conclusion','experience','handoff','comment','reply','todo','result','progress','start','artifact','verified','next','blocked','failure','stopped','partial','completed'];
+const recordStatuses = ['active','superseded','archived'] as const;
+const sourceTypes = ['user','system_evidence','external_source','bot_claim','inferred'] as const;
 const maxAttachmentBytes=16*1024*1024;
 export function initHome(db: DB) {
   db.exec(`
@@ -116,9 +118,17 @@ function extractKey(s: string) { return s.normalize('NFKC').trim().replace(/\s+/
 function recordValues(b:any) {
   const validFrom=iso(b.validFrom,'validFrom'), validUntil=iso(b.validUntil,'validUntil');
   if (validFrom && validUntil && validUntil <= validFrom) fail(400,'有效期结束早于开始');
+  const verifiedAt=iso(b.verifiedAt,'verifiedAt');
   const confirmation = b.confirmation ?? 'unconfirmed';
   if (!['user','confirmed','unconfirmed','inferred','observed'].includes(confirmation)) fail(400,'无效确认性质');
+  const status = b.status ?? 'active';
+  if (!recordStatuses.includes(status)) fail(400,'无效记录状态');
+  const sourceType = b.sourceType == null ? null : str(b.sourceType,'sourceType');
+  if (sourceType && !sourceTypes.includes(sourceType as any)) fail(400,'无效来源类型');
+  const supersedes = b.supersedes == null ? null : str(b.supersedes,'supersedes');
+  const supersededBy = b.supersededBy == null ? null : str(b.supersededBy,'supersededBy');
   return {body:str(b.body,'body'),extra:obj(b.extra ?? {},'extra'),confirmation,validFrom,validUntil,
+    verifiedAt,status,sourceType,supersedes,supersededBy,
     refs:strings(b.refs ?? [],'refs'),factKey:b.factKey == null ? null : str(b.factKey,'factKey'),
     shareDerived:b.shareDerived!==false,independentKnowledge:b.independentKnowledge===true};
 }
@@ -135,8 +145,55 @@ function assertUnblocked(db:DB,sourceId:string|null,kind:string,v:any,projectId:
   if (match) fail(409,'该来源的此条提炼已被遗忘');
 }
 function toRecord(row:any) {
-  return {id:row.id,projectId:row.project_id,taskId:row.task_id,type:row.kind,author:row.author,submitter:row.submitter,
-    sourceId:row.source_id,revision:row.revision,createdAt:row.created_at,updatedAt:row.updated_at,...parse(row.snapshot)};
+  const snap = parse(row.snapshot);
+  const rec = {id:row.id,projectId:row.project_id,taskId:row.task_id,type:row.kind,author:row.author,submitter:row.submitter,
+    sourceId:row.source_id,revision:row.revision,createdAt:row.created_at,updatedAt:row.updated_at,
+    status:snap.status ?? 'active',
+    ...snap};
+  return rec;
+}
+export function recordLifecycleState(r:any, at=now()): 'forgotten'|'archived'|'superseded'|'expired'|'upcoming'|'current' {
+  if (r.forgotten) return 'forgotten';
+  if (r.status === 'archived') return 'archived';
+  if (r.status === 'superseded' || r.supersededBy) return 'superseded';
+  if (r.validUntil && r.validUntil <= at) return 'expired';
+  if (r.validFrom && r.validFrom > at) return 'upcoming';
+  return 'current';
+}
+export function recordAuthorityState(r:any): 'owner_confirmed'|'system_evidence'|'external_source'|'inferred'|'unverified' {
+  const by = r.confirmationBy ?? r.submitter;
+  if (by === 'owner' && ['user','confirmed'].includes(r.confirmation)) return 'owner_confirmed';
+  if (by === 'server' && ['observed','confirmed'].includes(r.confirmation)) return 'system_evidence';
+  if (r.sourceType === 'external_source' || r.sourceId) return 'external_source';
+  if (r.confirmation === 'inferred' || r.sourceType === 'inferred') return 'inferred';
+  return 'unverified';
+}
+function isProtectedRecord(r:any) {
+  return r.submitter==='server' || r.type==='verified'&&r.submitter==='owner' ||
+    confirmed(r)&&['requirement','decision','preference'].includes(r.type) ||
+    (typeof r.factKey==='string' && r.factKey.toLowerCase().startsWith('spec:'));
+}
+function markSuperseded(db:DB, target:any, byId:string) {
+  const n=target.revision+1, at=now();
+  const nextSnap = {
+    body: target.body,
+    extra: target.extra ?? {},
+    confirmation: target.confirmation,
+    confirmationBy: target.confirmationBy ?? target.submitter,
+    validFrom: target.validFrom ?? null,
+    validUntil: target.validUntil ?? null,
+    verifiedAt: target.verifiedAt ?? null,
+    status: 'superseded',
+    sourceType: target.sourceType ?? null,
+    supersedes: target.supersedes ?? null,
+    supersededBy: byId,
+    refs: target.refs ?? [],
+    factKey: target.factKey ?? null,
+    shareDerived: target.shareDerived !== false,
+    independentKnowledge: target.independentKnowledge === true
+  };
+  run(db,'UPDATE records SET revision=?,updated_at=? WHERE id=?',n,at,target.id);
+  run(db,'INSERT INTO record_revisions VALUES(?,?,?,?)',target.id,n,JSON.stringify(nextSnap),at);
 }
 const recordSelect='SELECT r.*, v.snapshot FROM records r JOIN record_revisions v ON v.record_id=r.id AND v.rev=r.revision';
 function record(db:DB,p:Principal,id:string) {
@@ -192,6 +249,9 @@ function userRecord(db:DB,p:Principal,projectId:string|null,b:any) {
   if (!recordTypes.includes(kind)) fail(400,'未知记录类型');
   if(p.runPermission && kind==='verified') fail(403,'运行令牌不能提交验收结论');
   if(p.runPermission && ['user','confirmed','observed'].includes(b.confirmation)) b={...b,confirmation:'unconfirmed'};
+  if(typeof b.factKey==='string' && b.factKey.trim().toLowerCase().startsWith('spec:')) {
+    fail(403,'项目权威规范请通过规范接口维护，普通记录不能写入 spec:* 键');
+  }
   const src=b.sourceId == null ? null : str(b.sourceId,'sourceId');
   if (src) {
     const s=source(db,p,src);
@@ -201,7 +261,62 @@ function userRecord(db:DB,p:Principal,projectId:string|null,b:any) {
     const ref=record(db,p,rid);
     if (ref.projectId !== projectId) fail(400,'仅支持同一范围的记录引用');
   }
-  return insertRecord(db,projectId,null,kind,str(b.author ?? p.id,'author'),p.id,src,b);
+  let supersedesTarget: any = null;
+  if (b.supersedes != null) {
+    const supId = str(b.supersedes, 'supersedes');
+    supersedesTarget = record(db, p, supId);
+    if (supersedesTarget.projectId !== projectId) fail(400, '仅支持取代同一范围的记录');
+    if (!p.owner && isProtectedRecord(supersedesTarget)) fail(403, '不能取代由工作台或所有者维护的受保护记录');
+  }
+  if (b.upsert === true && b.factKey != null && String(b.factKey).trim()) {
+    const keyNorm = extractKey(str(b.factKey, 'factKey'));
+    const existingRows = rows(
+      db,
+      recordSelect + ` WHERE r.project_id IS ? AND r.kind=? AND r.forgotten=0
+        AND COALESCE(json_extract(v.snapshot,'$.status'),'active')='active'
+        AND (? OR ${sharedRecordSql()})
+        ORDER BY r.updated_at DESC, r.rowid DESC`,
+      projectId, kind, Number(p.owner)
+    ).map(toRecord).filter(item => item.factKey && extractKey(item.factKey) === keyNorm && current(item));
+    const existing = effectiveFacts(existingRows)[0];
+    if (existing) {
+      const candidate = recordValues(b);
+      const sameBody = extractKey(existing.body) === extractKey(candidate.body);
+      const sameValidity = (existing.validFrom ?? null) === candidate.validFrom && (existing.validUntil ?? null) === candidate.validUntil;
+      const sameVerified = (existing.verifiedAt ?? null) === candidate.verifiedAt;
+      const sameStatus = (existing.status ?? 'active') === candidate.status;
+      if (sameBody && sameValidity && sameVerified && sameStatus) {
+        return { ...visibleRecord(db, p, existing), upsertOutcome: 'unchanged' };
+      }
+      if (!p.owner && isProtectedRecord(existing)) {
+        // Preserve confirmed/protected record; insert competing unconfirmed claim so conflicts stay visible and traceable.
+        const created = insertRecord(db, projectId, null, kind, str(b.author ?? p.id, 'author'), p.id, src, {
+          ...b, confirmation: 'unconfirmed', sourceType: b.sourceType ?? 'bot_claim'
+        });
+        return { ...visibleRecord(db, p, created), upsertOutcome: 'conflict_recorded', conflictsWith: existing.id };
+      }
+      const nextConf = p.runPermission && ['user','confirmed','observed'].includes(b.confirmation ?? existing.confirmation)
+        ? 'unconfirmed'
+        : (b.confirmation ?? existing.confirmation);
+      const nextConfBy = p.owner && !Object.hasOwn(b, 'confirmation') ? (existing.confirmationBy ?? existing.submitter) : p.id;
+      const v = {
+        ...recordValues({ ...existing, ...b, confirmation: nextConf, extra: { ...existing.extra, ...obj(b.extra ?? {}, 'extra') } }),
+        confirmationBy: nextConfBy
+      };
+      assertUnblocked(db, src ?? existing.sourceId, kind, v, projectId);
+      const n = existing.revision + 1, at = now();
+      run(db, 'UPDATE records SET revision=?, updated_at=?, source_id=COALESCE(?,source_id) WHERE id=?', n, at, src, existing.id);
+      run(db, 'INSERT INTO record_revisions VALUES(?,?,?,?)', existing.id, n, JSON.stringify(v), at);
+      resetChatContext(db, projectId);
+      return { ...visibleRecord(db, p, { ...existing, ...v, sourceId: src ?? existing.sourceId, revision: n, updatedAt: at }), upsertOutcome: 'updated' };
+    }
+  }
+  const created = insertRecord(db,projectId,null,kind,str(b.author ?? p.id,'author'),p.id,src,b);
+  if (supersedesTarget) {
+    markSuperseded(db, supersedesTarget, created.id);
+    resetChatContext(db, projectId);
+  }
+  return b.upsert === true ? { ...visibleRecord(db, p, created), upsertOutcome: 'created' } : created;
 }
 function writeSubmission(db:DB,ctx:Context) {
   const {principal:p,body:b}=ctx,s=obj(b.source,'source'),a=acl(db,p,{...b,...s});
@@ -227,7 +342,33 @@ function writeSubmission(db:DB,ctx:Context) {
   const records=list(b.records ?? [],'records').map(r=>userRecord(db,p,b.projectId ?? a.projects[0] ?? null,{...obj(r,'record'),sourceId:id}));
   return {source:source(db,p,id),sourceId:id,records};
 }
-function current(r:any, at=now()) { return (!r.validFrom || r.validFrom<=at) && (!r.validUntil || r.validUntil>at); }
+function current(r:any, at=now()) {
+  return (r.status ?? 'active') === 'active' && !r.supersededBy && (!r.validFrom || r.validFrom<=at) && (!r.validUntil || r.validUntil>at);
+}
+function detectConflicts(records:any[]) {
+  const byKey = new Map<string, any[]>();
+  for (const r of records) {
+    if (!r.factKey || !current(r)) continue;
+    const key = r.type + ':' + extractKey(r.factKey);
+    const bucket = byKey.get(key) ?? [];
+    bucket.push(r);
+    byKey.set(key, bucket);
+  }
+  const conflicts: { factKey: string; type: string; winnerId: string; recordIds: string[]; summary: string }[] = [];
+  for (const bucket of byKey.values()) {
+    const bodies = new Set(bucket.map(item => extractKey(item.body)));
+    if (bodies.size <= 1) continue;
+    const ordered = [...bucket].sort((a, b) => Number(confirmed(b)) - Number(confirmed(a)) || b.updatedAt.localeCompare(a.updatedAt));
+    conflicts.push({
+      factKey: ordered[0].factKey,
+      type: ordered[0].type,
+      winnerId: ordered[0].id,
+      recordIds: ordered.map(item => item.id),
+      summary: `${ordered[0].factKey} 存在 ${ordered.length} 条不一致记录，默认采用 ${confirmed(ordered[0]) ? '已确认版本' : '最新版本'}`
+    });
+  }
+  return conflicts;
+}
 function timeline(db:DB,p:Principal,id:string,strictSources=false) {
   return rows(db,recordSelect+` WHERE r.project_id=? AND r.forgotten=0 AND (? OR ${sharedRecordSql()})
     ORDER BY r.created_at DESC,r.rowid DESC`,id,Number(p.owner&&!strictSources))
@@ -285,8 +426,10 @@ function brief(db:DB,p:Principal,id:string,strictSources=false) {
   }
   const externalChecks=by('verified').filter(r=>r.submitter!=='owner');
   const authoritativeSpecs=authoritativeProjectSpecs(db,id);
-  return {project,requirements:by('requirement'),preferences:[...by('preference'),...personalPrefs],decisions:by('decision'),latestWork,
-    handoffs:by('handoff'),openItems,pendingVerification,
+  const conflicts=detectConflicts(records);
+  return {project,requirements:by('requirement'),preferences:[...by('preference'),...personalPrefs],decisions:by('decision'),
+    experiences:by('experience'),latestWork,
+    handoffs:by('handoff'),openItems,pendingVerification,conflicts,
     verified:[...by('verified').filter(r=>r.submitter==='owner').map(r=>({...r,verificationSource:'user'})),...verified],
     claimedVerification:[...externalChecks.map(r=>({...r,verificationSource:'self_reported'})),...claimedVerification],
     nextSteps:[...by('next'),...nextSteps],records,authoritativeSpecs};
@@ -295,7 +438,10 @@ const claimsConfirmation=(value:unknown)=>['user','confirmed','observed'].some(s
 const confirmed=(r:any)=>['owner','server'].includes(r.confirmationBy??r.submitter) && claimsConfirmation(r.confirmation);
 function factRecord(r:any) {
   const confirmation=claimsConfirmation(r.confirmation)&&!confirmed(r)?'unconfirmed':r.confirmation;
-  return {id:r.id,type:r.type,body:r.body,confirmation,sourceId:r.sourceId,revision:r.revision};
+  return {id:r.id,type:r.type,body:r.body,confirmation,authority:recordAuthorityState(r),sourceId:r.sourceId,revision:r.revision,
+    ...(r.factKey ? { factKey: r.factKey } : {}),
+    ...(r.validUntil ? { validUntil: r.validUntil } : {}),
+    ...(r.verifiedAt ? { verifiedAt: r.verifiedAt } : {})};
 }
 function effectiveFacts(records:any[]){
   const seen=new Set<string>();
@@ -307,25 +453,48 @@ function effectiveFacts(records:any[]){
       seen.add(key);return true;
     });
 }
-export function prepareProjectContext(db:DB,id:string) {
+export function prepareProjectContext(db:DB,id:string,opts:{query?:string;factBudget?:number;maxHandoffs?:number}={}) {
   // The context follows the project ACL even when assembled for an owner action.
   const p:Principal={id:'',owner:false,projects:[id]};
   const data=brief(db,p,id,true);
-  let factBudget=12000;
-  const facts=effectiveFacts([...data.requirements,...data.decisions,...data.preferences]).flatMap(r=>{
+  let factBudget=Math.max(1000, Math.min(40000, opts.factBudget ?? 12000));
+  const specRecordKeys = new Set(data.authoritativeSpecs.specs.map(s => 'spec:' + s.id.toLowerCase()));
+  const rawFacts = effectiveFacts([...data.requirements,...data.decisions,...data.preferences,...(data.experiences ?? [])])
+    .filter(r => !(r.factKey && specRecordKeys.has(extractKey(r.factKey))));
+  const queryText = (opts.query ?? '').trim().toLowerCase();
+  const queryTerms = queryText ? [...new Set((queryText.match(/\p{Script=Han}+|[\w.-]{2,}/gu) ?? []).flatMap(w => {
+    const chars = Array.from(w);
+    if (!/\p{Script=Han}/u.test(w) || chars.length <= 2) return [w];
+    return chars.flatMap((_, i) => [chars.slice(i, i + 3).join(''), chars.slice(i, i + 2).join('')]).filter(t => t.length >= 2);
+  }))].slice(0, 24) : [];
+  const orderedFacts = queryTerms.length
+    ? [...rawFacts].sort((a, b) => {
+        const scoreOf = (r: any) => {
+          const hay = (String(r.factKey ?? '') + ' ' + String(r.body ?? '')).toLowerCase();
+          let s = 0;
+          for (const t of queryTerms) if (hay.includes(t)) s += String(r.factKey ?? '').toLowerCase().includes(t) ? 4 : 2;
+          return s;
+        };
+        return scoreOf(b) - scoreOf(a) || Number(confirmed(b)) - Number(confirmed(a)) || b.updatedAt.localeCompare(a.updatedAt);
+      })
+    : rawFacts;
+  const facts=orderedFacts.flatMap(r=>{
     if(factBudget<=0)return [];
     const body=r.body.slice(0,Math.min(factBudget,confirmed(r)?1800:1000));
     factBudget-=body.length+100;
     return [factRecord({...r,body})];
   });
   const superseded=new Set(data.handoffs.flatMap(r=>r.refs));
-  const handoffs=data.handoffs.filter(r=>!superseded.has(r.id)).slice(0,3).map(r=>({
+  const maxHandoffs = Math.max(1, Math.min(10, opts.maxHandoffs ?? 3));
+  const handoffs=data.handoffs.filter(r=>!superseded.has(r.id)).slice(0,maxHandoffs).map(r=>({
     ...factRecord(r),body:r.body.slice(0,1800),version:r.extra?.version,
     remaining:Array.isArray(r.extra?.remaining)?r.extra.remaining.slice(0,8).filter((v:any)=>typeof v==='string').map((v:string)=>v.slice(0,400)):[]
   }));
+  const conflicts = (data.conflicts ?? []).slice(0, 8);
   return {project:{id,name:data.project.name},authoritativeSpecs:data.authoritativeSpecs,facts,handoffs,openItems:data.openItems.slice(0,12).map(item=>item.slice(0,500)),
     pendingVerification:data.pendingVerification.slice(0,6).map(r=>({...r,criteria:r.criteria.slice(0,6).map((s:string)=>s.slice(0,400))})),
-    ...(factBudget<=0?{moreFacts:true}:{})};
+    ...(conflicts.length ? { conflicts } : {}),
+    ...(factBudget<=0 || facts.length < orderedFacts.length ? { moreFacts: true, totalFacts: orderedFacts.length } : {})};
 }
 export function recallMemory(db:DB,projectId:string|null,text:string){
   const words=text.toLowerCase().slice(0,600).match(/\p{Script=Han}+|[\w.-]{2,}/gu)??[];
@@ -358,10 +527,13 @@ export function memoryFact(db:DB,projectId:string|null,type:string,key:string){
   return effectiveFacts(alternatives)[0];
 }
 export function homeApi(db:DB,ctx:Context):any {
-  const {path,method,principal:p}=ctx, b=ctx.body ?? {};
+  const {path,method,principal:p,query:q}=ctx, b=ctx.body ?? {};
   const [,area,id,action]=path.split('/');
   if(p.runPermission && method!=='GET'){
-    const append=method==='POST' && (['/records','/submissions','/attachments'].includes(path) || /^\/projects\/[^/]+\/records$/.test(path));
+    const append=method==='POST' && (
+      ['/records','/submissions','/attachments'].includes(path) ||
+      /^\/projects\/[^/]+\/records$/.test(path)
+    );
     if(p.runPermission==='read' || (p.runPermission==='append' && !append)) fail(403,'运行令牌没有此项写入权限');
   }
   if (area==='projects') {
@@ -371,11 +543,69 @@ export function homeApi(db:DB,ctx:Context):any {
     projectAccess(db,p,id);
     if (!action && method==='GET') return getProject(db,id);
     if (action==='brief' && method==='GET') return brief(db,p,id);
-    if (action==='timeline' && method==='GET') return {items:timeline(db,p,id)};
+    if (action==='context' && method==='GET') return prepareProjectContext(db,id,{query:q.get('q')??undefined});
+    if (action==='timeline' && method==='GET') {
+      const allItems = timeline(db,p,id).map(r => ({
+        ...r,
+        lifecycleState: recordLifecycleState(r),
+        authorityState: recordAuthorityState(r)
+      }));
+      const rawLimit = q.get('limit');
+      const rawOffset = q.get('offset');
+      if (rawLimit || rawOffset) {
+        const limit = Math.max(1, Math.min(200, Number(rawLimit ?? 50)));
+        const offset = Math.max(0, Number(rawOffset ?? 0));
+        const sliced = allItems.slice(offset, offset + limit);
+        return { items: sliced, total: allItems.length, offset, limit, hasMore: offset + sliced.length < allItems.length };
+      }
+      return {items:allItems, total: allItems.length};
+    }
     if (action==='records' && method==='POST') return userRecord(db,p,id,b);
   }
   if (path==='/submissions' && method==='POST') return writeSubmission(db,ctx);
   if (path==='/search' && method==='GET') return search(db,ctx);
+  if (path==='/sources' && method==='GET') {
+    const project = q.get('projectId');
+    const scope = q.get('scope');
+    if (project) projectAccess(db, p, project);
+    if (scope && (scope !== 'personal' || project || !p.owner)) fail(403, '个人资料仅对所有者开放');
+    const limit = Math.max(1, Math.min(100, Number(q.get('limit') ?? 50)));
+    const offset = Math.max(0, Number(q.get('offset') ?? 0));
+    const platform = q.get('platform')?.trim() || null;
+    const textQ = q.get('q')?.trim().toLowerCase() || '';
+    const allSources = rows(db, 'SELECT * FROM sources ORDER BY created_at DESC, id DESC')
+      .filter(a => {
+        const access: ACL = parse(a.acl);
+        if (!canRead(access, p)) return false;
+        if (project && !access.projects.includes(project)) return false;
+        if (scope === 'personal' && (access.projects.length > 0 || access.endpoints.length > 0)) return false;
+        if (platform && a.platform !== platform) return false;
+        if (textQ && !`${a.title} ${a.text} ${a.author} ${a.platform}`.toLowerCase().includes(textQ)) return false;
+        return true;
+      })
+      .map(a => source(db, p, a.id, project));
+    const items = allSources.slice(offset, offset + limit);
+    return { items, total: allSources.length, offset, limit, hasMore: offset + items.length < allSources.length };
+  }
+  if (path==='/attachments' && method==='GET') {
+    const project = q.get('projectId');
+    const scope = q.get('scope');
+    if (project) projectAccess(db, p, project);
+    if (scope && (scope !== 'personal' || project || !p.owner)) fail(403, '个人附件仅对所有者开放');
+    const limit = Math.max(1, Math.min(100, Number(q.get('limit') ?? 50)));
+    const offset = Math.max(0, Number(q.get('offset') ?? 0));
+    const allAtts = rows(db, 'SELECT * FROM attachments ORDER BY created_at DESC, id DESC')
+      .filter(a => {
+        const access: ACL = parse(a.acl);
+        if (!canRead(access, p)) return false;
+        if (project && !access.projects.includes(project)) return false;
+        if (scope === 'personal' && (access.projects.length > 0 || access.endpoints.length > 0)) return false;
+        return true;
+      })
+      .map(a => attachment(db, ctx, a.id, false));
+    const items = allAtts.slice(offset, offset + limit);
+    return { items, total: allAtts.length, offset, limit, hasMore: offset + items.length < allAtts.length };
+  }
   if (path==='/attachments' && method==='POST') return storeAttachment(db,ctx);
   if (id && !action && (area==='attachments'||area==='sources')) {
     if(method==='PATCH') {
@@ -390,8 +620,13 @@ export function homeApi(db:DB,ctx:Context):any {
         }
       }
       run(db,`UPDATE ${area} SET acl=? WHERE id=?`,JSON.stringify(a),id);
-      for(const projectId of (parse(original.acl) as ACL).projects)
+      const oldAcl = parse(original.acl) as ACL;
+      for(const projectId of oldAcl.projects)
         if(!a.projects.includes(projectId))resetChatContext(db,projectId);
+      const removedEndpoint = oldAcl.endpoints.some(eid => !a.endpoints.includes(eid));
+      const wasPersonal = oldAcl.projects.length === 0 && oldAcl.endpoints.length === 0;
+      const nowPersonal = a.projects.length === 0 && a.endpoints.length === 0;
+      if (removedEndpoint || (wasPersonal && !nowPersonal)) resetChatContext(db, null);
     }
     if(method==='GET' || method==='PATCH'){
       const projectId=area==='sources' && method==='GET'?ctx.query.get('projectId'):null;
@@ -399,21 +634,97 @@ export function homeApi(db:DB,ctx:Context):any {
       return area==='sources'?source(db,p,id,projectId):attachment(db,ctx,id,method==='GET' && ctx.query.get('meta')!=='1');
     }
   }
+  if (path==='/records' && method==='GET') {
+    const project = q.get('projectId');
+    const scope = q.get('scope');
+    if (project) projectAccess(db, p, project);
+    if (scope && (scope !== 'personal' || project || !p.owner)) fail(403, '个人记录仅对所有者开放');
+    const typeFilter = q.get('type')?.trim() || null;
+    const statusFilter = q.get('status')?.trim() || 'current';
+    if (!['current', 'expired', 'superseded', 'archived', 'forgotten', 'all'].includes(statusFilter)) {
+      fail(400, '未知状态筛选');
+    }
+    if (statusFilter === 'forgotten' && !p.owner) fail(403, '仅所有者可查看已遗忘记录');
+    const includeForgotten = statusFilter === 'forgotten' || (statusFilter === 'all' && p.owner && q.get('includeForgotten') === '1');
+    const limit = Math.max(1, Math.min(100, Number(q.get('limit') ?? 50)));
+    const offset = Math.max(0, Number(q.get('offset') ?? 0));
+    const at = now();
+    const rawRows = rows(
+      db,
+      recordSelect + ` WHERE (? OR r.forgotten=0)
+        AND (? OR r.project_id IN (SELECT value FROM json_each(?)))
+        AND (? OR ${sharedRecordSql()})
+        AND (? IS NULL OR r.project_id=?)
+        AND (NOT ? OR r.project_id IS NULL)
+        AND (? IS NULL OR r.kind=?)
+        ORDER BY r.updated_at DESC, r.rowid DESC`,
+      Number(includeForgotten),
+      Number(p.owner),
+      JSON.stringify(p.projects),
+      Number(p.owner),
+      project,
+      project,
+      Number(scope === 'personal'),
+      typeFilter,
+      typeFilter
+    ).map(row => {
+      const rec = visibleRecord(db, p, { ...toRecord(row), forgotten: Boolean(row.forgotten) });
+      return {
+        ...rec,
+        lifecycleState: recordLifecycleState(rec, at),
+        authorityState: recordAuthorityState(rec)
+      };
+    });
+    const conflicts = detectConflicts(rawRows.filter(r => !r.forgotten));
+    const conflictIds = new Set(conflicts.flatMap(c => c.recordIds));
+    const filtered = rawRows
+      .filter(r => statusFilter === 'all' ? true : r.lifecycleState === statusFilter)
+      .map(r => ({ ...r, hasConflict: conflictIds.has(r.id) }));
+    const items = filtered.slice(offset, offset + limit);
+    return { items, total: filtered.length, offset, limit, hasMore: offset + items.length < filtered.length, conflicts };
+  }
   if (path==='/records' && method==='POST') return userRecord(db,p,b.projectId ?? null,b);
+  if (area==='records' && id && action==='restore' && method==='POST') {
+    if (!p.owner) fail(403, '只有所有者可恢复已遗忘的记录');
+    const row = one(db, recordSelect + ' WHERE r.id=?', id);
+    if (!row) fail(404, '记录不存在');
+    const currentRec = toRecord(row);
+    if (!row.forgotten) fail(409, '该记录未被遗忘', currentRec);
+    revision(currentRec.revision, b.expectedRevision, { ...currentRec, forgotten: true });
+    const n = currentRec.revision + 1, at = now();
+    const snap = parse(row.snapshot);
+    run(db, 'UPDATE records SET forgotten=0, revision=?, updated_at=? WHERE id=?', n, at, id);
+    run(db, 'INSERT INTO record_revisions VALUES(?,?,?,?)', id, n, JSON.stringify({ ...snap, status: 'active' }), at);
+    if (b.unblockExtraction === true && currentRec.sourceId) {
+      for (const k of [currentRec.body, currentRec.factKey].filter(Boolean)) {
+        run(db, 'DELETE FROM extraction_blocks WHERE source_id=? AND kind=? AND scope=? AND fact_key=?',
+          currentRec.sourceId, currentRec.type, currentRec.projectId ?? '', extractKey(k));
+      }
+    }
+    resetChatContext(db, currentRec.projectId);
+    return { ...visibleRecord(db, p, { ...currentRec, status: 'active', revision: n, updatedAt: at }), restored: true };
+  }
   if (area==='records' && id && !action) {
     const r=record(db,p,id);
     const visible=visibleRecord(db,p,r);
     if (method==='GET') {
-      if(ctx.query.get('history')==='1') return {...visible,history:rows(db,`SELECT v.rev,v.snapshot,v.created_at
+      const enriched = {
+        ...visible,
+        lifecycleState: recordLifecycleState(visible),
+        authorityState: recordAuthorityState(visible)
+      };
+      if(ctx.query.get('history')==='1') return {...enriched,history:rows(db,`SELECT v.rev,v.snapshot,v.created_at
         FROM record_revisions v JOIN records r ON r.id=v.record_id WHERE r.id=? AND (? OR ${sharedRecordSql()})
         ORDER BY v.rev DESC`,id,Number(p.owner)).map(h=>({revision:h.rev,createdAt:h.created_at,...parse(h.snapshot)}))};
-      return visible;
+      return enriched;
     }
-    const protectedRecord=r.submitter==='server' || r.type==='verified'&&r.submitter==='owner' ||
-      confirmed(r)&&['requirement','decision','preference'].includes(r.type);
+    const protectedRecord=isProtectedRecord(r);
     if (method==='PATCH') {
       revision(r.revision,b.expectedRevision,visible);
       if(!p.owner && protectedRecord) fail(403,'此记录由工作台或所有者维护');
+      if(typeof b.factKey==='string' && b.factKey.trim().toLowerCase().startsWith('spec:') && r.factKey !== b.factKey) {
+        fail(403,'项目权威规范请通过规范接口维护，普通记录不能写入 spec:* 键');
+      }
       checkSharing(p,r.projectId,b);
       const confirmation=p.runPermission && ['user','confirmed','observed'].includes(b.confirmation??r.confirmation)?'unconfirmed':b.confirmation??r.confirmation;
       const confirmationBy=p.owner&&!Object.hasOwn(b,'confirmation')?(r.confirmationBy??r.submitter):p.id;

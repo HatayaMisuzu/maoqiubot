@@ -6,6 +6,7 @@ import type { PluginHost } from '../plugins/host.ts'
 import { cosineSimilarity, indexMessage, resolveEmbeddingBackend } from './index-store.ts'
 import { readableSegmentScope, shareScopeAllowed } from './segments.ts'
 import { sharedRecordSql } from '../home/visibility.ts'
+import { queryHomeKnowledge } from '../home/search.ts'
 
 export type Sharing = Pick<ModelConfig, 'shareProject' | 'sharePersonal' | 'shareAttachments'> | undefined
 
@@ -13,7 +14,7 @@ export type RecallDemand = 'none' | 'low' | 'normal' | 'high'
 
 export type RetrievedItem = {
   id: string
-  kind: 'message' | 'segment' | 'memory'
+  kind: 'message' | 'segment' | 'memory' | 'source' | 'entry'
   threadId: string | null
   threadTitle?: string
   projectId: string | null
@@ -27,6 +28,9 @@ export type RetrievedItem = {
   factKey?: string | null
   revision?: number
   historical?: boolean
+  authority?: string
+  sourceId?: string | null
+  collectionId?: string
   neighbors?: { id: string; role: string; text: string; createdAt: string }[]
 }
 
@@ -293,7 +297,7 @@ export async function runRetrievalPipeline(params: {
   const rrfK = 40
   type Candidate = {
     key: string
-    kind: 'message' | 'segment' | 'memory'
+    kind: 'message' | 'segment' | 'memory' | 'source' | 'entry'
     objectId: string
     score: number
     channels: Set<'keyword' | 'structured' | 'semantic' | 'plugin' | 'explicit'>
@@ -389,7 +393,7 @@ export async function runRetrievalPipeline(params: {
     })
   }
 
-  // 2. Structured facts / MaoQiu Home records channel (with revision & validity awareness)
+  // 2. Structured facts / MaoQiu Home knowledge channel (FTS5-backed, no recent-120 blind spot!)
   const canReadProject = allowHomeRead && (!model || !thread.projectId || model.shareProject)
   const canReadPersonal = allowPersonalMemory && (!model || model.sharePersonal)
   const recordScopes: (string | null)[] = []
@@ -397,49 +401,21 @@ export async function runRetrievalPipeline(params: {
   if ((!thread.projectId && canReadPersonal) || (thread.projectId && includePersonal && canReadPersonal)) recordScopes.push(null)
   const currentIso = new Date(params.nowMs ?? Date.now()).toISOString()
 
-  for (const scopeProject of recordScopes) {
-    const records = db.prepare(`
-      SELECT r.id, r.project_id, r.kind, r.revision, r.updated_at, r.submitter, v.snapshot
-      FROM records r
-      JOIN record_revisions v ON v.record_id=r.id AND v.rev=r.revision
-      WHERE r.project_id IS ? AND r.forgotten=0
-        AND r.kind IN ('preference','decision','requirement','note','conclusion','handoff')
-        AND (? IS NULL OR ${sharedRecordSql()})
-        AND COALESCE(json_extract(v.snapshot,'$.validFrom'),'') <= ?
-        AND COALESCE(json_extract(v.snapshot,'$.validUntil'),'9999') > ?
-      ORDER BY r.updated_at DESC LIMIT 120
-    `).all(scopeProject, scopeProject, currentIso, currentIso) as any[]
-
-    const scoredRecords: { row: any; snap: any; score: number; historical?: boolean }[] = []
-    for (const r of records) {
-      const snap = JSON.parse(String(r.snapshot || '{}'))
-      const haystack = (String(snap.factKey ?? '') + ' ' + String(snap.body ?? '')).toLowerCase()
-      let hits = 0
-      for (const term of expandedTerms) {
-        if (String(snap.factKey ?? '').toLowerCase().includes(term)) hits += 4
-        else if (haystack.includes(term)) hits += 1.5
-      }
-      if (hits <= 0) continue
-      const confirmed = ['owner', 'server'].includes(String(snap.confirmationBy ?? r.submitter)) &&
-        ['user', 'confirmed', 'observed'].includes(String(snap.confirmation))
-      const bonus = (confirmed ? 3 : 0) + (snap.extra?.important ? 2 : 0)
-      scoredRecords.push({ row: r, snap, score: hits + bonus })
-      if (askOldVersion && Number(r.revision) > 1) {
-        const oldRevs = db.prepare('SELECT rev, snapshot, created_at FROM record_revisions WHERE record_id=? AND rev<? ORDER BY rev DESC LIMIT 2')
-          .all(r.id, r.revision) as any[]
-        for (const oldRev of oldRevs) {
-          scoredRecords.push({
-            row: { ...r, id: `${r.id}@v${oldRev.rev}`, revision: oldRev.rev, updated_at: oldRev.created_at },
-            snap: JSON.parse(String(oldRev.snapshot || '{}')),
-            score: hits + 1,
-            historical: true
-          })
-        }
-      }
-    }
-    scoredRecords.sort((a, b) => b.score - a.score || String(b.row.updated_at).localeCompare(String(a.row.updated_at)))
-    scoredRecords.slice(0, 12).forEach((entry, idx) => {
-      addRank('memory', String(entry.row.id), idx, 'structured', entry.historical ? 1.1 : 1.45, entry)
+  if (recordScopes.length) {
+    const homeHits = queryHomeKnowledge(db, {
+      scopes: recordScopes,
+      query,
+      terms: expandedTerms,
+      includeSources: !model || model.shareAttachments !== false,
+      includeEntries: true,
+      includeHistorical: askOldVersion,
+      nowIso: currentIso,
+      limit: 18
+    })
+    homeHits.forEach((hit, idx) => {
+      const candKind: Candidate['kind'] = hit.kind === 'record' ? 'memory' : hit.kind
+      const weight = hit.historical ? 1.05 : hit.kind === 'record' ? (hit.confirmed ? 1.55 : 1.35) : 1.15
+      addRank(candKind, hit.id, idx, 'structured', weight, hit)
     })
   }
 
@@ -574,25 +550,87 @@ export async function runRetrievalPipeline(params: {
         sourceMessageIds: [String(auth.row.fromMessageId), String(auth.row.throughMessageId)]
       })
     } else if (cand.kind === 'memory' && cand.extra) {
-      const { row, snap, historical } = cand.extra
-      const body = String(snap.body ?? '')
-      const dedupKey = 'mem:' + row.id
+      const hit = cand.extra
+      // Live re-authorization after any async embedding/plugin step so forgotten/revoked records never leak.
+      const baseRecordId = String(hit.id).split('@v')[0]
+      const liveRec = one(db, `
+        SELECT r.id, r.project_id, r.forgotten, r.revision
+        FROM records r JOIN record_revisions v ON v.record_id=r.id AND v.rev=?
+        WHERE r.id=? AND r.forgotten=0 AND (r.project_id IS NULL OR ${sharedRecordSql('r', 'v')})
+      `, Number(hit.revision ?? 1), baseRecordId)
+      if (!liveRec) continue
+      const body = String(hit.body ?? '')
+      const dedupKey = 'mem:' + hit.id
       if (seenText.has(dedupKey)) continue
       seenText.add(dedupKey)
       results.push({
-        id: String(row.id),
+        id: String(hit.id),
         kind: 'memory',
-        threadId: snap.extra?.threadId ?? null,
-        projectId: row.project_id == null ? null : String(row.project_id),
-        createdAt: String(row.updated_at),
+        threadId: hit.extra?.threadId ?? null,
+        projectId: hit.projectId == null ? null : String(hit.projectId),
+        createdAt: String(hit.updatedAt),
         text: body.slice(0, 1200),
         excerpt: body.slice(0, 320),
         score: Number(cand.score.toFixed(5)),
         channels: [...cand.channels],
-        factKey: snap.factKey ?? null,
-        revision: Number(row.revision ?? 1),
-        historical: Boolean(historical),
-        sourceMessageIds: snap.extra?.messageId ? [String(snap.extra.messageId)] : undefined
+        factKey: hit.factKey ?? null,
+        revision: Number(hit.revision ?? 1),
+        historical: Boolean(hit.historical),
+        authority: hit.authority,
+        sourceId: hit.sourceId ?? null,
+        sourceMessageIds: hit.extra?.messageId ? [String(hit.extra.messageId)] : undefined
+      })
+    } else if (cand.kind === 'source' && cand.extra) {
+      if (model && !model.shareAttachments) continue
+      const hit = cand.extra
+      const liveSrc = one(db, `
+        SELECT id FROM sources s WHERE s.id=? AND (
+          (? IS NOT NULL AND ? IN (SELECT value FROM json_each(s.acl,'$.projects')))
+          OR (? IS NULL AND json_array_length(s.acl,'$.projects')=0 AND json_array_length(s.acl,'$.endpoints')=0)
+        )
+      `, hit.id, hit.projectId, hit.projectId, hit.projectId)
+      if (!liveSrc) continue
+      const dedupKey = 'src:' + hit.id
+      if (seenText.has(dedupKey)) continue
+      seenText.add(dedupKey)
+      results.push({
+        id: String(hit.id),
+        kind: 'source',
+        threadId: null,
+        projectId: hit.projectId == null ? null : String(hit.projectId),
+        createdAt: String(hit.updatedAt),
+        text: String(hit.body ?? '').slice(0, 1200),
+        excerpt: String(hit.body ?? '').slice(0, 320),
+        score: Number(cand.score.toFixed(5)),
+        channels: [...cand.channels],
+        authority: 'external_source',
+        sourceId: String(hit.id)
+      })
+    } else if (cand.kind === 'entry' && cand.extra) {
+      const hit = cand.extra
+      const liveEntry = one(db, `
+        SELECT e.id FROM collection_entries e
+        JOIN space_collections sc ON sc.id=e.collection_id
+        JOIN spaces sp ON sp.id=sc.space_id
+        WHERE e.id=? AND sp.project_id IS ?
+      `, hit.id, hit.projectId)
+      if (!liveEntry) continue
+      const dedupKey = 'entry:' + hit.id
+      if (seenText.has(dedupKey)) continue
+      seenText.add(dedupKey)
+      results.push({
+        id: String(hit.id),
+        kind: 'entry',
+        threadId: null,
+        projectId: hit.projectId == null ? null : String(hit.projectId),
+        createdAt: String(hit.updatedAt),
+        text: String(hit.body ?? '').slice(0, 1200),
+        excerpt: String(hit.body ?? '').slice(0, 320),
+        score: Number(cand.score.toFixed(5)),
+        channels: [...cand.channels],
+        factKey: hit.factKey ?? null,
+        revision: Number(hit.revision ?? 1),
+        collectionId: hit.collectionId
       })
     }
   }

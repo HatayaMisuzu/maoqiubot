@@ -14,8 +14,16 @@ export function sharedRecordSql(record='r',version='v'){
     SELECT 1 FROM ${table} a, json_each(a.acl,'$.projects') access
     WHERE a.id=${id} AND access.value=${record}.project_id
   )`
+  // Fast O(1) short-circuit for standalone records with no source and no refs;
+  // full recursive CTE only executes when a record actually has dependencies or shareDerived=0.
   // UNION visits each ID once, including when record citations form a cycle.
-  return `NOT EXISTS (
+  return `(
+    (${record}.forgotten=0
+      AND COALESCE(json_extract(${version}.snapshot,'$.shareDerived'),1)=1
+      AND ${record}.source_id IS NULL
+      AND COALESCE(json_array_length(${version}.snapshot,'$.refs'),0)=0
+      AND COALESCE(json_array_length(${version}.snapshot,'$.extra.refs'),0)=0)
+    OR NOT EXISTS (
     WITH RECURSIVE dependencies(id) AS (
       SELECT ${record}.id
       UNION ${dependsOn('$.refs','ref.value',"ref.type='text'")}
@@ -34,7 +42,7 @@ export function sharedRecordSql(record='r',version='v'){
             WHEN 'attachment' THEN NOT ${hasAsset('attachments',"json_extract(ref.value,'$.id')")}
             ELSE 0 END ELSE 0 END)
       ))
-  )`
+  ))`
 }
 
 export function resetChatContext(db:DB,projectId:string|null){

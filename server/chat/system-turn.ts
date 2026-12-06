@@ -589,7 +589,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         : []
     }
     const project = thread.projectId && mayShareProject && (!subbot || subbot.permissions.allowHomeRead)
-      ? prepareProjectContext(db, thread.projectId)
+      ? prepareProjectContext(db, thread.projectId, { query: schedule.instruction })
       : null
     const memory = subbot
       ? recallBotMemories(db, subbot.id, thread.projectId ?? null, schedule.instruction, 12)
@@ -1090,7 +1090,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         : []
     }
     const project = thread.projectId && mayShareProject && (!subbot || subbot.permissions.allowHomeRead)
-      ? prepareProjectContext(db, thread.projectId)
+      ? prepareProjectContext(db, thread.projectId, { query: goal.goalText })
       : null
     const memory = subbot
       ? recallBotMemories(db, subbot.id, thread.projectId ?? null, goal.goalText, 12)

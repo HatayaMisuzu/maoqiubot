@@ -1,6 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { id, now, one, unpack } from '../db/primitives.ts'
 import type { AcceptanceResult } from './evidence.ts'
+import { sharedRecordSql } from '../home/visibility.ts'
+import { authoritativeProjectSpecs } from '../subbots/specs.ts'
 
 export type VerifiedAchievement = {
   summary: string
@@ -36,7 +38,10 @@ export type GoalHandoffRecord = {
     taskIds?: string[]
     runIds?: string[]
     recordIds?: string[]
+    deliverableIds?: string[]
+    sourceIds?: string[]
     sourceThreadIds?: string[]
+    specVersionDigest?: string | null
   }
   constraints: string[]
   budgetSnapshot: Record<string, unknown>
@@ -97,6 +102,9 @@ export function createGoalHandoff(db: DatabaseSync, params: {
         evidenceKind: item.evidenceKind,
         refId: item.refId.trim().slice(0, 160),
         ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
+        ...(typeof item.progressKey === 'string' && item.progressKey.trim() ? { progressKey: item.progressKey.trim().slice(0, 120) } : {}),
+        ...(typeof item.version === 'string' && item.version.trim() ? { version: item.version.trim().slice(0, 80) } : {}),
+        ...(typeof item.sourceOrder === 'number' ? { sourceOrder: item.sourceOrder } : {}),
         verifiedAt: item.verifiedAt || createdAt
       })
     } else if (item?.summary) {
@@ -133,24 +141,35 @@ function handoffSourcesValid(db: DatabaseSync, handoff: GoalHandoffRecord): bool
     `, threadId)
     if (reset && String(reset.resetAt) > handoff.createdAt) return false
   }
+  const currentIso = now()
   for (const recordId of handoff.refs.recordIds ?? []) {
-    const r = one(db, 'SELECT forgotten FROM records WHERE id=?', recordId)
-    if (!r || Number(r.forgotten) === 1) return false
+    const r = one(
+      db,
+      `SELECT r.forgotten, v.snapshot FROM records r
+       JOIN record_revisions v ON v.record_id=r.id AND v.rev=r.revision
+       WHERE r.id=? AND r.forgotten=0 AND (r.project_id IS NULL OR ${sharedRecordSql('r', 'v')})
+         AND COALESCE(json_extract(v.snapshot,'$.status'),'active')='active'
+         AND json_extract(v.snapshot,'$.supersededBy') IS NULL
+         AND COALESCE(json_extract(v.snapshot,'$.validUntil'),'9999') > ?`,
+      recordId,
+      currentIso
+    )
+    if (!r) return false
   }
-  const deliverableIds = Array.isArray((handoff.refs as any).deliverableIds) ? (handoff.refs as any).deliverableIds : []
+  const deliverableIds = Array.isArray(handoff.refs.deliverableIds) ? handoff.refs.deliverableIds : []
   for (const deliverableId of deliverableIds) {
-    const d = one(db, "SELECT status FROM deliverables WHERE id=?", deliverableId)
+    const d = one(db, 'SELECT status FROM deliverables WHERE id=?', deliverableId)
     if (!d || d.status !== 'verified') return false
   }
-  const recordedSpecDigest = typeof (handoff.refs as any).specVersionDigest === 'string' ? (handoff.refs as any).specVersionDigest : null
+  const recordedSpecDigest = typeof handoff.refs.specVersionDigest === 'string' ? handoff.refs.specVersionDigest : null
   if (recordedSpecDigest) {
     const goalRow = one(db, 'SELECT projectId FROM goals WHERE id=?', handoff.goalId) as { projectId?: string | null } | undefined
     if (goalRow?.projectId) {
-      const liveSpecs = db.prepare("SELECT id, version FROM project_specs WHERE projectId=? AND status='active' ORDER BY id").all(goalRow.projectId) as { id: string; version: number }[]
-      const currentKey = liveSpecs.map(s => `${s.id}@v${s.version}`).join(',')
-      if (recordedSpecDigest !== currentKey && recordedSpecDigest !== 'empty') {
-        // Only invalidate when recordedSpecDigest used the version-key format or when specs exist after empty
-        if (recordedSpecDigest.includes('@v') || liveSpecs.length > 0) return false
+      const liveSnapshot = authoritativeProjectSpecs(db, String(goalRow.projectId))
+      const legacyKey = liveSnapshot.versions.map(s => `${s.id}@v${s.version}`).join(',')
+      const matchesCurrent = recordedSpecDigest === liveSnapshot.versionDigest || recordedSpecDigest === legacyKey
+      if (!matchesCurrent && !(recordedSpecDigest === 'empty' && liveSnapshot.specs.length === 0)) {
+        return false
       }
     }
   }

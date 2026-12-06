@@ -1,5 +1,6 @@
 import type { DB, Context, Principal } from './common.ts';
 import { fail, list, now, obj, one, parse, projectAccess, revision, rows, run, str, uid } from './common.ts';
+import { resetChatContext } from './visibility.ts';
 
 type RefKind='source'|'attachment'|'record';
 type Hooks={openSource:(id:string)=>any,writeHandoff:(record:Record<string,unknown>)=>any,canReference:(kind:RefKind,id:string)=>boolean};
@@ -14,11 +15,15 @@ const actions=['openSource','addEntry','writeHandoff'];
 const moduleTypes=[
   {type:'brief',name:'项目简报',config:{},actions:[]},
   {type:'timeline',name:'项目时间线',config:{},actions:['writeHandoff']},
+  {type:'sources',name:'资料与来源',config:{},actions:[]},
+  {type:'knowledge',name:'知识与经验',config:{},actions:[]},
+  {type:'work-status',name:'关联 Bot 与任务',config:{},actions:[]},
   {type:'collection',name:'集合视图',config:{collectionId:'collection'},actions:['addEntry']},
   {type:'text',name:'正文',config:{text:'text'},actions:[]},
   {type:'reference',name:'来源引用',config:{sourceId:'source'},actions:['openSource']},
   {type:'source-card',name:'资料出处',config:{sourceId:'source'},actions:['openSource'],fallback:'reference'}
 ].map(m=>({...m,version:1,renderer:m.type}));
+const validBlockTypes=moduleTypes.map(m=>m.type);
 const TRACKING_PARAM_PREFIXES = ['utm_', 'hsa_', 'mc_', 'pk_', 'mtm_', 'vero_', '_hs']
 const TRACKING_PARAMS = new Set([
   'fbclid', 'gclid', 'gclsrc', 'dclid', 'msclkid', 'yclid', 'twclid', 'li_fat_id', 'igshid',
@@ -80,19 +85,28 @@ export function initSpaces(db:DB) {
   const cols = new Set(rows(db, 'PRAGMA table_info(collection_entries)').map((c: any) => String(c.name)));
   if (!cols.has('source_key')) db.exec('ALTER TABLE collection_entries ADD COLUMN source_key TEXT');
   if (!cols.has('user_edited_fields')) db.exec("ALTER TABLE collection_entries ADD COLUMN user_edited_fields TEXT NOT NULL DEFAULT '[]'");
+  if (!cols.has('updated_by')) db.exec('ALTER TABLE collection_entries ADD COLUMN updated_by TEXT');
+  if (!cols.has('updated_origin')) db.exec('ALTER TABLE collection_entries ADD COLUMN updated_origin TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS entries_collection_source_key ON collection_entries(collection_id, source_key) WHERE source_key IS NOT NULL');
+  db.exec('CREATE INDEX IF NOT EXISTS entries_collection_updated ON collection_entries(collection_id, updated_at)');
   if(!one(db,'SELECT 1 FROM spaces WHERE id=?','personal')) {
-    const s=defaultStructure('个人空间');
+    const s=defaultStructure('个人空间',true);
     saveNew(db,'personal',null,s);
   }
 }
-function defaultStructure(name:string):Structure {
+function defaultStructure(name:string,isPersonal=false):Structure {
   const c:Collection={id:uid(),name:'资料',fields:[{id:'title',name:'名称',type:'text'},{id:'category',name:'分类',type:'text'}]};
-  const blocks:Block[]=[
-    {id:uid(),type:'brief',title:'当前要求',config:{},actions:[]},
-    {id:uid(),type:'timeline',title:'最近进度',config:{},actions:[]},
-    {id:uid(),type:'collection',title:'资料',config:{collectionId:c.id},actions:[]}
-  ];
+  const blocks:Block[]=isPersonal
+    ? [
+        {id:uid(),type:'knowledge',title:'个人知识与记录',config:{},actions:[]},
+        {id:uid(),type:'sources',title:'个人资料与来源',config:{},actions:[]},
+        {id:uid(),type:'collection',title:'资料',config:{collectionId:c.id},actions:[]}
+      ]
+    : [
+        {id:uid(),type:'brief',title:'当前要求',config:{},actions:[]},
+        {id:uid(),type:'timeline',title:'最近进度',config:{},actions:[]},
+        {id:uid(),type:'collection',title:'资料',config:{collectionId:c.id},actions:[]}
+      ];
   return {name,theme:'default',cover:null,pages:[{id:uid(),title:'首页',columns:1,blocks}],collections:[c],disabledModules:[]};
 }
 function saveNew(db:DB,id:string,projectId:string|null,structure:Structure) {
@@ -161,7 +175,7 @@ function asAction(v:any) {
   return {id:localId(v.id),type:v.type,label:str(v.label ?? v.type,'action.label'),params};
 }
 function asBlock(v:any):Block {
-  if(!['brief','timeline','collection','text','reference','source-card'].includes(v.type)) fail(400,'未知块类型');
+  if(!validBlockTypes.includes(v.type)) fail(400,'未知块类型');
   const actionsIn:any[]=[];
   for(const a of list(v.actions ?? [],'actions')) addUnique(actionsIn,asAction(a));
   return {id:localId(v.id),type:v.type,title:v.title == null ? undefined : str(v.title,'block.title'),config:obj(v.config ?? {},'config'),actions:actionsIn};
@@ -179,7 +193,9 @@ function entry(row:any) {
     id:row.id, collectionId:row.collection_id, revision:row.revision, values:parse(row.value_json),
     createdAt:row.created_at, updatedAt:row.updated_at,
     ...(row.source_key != null ? { sourceKey: String(row.source_key) } : {}),
-    ...(userEditedFields.length ? { userEditedFields } : {})
+    ...(userEditedFields.length ? { userEditedFields } : {}),
+    ...(row.updated_by != null ? { updatedBy: String(row.updated_by) } : {}),
+    ...(row.updated_origin != null ? { updatedOrigin: String(row.updated_origin) } : {})
   };
 }
 function readEntries(db:DB,id:string) { return rows(db,'SELECT * FROM collection_entries WHERE collection_id=? ORDER BY created_at,id',id).map(entry); }
@@ -229,12 +245,14 @@ function collectionFor(db:DB,p:Principal,id:string,allowArchived=false) {
   if(!c) fail(404,'当前布局中没有此集合');
   return {space,c};
 }
-function putEntry(db:DB,space:Space,c:Collection,b:any,h:Hooks,id?:string) {
+function putEntry(db:DB,p:Principal,space:Space,c:Collection,b:any,h:Hooks,id?:string) {
   const edits=obj(b.values,'values');
   const sourceKey = b.sourceKey != null && String(b.sourceKey).trim() !== '' ? normalizeSourceKey(b.sourceKey) : null;
   const isUpsert = b.upsert === true;
-  const preserveUserFields = b.preserveUserFields === true;
-  const recordUserEdits = b.recordUserEdits === true;
+  // Server-side enforcement: non-owner principals (grants, run tokens, background bots) always preserve user-edited fields
+  // and can never mark their own edits as user edits.
+  const preserveUserFields = !p.owner || b.preserveUserFields === true;
+  const recordUserEdits = p.owner && b.recordUserEdits === true;
   const allowedFields = Array.isArray(b.allowedFields) && b.allowedFields.length
     ? new Set<string>(b.allowedFields.filter((x: unknown): x is string => typeof x === 'string'))
     : null;
@@ -270,8 +288,10 @@ function putEntry(db:DB,space:Space,c:Collection,b:any,h:Hooks,id?:string) {
 
   const userEditedSet = new Set<string>(existingUserEdited);
   const effectiveEdits: Record<string, unknown> = {};
+  const preservedFields: string[] = [];
   for (const [key, value] of Object.entries(edits)) {
     if (existing && preserveUserFields && (userEditedSet.has(key) || protectedFields.has(key))) {
+      preservedFields.push(key);
       continue;
     }
     effectiveEdits[key] = value;
@@ -283,6 +303,12 @@ function putEntry(db:DB,space:Space,c:Collection,b:any,h:Hooks,id?:string) {
   const merged = { ...existing?.values, ...effectiveEdits };
   const at = now();
   const eid = existing?.id ?? id ?? uid();
+  const updatedBy = p.owner && typeof b.updatedBy === 'string' && b.updatedBy.trim()
+    ? b.updatedBy.trim().slice(0, 80)
+    : (p.id || (p.owner ? 'owner' : 'agent'));
+  const updatedOrigin = p.owner && typeof b.updatedOrigin === 'string' && b.updatedOrigin.trim()
+    ? b.updatedOrigin.trim().slice(0, 40)
+    : (recordUserEdits ? 'user' : p.runPermission ? 'run' : p.owner ? 'owner' : 'grant');
   let upsertOutcome: 'created' | 'updated' | 'unchanged' = existing ? 'updated' : 'created';
 
   if (existing) {
@@ -293,20 +319,24 @@ function putEntry(db:DB,space:Space,c:Collection,b:any,h:Hooks,id?:string) {
     } else {
       run(
         db,
-        'UPDATE collection_entries SET value_json=?,revision=revision+1,updated_at=?,source_key=COALESCE(?,source_key),user_edited_fields=? WHERE id=?',
-        JSON.stringify(merged), at, sourceKey, nextUserEditedJson, eid
+        'UPDATE collection_entries SET value_json=?,revision=revision+1,updated_at=?,source_key=COALESCE(?,source_key),user_edited_fields=?,updated_by=?,updated_origin=? WHERE id=?',
+        JSON.stringify(merged), at, sourceKey, nextUserEditedJson, updatedBy, updatedOrigin, eid
       );
     }
   } else {
     run(
       db,
-      'INSERT INTO collection_entries(id,collection_id,value_json,revision,created_at,updated_at,source_key,user_edited_fields) VALUES(?,?,?,1,?,?,?,?)',
-      eid, c.id, JSON.stringify(merged), at, at, sourceKey, nextUserEditedJson
+      'INSERT INTO collection_entries(id,collection_id,value_json,revision,created_at,updated_at,source_key,user_edited_fields,updated_by,updated_origin) VALUES(?,?,?,1,?,?,?,?,?,?)',
+      eid, c.id, JSON.stringify(merged), at, at, sourceKey, nextUserEditedJson, updatedBy, updatedOrigin
     );
   }
   const saved=entry(one(db,'SELECT * FROM collection_entries WHERE id=?',eid));
   const out = visibleEntry(saved,entryFields(db,space,c,[saved]),h);
-  return isUpsert ? { ...out, upsertOutcome } : out;
+  return {
+    ...out,
+    ...(isUpsert ? { upsertOutcome } : {}),
+    ...(preservedFields.length ? { preservedFields } : {})
+  };
 }
 type Migration={id:string,values:any};
 function editStructure(db:DB,space:Space,ops:any[],h:Hooks) {
@@ -453,6 +483,9 @@ function entriesView(db:DB,space:Space,c:Collection,config:any,h:Hooks,q?:URLSea
   const entries=readEntries(db,c.id),types=entryFields(db,space,c,entries);
   let items=entries.map(e=>visibleEntry(e,types,h));
   if(config.filter) items=items.filter(e=>e.values[config.filter.fieldId]===config.filter.value);
+  let sortSpec = config.sort ? { fieldId: config.sort.fieldId, direction: config.sort.direction ?? 'asc' } : null;
+  let limit: number | null = null;
+  let offset = 0;
   if (q) {
     const filterField = q.get('filterField')?.trim();
     const filterValue = q.get('filterValue');
@@ -466,15 +499,41 @@ function entriesView(db:DB,space:Space,c:Collection,config:any,h:Hooks,q?:URLSea
     if (searchQ) {
       items = items.filter(e => Object.values(e.values).some(v => v != null && String(v).toLowerCase().includes(searchQ)));
     }
+    const sortBy = q.get('sortBy')?.trim();
+    if (sortBy) {
+      const sortDir = q.get('sortDir') === 'desc' ? 'desc' : 'asc';
+      if (['updatedAt', 'createdAt'].includes(sortBy) || c.fields.some(f => f.id === sortBy)) {
+        sortSpec = { fieldId: sortBy, direction: sortDir };
+      }
+    }
+    const rawLimit = q.get('limit');
+    if (rawLimit != null && rawLimit !== '') {
+      const n = Number(rawLimit);
+      if (!Number.isSafeInteger(n) || n < 1) fail(400, 'limit 须为正整数');
+      limit = Math.min(n, 200);
+    }
+    const rawOffset = q.get('offset');
+    if (rawOffset != null && rawOffset !== '') {
+      const n = Number(rawOffset);
+      if (!Number.isSafeInteger(n) || n < 0) fail(400, 'offset 须为非负整数');
+      offset = n;
+    }
   }
-  if(config.sort) {
-    const k=config.sort.fieldId,sign=config.sort.direction==='desc'?-1:1;
-    items.sort((a,b)=>{const l=a.values[k]??'',r=b.values[k]??'';return sign*(typeof l==='number' && typeof r==='number'?l-r:String(l).localeCompare(String(r),'zh-Hans'));});
+  if(sortSpec) {
+    const k=sortSpec.fieldId,sign=sortSpec.direction==='desc'?-1:1;
+    items.sort((a,b)=>{
+      const l=k==='updatedAt'?a.updatedAt:k==='createdAt'?a.createdAt:(a.values[k]??'');
+      const r=k==='updatedAt'?b.updatedAt:k==='createdAt'?b.createdAt:(b.values[k]??'');
+      return sign*(typeof l==='number' && typeof r==='number'?l-r:String(l).localeCompare(String(r),'zh-Hans'));
+    });
   }
-  if(!config.groupBy) return {items};
+  const total = items.length;
+  const paged = limit != null ? items.slice(offset, offset + limit) : (offset > 0 ? items.slice(offset) : items);
+  const pagination = limit != null || offset > 0 ? { total, offset, limit: limit ?? total, hasMore: offset + paged.length < total } : { total };
+  if(!config.groupBy) return {items:paged,...pagination};
   const groups=new Map<string,any[]>();
-  for(const e of items){ const key=String(e.values[config.groupBy]??''); if(!groups.has(key)) groups.set(key,[]); groups.get(key)!.push(e); }
-  return {items,groups:Array.from(groups,([value,entries])=>({value,items:entries}))};
+  for(const e of paged){ const key=String(e.values[config.groupBy]??''); if(!groups.has(key)) groups.set(key,[]); groups.get(key)!.push(e); }
+  return {items:paged,groups:Array.from(groups,([value,entries])=>({value,items:entries})),...pagination};
 }
 function saveRevision(db:DB,s:Space,structure:Structure){
   const n=s.revision+1, json=JSON.stringify(structure);
@@ -560,6 +619,24 @@ export function spaceApi(db:DB,ctx:Context,scope:(projectId:string|null)=>Hooks)
   if(area==='spaces' && id) {
     const s=getSpace(db,p,id),h=scope(s.projectId);
     if(!action && method==='GET') return visibleSpace(s,h);
+    if(action==='revisions' && method==='GET') {
+      return {
+        spaceId: id,
+        currentRevision: s.revision,
+        items: rows(db, 'SELECT revision, structure, created_at FROM space_revisions WHERE space_id=? ORDER BY revision DESC LIMIT 50', id)
+          .map(r => {
+            const st = parse(r.structure) as Structure;
+            return {
+              revision: Number(r.revision),
+              createdAt: String(r.created_at),
+              name: st.name,
+              pageCount: st.pages.length,
+              collectionCount: st.collections.length,
+              pages: st.pages.map(pg => pg.title)
+            };
+          })
+      };
+    }
     if(action==='pages' && method==='GET') {
       const {structure}=visibleSpace(s,h);
       return {spaceId:id,projectId:s.projectId,revision:s.revision,page:byId(structure.pages,itemId,'页面'),collections:structure.collections,theme:structure.theme,cover:structure.cover,disabledModules:structure.disabledModules};
@@ -571,7 +648,9 @@ export function spaceApi(db:DB,ctx:Context,scope:(projectId:string|null)=>Hooks)
       if(!ops.length) fail(400,'缺少结构操作');
       const result=editStructure(db,s,ops,h);
       const change=b.mode==='preview'?{...s,structure:result.structure}:saveRevision(db,s,result.structure);
-      if(b.mode==='apply') for(const e of result.migrated.values()) run(db,'UPDATE collection_entries SET value_json=?,revision=revision+1,updated_at=? WHERE id=?',JSON.stringify(e.values),now(),e.id);
+      if(b.mode==='apply') {
+        for(const e of result.migrated.values()) run(db,'UPDATE collection_entries SET value_json=?,revision=revision+1,updated_at=? WHERE id=?',JSON.stringify(e.values),now(),e.id);
+      }
       return {...visibleSpace(change,h),mode:b.mode,pageId:result.pageId,summary:result.summary,migratedEntries:result.migrated.size};
     }
     if(action==='restore' && method==='POST')return restoreSpace(db,s,h,b);
@@ -583,7 +662,7 @@ export function spaceApi(db:DB,ctx:Context,scope:(projectId:string|null)=>Hooks)
       switch(a.type){
         case 'openSource': return h.openSource(str(a.params.sourceId ?? binding.block.config.sourceId ?? b.sourceId,'sourceId'));
         case 'writeHandoff': return h.writeHandoff({body:b.body,sourceId:b.sourceId,refs:b.refs,extra:b.extra,confirmation:b.confirmation});
-        case 'addEntry': return putEntry(db,s,byId(s.structure.collections,a.params.collectionId ?? binding.block.config.collectionId,'集合'),b,h);
+        case 'addEntry': return putEntry(db,p,s,byId(s.structure.collections,a.params.collectionId ?? binding.block.config.collectionId,'集合'),b,h);
       }
     }
   }
@@ -596,7 +675,17 @@ export function spaceApi(db:DB,ctx:Context,scope:(projectId:string|null)=>Hooks)
       if(blockId && view.collectionId!==id) fail(400,'视图绑定了不同集合');
       return entriesView(db,space,c,view,h,q);
     }
-    if(method==='POST' && itemId==='upsert') return putEntry(db,space,c,{...b,upsert:true},h);
-    if(method==='POST' && !itemId || method==='PATCH' && itemId) return putEntry(db,space,c,b,h,itemId);
+    if(method==='POST' && itemId==='upsert') return putEntry(db,p,space,c,{...b,upsert:true},h);
+    if(method==='POST' && !itemId || method==='PATCH' && itemId) return putEntry(db,p,space,c,b,h,itemId);
+    if(method==='DELETE' && itemId) {
+      if (!p.owner && p.runPermission !== 'manage') fail(403, '缺少删除集合条目的权限');
+      const existingRow = one(db, 'SELECT * FROM collection_entries WHERE id=? AND collection_id=?', itemId, c.id);
+      if (!existingRow) fail(404, '条目不存在');
+      const existing = entry(existingRow);
+      revision(existing.revision, b.expectedRevision, visibleEntry(existing, entryFields(db, space, c, [existing]), h));
+      run(db, 'DELETE FROM collection_entries WHERE id=? AND collection_id=?', itemId, c.id);
+      resetChatContext(db, space.projectId);
+      return { id: itemId, collectionId: c.id, deleted: true };
+    }
   }
 }

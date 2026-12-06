@@ -280,9 +280,18 @@ export function saveSegment(db: DatabaseSync, params: {
 }
 
 export function invalidateThreadDerivedContext(db: DatabaseSync, threadId: string) {
-  if (!one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='context_segments'")) return
-  db.prepare("UPDATE context_segments SET status='invalidated' WHERE threadId=? AND status='active'").run(threadId)
-  db.prepare("UPDATE context_compaction_jobs SET status='stale', updatedAt=? WHERE threadId=? AND status IN ('queued','working')").run(now(), threadId)
+  if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='context_segments'")) {
+    db.prepare("UPDATE context_segments SET status='invalidated' WHERE threadId=? AND status='active'").run(threadId)
+  }
+  if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='context_compaction_jobs'")) {
+    db.prepare("UPDATE context_compaction_jobs SET status='stale', updatedAt=? WHERE threadId=? AND status IN ('queued','working')").run(now(), threadId)
+  }
+  if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='context_runs'")) {
+    db.prepare('DELETE FROM context_runs WHERE threadId=?').run(threadId)
+  }
+  if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='memory_candidates'")) {
+    db.prepare("DELETE FROM memory_candidates WHERE threadId=? AND status='pending'").run(threadId)
+  }
   if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='history_index_entries'")) {
     const keys = db.prepare('SELECT key FROM history_index_entries WHERE threadId=?').all(threadId) as { key: number }[]
     const hasFts = Boolean(one(db, "SELECT 1 FROM sqlite_schema WHERE name='history_fts'"))

@@ -1,7 +1,9 @@
 import { $, api, btn, el, form, items, state, url } from './lib.js';
 
 const types = [
-  { id: 'brief', name: '项目简报' }, { id: 'timeline', name: '项目时间线' }, { id: 'collection', name: '集合视图' },
+  { id: 'brief', name: '项目简报' }, { id: 'timeline', name: '项目时间线' },
+  { id: 'sources', name: '资料与来源' }, { id: 'knowledge', name: '知识与经验' },
+  { id: 'work-status', name: '关联 Bot 与任务' }, { id: 'collection', name: '集合视图' },
   { id: 'text', name: '正文' }, { id: 'source-card', name: '资料出处' }, { id: 'reference', name: '来源引用' }
 ];
 const fieldTypes = [
@@ -38,6 +40,20 @@ export function spaceEditor(actions, display) {
     const endpoint = path(space, 'changes');
     const result = await api(endpoint, { ...body, mode: 'preview' });
     preview('预览空间变更', result, () => api(endpoint, { ...body, mode: 'apply' }), null, back);
+  }
+
+  function spaceMeta(space, back) {
+    const reopen = () => spaceMeta(space, back);
+    form('编辑空间信息', [
+      { key: 'name', label: '空间名称', value: space.structure.name, required: true },
+      { key: 'theme', label: '主题色（如 #4f7cff 或 default）', value: space.structure.theme || 'default' },
+      { key: 'cover', label: '空间简介（可选）', type: 'textarea', value: space.structure.cover || '' }
+    ], '预览', d => change(space, [{
+      op: 'setSpace',
+      name: d.name,
+      theme: d.theme || 'default',
+      cover: d.cover.trim() ? d.cover.trim() : null
+    }], reopen), { back });
   }
 
   function page(space, active, back) {
@@ -236,10 +252,23 @@ export function spaceEditor(actions, display) {
     ui.body.prepend(list);
   }
 
-  function restore(space, back) {
+  async function restore(space, back) {
     const reopen = () => restore(space, back);
+    const revsRes = await api(path(space, 'revisions')).catch(() => ({ items: [] }));
+    const revItems = items(revsRes).filter(r => r.revision < space.revision);
+    const revField = revItems.length
+      ? {
+          key: 'revision',
+          label: '选择历史版本（当前为 v' + space.revision + '）',
+          options: revItems.map(r => ({
+            id: String(r.revision),
+            name: `v${r.revision} · ${r.name || ''} · ${(r.pages || []).join(' / ')} (${String(r.createdAt || '').slice(0, 16).replace('T', ' ')})`
+          })),
+          required: true
+        }
+      : { key: 'revision', label: '历史版本（当前为 ' + space.revision + '）', type: 'number', value: space.revision - 1, min: 1, max: Math.max(1, space.revision - 1), required: true };
     form('恢复空间', [
-      { key: 'revision', label: '历史版本（当前为 ' + space.revision + '）', type: 'number', value: space.revision - 1, min: 1, max: Math.max(1, space.revision - 1), required: true },
+      revField,
       {
         key: 'scope',
         label: '恢复范围',
@@ -283,5 +312,5 @@ export function spaceEditor(actions, display) {
     ui.body.prepend(el('p', 'muted', '留空会清除对应值。完成转换后可预览并应用。'));
   }
 
-  return { page, collections, modules, restore };
+  return { page, collections, modules, restore, spaceMeta };
 }

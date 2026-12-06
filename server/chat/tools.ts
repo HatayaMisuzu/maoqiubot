@@ -424,7 +424,7 @@ export function toolSelectionTelemetry(c: Core, selected: ChatToolDefinition[]) 
 
 const subbotDirectGrantedTools = new Set([
   'local_files_write', 'local_files_edit', 'home_record_save', 'home_record_update',
-  'home_collection_entries', 'task_delegate', 'task_control', 'deliverable_create', 'deliverable_update'
+  'home_collection_entries', 'home_experience_manage', 'task_delegate', 'task_control', 'deliverable_create', 'deliverable_update'
 ])
 
 export function toolCall(c: Core, name: string, raw: string, pluginAuthorization?: { digest: string; trustCode: boolean; allowNetwork: boolean; pluginRevision?: number }) {

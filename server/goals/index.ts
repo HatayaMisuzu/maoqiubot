@@ -1850,6 +1850,8 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
           ORDER BY t.rowid DESC LIMIT 10
         `).all(goal.id) as any[]
         const nextEpoch = (outcome.handoffRequired || phaseChanged || goal.mode === 'iteration') ? currentEpoch + 1 : currentEpoch
+        const liveSpecDigest = goal.projectId ? authoritativeProjectSpecs(db, String(goal.projectId)).versionDigest : null
+        const evidenceRecordIds = [...new Set(allEvidence.filter(e => e.evidenceKind === 'home_record').map(e => e.refId))]
         const ho = createGoalHandoff(db, {
           goalId: goal.id,
           goalRevision: goal.revision,
@@ -1864,7 +1866,9 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
             taskIds: linkedTaskRows.map(r => String(r.id)),
             runIds: linkedTaskRows.map(r => r.runId).filter(Boolean).map(String),
             nativeSessionIds: linkedTaskRows.map(r => r.sessionId).filter(Boolean).map(String),
-            sourceThreadIds: [String(goal.originThreadId), String(goal.workThreadId)]
+            sourceThreadIds: [String(goal.originThreadId), String(goal.workThreadId)],
+            ...(evidenceRecordIds.length ? { recordIds: evidenceRecordIds } : {}),
+            ...(liveSpecDigest ? { specVersionDigest: liveSpecDigest } : {})
           },
           constraints: goal.constraints,
           budgetSnapshot: { config: goal.budgetConfig, used },

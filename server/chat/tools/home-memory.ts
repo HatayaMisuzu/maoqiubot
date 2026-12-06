@@ -3,6 +3,7 @@ import { offerMemory, saveUserMemory } from '../memory.ts'
 import { createSchedule, hydrateSchedule, listSchedules, updateSchedule } from '../../automation/index.ts'
 import { homeApi } from '../../home/index.ts'
 import { owner } from '../../db/primitives.ts'
+import { listExperiences, publishExperienceToProject, recordExperience, recordExperienceAdoption } from '../../self-improve/experience.ts'
 import { chatPolicy, define, home, idPath, isSubbot, recordForScope, scopeQuery, trail, type Core, type Tool } from './shared.ts'
 
 const DEFAULT_PROTECTED_SPACE_FIELDS = ['favorite', 'hidden', 'userNote', 'notes']
@@ -162,21 +163,51 @@ const DEFAULT_ISSUE_LOG_FIELDS = [
 ]
 
 export const homeMemoryTools: Tool[] = [
-  define('home_search', '按关键词查当前范围的来源、笔记、交接和记录', { query: 'string', kind: 'string' }, ['query'], {
-    execute: (c, a) => {
-      if (c.actor === 'subbot' || c.principal?.executorKind === 'subbot') {
-        if (!c.principal?.subbotPermissions?.allowHomeRead) fail('此小毛球未获准读取毛球之家资料', 403)
-        if (!c.thread.projectId && !c.principal.subbotPermissions.allowPersonalMemory) fail('此小毛球未获准读取个人资料', 403)
+  define(
+    'home_search',
+    '按关键词查当前范围的来源、笔记、经验、交接、记录、集合条目或附件元数据',
+    {
+      query: 'string',
+      kind: 'string',
+      recordType: 'string',
+      status: 'string',
+      collectionId: 'string',
+      limit: 'integer'
+    },
+    ['query'],
+    {
+      execute: (c, a) => {
+        if (c.actor === 'subbot' || c.principal?.executorKind === 'subbot') {
+          if (!c.principal?.subbotPermissions?.allowHomeRead) fail('此小毛球未获准读取毛球之家资料', 403)
+          if (!c.thread.projectId && !c.principal.subbotPermissions.allowPersonalMemory) fail('此小毛球未获准读取个人资料', 403)
+        }
+        if (c.model && !c.model.shareAttachments && ['source', 'attachment'].includes(String(a.kind ?? ''))) {
+          fail('此模型未获授权读取原件资料', 403)
+        }
+        const kind = c.model && !c.model.shareAttachments && !['record', 'entry'].includes(String(a.kind ?? '')) ? 'record' : a.kind
+        const limit = typeof a.limit === 'number' && Number.isSafeInteger(a.limit) ? String(Math.max(1, Math.min(50, a.limit))) : '20'
+        return home(
+          c,
+          'GET',
+          '/search',
+          {},
+          {
+            ...scopeQuery(c),
+            q: a.query,
+            limit,
+            ...(kind ? { kind } : {}),
+            ...(a.recordType ? { recordType: a.recordType } : {}),
+            ...(a.status ? { status: a.status } : {}),
+            ...(a.collectionId ? { collectionId: a.collectionId } : {})
+          }
+        )
       }
-      if (c.model && !c.model.shareAttachments && a.kind === 'source') fail('此模型未获授权读取原件资料', 403)
-      const kind = c.model && !c.model.shareAttachments ? 'record' : a.kind
-      return home(c, 'GET', '/search', {}, { ...scopeQuery(c), q: a.query, limit: '20', ...(kind ? { kind } : {}) })
     }
-  }),
+  ),
   define(
     'home_get',
-    '读取项目简报（brief）、空间（space）、记录（record）、来源（source）或附件元数据（attachment）。个人主聊查询项目数据时请显式传 projectId。',
-    { kind: 'string', id: 'string' },
+    '读取项目简报（brief）、空间（space，个人聊天默认读取个人空间 personal）、记录（record，可选 includeHistory）、来源（source）或附件元数据（attachment）。个人主聊查询项目数据时请显式传 projectId。',
+    { kind: 'string', id: 'string', includeHistory: 'boolean' },
     ['kind'],
     {
       execute: (c, a) => {
@@ -192,7 +223,9 @@ export const homeMemoryTools: Tool[] = [
         const project = c.thread.projectId
         if (kind === 'record') {
           if (!a.id) fail('home_get(kind="record") 需要提供记录 id', 400)
-          return recordForScope(c, a.id)
+          const rec = recordForScope(c, a.id)
+          if (a.includeHistory === true) return home(c, 'GET', '/records/' + idPath(a.id), {}, { history: '1' })
+          return rec
         }
         if (kind === 'brief') {
           if (!project) {
@@ -205,25 +238,38 @@ export const homeMemoryTools: Tool[] = [
             project: meta,
             requirements,
             decisions,
+            experiences,
             latestWork,
+            handoffs,
             openItems,
-            pendingVerification
+            verified,
+            claimedVerification,
+            pendingVerification,
+            conflicts,
+            nextSteps,
+            authoritativeSpecs
           } = home(c, 'GET', '/projects/' + idPath(project) + '/brief')
           return {
             project: meta,
+            authoritativeSpecs,
             requirements: requirements.slice(0, 12),
             decisions: decisions.slice(0, 12),
+            experiences: (experiences ?? []).slice(0, 8),
+            handoffs: (handoffs ?? []).slice(0, 6),
             latestWork: latestWork.slice(0, 12),
             openItems,
-            pendingVerification
+            verified: (verified ?? []).slice(0, 12),
+            claimedVerification: (claimedVerification ?? []).slice(0, 12),
+            pendingVerification,
+            conflicts: (conflicts ?? []).slice(0, 8),
+            nextSteps: (nextSteps ?? []).slice(0, 12)
           }
         }
         if (kind === 'space') {
           if (!project) {
-            fail(
-              '读取项目空间（kind="space"）需要项目范围：请在项目话题调用，或在个人主聊中传入已授权的 projectId（可先用 home_project_find 获取）',
-              400
-            )
+            if (isSubbot(c)) fail('小毛球读取项目空间需要明确的项目范围', 403)
+            if (a.id && a.id !== 'personal') fail('个人范围仅可读取个人空间（personal），读取项目空间请传 projectId', 403)
+            return home(c, 'GET', '/spaces/personal')
           }
           const p = home(c, 'GET', '/projects/' + idPath(project))
           if (a.id && a.id !== p.spaceId) fail('只能读取当前项目的空间', 403)
@@ -254,8 +300,20 @@ export const homeMemoryTools: Tool[] = [
   }),
   define(
     'home_record_save',
-    '在当前项目保存记录、待办或交接',
-    { type: 'string', body: 'string', refs: 'array', sourceId: 'string', remaining: 'array', version: 'string' },
+    '在当前项目保存记录、经验、待办或交接（支持 factKey 幂等 upsert、validUntil 有效期、supersedes 取代旧记录）',
+    {
+      type: 'string',
+      body: 'string',
+      refs: 'array',
+      sourceId: 'string',
+      factKey: 'string',
+      upsert: 'boolean',
+      validUntil: 'string',
+      verifiedAt: 'string',
+      supersedes: 'string',
+      remaining: 'array',
+      version: 'string'
+    },
     ['type', 'body'],
     {
       group: 'homeContent',
@@ -264,10 +322,10 @@ export const homeMemoryTools: Tool[] = [
       execute: (c, a) => {
         if (c.actor === 'subbot' || c.principal?.executorKind === 'subbot') {
           if (!c.principal?.subbotPermissions?.allowHomeWrite) fail('此小毛球未获准写入毛球之家记录', 403)
-          if (!['note', 'handoff', 'todo'].includes(String(a.type)))
-            fail('小毛球仅可写入普通笔记、待办或交接，不能直接写入项目权威规范或决策', 403)
+          if (!['note', 'handoff', 'todo', 'experience'].includes(String(a.type)))
+            fail('小毛球仅可写入普通笔记、待办、经验候选或交接，不能直接写入项目权威规范或决策', 403)
         }
-        if (!['note', 'decision', 'requirement', 'handoff', 'todo'].includes(a.type)) fail('该记录类型需所有者直接操作')
+        if (!['note', 'decision', 'requirement', 'handoff', 'todo', 'experience'].includes(a.type)) fail('该记录类型需所有者直接操作')
         const author =
           c.actor === 'subbot' || c.principal?.executorKind === 'subbot'
             ? (one(c.db, 'SELECT displayName FROM subbots WHERE id=?', c.principal?.executorId)?.displayName ??
@@ -279,7 +337,13 @@ export const homeMemoryTools: Tool[] = [
           body: a.body,
           refs: a.refs,
           sourceId: a.sourceId,
+          ...(a.factKey !== undefined ? { factKey: a.factKey } : {}),
+          ...(a.upsert === true ? { upsert: true } : {}),
+          ...(a.validUntil !== undefined ? { validUntil: a.validUntil } : {}),
+          ...(a.verifiedAt !== undefined ? { verifiedAt: a.verifiedAt } : {}),
+          ...(a.supersedes !== undefined ? { supersedes: a.supersedes } : {}),
           author,
+          sourceType: isSubbot(c) ? 'bot_claim' : undefined,
           extra: { ...trail(c), remaining: a.remaining, version: a.version, executorId: c.principal?.executorId ?? 'main' }
         })
       }
@@ -287,8 +351,16 @@ export const homeMemoryTools: Tool[] = [
   ),
   define(
     'home_record_update',
-    '修订当前项目的一条普通记录，保留原版本',
-    { id: 'string', expectedRevision: 'integer', body: 'string' },
+    '修订当前项目的一条普通记录（可更新正文、有效期、核验时间或状态），保留原版本',
+    {
+      id: 'string',
+      expectedRevision: 'integer',
+      body: 'string',
+      validUntil: 'string',
+      verifiedAt: 'string',
+      status: 'string',
+      factKey: 'string'
+    },
     ['id', 'expectedRevision', 'body'],
     {
       group: 'homeContent',
@@ -296,38 +368,65 @@ export const homeMemoryTools: Tool[] = [
       project: true,
       execute: (c, a) => {
         const item = recordForScope(c, a.id)
-        if (isSubbot(c) && (!c.principal?.subbotPermissions?.allowHomeWrite || !['note', 'handoff', 'todo'].includes(item.type))) {
+        if (
+          isSubbot(c) &&
+          (!c.principal?.subbotPermissions?.allowHomeWrite || !['note', 'handoff', 'todo', 'experience'].includes(item.type))
+        ) {
           fail('此小毛球未获准修改该记录', 403)
         }
-        return home(c, 'PATCH', '/records/' + idPath(a.id), { expectedRevision: a.expectedRevision, body: a.body })
+        return home(c, 'PATCH', '/records/' + idPath(a.id), {
+          expectedRevision: a.expectedRevision,
+          body: a.body,
+          ...(a.validUntil !== undefined ? { validUntil: a.validUntil } : {}),
+          ...(a.verifiedAt !== undefined ? { verifiedAt: a.verifiedAt } : {}),
+          ...(a.status !== undefined ? { status: a.status } : {}),
+          ...(a.factKey !== undefined ? { factKey: a.factKey } : {})
+        })
       }
     }
   ),
   define(
     'home_collection_entries',
-    '查看当前项目集合条目，或按授权新增、更新、按稳定键 upsert 条目（后台更新自动保留用户收藏/忽略/备注与手改字段）',
+    '查看当前项目或个人空间的集合条目（支持 search/sortBy/limit/offset），或按授权新增、更新、按稳定键 upsert 条目（后台更新自动保留用户收藏/忽略/备注与手改字段）',
     {
       id: 'string',
       action: 'string',
       entryId: 'string',
       sourceKey: 'string',
       expectedRevision: 'integer',
-      values: 'object'
+      values: 'object',
+      search: 'string',
+      sortBy: 'string',
+      sortDir: 'string',
+      limit: 'integer',
+      offset: 'integer'
     },
     ['id', 'action'],
     {
-      project: true,
       confirm: a => a.action !== 'list',
       execute: (c, a) => {
-        const { id: projectId, spaceId } = home(c, 'GET', '/projects/' + idPath(c.thread.projectId))
-        if (!one(c.db, 'SELECT 1 FROM space_collections WHERE id=? AND space_id=?', a.id, spaceId) || projectId !== c.thread.projectId) {
-          fail('集合不在当前项目默认空间', 403)
+        let spaceId = 'personal'
+        if (c.thread.projectId) {
+          const { id: projectId, spaceId: pidSpace } = home(c, 'GET', '/projects/' + idPath(c.thread.projectId))
+          if (projectId !== c.thread.projectId) fail('集合不在当前项目默认空间', 403)
+          spaceId = pidSpace
+        } else if (isSubbot(c)) {
+          fail('小毛球操作集合需要明确的项目范围', 403)
+        }
+        if (!one(c.db, 'SELECT 1 FROM space_collections WHERE id=? AND space_id=?', a.id, spaceId)) {
+          fail('集合不在当前范围的空间中', 403)
         }
         const path = '/collections/' + idPath(a.id) + '/entries'
         if (a.action === 'list') {
           if (isSubbot(c) && !c.principal?.subbotPermissions?.allowHomeRead) fail('此小毛球未获准读取项目集合', 403)
-          const result = home(c, 'GET', path)
-          return { ...result, items: result.items.slice(0, 50) }
+          const query: Record<string, string> = {}
+          if (a.search) query.search = String(a.search)
+          if (a.sortBy) query.sortBy = String(a.sortBy)
+          if (a.sortDir) query.sortDir = String(a.sortDir)
+          if (typeof a.limit === 'number' && Number.isSafeInteger(a.limit)) query.limit = String(Math.max(1, Math.min(100, a.limit)))
+          if (typeof a.offset === 'number' && Number.isSafeInteger(a.offset)) query.offset = String(Math.max(0, a.offset))
+          const result = home(c, 'GET', path, {}, query)
+          return query.limit ? result : { ...result, items: result.items.slice(0, 50) }
         }
         const isBackgroundSpaceWrite = c.actor === 'system' && Boolean(c.principal?.backgroundAuth?.spaceDelivery)
         if (isBackgroundSpaceWrite) {
@@ -337,6 +436,10 @@ export const homeMemoryTools: Tool[] = [
               ? (a.values as Record<string, unknown>)
               : fail('values 须为对象')
           const { allowedFields, protectedFields } = verifyLiveBackgroundSpaceWrite(c, String(a.id), vals)
+          const bgMeta = {
+            updatedBy: c.principal?.executorId ?? 'main',
+            updatedOrigin: c.principal?.backgroundAuth?.sourceKind ?? 'background'
+          }
           if (a.action === 'upsert' || (a.action === 'create' && a.sourceKey)) {
             if (!a.sourceKey) fail('upsert 操作需要提供稳定的 sourceKey（官方活动 ID 或规范链接）')
             return home(c, 'POST', path + '/upsert', {
@@ -345,7 +448,8 @@ export const homeMemoryTools: Tool[] = [
               upsert: true,
               preserveUserFields: true,
               allowedFields,
-              protectedFields
+              protectedFields,
+              ...bgMeta
             })
           }
           if (a.action === 'create') {
@@ -353,7 +457,8 @@ export const homeMemoryTools: Tool[] = [
               values: vals,
               preserveUserFields: true,
               allowedFields,
-              protectedFields
+              protectedFields,
+              ...bgMeta
             })
           }
           if (a.action === 'update') {
@@ -362,7 +467,8 @@ export const homeMemoryTools: Tool[] = [
               values: vals,
               preserveUserFields: true,
               allowedFields,
-              protectedFields
+              protectedFields,
+              ...bgMeta
             })
           }
           fail('集合操作无效')
@@ -370,15 +476,20 @@ export const homeMemoryTools: Tool[] = [
         if (!chatPolicy(c.dir).homeContent || (isSubbot(c) && !c.principal?.subbotPermissions?.allowHomeWrite))
           fail('当前未授权修改集合内容', 403)
         const recordUserEdits = c.actor === 'user'
-        if (a.action === 'upsert') {
-          return home(c, 'POST', path + '/upsert', { values: a.values, sourceKey: a.sourceKey, upsert: true, recordUserEdits })
+        const meta = {
+          updatedBy: c.principal?.executorId ?? (c.actor === 'user' ? 'user' : 'main'),
+          updatedOrigin: c.actor === 'user' ? 'user' : 'bot'
         }
-        if (a.action === 'create') return home(c, 'POST', path, { values: a.values, sourceKey: a.sourceKey, recordUserEdits })
+        if (a.action === 'upsert') {
+          return home(c, 'POST', path + '/upsert', { values: a.values, sourceKey: a.sourceKey, upsert: true, recordUserEdits, ...meta })
+        }
+        if (a.action === 'create') return home(c, 'POST', path, { values: a.values, sourceKey: a.sourceKey, recordUserEdits, ...meta })
         if (a.action === 'update')
           return home(c, 'PATCH', path + '/' + idPath(a.entryId), {
             expectedRevision: a.expectedRevision,
             values: a.values,
-            recordUserEdits
+            recordUserEdits,
+            ...meta
           })
         fail('集合操作无效')
       }
@@ -419,6 +530,7 @@ export const homeMemoryTools: Tool[] = [
       allowed: c => c.actor === 'user',
       confirm: a => String(a.action) !== 'status',
       execute: (c, a) => {
+        if (c.model && !c.model.shareProject) fail('当前模型未获授权读写项目空间', 403)
         const action = String(a.action)
         if (!['setup', 'update', 'status'].includes(action)) fail('action 须为 setup、update 或 status')
         const callOwnerHome = (method: string, path: string, body: object = {}, query: Record<string, string> = {}) => {
@@ -757,14 +869,14 @@ export const homeMemoryTools: Tool[] = [
   ),
   define(
     'home_space_change',
-    '预览或应用当前项目的页面、集合和布局操作',
+    '预览或应用当前项目空间或个人空间的页面、集合和布局操作',
     { mode: 'string', expectedRevision: 'integer', operations: 'array' },
     ['mode', 'expectedRevision', 'operations'],
     {
       group: 'homeSpace',
       confirm: a => a.mode === 'apply',
-      project: true,
       execute: (c, a) => {
+        if (isSubbot(c)) fail('小毛球无权修改空间结构', 403)
         if (!['preview', 'apply'].includes(a.mode) || !a.operations.length || a.operations.length > 12) fail('空间操作数量或模式无效')
         const benign = [
           'setSpace',
@@ -774,14 +886,16 @@ export const homeMemoryTools: Tool[] = [
           'addBlock',
           'updateBlock',
           'moveBlock',
+          'removeBlock',
           'createCollection',
           'updateCollection',
           'addField',
           'toggleModule'
         ]
-        if (a.operations.some((op: any) => !benign.includes(op?.op))) fail('删除、恢复、字段转换等操作请通过空间编辑器核对后执行', 403)
-        const p = home(c, 'GET', '/projects/' + idPath(c.thread.projectId))
-        const endpoint = '/spaces/' + idPath(p.spaceId) + '/changes'
+        if (a.operations.some((op: any) => !benign.includes(op?.op)))
+          fail('删除页面、恢复历史、字段转换等操作请通过空间编辑器核对后执行', 403)
+        const spaceId = c.thread.projectId ? home(c, 'GET', '/projects/' + idPath(c.thread.projectId)).spaceId : 'personal'
+        const endpoint = '/spaces/' + idPath(spaceId) + '/changes'
         const preview = home(c, 'POST', endpoint, { ...a, mode: 'preview' })
         return a.mode === 'apply' ? home(c, 'POST', endpoint, a) : preview
       }
@@ -815,6 +929,7 @@ export const homeMemoryTools: Tool[] = [
       group: 'memory',
       confirm: true,
       execute: (c, a) => {
+        if (isSubbot(c)) fail('小毛球不能写入用户长期记忆', 403)
         if (!a.body.trim() || !c.current.text.includes(a.body.trim())) fail('确认的记忆须引用当前真实用户原话', 403)
         const type = a.type ?? 'preference'
         if (!['preference', 'note', 'decision', 'requirement'].includes(type)) fail('无效记忆分类')
@@ -842,6 +957,7 @@ export const homeMemoryTools: Tool[] = [
       group: 'memory',
       confirm: true,
       execute: (c, a) => {
+        if (isSubbot(c)) fail('小毛球不能修改用户长期记忆', 403)
         if (!a.body.trim() || !c.current.text.includes(a.body.trim())) fail('须明确说明要更新的记忆和新的原文', 403)
         const saved = recordForScope(c, a.id)
         if (!['preference', 'note', 'decision', 'requirement'].includes(saved.type)) fail('所选记录不属于记忆分类', 403)
@@ -865,9 +981,90 @@ export const homeMemoryTools: Tool[] = [
       group: 'memory',
       confirm: true,
       execute: (c, a) => {
+        if (isSubbot(c)) fail('小毛球不能遗忘用户长期记忆', 403)
         const saved = recordForScope(c, a.id)
         if (!['preference', 'note', 'decision', 'requirement'].includes(saved.type)) fail('所选记录不属于记忆分类', 403)
         return home(c, 'DELETE', '/records/' + idPath(a.id), { expectedRevision: a.expectedRevision }, {}, true)
+      }
+    }
+  ),
+  define(
+    'home_experience_manage',
+    '按范围查询、沉淀经验候选、记录经验采用反馈（helped/neutral/failed），或由主 Bot 将已验证经验发布至项目共享知识。严格遵守项目隔离，单次成功不会自动固化为强制规则。',
+    {
+      action: 'string',
+      id: 'string',
+      query: 'string',
+      title: 'string',
+      summary: 'string',
+      condition: 'string',
+      outcome: 'string',
+      sourceRef: 'string',
+      fingerprint: 'string',
+      note: 'string',
+      privateOnly: 'boolean',
+      promoteToGlobal: 'boolean'
+    },
+    ['action'],
+    {
+      confirm: a => a.action === 'publish',
+      execute: (c, a) => {
+        const action = String(a.action)
+        const sub = isSubbot(c)
+        const botId = sub ? c.principal?.executorId : undefined
+        const projectId = c.thread.projectId ?? null
+        if (sub) {
+          if (!c.principal?.subbotPermissions?.allowHomeRead) fail('此小毛球未获准读取项目经验', 403)
+          if (!projectId && !c.principal?.subbotPermissions?.allowPersonalMemory) fail('此小毛球未获准访问个人/全局经验', 403)
+        }
+        if (action === 'list') {
+          return {
+            items: listExperiences(c.db, {
+              projectId,
+              botId,
+              privateOnly: a.privateOnly === true && Boolean(botId),
+              includeGlobal: true,
+              query: a.query,
+              limit: 30
+            })
+          }
+        }
+        if (action === 'record') {
+          if (sub && !c.principal?.subbotPermissions?.allowHomeWrite) fail('此小毛球未获准写入经验候选', 403)
+          if (!projectId && sub) fail('小毛球沉淀经验需要明确项目范围', 403)
+          return recordExperience(c.db, {
+            projectId,
+            botId: a.privateOnly === true ? botId : undefined,
+            title: a.title,
+            summary: a.summary,
+            condition: a.condition,
+            outcome: a.outcome,
+            stage: 'candidate',
+            fingerprint: a.fingerprint,
+            sourceRef: a.sourceRef ?? c.current.id
+          })
+        }
+        if (action === 'adopt_feedback') {
+          if (sub && !c.principal?.subbotPermissions?.allowHomeWrite) fail('此小毛球未获准记录经验采用结果', 403)
+          return recordExperienceAdoption(c.db, required(a.id, 'id'), {
+            botId: botId ?? 'main',
+            taskId: c.principal?.taskId ?? c.thread.taskId ?? null,
+            runId: c.principal?.runId ?? null,
+            outcome: a.outcome,
+            note: a.note
+          })
+        }
+        if (action === 'publish') {
+          if (sub) fail('仅所有者或主 Bot 可将经验发布为共享项目知识', 403)
+          return publishExperienceToProject(c.db, required(a.id, 'id'), {
+            targetProjectId: projectId,
+            promoteToGlobal: a.promoteToGlobal === true,
+            linkHomeRecord: true,
+            author: '毛球',
+            confirmedByOwner: false
+          })
+        }
+        fail('不支持的经验操作；支持 list、record、adopt_feedback、publish')
       }
     }
   )

@@ -198,7 +198,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
         (SELECT r.status FROM runs r WHERE r.threadId=t.workThreadId ORDER BY r.rowid DESC LIMIT 1) AS runStatus
         FROM tasks t WHERE originThreadId=? OR (? IS NOT NULL AND projectId=?) ORDER BY t.rowid DESC LIMIT 40`).all(thread.id,thread.projectId,thread.projectId)
       const instances=routingBots(db,thread.projectId,dir,plugins)
-      const project=thread.projectId&&mayShareProject?prepareProjectContext(db,thread.projectId):null
+      const project=thread.projectId&&mayShareProject?prepareProjectContext(db,thread.projectId,{query:String(current.text??'')}):null
       const specSnapshot=thread.projectId?authoritativeProjectSpecs(db,String(thread.projectId)):null
       if(specSnapshot?.specs.length&&!mayShareProject)fail('当前模型未获准读取项目权威规范，已停止该项目轮次',403)
       const {attachmentIds,materials}=validateChatMaterials(db,dir,current,thread.projectId)

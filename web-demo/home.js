@@ -5,8 +5,24 @@ import { spaceEditor } from './space-editor.js';
 const labels = {
   requirement: '项目要求', decision: '决定', handoff: '交接', comment: '留言', todo: '待办',
   start: '开始工作', result: '工作结果', progress: '进度', preference: '偏好',
-  note: '笔记', verified: '已验证', next: '下一步'
+  note: '笔记', experience: '专业经验', conclusion: '结论', verified: '已验证', next: '下一步'
 };
+const authorityBadges = {
+  owner_confirmed: ['已确认', 'online'],
+  system_evidence: ['系统证据', 'info'],
+  external_source: ['外部来源', 'brand'],
+  inferred: ['推断', 'question'],
+  unverified: ['待核实', 'question']
+};
+const lifecycleBadges = {
+  expired: ['已过期', 'error'],
+  superseded: ['已取代', 'question'],
+  archived: ['已归档', ''],
+  upcoming: ['未生效', 'info'],
+  historical: ['历史版本', ''],
+  forgotten: ['已遗忘', 'error']
+};
+const badge = (text, tone = '') => el('span', 'badge' + (tone ? ' ' + tone : ''), text);
 const options = keys => keys.map(id => ({ id, name: labels[id] || id }));
 const empty = txt => el('p', 'empty', txt);
 
@@ -64,15 +80,34 @@ function editSharing(asset, area, onSave, back) {
 }
 
 const sourceById = async id => showSource(await api('/sources/' + url(id)));
-const recordRow = (rec, onContinue, onStartWork, extraActions = []) => {
+const recordBadges = rec => {
+  const out = [];
+  const auth = rec.authorityState || rec.authority;
+  if (auth && authorityBadges[auth]) out.push(badge(...authorityBadges[auth]));
+  else if (rec.confirmation === 'user' || rec.confirmation === 'confirmed') out.push(badge('已确认', 'online'));
+  else if (rec.confirmation === 'observed') out.push(badge('系统证据', 'info'));
+  else if (rec.confirmation === 'inferred') out.push(badge('推断', 'question'));
+  else if (rec.confirmation === 'unconfirmed') out.push(badge('待核实', 'question'));
+  const st = rec.lifecycleState || rec.status;
+  if (st && lifecycleBadges[st]) out.push(badge(...lifecycleBadges[st]));
+  if (rec.hasConflict) out.push(badge('存在冲突', 'error'));
+  if (rec.revision && rec.revision > 1) out.push(badge('v' + rec.revision));
+  return out;
+};
+const recordRow = (rec, onContinue, onStartWork, extraActions = [], onOpenRef = null) => {
   const rowActions = [
     rec.sourceId ? btn('查看出处', () => sourceById(rec.sourceId), 'ghost btn-xs') : null,
     onContinue ? btn('接续此交接', onContinue, 'ghost btn-xs') : null,
     onStartWork ? btn('带入工作话题', onStartWork, 'secondary btn-xs', 'chat') : null,
+    ...(onOpenRef && Array.isArray(rec.refs) ? rec.refs.slice(0, 3).map(refId => btn('关联 #' + String(refId).slice(0, 6), () => onOpenRef(refId), 'ghost btn-xs')) : []),
     ...extraActions
   ].filter(Boolean);
+  const metaParts = [labels[rec.type] || rec.type, rec.author, at(rec.updatedAt || rec.createdAt)];
+  if (rec.factKey) metaParts.push('键：' + rec.factKey);
+  if (rec.validUntil) metaParts.push('有效至 ' + String(rec.validUntil).slice(0, 10));
+  const badges = recordBadges(rec);
   return el('div', 'record',
-    el('small', 'muted', [labels[rec.type] || rec.type, rec.author, at(rec.createdAt)].filter(Boolean).join(' · ')),
+    el('div', 'inline', el('small', 'muted', metaParts.filter(Boolean).join(' · ')), ...badges),
     rec.body ? renderMarkdown(rec.body) : null,
     rec.extra?.version ? el('small', 'muted', '版本 ' + rec.extra.version) : null,
     rec.evidence ? el('p', 'text', rec.evidence) : null,
@@ -158,19 +193,27 @@ export const home = actions => {
         options: path || previous
           ? options(['handoff'])
           : projectId
-            ? options(['handoff', 'requirement', 'comment', 'decision', 'preference', 'note', 'todo', 'verified', 'next'])
-            : options(['note', 'preference', 'decision', 'todo']),
+            ? options(['handoff', 'requirement', 'decision', 'experience', 'preference', 'note', 'todo', 'comment', 'verified', 'next'])
+            : options(['note', 'preference', 'decision', 'experience', 'todo']),
         value: projectId ? 'handoff' : 'note'
       },
       { key: 'body', label: '内容', type: 'textarea', required: true },
+      { key: 'factKey', label: '稳定标识键（可选，便于更新/去重）' },
+      { key: 'validUntil', label: '有效期截止（可选，YYYY-MM-DD）', type: 'date' },
       { key: 'version', label: '成果版本（可选）', value: previous?.extra?.version },
       { key: 'remaining', label: '未完成事项（每行一项）', type: 'textarea', value: Array.isArray(previous?.extra?.remaining) ? previous.extra.remaining.join('\n') : '' }
-    ], '保存', async ({ type, body, version, remaining }) => {
+    ], '保存', async ({ type, body, factKey, validUntil, version, remaining }) => {
       const extra = type === 'handoff'
         ? { ...(version ? { version } : {}), remaining: remaining.split('\n').map(item => item.trim()).filter(Boolean) }
         : {};
       await api(path || (projectId ? '/projects/' + url(projectId) + '/records' : '/records'), {
-        type, body, extra, confirmation: 'user', ...(previous ? { refs: [previous.id] } : {})
+        type,
+        body,
+        extra,
+        confirmation: 'user',
+        ...(factKey?.trim() ? { factKey: factKey.trim() } : {}),
+        ...(validUntil?.trim() ? { validUntil: validUntil.trim() + 'T23:59:59.000Z' } : {}),
+        ...(previous ? { refs: [previous.id] } : {})
       });
       await actions.refresh();
     });
@@ -270,23 +313,70 @@ export const home = actions => {
   function search(projectId, personal = false) {
     form('检索资料', [
       { key: 'q', label: '关键词' },
-      { key: 'kind', label: '资料类型', options: [{ id: '', name: '全部' }, { id: 'record', name: '记录' }, { id: 'source', name: '原始来源' }] },
+      {
+        key: 'kind',
+        label: '资料类型',
+        options: [
+          { id: 'all', name: '全部（记录/来源/集合/附件）' },
+          { id: 'record', name: '记录与知识' },
+          { id: 'source', name: '原始来源' },
+          { id: 'entry', name: '空间集合条目' },
+          { id: 'attachment', name: '附件元数据' }
+        ],
+        value: 'all'
+      },
+      {
+        key: 'status',
+        label: '状态范围',
+        options: [
+          { id: 'current', name: '仅当前有效' },
+          { id: 'historical', name: '含历史版本' },
+          { id: 'expired', name: '已过期' },
+          { id: 'superseded', name: '已被取代' },
+          { id: 'all', name: '全部状态' }
+        ],
+        value: 'current'
+      },
+      {
+        key: 'sort',
+        label: '排序方式',
+        options: [
+          { id: 'relevance', name: '按相关性与权威性' },
+          { id: 'recent', name: '按最近更新' }
+        ],
+        value: 'relevance'
+      },
       { key: 'platform', label: '来源平台（可选）' }
     ], '查找', async d => {
-      const q = new URLSearchParams({ q: d.q, limit: '30' });
+      const q = new URLSearchParams({ q: d.q, limit: '30', status: d.status || 'current', sort: d.sort || 'relevance' });
       if (projectId) q.set('projectId', projectId);
       if (personal) q.set('scope', 'personal');
       for (const key of ['kind', 'platform']) if (d[key]) q.set(key, d[key]);
       const results = el('div');
       const more = btn('加载更多', () => fetchPage(cursor), 'secondary');
       let cursor;
+      const kindNames = { record: '记录', source: '原件', entry: '集合条目', attachment: '附件' };
       async function fetchPage(next) {
         if (next) q.set('cursor', next);
         const page = await api('/search?' + q);
-        results.append(...(page.items.length ? page.items.map(r => el('div', 'record',
-          el('p', 'text', r.summary),
-          btn(r.kind === 'record' ? '查看记录' : '查看原件', () => r.kind === 'record' ? openRecord(r.id) : sourceById(r.id), 'ghost btn-xs')
-        )) : [empty('没有匹配资料。')]));
+        results.append(...(page.items.length ? page.items.map(r => {
+          const itemBadges = [badge(kindNames[r.kind] || r.kind, 'brand')];
+          if (r.type) itemBadges.push(badge(labels[r.type] || r.type));
+          if (r.authority && authorityBadges[r.authority]) itemBadges.push(badge(...authorityBadges[r.authority]));
+          if (r.status && lifecycleBadges[r.status]) itemBadges.push(badge(...lifecycleBadges[r.status]));
+          if (r.revision && r.revision > 1) itemBadges.push(badge('v' + r.revision));
+          const rowBtns = [];
+          if (r.kind === 'record') rowBtns.push(btn('查看记录', () => openRecord(r.id), 'ghost btn-xs'));
+          if (r.kind === 'source') rowBtns.push(btn('查看原件', () => sourceById(r.id), 'ghost btn-xs'));
+          if (r.kind === 'attachment') rowBtns.push(btn('下载附件', () => download(r.id), 'ghost btn-xs'));
+          if (r.kind === 'entry' && r.projectId) rowBtns.push(btn('打开所属空间', () => { $('dialog').close(); actions.openHome(r.projectId); }, 'ghost btn-xs'));
+          if (r.kind === 'entry' && !r.projectId) rowBtns.push(btn('打开个人空间', () => { $('dialog').close(); actions.openHome('personal'); }, 'ghost btn-xs'));
+          return el('div', 'record',
+            el('div', 'inline', ...itemBadges, el('small', 'muted', at(r.at))),
+            el('p', 'text', r.summary),
+            rowBtns.length ? el('div', 'actions', ...rowBtns) : null
+          );
+        }) : [empty('没有匹配资料。')]));
         cursor = page.nextCursor;
         more.hidden = !cursor;
       }
@@ -304,6 +394,17 @@ export const home = actions => {
     const rec = await api(endpoint);
     const edit = () => form('编辑记录', [
       { key: 'body', label: '内容', type: 'textarea', value: rec.body, required: true },
+      { key: 'factKey', label: '稳定标识键（可选）', value: rec.factKey || '' },
+      { key: 'validUntil', label: '有效期截止（可选）', type: 'date', value: rec.validUntil ? String(rec.validUntil).slice(0, 10) : '' },
+      {
+        key: 'status',
+        label: '生命周期状态',
+        options: [
+          { id: 'active', name: '现行有效' },
+          { id: 'archived', name: '已归档' }
+        ],
+        value: rec.status === 'archived' ? 'archived' : 'active'
+      },
       {
         key: 'confirmation',
         label: '确认性质',
@@ -314,8 +415,16 @@ export const home = actions => {
         value: rec.confirmation
       }
     ], '保存', async values => {
-      await api(endpoint, { ...values, expectedRevision: rec.revision }, 'PATCH');
+      await api(endpoint, {
+        body: values.body,
+        confirmation: values.confirmation,
+        status: values.status,
+        factKey: values.factKey?.trim() ? values.factKey.trim() : null,
+        validUntil: values.validUntil?.trim() ? values.validUntil.trim() + 'T23:59:59.000Z' : null,
+        expectedRevision: rec.revision
+      }, 'PATCH');
       await actions.refresh();
+      await openRecord(id);
     }, { back: () => openRecord(id) });
 
     const sharing = () => form('派生知识共享', [{
@@ -341,7 +450,7 @@ export const home = actions => {
     const history = async () => {
       const { history: revisions } = await api(endpoint + '?history=1');
       display('修订历史', ...revisions.map(revision => el('article', 'record',
-        el('strong', '', '版本 ' + revision.revision + ' · ' + at(revision.createdAt)),
+        el('div', 'inline', el('strong', '', '版本 v' + revision.revision + ' · ' + at(revision.createdAt)), ...recordBadges(revision)),
         revision.body ? renderMarkdown(revision.body) : el('p', 'text', '')
       )), { back: () => openRecord(id) });
     };
@@ -359,7 +468,7 @@ export const home = actions => {
       await actions.refresh();
     };
 
-    display(labels[rec.type] || '记录', recordRow(rec), el('div', 'actions',
+    display(labels[rec.type] || '记录', recordRow(rec, null, null, [], openRecord), el('div', 'actions',
       btn('修订历史', history, 'ghost btn-xs'),
       rec.projectId ? btn('派生知识共享', sharing, 'secondary btn-xs') : null,
       rec.submitter === 'server' ? null : btn('编辑记录', edit, 'secondary btn-xs'),
@@ -416,16 +525,45 @@ export const home = actions => {
   }
 
   function entriesTable(c, entries, view, route, emptyReason = '还没有条目。') {
-    const hasFavorite = c.fields.some(f => f.id === 'favorite');
-    const hasHidden = c.fields.some(f => f.id === 'hidden');
-    const isYes = v => ['是', 'true', '1', '已收藏', '已隐藏', '忽略'].includes(String(v ?? '').toLowerCase());
-    const toggleField = async (e, fieldId, nextVal) => {
+    const favoriteField = c.fields.find(f => f.id === 'favorite');
+    const hiddenField = c.fields.find(f => f.id === 'hidden');
+    const isYes = v => ['是', 'true', '1', '已收藏', '已隐藏', '忽略', 'hidden'].includes(String(v ?? '').toLowerCase());
+    const toggleValues = field => {
+      const opts = field?.options;
+      if (opts && opts.length >= 2) {
+        const yesOpt = opts.find(o => isYes(o)) ?? opts[1];
+        const noOpt = opts.find(o => !isYes(o)) ?? opts[0];
+        return [yesOpt, noOpt];
+      }
+      return ['是', '否'];
+    };
+    const toggleField = async (e, field, nextVal) => {
       await api(route + '/' + url(e.id), {
-        values: { [fieldId]: nextVal },
+        values: { [field.id]: nextVal },
         expectedRevision: e.revision,
         recordUserEdits: true
       }, 'PATCH');
       await actions.refresh();
+    };
+    const deleteEntry = async e => {
+      const ok = await confirmDialog({
+        title: '删除集合条目',
+        body: '确认删除该条记录吗？删除后不会自动恢复。',
+        confirmLabel: '确认删除',
+        destructive: true
+      });
+      if (!ok) return;
+      await api(route + '/' + url(e.id), { expectedRevision: e.revision }, 'DELETE');
+      await actions.refresh();
+    };
+    const originLabel = e => {
+      const parts = [];
+      if (e.userEditedFields?.length) parts.push('用户保留：' + e.userEditedFields.join('、'));
+      if (e.updatedOrigin === 'schedule' || e.updatedOrigin === 'goal' || e.updatedOrigin === 'background') parts.push('后台维护更新');
+      else if (e.updatedOrigin === 'user') parts.push('用户修改');
+      else if (e.updatedOrigin) parts.push('来源：' + e.updatedOrigin);
+      if (e.updatedAt) parts.push(at(e.updatedAt));
+      return parts.join(' · ');
     };
     const cell = (f, e) => {
       const value = e.values[f.id];
@@ -433,7 +571,7 @@ export const home = actions => {
         return el('div', 'actions', ...(Array.isArray(value) ? value : [value]).map(id => btn('下载附件', () => download(id), 'ghost btn-xs')));
       }
       if (f.type === 'record' && value) {
-        return btn('打开记录', async () => display('记录', recordRow(await api('/records/' + url(value)))), 'ghost btn-xs');
+        return btn('打开记录', () => openRecord(value), 'ghost btn-xs');
       }
       if (typeof value === 'string' && /^https?:\/\//i.test(value.trim())) {
         try {
@@ -451,58 +589,226 @@ export const home = actions => {
     };
     if (!entries.length) return empty(emptyReason);
     const rowOps = e => {
-      const ops = [btn('编辑条目', () => entryForm(c, route, e), 'ghost btn-xs')];
-      if (hasFavorite) {
+      const ops = [btn('编辑', () => entryForm(c, route, e), 'ghost btn-xs')];
+      if (favoriteField) {
+        const [yesV, noV] = toggleValues(favoriteField);
         const fav = isYes(e.values.favorite);
-        ops.push(btn(fav ? '取消收藏' : '收藏', () => toggleField(e, 'favorite', fav ? '否' : '是'), fav ? 'secondary btn-xs' : 'ghost btn-xs'));
+        ops.push(btn(fav ? '取消收藏' : '收藏', () => toggleField(e, favoriteField, fav ? noV : yesV), fav ? 'secondary btn-xs' : 'ghost btn-xs'));
       }
-      if (hasHidden) {
+      if (hiddenField) {
+        const [yesV, noV] = toggleValues(hiddenField);
         const hid = isYes(e.values.hidden);
-        ops.push(btn(hid ? '恢复显示' : '忽略', () => toggleField(e, 'hidden', hid ? '否' : '是'), 'ghost btn-xs'));
+        ops.push(btn(hid ? '恢复显示' : '忽略', () => toggleField(e, hiddenField, hid ? noV : yesV), 'ghost btn-xs'));
       }
+      ops.push(btn('删除', () => deleteEntry(e), 'destructive-ghost btn-xs'));
       return el('div', 'actions', ...ops);
     };
     if (view === 'list') {
       return el('div', '', ...entries.map(e => el('article', 'record',
+        originLabel(e) ? el('small', 'muted', originLabel(e)) : null,
         ...c.fields.map(f => el('p', '', el('small', '', f.name + '　'), cell(f, e))),
         rowOps(e)
       )));
     }
     return el('div', 'table-scroll', el('table', '',
-      el('thead', '', el('tr', '', ...c.fields.map(f => el('th', '', f.name)), el('th', '', '操作'))),
-      el('tbody', '', ...entries.map(e => el('tr', '', ...c.fields.map(f => el('td', '', cell(f, e))), el('td', '', rowOps(e)))))
+      el('thead', '', el('tr', '', ...c.fields.map(f => el('th', '', f.name)), el('th', '', '维护与来源'), el('th', '', '操作'))),
+      el('tbody', '', ...entries.map(e => el('tr', '',
+        ...c.fields.map(f => el('td', '', cell(f, e))),
+        el('td', '', el('small', 'muted', originLabel(e) || '—')),
+        el('td', '', rowOps(e))
+      )))
     ));
   }
 
   async function section(block, space, brief, timeline, dynamicMeta = null) {
     const config = block.config || {};
     const sectionEl = el('section', '', el('h3', '', block.title || ({
-      brief: '当前要求', timeline: '最近进度', collection: '资料', text: '正文', 'source-card': '资料出处', reference: '来源引用'
+      brief: '当前要求', timeline: '最近进度', sources: '资料与来源', knowledge: '知识与经验',
+      'work-status': '关联 Bot 与任务', collection: '资料', text: '正文', 'source-card': '资料出处', reference: '来源引用'
     }[block.type] || block.type)));
     const disabled = space.structure.disabledModules?.includes(block.type);
     if (disabled && block.type !== 'source-card') return el('section', '', el('small', 'muted', (block.title || block.type) + '已停用'));
 
     if (block.type === 'brief') {
+      if (brief?.authoritativeSpecs?.specs?.length) {
+        sectionEl.append(el('div', 'inline',
+          badge('权威规范 ' + brief.authoritativeSpecs.specs.length + ' 条', 'online'),
+          space.projectId ? btn('查看共享规范', () => actions.openProjectSpecs?.(space.projectId), 'ghost btn-xs') : null
+        ));
+      }
+      if (brief?.conflicts?.length) {
+        sectionEl.append(el('div', 'record',
+          badge('发现 ' + brief.conflicts.length + ' 处事实冲突', 'error'),
+          ...brief.conflicts.map(cf => el('small', 'muted', cf.summary))
+        ));
+      }
       const rs = [
         ...(brief?.requirements || []),
         ...(brief?.decisions || []),
         ...(brief?.openItems || []).map(body => ({ type: 'todo', body })),
         ...(brief?.pendingVerification || []).map(r => ({ type: '待核验', body: r.criteria.join('、') }))
       ];
-      sectionEl.append(...(rs.length ? rs.map(r => recordRow(r)) : [empty('尚未记录要求。')]));
+      sectionEl.append(...(rs.length ? rs.map(r => recordRow(r, null, null, r.id ? [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')] : [], openRecord)) : [empty('尚未记录要求。')]));
       if (brief?.verified?.length) sectionEl.append(el('h4', '', '已验证'), ...brief.verified.map(r => recordRow(r)));
       if (brief?.claimedVerification?.length) sectionEl.append(el('h4', '', '提交方自报 · 待核验'), ...brief.claimedVerification.map(r => recordRow(r)));
       if (brief?.nextSteps?.length) sectionEl.append(el('h4', '', '下一步'), ...brief.nextSteps.map(r => recordRow(r)));
     }
 
     if (block.type === 'timeline') {
-      sectionEl.append(...(timeline.length ? timeline.map(r => r.type === 'handoff'
-        ? recordRow(r, () => newRecord(space.projectId, null, r), () => startHandoff(space.projectId, r), [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')])
-        : recordRow(r, null, null, [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')])
+      const visibleTimeline = timeline.slice(0, 40);
+      sectionEl.append(...(visibleTimeline.length ? visibleTimeline.map(r => r.type === 'handoff'
+        ? recordRow(r, () => newRecord(space.projectId, null, r), () => startHandoff(space.projectId, r), [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')], openRecord)
+        : recordRow(r, null, null, [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')], openRecord)
       ) : [empty('项目进度与交接会显示在这里。')]));
+      if (timeline.length > 40) sectionEl.append(el('small', 'muted', `仅展示最近 40 条（共 ${timeline.length} 条），可用“检索资料”查看全部。`));
     }
 
-    if (block.type === 'text') sectionEl.append(el('p', 'text', config.text || ''));
+    if (block.type === 'sources') {
+      const q = new URLSearchParams({ limit: '25' });
+      if (space.projectId) q.set('projectId', space.projectId);
+      else q.set('scope', 'personal');
+      const host = el('div');
+      let offset = 0;
+      let searchVal = '';
+      const loadSources = async (reset = false) => {
+        if (reset) { offset = 0; host.replaceChildren(); }
+        q.set('offset', String(offset));
+        if (searchVal) q.set('q', searchVal); else q.delete('q');
+        const res = await api('/sources?' + q).catch(() => ({ items: [], total: 0, hasMore: false }));
+        const list = items(res);
+        if (reset && !list.length) {
+          host.replaceChildren(empty('尚无已保存的原始资料。'));
+          return;
+        }
+        for (const s of list) {
+          host.append(el('div', 'record',
+            el('div', 'inline',
+              el('strong', '', s.title || '未命名原件'),
+              s.platform ? badge(s.platform, 'brand') : null,
+              s.attachmentIds?.length ? badge(s.attachmentIds.length + ' 附件', 'info') : null,
+              el('small', 'muted', at(s.createdAt))
+            ),
+            s.text ? el('p', 'text', s.text.slice(0, 180)) : null,
+            el('div', 'actions', btn('查看原件', () => showSource(s), 'ghost btn-xs'))
+          ));
+        }
+        offset += list.length;
+        moreBtn.hidden = !res.hasMore;
+      };
+      const searchInput = el('input', 'collection-search');
+      searchInput.type = 'search';
+      searchInput.placeholder = '按标题或正文筛选来源…';
+      let timer;
+      searchInput.oninput = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { searchVal = searchInput.value.trim(); loadSources(true); }, 150);
+      };
+      const moreBtn = btn('加载更多来源', () => loadSources(false), 'ghost btn-xs');
+      moreBtn.hidden = true;
+      sectionEl.append(
+        el('div', 'actions', btn('保存资料', () => addSource(space.projectId), 'secondary btn-xs', 'file'), searchInput),
+        host,
+        moreBtn
+      );
+      await loadSources(true);
+    }
+
+    if (block.type === 'knowledge') {
+      const host = el('div');
+      let statusTab = 'current';
+      const loadKnowledge = async () => {
+        if (statusTab === 'experiences') {
+          const expUrl = space.projectId ? '/projects/' + url(space.projectId) + '/experiences?limit=30' : '/workbench/experiences?limit=30';
+          const expRes = await api(expUrl).catch(() => ({ items: [] }));
+          const exps = items(expRes);
+          host.replaceChildren(...(exps.length ? exps.map(exp => el('div', 'record',
+            el('div', 'inline',
+              el('strong', '', exp.title),
+              badge(exp.stage === 'adopted' ? '已验证' : exp.stage, exp.stage === 'adopted' ? 'online' : 'info'),
+              exp.verifiedCount > 0 ? badge('已验证 ' + exp.verifiedCount + ' 次', 'online') : null,
+              el('small', 'muted', at(exp.updatedAt))
+            ),
+            el('p', 'text', exp.summary),
+            exp.condition ? el('small', 'muted', '适用条件：' + exp.condition) : null,
+            space.projectId && !exp.botId ? null : el('div', 'actions',
+              btn('发布为项目共享经验', async () => {
+                await api('/workbench/experiences/' + url(exp.id) + '/publish', { targetProjectId: space.projectId });
+                notice('已发布到项目共享知识库。');
+                await loadKnowledge();
+              }, 'ghost btn-xs')
+            )
+          )) : [empty('尚无已沉淀的专业经验。')]));
+          return;
+        }
+        const rq = new URLSearchParams({ status: statusTab, limit: '30' });
+        if (space.projectId) rq.set('projectId', space.projectId);
+        else rq.set('scope', 'personal');
+        const res = await api('/records?' + rq).catch(() => ({ items: [], conflicts: [] }));
+        const recs = items(res);
+        const nodes = [];
+        if (res.conflicts?.length && statusTab === 'current') {
+          nodes.push(el('div', 'record', badge('存在 ' + res.conflicts.length + ' 处事实冲突', 'error'), ...res.conflicts.map(c => el('small', 'muted', c.summary))));
+        }
+        nodes.push(...(recs.length ? recs.map(r => recordRow(r, null, null, [btn('查看/编辑', () => openRecord(r.id), 'ghost btn-xs')], openRecord)) : [empty('该状态下暂无记录。')]));
+        host.replaceChildren(...nodes);
+      };
+      const kTabs = [['current', '当前有效'], ['expired', '已过期'], ['superseded', '已取代'], ['experiences', '专业经验'], ['all', '全部']];
+      const tabBtns = kTabs.map(([id, label]) => btn(label, () => {
+        statusTab = id;
+        tabBtns.forEach((tb, idx) => { tb.className = kTabs[idx][0] === id ? 'secondary btn-xs' : 'ghost btn-xs'; });
+        loadKnowledge();
+      }, id === 'current' ? 'secondary btn-xs' : 'ghost btn-xs'));
+      sectionEl.append(el('div', 'actions', btn('写记录', () => newRecord(space.projectId), 'secondary btn-xs', 'edit'), ...tabBtns), host);
+      await loadKnowledge();
+    }
+
+    if (block.type === 'work-status') {
+      if (!space.projectId) {
+        sectionEl.append(empty('关联 Bot 与任务视图用于项目空间。'));
+      } else {
+        const [goalsRes, schedsRes, delivsRes] = await Promise.all([
+          api('/goals?projectId=' + url(space.projectId)).catch(() => ({ items: [] })),
+          api('/automations/schedules?projectId=' + url(space.projectId)).catch(() => ({ items: [] })),
+          api('/deliverables?projectId=' + url(space.projectId)).catch(() => ({ items: [] }))
+        ]);
+        const projectBots = getSubbots().filter(s => s.subbot?.lifecycleState === 'active' && (s.subbot?.projectIds || []).includes(space.projectId));
+        const activeGoals = items(goalsRes);
+        const scheds = items(schedsRes).filter(s => s.state !== 'cancelled');
+        const delivs = items(delivsRes);
+        const summaryCards = [];
+        if (projectBots.length) {
+          summaryCards.push(el('div', 'record',
+            el('strong', '', `项目小毛球 (${projectBots.length})`),
+            el('div', 'actions', ...projectBots.map(b => btn(b.name + ' · 对话', () => actions.openDraft(b.id, space.projectId), 'secondary btn-xs')))
+          ));
+        }
+        if (activeGoals.length) {
+          summaryCards.push(el('div', 'record',
+            el('strong', '', `持续目标 (${activeGoals.length})`),
+            ...activeGoals.slice(0, 6).map(g => el('div', 'inline', badge(g.status, g.status === 'running' ? 'working' : 'info'), el('span', '', g.title)))
+          ));
+        }
+        if (scheds.length) {
+          summaryCards.push(el('div', 'record',
+            el('strong', '', `自动维护计划 (${scheds.length})`),
+            ...scheds.slice(0, 6).map(s => el('div', 'inline',
+              badge(s.state, s.state === 'active' ? 'online' : 'question'),
+              el('span', '', s.name),
+              btn('立即运行', async () => { await api('/automations/schedules/' + url(s.id) + '/run', {}); notice('已触发运行。'); await actions.refresh(); }, 'ghost btn-xs')
+            ))
+          ));
+        }
+        if (delivs.length) {
+          summaryCards.push(el('div', 'record',
+            el('strong', '', `项目交付物 (${delivs.length})`),
+            btn('查看全部交付物', () => actions.openProjectDeliverables?.(space.projectId), 'ghost btn-xs')
+          ));
+        }
+        sectionEl.append(...(summaryCards.length ? summaryCards : [empty('当前项目暂无关联的活跃 Bot、持续目标或维护计划。')]));
+      }
+    }
+
+    if (block.type === 'text') sectionEl.append(config.text ? renderMarkdown(config.text) : empty('暂无正文。'));
     if (config.sourceId) {
       if (block.type === 'source-card' && !disabled) {
         const s = await api('/sources/' + url(config.sourceId));
@@ -517,24 +823,27 @@ export const home = actions => {
       const route = '/collections/' + url(c.id) + '/entries';
       const data = await api(route + '?blockId=' + url(block.id));
       const rawItems = items(data);
-      const hasRichFilters = !config.filter && (c.fields.some(f => f.id === 'category' || f.id === 'status' || f.id === 'favorite' || f.id === 'hidden'));
       const emptyReason = dynamicMeta?.emptyReason || '还没有条目。';
       const toolbar = el('div', 'actions', btn('添加条目', () => entryForm(c, route), 'secondary btn-xs', 'plus'));
       sectionEl.append(toolbar);
-      if (hasRichFilters && !data.groups?.length) {
+      if (!config.filter && !data.groups?.length) {
         const host = el('div');
+        const pager = el('div', 'actions');
         const categoryField = c.fields.find(f => f.id === 'category');
         const statusField = c.fields.find(f => f.id === 'status');
         const hasIssueDate = c.fields.some(f => f.id === 'issueDate');
-        const filterState = { tab: 'active', category: '', status: '', q: '' };
-        const isYes = v => ['是', 'true', '1'].includes(String(v ?? '').toLowerCase());
+        const hasHidden = c.fields.some(f => f.id === 'hidden');
+        const hasFavorite = c.fields.some(f => f.id === 'favorite');
+        const filterState = { tab: 'active', category: '', status: '', q: '', sortBy: '', sortDir: 'desc', page: 0 };
+        const pageSize = 30;
+        const isYes = v => ['是', 'true', '1', '已收藏', '已隐藏', '忽略', 'hidden'].includes(String(v ?? '').toLowerCase());
         const latestDate = hasIssueDate
           ? rawItems.map(e => String(e.values.issueDate || '')).filter(Boolean).sort().at(-1) || ''
           : '';
         const renderFiltered = () => {
-          const list = rawItems.filter(e => {
-            if (filterState.tab === 'active' && isYes(e.values.hidden)) return false;
-            if (filterState.tab === 'today' && (isYes(e.values.hidden) || (latestDate && e.values.issueDate !== latestDate))) return false;
+          let list = rawItems.filter(e => {
+            if (hasHidden && filterState.tab === 'active' && isYes(e.values.hidden)) return false;
+            if (filterState.tab === 'today' && ((hasHidden && isYes(e.values.hidden)) || (latestDate && e.values.issueDate !== latestDate))) return false;
             if (filterState.tab === 'favorite' && !isYes(e.values.favorite)) return false;
             if (filterState.tab === 'hidden' && !isYes(e.values.hidden)) return false;
             if (filterState.category && String(e.values.category ?? '') !== filterState.category) return false;
@@ -542,47 +851,90 @@ export const home = actions => {
             if (filterState.q && !Object.values(e.values).some(v => v != null && String(v).toLowerCase().includes(filterState.q))) return false;
             return true;
           });
-          host.replaceChildren(entriesTable(c, list, config.view, route, rawItems.length ? '当前筛选条件下没有匹配条目。' : emptyReason));
+          if (filterState.sortBy) {
+            const k = filterState.sortBy;
+            const sign = filterState.sortDir === 'desc' ? -1 : 1;
+            list = [...list].sort((a, b) => {
+              const l = k === 'updatedAt' ? a.updatedAt : (a.values[k] ?? '');
+              const r = k === 'updatedAt' ? b.updatedAt : (b.values[k] ?? '');
+              return sign * (typeof l === 'number' && typeof r === 'number' ? l - r : String(l).localeCompare(String(r), 'zh-Hans'));
+            });
+          }
+          const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+          if (filterState.page >= totalPages) filterState.page = totalPages - 1;
+          const start = filterState.page * pageSize;
+          const pageItems = list.slice(start, start + pageSize);
+          host.replaceChildren(entriesTable(c, pageItems, config.view, route, rawItems.length ? '当前筛选条件下没有匹配条目。' : emptyReason));
+          pager.replaceChildren();
+          if (list.length > pageSize) {
+            const prev = btn('上一页', () => { filterState.page = Math.max(0, filterState.page - 1); renderFiltered(); }, 'ghost btn-xs');
+            const next = btn('下一页', () => { filterState.page = Math.min(totalPages - 1, filterState.page + 1); renderFiltered(); }, 'ghost btn-xs');
+            prev.disabled = filterState.page === 0;
+            next.disabled = filterState.page >= totalPages - 1;
+            pager.append(prev, el('small', 'muted', `第 ${filterState.page + 1} / ${totalPages} 页 · 共 ${list.length} 条`), next);
+          }
         };
         const tabs = [
           ['active', '可见全部'],
           ...(hasIssueDate ? [['today', latestDate ? '本期 (' + latestDate + ')' : '今日']] : []),
-          ...(c.fields.some(f => f.id === 'favorite') ? [['favorite', '收藏']] : []),
-          ...(c.fields.some(f => f.id === 'hidden') ? [['hidden', '已忽略']] : [])
+          ...(hasFavorite ? [['favorite', '收藏']] : []),
+          ...(hasHidden ? [['hidden', '已忽略']] : [])
         ];
-        const tabButtons = tabs.map(([id, label]) => {
-          const b = btn(label, () => {
+        if (tabs.length > 1) {
+          const tabButtons = tabs.map(([id, label]) => btn(label, () => {
             filterState.tab = id;
+            filterState.page = 0;
             tabButtons.forEach((tb, idx) => { tb.className = tabs[idx][0] === id ? 'secondary btn-xs' : 'ghost btn-xs'; });
             renderFiltered();
-          }, id === 'active' ? 'secondary btn-xs' : 'ghost btn-xs');
-          return b;
-        });
-        toolbar.append(...tabButtons);
+          }, id === 'active' ? 'secondary btn-xs' : 'ghost btn-xs'));
+          toolbar.append(...tabButtons);
+        }
         if (categoryField?.options?.length) {
           const sel = el('select');
           sel.append(Object.assign(el('option', '', '全部类别'), { value: '' }), ...categoryField.options.map(o => Object.assign(el('option', '', o), { value: o })));
-          sel.onchange = () => { filterState.category = sel.value; renderFiltered(); };
+          sel.onchange = () => { filterState.category = sel.value; filterState.page = 0; renderFiltered(); };
           toolbar.append(sel);
         }
         if (statusField?.options?.length) {
           const sel = el('select');
           sel.append(Object.assign(el('option', '', '全部状态'), { value: '' }), ...statusField.options.map(o => Object.assign(el('option', '', o), { value: o })));
-          sel.onchange = () => { filterState.status = sel.value; renderFiltered(); };
+          sel.onchange = () => { filterState.status = sel.value; filterState.page = 0; renderFiltered(); };
           toolbar.append(sel);
         }
+        const sortSel = el('select');
+        sortSel.append(
+          Object.assign(el('option', '', '默认排序'), { value: '' }),
+          Object.assign(el('option', '', '最近更新 ↓'), { value: 'updatedAt:desc' }),
+          ...c.fields.slice(0, 8).map(f => Object.assign(el('option', '', f.name + ' ↑'), { value: f.id + ':asc' }))
+        );
+        sortSel.onchange = () => {
+          const [f, d] = sortSel.value ? sortSel.value.split(':') : ['', 'desc'];
+          filterState.sortBy = f;
+          filterState.sortDir = d || 'asc';
+          filterState.page = 0;
+          renderFiltered();
+        };
+        toolbar.append(sortSel);
         const searchBox = el('input', 'collection-search');
         searchBox.type = 'search';
         searchBox.placeholder = '按关键词筛选…';
         searchBox.setAttribute('aria-label', '按关键词筛选条目');
-        searchBox.oninput = () => { filterState.q = searchBox.value.trim().toLowerCase(); renderFiltered(); };
+        let debounceTimer;
+        searchBox.oninput = () => {
+          clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            filterState.q = searchBox.value.trim().toLowerCase();
+            filterState.page = 0;
+            renderFiltered();
+          }, 120);
+        };
         toolbar.append(searchBox);
         renderFiltered();
-        sectionEl.append(host);
+        sectionEl.append(host, pager);
       } else if (data.groups?.length) {
         for (const g of data.groups) sectionEl.append(el('h4', '', g.value || '未分组'), entriesTable(c, g.items, config.view, route, emptyReason));
       } else {
-        sectionEl.append(entriesTable(c, rawItems, config.view, route, emptyReason));
+        sectionEl.append(entriesTable(c, rawItems.slice(0, 100), config.view, route, emptyReason));
       }
     }
 
@@ -696,11 +1048,26 @@ export const home = actions => {
     const grid = el('div', 'blocks', ...blocks);
     grid.style.setProperty('--columns', page.columns || 1);
 
+    const exportArchive = async () => {
+      const q = personal ? 'scope=personal' : 'projectId=' + url(pid);
+      const data = await api('/home/export?' + q);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const href = URL.createObjectURL(blob);
+      const link = el('a');
+      link.href = href;
+      link.download = `maoqiu-home-${personal ? 'personal' : pid.slice(0, 8)}.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(href), 3000);
+      notice('已导出可读资料包（不含任何凭据或令牌）。');
+    };
+
     const manage = () => display('空间设置', el('div', 'settings-list',
+      btn('编辑空间信息', () => editor.spaceMeta(space, manage), 'settings-row', 'sliders'),
       btn('编辑页面', () => editor.page(space, page, manage), 'settings-row', 'edit'),
       btn('新建页面', () => editor.page(space, null, manage), 'settings-row', 'plus'),
       btn('管理集合', () => editor.collections(space, manage), 'settings-row', 'folder'),
       btn('管理模块', () => editor.modules(space, manage), 'settings-row', 'layers'),
+      btn('导出空间资料（JSON）', exportArchive, 'settings-row', 'file'),
       space.revision > 1 ? btn('恢复布局', () => editor.restore(space, manage), 'settings-row', 'task') : null
     ));
 

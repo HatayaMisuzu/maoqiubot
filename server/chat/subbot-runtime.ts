@@ -451,7 +451,7 @@ export function subbotWorker(
     registerCheck(check)
 
     const project = thread.projectId && mayShareProject && subbot.permissions.allowHomeRead
-      ? prepareProjectContext(db, String(thread.projectId))
+      ? prepareProjectContext(db, String(thread.projectId), { query: String(current.text ?? '') })
       : null
     const { attachmentIds, materials } = mayShareAttachments
       ? validateChatMaterials(db, dir, current, thread.projectId ?? null) : { attachmentIds: [], materials: [] }

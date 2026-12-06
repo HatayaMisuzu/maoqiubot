@@ -379,8 +379,8 @@ export function routineWrite(c: Core, name: string, args: Record<string, unknown
     return !!one(
       c.db,
       highAutonomy
-        ? "SELECT 1 FROM records WHERE id=? AND project_id=? AND kind IN ('note','todo','handoff','requirement','decision') AND archived=0"
-        : "SELECT 1 FROM records WHERE id=? AND project_id=? AND kind IN ('note','todo','handoff') AND archived=0",
+        ? "SELECT 1 FROM records WHERE id=? AND project_id=? AND kind IN ('note','todo','handoff','requirement','decision','experience') AND forgotten=0"
+        : "SELECT 1 FROM records WHERE id=? AND project_id=? AND kind IN ('note','todo','handoff','experience') AND forgotten=0",
       args.id,
       c.thread.projectId
     )

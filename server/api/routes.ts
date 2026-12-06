@@ -3,6 +3,7 @@ import { workboardAction } from '../workbench/workboard.ts'
 import { modelHubAction, recordHubVerifiedRun } from '../workbench/model-hub.ts'
 import { subbotRoleAction } from '../workbench/roles.ts'
 import { homeApi } from '../home/index.ts'
+import { exportHomeArchive } from '../home/export.ts'
 import { id, required, changed, fail, one, must, unpack } from '../db/primitives.ts'
 import { createThread, draftDelegate, delegate, sendInput, control, reconcileRun, reportCommunication, taskCommunications, getThread, latestRun, message, messages, messagePage, hasRunArtifacts, taskView, reviewDelivery, modelView, selectModel, prepareModels, importNativeSession, manageCoordination } from '../tasks/index.ts'
 import { hash,secret } from './auth.ts'
@@ -29,7 +30,7 @@ import {
   dismissOptimizationProposal, latestDiagnostic, listOptimizations,
   revertOptimizationProposal, startLowRiskTrial, unifiedWorkbenchConfig, updateModelSafeParams
 } from '../self-improve/index.ts'
-import { advanceExperienceStage, getExperience, listExperiences, recordExperience } from '../self-improve/experience.ts'
+import { advanceExperienceStage, getExperience, listExperiences, publishExperienceToProject, recordExperience, recordExperienceAdoption } from '../self-improve/experience.ts'
 import {
   createSubbot, getSubbot, isInternalBotInstance, isSubbotId, listSubbots,
   onModelConfigChangedForSubbots, subbotImpact, subbotLifecycle, updateSubbot
@@ -77,12 +78,29 @@ export function route(db:DatabaseSync,ctx:any){
     if(['GET','POST','DELETE'].includes(method))return projectWorkspaces(db,key,method,b)
   }
   if(area==='projects'&&key&&sub==='specs'){
-    if(!principal.owner)fail('项目规范限所有者访问',403)
-    if(method==='GET')return {items:listProjectSpecs(db,key,{includeArchived:query.get('includeArchived')==='1'})}
+    if(method==='GET'){
+      if(!principal.owner && !principal.projects.includes(key))fail('缺少该项目权限',403)
+      return {items:listProjectSpecs(db,key,{includeArchived:query.get('includeArchived')==='1'})}
+    }
+    if(!principal.owner)fail('项目规范限所有者维护',403)
     if(method==='POST'){
       if(!localRequest)fail('创建项目规范限本机所有者',403)
       return createProjectSpec(db,key,b,{author:'owner',sourceKind:'owner'})
     }
+  }
+  if(area==='projects'&&key&&sub==='experiences'&&method==='GET'){
+    if(!principal.owner && !principal.projects.includes(key))fail('缺少该项目权限',403)
+    const stages=query.get('stages')?query.get('stages')!.split(',').filter(Boolean) as any:undefined
+    return {items:listExperiences(db,{projectId:key,includeGlobal:query.get('includeGlobal')!=='0',stages,query:query.get('q')??undefined,limit:Number(query.get('limit')??40)})}
+  }
+  if(path==='/home/export'&&method==='GET'){
+    const pid=query.get('projectId')||null
+    const scopeParam=query.get('scope') as any
+    return exportHomeArchive(db,dataDir,principal,{
+      projectId:pid,
+      scope:scopeParam && ['personal','project','all'].includes(scopeParam)?scopeParam:undefined,
+      includeHistory:query.get('includeHistory')!=='0'
+    })
   }
   if(['projects','spaces','collections','modules','records','sources','attachments','submissions','search'].includes(area)){
     const result=homeApi(db,ctx)
@@ -214,6 +232,8 @@ export function route(db:DatabaseSync,ctx:any){
     if(key==='experiences'&&sub){
       if(!tail&&method==='GET')return getExperience(db,sub)
       if(tail==='advance'&&method==='POST')return advanceExperienceStage(db,sub,{...b})
+      if(tail==='publish'&&method==='POST')return publishExperienceToProject(db,sub,{...b,author:'owner',confirmedByOwner:b.confirmedByOwner!==false})
+      if(tail==='adoption'&&method==='POST')return recordExperienceAdoption(db,sub,{...b})
     }
   }
   if(area==='automations'){

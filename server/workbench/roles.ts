@@ -525,7 +525,14 @@ export function subbotRoleAction(db: DatabaseSync, dir: string, plugins: PluginH
     if (input.action === 'create') {
       if (existing) fail('小毛球已有本范围岗位，请更新原岗位', 409)
       const d = profile(body(input.details, '岗位配置'))
-      const sameName = one(db, "SELECT botId FROM subbot_roles WHERE projectScope=? AND json_extract(details,'$.name')=?", projectId ?? '', d.name)
+      const sameName = one(
+        db,
+        `SELECT r.botId FROM subbot_roles r
+         JOIN subbots s ON s.id=r.botId
+         WHERE r.projectScope=? AND json_extract(r.details,'$.name')=? AND s.lifecycleState<>'deleted'`,
+        projectId ?? '',
+        d.name
+      )
       if (sameName) fail('已有同名岗位，请复用 ' + sameName.botId, 409)
       const modelId = str(input.modelId, '工作模型 ID', 128)
       assertIndependentRoleModel(dir, modelId, projectId)

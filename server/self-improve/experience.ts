@@ -18,6 +18,17 @@ export type ExperienceTrialMetrics = {
   previousDigest?: string | null
   adoptedAt?: string
   revertedAt?: string
+  publishedFromId?: string
+  originBotId?: string | null
+  homeRecordId?: string | null
+  adoptions?: {
+    botId: string | null
+    taskId: string | null
+    runId: string | null
+    outcome: 'helped' | 'neutral' | 'failed'
+    note?: string
+    at: string
+  }[]
 }
 
 export type ExperienceRecord = {
@@ -596,6 +607,209 @@ export async function revertExperienceSkill(
   changed(db, 'experience', { id: experienceId, action: 'reverted', revertAction: action })
 
   return { experience: getExperience(db, experienceId), action }
+}
+
+/**
+ * Graduate a verified bot-private role experience or project experience into a shared project (or verified global)
+ * experience asset without leaking private bot sessions or persona, and optionally link a Home experience record.
+ */
+export function publishExperienceToProject(
+  db: DatabaseSync,
+  experienceId: string,
+  opts: {
+    targetProjectId?: string | null
+    promoteToGlobal?: boolean
+    linkHomeRecord?: boolean
+    author?: string
+    confirmedByOwner?: boolean
+  } = {}
+): { experience: ExperienceRecord; homeRecordId: string | null; reused: boolean } {
+  const source = getExperience(db, experienceId)
+  if (['reverted', 'archived'].includes(source.stage)) {
+    fail('已撤回或归档的经验不能发布为共享经验', 409)
+  }
+  const verified = source.stage === 'adopted' || source.verifiedCount > 0
+  if (opts.promoteToGlobal && !verified) {
+    fail('仅经验证有效的经验可发布为跨项目通用经验', 409)
+  }
+  const targetProjectId = opts.promoteToGlobal ? null : (opts.targetProjectId !== undefined ? opts.targetProjectId : source.projectId)
+  if (targetProjectId) must(db, 'SELECT id FROM projects WHERE id=?', targetProjectId)
+  const targetScope = targetProjectId ? `project:${targetProjectId}` : 'global'
+  const ts = now()
+
+  // Reuse if already published from this source into the same target scope
+  const existing = one(
+    db,
+    `SELECT * FROM experience_records WHERE scope=? AND botId IS NULL
+      AND (json_extract(trialMetricsJson,'$.publishedFromId')=? OR (fingerprint IS NOT NULL AND fingerprint=?))
+     ORDER BY updatedAt DESC LIMIT 1`,
+    targetScope,
+    source.id,
+    source.fingerprint ?? ''
+  )
+  let sharedId: string
+  let reused = false
+  const sharedStage: ExperienceStage = verified ? (source.stage === 'adopted' ? 'adopted' : 'trial') : 'candidate'
+
+  if (existing) {
+    sharedId = String(existing.id)
+    reused = true
+    const prevMetrics = (() => { try { return JSON.parse(String(existing.trialMetricsJson || '{}')) } catch { return {} } })()
+    const nextMetrics: ExperienceTrialMetrics = {
+      ...prevMetrics,
+      publishedFromId: source.id,
+      originBotId: source.botId
+    }
+    db.prepare(`
+      UPDATE experience_records
+      SET title=?, summary=?, condition=?, outcome=?, stage=?, sourceRef=COALESCE(?, sourceRef),
+          trialMetricsJson=?, verifiedCount=MAX(verifiedCount, ?), updatedAt=?
+      WHERE id=?
+    `).run(
+      source.title,
+      source.summary,
+      source.condition,
+      source.outcome,
+      sharedStage,
+      source.sourceRef,
+      JSON.stringify(nextMetrics),
+      source.verifiedCount,
+      ts,
+      sharedId
+    )
+  } else {
+    sharedId = id()
+    const metrics: ExperienceTrialMetrics = {
+      publishedFromId: source.id,
+      originBotId: source.botId
+    }
+    db.prepare(`
+      INSERT INTO experience_records(
+        id, scope, projectId, fingerprint, title, summary, condition, outcome, stage,
+        sourceRef, skillId, trialMetricsJson, usageCount, verifiedCount, createdAt, updatedAt, botId
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?, ?,1,?,?,?,NULL)
+    `).run(
+      sharedId,
+      targetScope,
+      targetProjectId,
+      source.fingerprint ? `shared:${source.fingerprint}`.slice(0, 160) : null,
+      source.title,
+      source.summary,
+      source.condition,
+      source.outcome,
+      sharedStage,
+      source.sourceRef,
+      source.skillId,
+      JSON.stringify(metrics),
+      source.verifiedCount,
+      ts,
+      ts
+    )
+  }
+
+  let homeRecordId: string | null = null
+  if (opts.linkHomeRecord !== false && one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='records'")) {
+    const factKey = 'exp:' + sharedId
+    const existingRec = one(
+      db,
+      `SELECT r.id, r.revision FROM records r JOIN record_revisions v ON v.record_id=r.id AND v.rev=r.revision
+       WHERE r.project_id IS ? AND r.kind='experience' AND r.forgotten=0 AND json_extract(v.snapshot,'$.factKey')=?
+       LIMIT 1`,
+      targetProjectId,
+      factKey
+    )
+    const bodyText = `[${source.title}] ${source.summary}${source.condition ? `\n适用条件：${source.condition}` : ''}`
+    const snapshot = {
+      body: bodyText,
+      extra: {
+        title: source.title,
+        experienceId: sharedId,
+        publishedFromId: source.id,
+        originBotId: source.botId,
+        condition: source.condition,
+        outcome: source.outcome,
+        stage: sharedStage,
+        sourceRef: source.sourceRef
+      },
+      confirmation: opts.confirmedByOwner ? 'user' : (verified ? 'confirmed' : 'unconfirmed'),
+      confirmationBy: opts.confirmedByOwner ? 'owner' : (verified ? 'server' : 'agent'),
+      validFrom: null,
+      validUntil: null,
+      verifiedAt: verified ? ts : null,
+      status: 'active',
+      sourceType: verified ? 'system_evidence' : 'bot_claim',
+      supersedes: null,
+      supersededBy: null,
+      refs: [],
+      factKey,
+      shareDerived: true,
+      independentKnowledge: false
+    }
+    if (existingRec) {
+      const nextRev = Number(existingRec.revision) + 1
+      db.prepare('UPDATE records SET revision=?, updated_at=? WHERE id=?').run(nextRev, ts, existingRec.id)
+      db.prepare('INSERT INTO record_revisions VALUES(?,?,?,?)').run(existingRec.id, nextRev, JSON.stringify(snapshot), ts)
+      homeRecordId = String(existingRec.id)
+    } else {
+      const rid = id()
+      db.prepare('INSERT INTO records VALUES(?,?,?,?,?,?,NULL,1,?,?,0)')
+        .run(rid, targetProjectId, null, 'experience', opts.author ?? '工作台', opts.confirmedByOwner ? 'owner' : 'server', ts, ts)
+      db.prepare('INSERT INTO record_revisions VALUES(?,1,?,?)').run(rid, JSON.stringify(snapshot), ts)
+      homeRecordId = rid
+    }
+    const curMetrics = (() => {
+      const row = one(db, 'SELECT trialMetricsJson FROM experience_records WHERE id=?', sharedId)
+      try { return JSON.parse(String(row?.trialMetricsJson || '{}')) } catch { return {} }
+    })()
+    db.prepare('UPDATE experience_records SET trialMetricsJson=? WHERE id=?')
+      .run(JSON.stringify({ ...curMetrics, homeRecordId }), sharedId)
+  }
+
+  changed(db, 'experience', { id: sharedId, action: 'published', scope: targetScope, fromId: source.id })
+  return { experience: getExperience(db, sharedId), homeRecordId, reused }
+}
+
+/**
+ * Record whether a subsequent task/bot adopted a retrieved experience and what real outcome it observed.
+ * Does NOT auto-solidify a single unverified success into a mandatory rule.
+ */
+export function recordExperienceAdoption(
+  db: DatabaseSync,
+  experienceId: string,
+  input: {
+    botId?: string | null
+    taskId?: string | null
+    runId?: string | null
+    outcome: 'helped' | 'neutral' | 'failed'
+    note?: string
+  }
+): ExperienceRecord {
+  const current = getExperience(db, experienceId)
+  if (!['helped', 'neutral', 'failed'].includes(input.outcome)) {
+    fail('采用结果 outcome 须为 helped、neutral 或 failed')
+  }
+  const ts = now()
+  const priorAdoptions = Array.isArray(current.trialMetrics.adoptions) ? current.trialMetrics.adoptions : []
+  const nextAdoptions = [
+    ...priorAdoptions.slice(-19),
+    {
+      botId: input.botId ?? null,
+      taskId: input.taskId ?? null,
+      runId: input.runId ?? null,
+      outcome: input.outcome,
+      ...(typeof input.note === 'string' && input.note.trim() ? { note: input.note.trim().slice(0, 400) } : {}),
+      at: ts
+    }
+  ]
+  const verifiedDelta = input.outcome === 'helped' ? 1 : 0
+  const nextMetrics: ExperienceTrialMetrics = { ...current.trialMetrics, adoptions: nextAdoptions }
+  db.prepare(`
+    UPDATE experience_records
+    SET usageCount=usageCount+1, verifiedCount=verifiedCount+?, trialMetricsJson=?, updatedAt=?
+    WHERE id=?
+  `).run(verifiedDelta, JSON.stringify(nextMetrics), ts, experienceId)
+  changed(db, 'experience', { id: experienceId, action: 'adopted_feedback', outcome: input.outcome })
+  return getExperience(db, experienceId)
 }
 
 function bumpPatchVersion(version: string): string {

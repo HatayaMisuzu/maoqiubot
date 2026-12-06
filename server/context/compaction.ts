@@ -5,6 +5,7 @@ import { changed, fail, now, one, transaction } from '../db/primitives.ts'
 import { getThread, message } from '../tasks/index.ts'
 import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
 import { effectiveDataSharing } from '../chat/principal.ts'
+import { contextReset } from '../chat/context-boundary.ts'
 import { agedSubbotWork, claimSubbotExecution } from '../chat/subbot-execution.ts'
 import { subbotManagementPolicy } from '../subbots/index.ts'
 import { modelSettings, selectedModel, type ModelConfig } from '../chat/model-settings.ts'
@@ -133,6 +134,7 @@ async function withLiveCompaction<T>(input: {
   resolved: ReturnType<typeof resolveCompactionProvider>
 }, snapshot: string, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const { db, dir, thread, providerOverride, plugins, signal } = input
+  const initialResetVersion = contextReset(db, String(thread.id)).version
   const abort = new AbortController()
   const current = () => {
     if (!db.isOpen) fail('工作台已关闭', 409)
@@ -143,7 +145,8 @@ async function withLiveCompaction<T>(input: {
       fail('压缩期间模型或资料授权已变化', 409)
     const live = one(db, 'SELECT projectId,state,contextRevision FROM threads WHERE id=?', thread.id)
     if (!live || live.projectId !== thread.projectId || !['active','archived'].includes(String(live.state)) ||
-        Number(live.contextRevision ?? 0) !== Number(thread.contextRevision ?? 0))
+        Number(live.contextRevision ?? 0) !== Number(thread.contextRevision ?? 0) ||
+        contextReset(db, String(thread.id)).version !== initialResetVersion)
       throw Object.assign(new Error('会话在压缩期间已变化，候选已丢弃'), { code: 'STALE_CONTEXT' })
   }
   const merged = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal

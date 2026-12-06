@@ -80,6 +80,7 @@ export const defaultSubbotTools = [
   'home_record_save',
   'home_record_update',
   'home_collection_entries',
+  'home_experience_manage',
   'web_archive',
   'task_list',
   'task_progress',
@@ -930,7 +931,8 @@ export function pauseBoundAutomationsForSubbot(
   db: DatabaseSync,
   subbotId: string,
   reason: string,
-  filterProjectIds?: Set<string> | null
+  filterProjectIds?: Set<string> | null,
+  personalOnly = false
 ) {
   const ts = now()
   const schedules = db.prepare(`
@@ -939,7 +941,8 @@ export function pauseBoundAutomationsForSubbot(
   `).all(subbotId) as any[]
   const pausedSchedules: string[] = []
   for (const s of schedules) {
-    if (filterProjectIds && (!s.projectId || !filterProjectIds.has(String(s.projectId)))) continue
+    if (personalOnly && s.projectId != null) continue
+    if (!personalOnly && filterProjectIds && (!s.projectId || !filterProjectIds.has(String(s.projectId)))) continue
     db.prepare(`
       UPDATE automation_schedules
       SET state='paused', lastError=?, revision=revision+1, updatedAt=?
@@ -968,7 +971,8 @@ export function pauseBoundAutomationsForSubbot(
   `).all(subbotId) as any[]
   const pausedGoals: string[] = []
   for (const g of goals) {
-    if (filterProjectIds && (!g.projectId || !filterProjectIds.has(String(g.projectId)))) continue
+    if (personalOnly && g.projectId != null) continue
+    if (!personalOnly && filterProjectIds && (!g.projectId || !filterProjectIds.has(String(g.projectId)))) continue
     db.prepare(`
       UPDATE goals
       SET status='paused', pauseReason=?, nextWakeAt=NULL, revision=revision+1, updatedAt=?
@@ -1077,18 +1081,9 @@ export function updateSubbot(
     if (removedProjects.size > 0) {
       pauseBoundAutomationsForSubbot(db, subbotId, '小毛球已解除该项目授权，关联自动任务已暂停', removedProjects)
     }
-    // If personalScope was revoked, pause personal schedules/goals bound to this subbot
+    // If personalScope was revoked, pause personal schedules/goals and settle queued runs/inbox events consistently
     if (current.personalScope && !personalScope) {
-      const personalSchedules = db.prepare("SELECT id FROM automation_schedules WHERE executorBotId=? AND projectId IS NULL AND state='active'").all(subbotId) as any[]
-      for (const s of personalSchedules) {
-        db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, revision=revision+1, updatedAt=? WHERE id=?")
-          .run('小毛球已关闭个人范围授权，自动计划已暂停', ts, s.id)
-      }
-      const personalGoals = db.prepare("SELECT id FROM goals WHERE executorBotId=? AND projectId IS NULL AND status IN ('ready','running','waiting_dependency','waiting_schedule','waiting_approval')").all(subbotId) as any[]
-      for (const g of personalGoals) {
-        db.prepare("UPDATE goals SET status='paused', pauseReason=?, nextWakeAt=NULL, revision=revision+1, updatedAt=? WHERE id=?")
-          .run('小毛球已关闭个人范围授权，持续目标已暂停', ts, g.id)
-      }
+      pauseBoundAutomationsForSubbot(db, subbotId, '小毛球已关闭个人范围授权，关联个人自动任务已暂停', null, true)
     }
 
     changed(db, 'subbot', { subbotId, action: 'updated', displayName })
@@ -1287,8 +1282,11 @@ export function subbotLifecycle(
       if (b.confirm !== true) fail('删除已归档小毛球须明确确认（confirm: true）', 409)
       const impact = subbotImpact(db, subbotId)
       if (!impact.canDelete) fail('该小毛球尚有未结束或待核对的运行，暂不能删除', 409)
-      // Remove active team memberships while preserving historical tasks, runs, messages, deliverables & tombstone row
+      // Remove active team memberships & deactivate bound roles while preserving shared project assets, deliverables & history
       db.prepare('DELETE FROM bot_team_members WHERE botId=?').run(subbotId)
+      if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='subbot_roles'")) {
+        db.prepare("UPDATE subbot_roles SET details=json_set(details,'$.active',json('false')), updatedAt=? WHERE botId=?").run(ts, subbotId)
+      }
       db.prepare("UPDATE subbots SET lifecycleState='deleted', deletedAt=?, revision=revision+1, updatedAt=? WHERE id=?")
         .run(ts, ts, subbotId)
       syncSubbotInstance(db, { ...current, lifecycleState: 'deleted' })
@@ -1315,9 +1313,15 @@ export function subbotLifecycle(
       if (!purgeThreads && !purgeMemories) fail('请明确指定要清理的目标（purgeThreads 或 purgeMemories）', 400)
       let purgedThreads = 0
       let purgedMemories = 0
+      let purgedPrivateExperiences = 0
       if (purgeMemories) {
         const res = db.prepare('DELETE FROM bot_memories WHERE botId=?').run(subbotId)
         purgedMemories = Number(res.changes)
+        // Only delete bot-private experiences; shared project/global experiences (botId IS NULL) are always preserved!
+        if (one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='experience_records'")) {
+          const expRes = db.prepare('DELETE FROM experience_records WHERE botId=?').run(subbotId)
+          purgedPrivateExperiences = Number(expRes.changes)
+        }
       }
       if (purgeThreads) {
         const threadIds = db.prepare("SELECT id FROM threads WHERE instanceId=? AND state<>'purged'").all(subbotId).map((r: any) => String(r.id))
@@ -1331,8 +1335,8 @@ export function subbotLifecycle(
           purgedThreads++
         }
       }
-      changed(db, 'subbot', { subbotId, action: 'purged_data', purgedThreads, purgedMemories })
-      return { subbotId, purgedThreads, purgedMemories, deliverablesPreserved: impact.deliverableCount }
+      changed(db, 'subbot', { subbotId, action: 'purged_data', purgedThreads, purgedMemories, purgedPrivateExperiences })
+      return { subbotId, purgedThreads, purgedMemories, purgedPrivateExperiences, deliverablesPreserved: impact.deliverableCount }
     }
 
     fail('不支持的小毛球生命周期操作：' + action)

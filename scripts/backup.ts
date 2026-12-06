@@ -94,10 +94,16 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
   const fromManifest=restore&&existsSync(manifestFile)?JSON.parse(readFileSync(manifestFile,'utf8')):null
   const stage=mkdtempSync(join(dirname(dest),'.maoqiu-copy-'))
   const manifest={version:1,createdAt:new Date().toISOString(),mode:opts.offline?'offline':'online',
-    schema:0,activeRunIds:[] as string[],attachmentHashes:{} as Record<string,string>,connector:false,includedAccess:false,excludedConnectorCommands:0}
+    schema:0,dbSha256:'',connectorDbSha256:null as string|null,
+    activeRunIds:[] as string[],attachmentHashes:{} as Record<string,string>,connector:false,includedAccess:false,excludedConnectorCommands:0,
+    excludedSecretFiles:[] as string[]}
   try{
     const file=join(stage,'workbench.sqlite')
-    snapshot(join(src,'workbench.sqlite'),file)
+    const sourceDbPath=join(src,'workbench.sqlite')
+    if(fromManifest?.dbSha256 && fileDigest(sourceDbPath)!==fromManifest.dbSha256){
+      throw Error('备份数据库校验和不匹配，文件可能已损坏或被篡改')
+    }
+    snapshot(sourceDbPath,file)
     const snap=new DatabaseSync(file)
     try{
       checkDatabase(snap)
@@ -125,6 +131,16 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
           snap.exec("UPDATE chat_jobs SET status=CASE WHEN status='awaiting_approval' THEN 'cancelled' ELSE status END,operation=NULL")
         if(snap.prepare("SELECT 1 FROM pragma_table_info('chat_jobs') WHERE name='checkpoint'").get())
           snap.exec("UPDATE chat_jobs SET status=CASE WHEN status='budget_paused' THEN 'cancelled' ELSE status END,checkpoint=NULL,inFlight=NULL")
+        if(table(snap,'goals'))
+          snap.exec("UPDATE goals SET status='paused',pauseReason='从备份恢复，原运行中目标已安全暂停',nextWakeAt=NULL WHERE status='running'")
+        if(table(snap,'goal_iterations'))
+          snap.exec("UPDATE goal_iterations SET status='failed',error='从备份恢复，未完成迭代已终止' WHERE status='running'")
+        if(table(snap,'automation_occurrences'))
+          snap.exec("UPDATE automation_occurrences SET status='failed',error='从备份恢复，未完成调度轮次已终止' WHERE status='running'")
+        if(table(snap,'automation_event_inbox'))
+          snap.exec("UPDATE automation_event_inbox SET status='pending',claimedBy=NULL,claimedAt=NULL WHERE status='claimed'")
+        if(table(snap,'context_compaction_jobs'))
+          snap.exec("UPDATE context_compaction_jobs SET status='stale' WHERE status='working'")
       }
       // Rebuild the already-sanitized database.  This is needed in addition
       // to secure_delete: UPDATE/VACUUM INTO can otherwise leave old values
@@ -143,6 +159,10 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
         manifest.attachmentHashes[key]=digest
       }
     }finally{snap.close()}
+    manifest.dbSha256=fileDigest(file)
+    for(const secretName of ['chat-model-keys.json','agent-model-keys.json']){
+      if(existsSync(join(src,secretName)))manifest.excludedSecretFiles.push(secretName)
+    }
     const access=join(src,'access.local.json')
     if(opts.includeAccess!==false&&existsSync(access)){
       const config=JSON.parse(readFileSync(access,'utf8'))
@@ -180,6 +200,9 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
       const connectorTarget=join(stage,restore?'node-local':'connector'),targetFile=join(connectorTarget,'connector.sqlite')
       const sourceFile=join(connectorSource,'connector.sqlite')
       if(!existsSync(sourceFile))throw Error('连接器备份没有 connector.sqlite')
+      if(fromManifest?.connectorDbSha256 && fileDigest(sourceFile)!==fromManifest.connectorDbSha256){
+        throw Error('连接器备份数据库校验和不匹配，文件可能已损坏')
+      }
       mkdirSync(connectorTarget,{mode:0o700})
       snapshot(sourceFile,targetFile)
       const connector=new DatabaseSync(targetFile)
@@ -209,6 +232,7 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
         }
         manifest.connector=true
       }finally{connector.close();workbench.close()}
+      manifest.connectorDbSha256=fileDigest(targetFile)
       const config=restore?join(connectorSource,'config.json'):opts.connectorConfig
       if(config&&(!restore||existsSync(config))){
         const parsed=JSON.parse(readFileSync(config,'utf8').replace(/^\uFEFF/,''))
@@ -231,7 +255,14 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
     if(existsSync(stage)&&dirname(realpathSync(stage))===dirname(dest))rmSync(stage,{recursive:true,force:true})
     throw e
   }
-  return {operation:restore?'restore':'backup',directory:dest,needsReview:manifest.activeRunIds.length,excludedConnectorCommands:manifest.excludedConnectorCommands}
+  return {
+    operation:restore?'restore':'backup',
+    directory:dest,
+    dbSha256:manifest.dbSha256,
+    needsReview:manifest.activeRunIds.length,
+    excludedConnectorCommands:manifest.excludedConnectorCommands,
+    excludedSecretFiles:manifest.excludedSecretFiles
+  }
 }
 if(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
   const [mode,src,dest,...args]=process.argv.slice(2),opts:Options={}
