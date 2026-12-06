@@ -31,6 +31,7 @@ jobs:
           build/v19-plugin-env/Scripts/python.exe -m pip install --only-binary=:all: --require-hashes -r plugins/packs/batch1/data-lab/requirements.lock -r plugins/packs/batch1/data-lab/requirements-optional.lock -r plugins/packs/batch1/document-studio/requirements.lock
       - run: npm run check
       - run: npm run check:unused
+      - run: npm run check:invariants
       - run: npm run format:check
       - run: npx playwright install chromium --only-shell
       - run: npm test

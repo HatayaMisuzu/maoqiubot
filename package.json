@@ -17,6 +17,7 @@
     "format": "prettier --write --list-different \"server/chat/tools/*.ts\" server/plugins/sandbox-*.ts connector/win-launcher.ts desktop/ipc-schemas.cjs desktop/preload.cjs web-demo/html-sanitize.js web-demo/markdown.js test/security-hardening.test.mjs",
     "format:check": "prettier --check \"server/chat/tools/*.ts\" server/plugins/sandbox-*.ts connector/win-launcher.ts desktop/ipc-schemas.cjs desktop/preload.cjs web-demo/html-sanitize.js web-demo/markdown.js test/security-hardening.test.mjs",
     "check:unused": "node scripts/check-unused.mjs",
+    "check:invariants": "node scripts/check-repo-invariants.mjs",
     "start": "node server/index.ts",
     "connector": "node connector/index.ts",
     "backup": "node scripts/backup.ts",
