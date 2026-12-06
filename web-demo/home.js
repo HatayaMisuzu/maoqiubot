@@ -571,9 +571,10 @@ export const home = actions => {
           sel.onchange = () => { filterState.status = sel.value; renderFiltered(); };
           toolbar.append(sel);
         }
-        const searchBox = el('input');
+        const searchBox = el('input', 'collection-search');
         searchBox.type = 'search';
         searchBox.placeholder = '按关键词筛选…';
+        searchBox.setAttribute('aria-label', '按关键词筛选条目');
         searchBox.oninput = () => { filterState.q = searchBox.value.trim().toLowerCase(); renderFiltered(); };
         toolbar.append(searchBox);
         renderFiltered();

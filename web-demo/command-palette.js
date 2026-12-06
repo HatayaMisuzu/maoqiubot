@@ -162,6 +162,27 @@ export function createCommandPalette(actions) {
         run: () => actions.openChatSettings()
       },
       {
+        label: '任务与计划中心',
+        meta: '事项规划 / 步骤 / 交接 / 验收',
+        symbol: 'task',
+        keywords: '任务 计划 事项 workboard plan task',
+        run: () => actions.openWorkboard?.()
+      },
+      {
+        label: '模型资源中心',
+        meta: '渠道 / 工作组合 / 能力证据 / 用量',
+        symbol: 'sliders',
+        keywords: '模型 资源 渠道 额度 model hub resource',
+        run: () => actions.openModelHub?.()
+      },
+      {
+        label: '插件与 Skill 扩展中心',
+        meta: '默认库 / MCP / Skill / 文档工具',
+        symbol: 'layers',
+        keywords: '插件 skill mcp 扩展 extensions plugin catalog',
+        run: () => actions.openExtensions?.()
+      },
+      {
         label: '打开自动化中心',
         meta: '定时计划 / 持续目标 / 提醒',
         symbol: 'clock',

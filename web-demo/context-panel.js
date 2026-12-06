@@ -217,50 +217,52 @@ export function renderContextInspectorSection(thread, actions, onRender) {
   const fillCls = pct >= 85 ? 'usage-fill high' : pct >= 70 ? 'usage-fill warn' : 'usage-fill';
 
   section.append(
-    el('div', 'usage-row',
-      el('div', 'usage-meta',
-        el('span', '', `上下文占用 · ${cached.messageCount} 条消息${cached.segments?.length ? ' · ' + cached.segments.length + ' 分段' : ''}`),
-        el('span', '', `${pct}%`)
+    ...[
+      el('div', 'usage-row',
+        el('div', 'usage-meta',
+          el('span', '', `上下文占用 · ${cached.messageCount} 条消息${cached.segments?.length ? ' · ' + cached.segments.length + ' 分段' : ''}`),
+          el('span', '', `${pct}%（${b.metricKind === 'reported' ? '实测' : '估算'}）`)
+        ),
+        el('div', 'usage-track', Object.assign(el('div', fillCls), { style: `width:${pct}%` }))
       ),
-      el('div', 'usage-track', Object.assign(el('div', fillCls), { style: `width:${pct}%` }))
-    ),
-    cached.lastCompaction?.error ? el('small', 'form-err', cached.lastCompaction.error) : null,
-    el('div', 'actions',
-      btn('立即压缩', async () => {
-        const res = await api('/threads/' + url(thread.id) + '/context/compact', {});
-        invalidateContextCache(thread.id);
-        await loadThreadContext(thread.id, onRender);
-        await actions.refresh();
-        notice(res.text || '压缩已执行');
-      }, 'secondary btn-xs', 'layers'),
-      btn('分段与召回', () => openSegmentsAndRecallDialog(thread.id, actions), 'secondary btn-xs', 'search')
-    ),
-    el('details', 'tech-fold',
-      el('summary', '', '技术详情与手动配置'),
-      el('div', 'kv-list',
-        el('div', 'kv-row', el('span', 'kv-key', '估算用量'), el('span', 'kv-val', `${metricLabel}：${usedTok} / ${avail} tok`)),
-        el('div', 'kv-row', el('span', 'kv-key', '原文 / 分段'), el('span', 'kv-val', `${cached.messageCount} 条消息 · ${cached.segments?.length || 0} 分段`)),
-        el('div', 'kv-row', el('span', 'kv-key', '索引 / 语义'), el('span', 'kv-val', `${cached.indexedCount} 索引 · ${cached.semanticEnabled ? `向量 ${cached.embeddingCount}` : '全文回退'}`)),
-        el('div', 'kv-row', el('span', 'kv-key', '最近压缩'), el('span', 'kv-val',
-          cached.lastCompaction?.status
-            ? `${({ done: '已压缩', skipped: '无需压缩', failed: '失败', stale: '已过期', cancelled: '已取消' }[cached.lastCompaction.status] || cached.lastCompaction.status)}${cached.lastCompaction.at ? ' · ' + at(cached.lastCompaction.at) : ''}`
-            : '尚未触发'))
-      ),
+      cached.lastCompaction?.error ? el('small', 'form-err', cached.lastCompaction.error) : null,
       el('div', 'actions',
-        btn('重建索引', async () => {
-          const res = await api('/threads/' + url(thread.id) + '/context/rebuild', { embeddings: cached.semanticEnabled });
+        btn('立即压缩', async () => {
+          const res = await api('/threads/' + url(thread.id) + '/context/compact', {});
           invalidateContextCache(thread.id);
           await loadThreadContext(thread.id, onRender);
-          notice(`索引重建完成：${res.indexedMessages} 条消息，${res.indexedSegments} 个分段。`);
-        }, 'ghost btn-xs', 'refresh'),
-        btn('上下文配置', () => openContextSettings(thread.id, async () => {
-          await loadThreadContext(thread.id, onRender);
           await actions.refresh();
-        }, null, {
-          askBot: actions.promptMainBot ? () => actions.promptMainBot('请检查当前会话的上下文压缩与后台记忆整理配置，并按需帮我优化。') : null
-        }), 'ghost btn-xs', 'sliders')
+          notice(res.text || '压缩已执行');
+        }, 'secondary btn-xs', 'layers'),
+        btn('分段与召回', () => openSegmentsAndRecallDialog(thread.id, actions), 'secondary btn-xs', 'search')
+      ),
+      el('details', 'tech-fold',
+        el('summary', '', '技术详情与手动配置'),
+        el('div', 'kv-list',
+          el('div', 'kv-row', el('span', 'kv-key', '估算用量'), el('span', 'kv-val', `${metricLabel}：${usedTok} / ${avail} tok`)),
+          el('div', 'kv-row', el('span', 'kv-key', '原文 / 分段'), el('span', 'kv-val', `${cached.messageCount} 条消息 · ${cached.segments?.length || 0} 分段`)),
+          el('div', 'kv-row', el('span', 'kv-key', '索引 / 语义'), el('span', 'kv-val', `${cached.indexedCount} 索引 · ${cached.semanticEnabled ? `向量 ${cached.embeddingCount}` : '全文回退'}`)),
+          el('div', 'kv-row', el('span', 'kv-key', '最近压缩'), el('span', 'kv-val',
+            cached.lastCompaction?.status
+              ? `${({ done: '已压缩', skipped: '无需压缩', failed: '失败', stale: '已过期', cancelled: '已取消' }[cached.lastCompaction.status] || cached.lastCompaction.status)}${cached.lastCompaction.at ? ' · ' + at(cached.lastCompaction.at) : ''}`
+              : '尚未触发'))
+        ),
+        el('div', 'actions',
+          btn('重建索引', async () => {
+            const res = await api('/threads/' + url(thread.id) + '/context/rebuild', { embeddings: cached.semanticEnabled });
+            invalidateContextCache(thread.id);
+            await loadThreadContext(thread.id, onRender);
+            notice(`索引重建完成：${res.indexedMessages} 条消息，${res.indexedSegments} 个分段。`);
+          }, 'ghost btn-xs', 'refresh'),
+          btn('上下文配置', () => openContextSettings(thread.id, async () => {
+            await loadThreadContext(thread.id, onRender);
+            await actions.refresh();
+          }, null, {
+            askBot: actions.promptMainBot ? () => actions.promptMainBot('请检查当前会话的上下文压缩与后台记忆整理配置，并按需帮我优化。') : null
+          }), 'ghost btn-xs', 'sliders')
+        )
       )
-    )
+    ].filter(Boolean)
   );
   return section;
 }

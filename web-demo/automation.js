@@ -1,4 +1,4 @@
-import { $, api, at, btn, confirmDialog, displayDialog, el, form, getSubbots, items, notice, phase, state, url } from './lib.js';
+import { $, api, at, btn, confirmDialog, displayDialog, el, form, getSubbots, items, notice, phase, phaseTone, state, url } from './lib.js';
 import { daily } from './main-settings.js';
 
 const triggerLabels = {
@@ -52,13 +52,9 @@ const notifyLabels = {
   silent: '静默（仅管理中心显示）'
 };
 
-function badgeTone(status) {
-  if (['active', 'completed', 'done'].includes(status)) return 'online';
-  if (['running', 'ready', 'queued'].includes(status)) return 'working';
-  if (['waiting_dependency', 'waiting_schedule', 'waiting_approval', 'paused', 'budget_paused'].includes(status)) return 'question';
-  if (['failed', 'blocked', 'uncertain'].includes(status)) return 'error';
-  return '';
-}
+const badgeTone = status => phaseTone(status);
+
+const metaPill = text => text ? el('span', 'meta-pill', text) : null;
 
 function formatUsage(used) {
   if (!used || typeof used !== 'object') return '尚无消耗';
@@ -377,10 +373,17 @@ export function automationView(actions) {
           occ.startedAt ? '开始 ' + at(occ.startedAt) : null,
           occ.finishedAt ? '结束 ' + at(occ.finishedAt) : null,
           occ.usageJson?.reported ? `用量 ${occ.usageJson.totalTokens ?? '?'} tok` : null
-        ].filter(Boolean).join(' · '))
+        ].filter(Boolean).join(' · ')),
+        (occ.taskId || schedule.workThreadId) ? el('div', 'actions',
+          occ.taskId ? btn('打开关联任务', async () => { $('dialog').close(); await actions.openTask(occ.taskId); }, 'secondary btn-xs', 'task') : null,
+          schedule.workThreadId ? btn('打开执行话题', async () => { $('dialog').close(); await actions.openThread(schedule.workThreadId); }, 'ghost btn-xs', 'chat') : null
+        ) : null
       ))
       : [el('p', 'muted', '该计划尚未产生触发记录。')],
-    [btn('关闭', () => $('dialog').close(), 'ghost')], { wide: true });
+    [
+      schedule.workThreadId ? btn('打开执行话题', async () => { $('dialog').close(); await actions.openThread(schedule.workThreadId); }, 'secondary', 'chat') : null,
+      btn('关闭', () => $('dialog').close(), 'ghost')
+    ], { wide: true });
   }
 
   async function openGoalUpdateDialog(goal) {
@@ -565,9 +568,20 @@ export function automationView(actions) {
       btn('刷新', () => actions.refresh(), 'ghost btn-sm', 'refresh')
     );
 
+    const activeGoalsCount = data.goals.filter(g => ['running', 'ready', 'waiting_dependency', 'waiting_schedule', 'waiting_approval'].includes(g.status)).length;
+    const activeSchedulesCount = data.schedules.filter(s => s.state === 'active').length;
+    const attentionCount = data.goals.filter(g => ['blocked', 'failed', 'budget_paused', 'paused'].includes(g.status)).length
+      + data.schedules.filter(s => ['failed', 'budget_paused', 'paused'].includes(s.state)).length;
+
     const sections = [];
-    sections.push(el('div', 'record',
-      el('small', 'muted', data.hostNotice || '持续运行与定时触发需要工作台宿主保持运行。')
+    sections.push(el('div', 'kpi-strip',
+      el('div', 'kpi-card', el('small', '', '持续目标'), el('strong', '', String(data.goals.length))),
+      el('div', 'kpi-card', el('small', '', '自动计划'), el('strong', '', String(data.schedules.length))),
+      el('div', 'kpi-card', el('small', '', '活跃推进 / 启用中'), el('strong', '', String(activeGoalsCount + activeSchedulesCount))),
+      el('div', 'kpi-card', el('small', '', '暂停或需关注'), el('strong', '', String(attentionCount)))
+    ));
+    sections.push(el('div', 'info-callout',
+      data.hostNotice || '持续运行与定时触发需要工作台宿主保持运行。'
     ));
 
     if (filter === 'all' || filter === 'goals') {
@@ -578,15 +592,15 @@ export function automationView(actions) {
             el('span', 'badge ' + badgeTone(g.status), phase(g.status))
           ),
           el('p', 'muted', (g.goalText || '').slice(0, 140)),
-          el('small', 'muted', [
-            goalModeLabels[g.mode] || g.mode,
-            executorName(g.executorBotId),
-            projectName(g.projectId),
-            `阶段 ${g.currentPhase}`,
-            `第 ${g.iterationCount} 轮`,
-            formatUsage(g.budgetUsed),
-            g.nextWakeAt ? '下次计划 ' + localTimeStr(g.nextWakeAt) : null
-          ].filter(Boolean).join(' · ')),
+          el('div', 'meta-pills',
+            metaPill(goalModeLabels[g.mode] || g.mode),
+            metaPill(executorName(g.executorBotId)),
+            metaPill(projectName(g.projectId)),
+            metaPill(`阶段 ${g.currentPhase}`),
+            metaPill(`第 ${g.iterationCount} 轮`),
+            metaPill(formatUsage(g.budgetUsed)),
+            g.nextWakeAt ? metaPill('下次计划 ' + localTimeStr(g.nextWakeAt)) : null
+          ),
           g.pauseReason ? el('small', 'form-err', g.pauseReason) : null,
           el('div', 'actions',
             btn('查看详情', () => actions.go('#automation?goal=' + url(g.id)), 'primary btn-xs'),
@@ -615,14 +629,14 @@ export function automationView(actions) {
             el('span', 'badge ' + badgeTone(s.state), phase(s.state))
           ),
           el('p', 'muted', (s.instruction || '').slice(0, 140)),
-          el('small', 'muted', [
-            triggerLabels[s.triggerKind] || s.triggerKind,
-            actionLabels[s.actionKind] || s.actionKind,
-            executorName(s.executorBotId),
-            projectName(s.projectId),
-            s.nextRunAt ? `下次计划 ${localTimeStr(s.nextRunAt)} (${s.timezone})` : (s.triggerKind === 'event' ? '监听宿主事件中' : '无下次触发'),
-            formatUsage(s.budgetUsed)
-          ].filter(Boolean).join(' · ')),
+          el('div', 'meta-pills',
+            metaPill(triggerLabels[s.triggerKind] || s.triggerKind),
+            metaPill(actionLabels[s.actionKind] || s.actionKind),
+            metaPill(executorName(s.executorBotId)),
+            metaPill(projectName(s.projectId)),
+            metaPill(s.nextRunAt ? `下次计划 ${localTimeStr(s.nextRunAt)} (${s.timezone})` : (s.triggerKind === 'event' ? '监听宿主事件中' : '无下次触发')),
+            metaPill(formatUsage(s.budgetUsed))
+          ),
           s.lastOutcome ? el('small', 'muted', '最近结果：' + s.lastOutcome) : null,
           s.lastError ? el('small', 'form-err', '异常 / 暂停原因：' + s.lastError) : null,
           el('div', 'actions',
@@ -631,6 +645,7 @@ export function automationView(actions) {
               notice(`已触发执行（状态：${phase(res.status)}）`);
               await actions.refresh();
             }, 'primary btn-xs'),
+            s.workThreadId ? btn('执行话题', () => actions.openThread(s.workThreadId), 'secondary btn-xs', 'chat') : null,
             btn('编辑', () => openCreateScheduleDialog(s), 'secondary btn-xs'),
             btn('执行记录', () => openOccurrencesDialog(s), 'secondary btn-xs'),
             s.state === 'active'

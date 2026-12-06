@@ -20,13 +20,23 @@ export async function extensions(back, expectedView = $('dialog').firstElementCh
     return p.loaded ? '已加载' : p.enabled ? '待唤醒' : '已停用';
   };
   const body = [
-    summary ? el('p', 'muted',
-      `已安装 ${summary.totalPlugins} · 已启用 ${summary.enabledPlugins} · 活跃进程 ${summary.runningWorkers} · 按需休眠 ${summary.idlePlugins} · 已注册工具 ${summary.totalRegisteredTools}`
+    summary ? el('div', 'kpi-strip',
+      el('div', 'kpi-card', el('small', '', '已安装'), el('strong', '', String(summary.totalPlugins))),
+      el('div', 'kpi-card', el('small', '', '已启用'), el('strong', '', String(summary.enabledPlugins))),
+      el('div', 'kpi-card', el('small', '', '活跃进程 / 休眠'), el('strong', '', `${summary.runningWorkers} / ${summary.idlePlugins}`)),
+      el('div', 'kpi-card', el('small', '', '已注册工具'), el('strong', '', String(summary.totalRegisteredTools)))
     ) : null,
+    el('div', 'dialog-toolbar',
+      btn('导入目录或 ZIP', () => importLocal(back), 'secondary btn-xs', 'folderOpen'),
+      btn('导入固定 Git 提交', () => importGit(back), 'secondary btn-xs', 'branch'),
+      btn('添加声明式 API', () => apiTool(back), 'secondary btn-xs', 'globe'),
+      !state.safe ? btn('添加 MCP 服务', () => addMcp(() => extensions(back)), 'secondary btn-xs', 'plus') : null,
+      btn('本机文档工具', () => documentTools(() => extensions(back)), 'secondary btn-xs', 'file')
+    ),
     summary?.webDiagnostics && !summary.webDiagnostics.searchReady && summary.webDiagnostics.searchBlockedReason
-      ? el('p', 'muted', '联网搜索提示：' + summary.webDiagnostics.searchBlockedReason)
+      ? el('div', 'info-callout', '联网搜索提示：' + summary.webDiagnostics.searchBlockedReason)
       : null,
-    state.safe ? el('p', 'muted', '安全模式已暂停外部扩展。') : null,
+    state.safe ? el('div', 'info-callout', '安全模式已暂停外部扩展。') : null,
     state.configurationError ? el('p', 'form-err', state.configurationError) : null,
     ...(state.mcpServers || []).map(server => mcpCard(server, () => extensions(back), state.safe)),
     ...state.plugins.filter(p => !p.mcp).map(p => {
@@ -85,15 +95,10 @@ export async function extensions(back, expectedView = $('dialog').firstElementCh
   ];
 
   displayDialog('插件与 Skill', [
-    el('p', 'muted', 'Skill 是供模型读取的文档。声明式 API 按固定参数向配置的服务发送请求。非内置的可执行 JavaScript 扩展在独立裁剪环境工作子进程中运行（提供崩溃隔离，不等同于 OS 沙箱），仍共享本机操作系统权限，请仅启用已审查摘要的可信扩展。'),
+    el('div', 'info-callout', 'Skill 是供模型读取的文档；声明式 API 按固定参数请求配置的服务；非内置可执行扩展在独立工作子进程中运行（提供崩溃隔离，不等同于 OS 沙箱），请仅启用已审查摘要的可信扩展。'),
     ...body
   ], [
-    btn('默认可选插件库', () => catalogLibrary(back), 'primary'),
-    btn('导入目录或 ZIP', () => importLocal(back), 'primary'),
-    btn('导入固定 Git 提交', () => importGit(back), 'secondary'),
-    btn('添加声明式 API', () => apiTool(back), 'secondary'),
-    !state.safe ? btn('添加 MCP 服务', () => addMcp(() => extensions(back)), 'secondary') : null,
-    btn('本机文档工具', () => documentTools(() => extensions(back)), 'secondary'),
+    btn('默认可选插件库', () => catalogLibrary(back), 'primary', 'layers'),
     btn('关闭', () => $('dialog').close(), 'ghost')
   ], { back, wide: true });
 }

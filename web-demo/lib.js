@@ -216,14 +216,54 @@ export const phase = value => ({
   verified: '验收通过', cancelled: '已停止', failed: '失败', uncertain: '送达待核对',
   waiting: '下一轮待发', held: '已挂起', sent: '已发送', received: '已接收', done: '已处理',
   active: '启用中', paused: '已暂停', archived: '已归档', deleted: '已删除',
-  budget_paused: '预算暂停', ready: '待推进', draft: '草稿',
+  budget_paused: '预算暂停', ready: '待推进', draft: '草稿', todo: '待办',
+  pausing: '等当前运行结束后暂停', stopped: '已停止',
   waiting_dependency: '等待前置任务', waiting_schedule: '等待下次计划', waiting_approval: '等待确认',
+  waiting_event: '等待事件', waiting_time: '等待时间',
   spec_outdated: '规范已更新', user_override: '用户直达优先',
   skipped: '已跳过', no_progress: '无新进展'
 }[value] ?? value ?? '');
 
+export function phaseTone(value) {
+  if (['active', 'available', 'completed', 'verified', 'done', 'applied', 'online', 'delivered'].includes(value)) return 'online';
+  if (['running', 'ready', 'queued', 'doing', 'working', 'cancelling', 'pausing', 'pending_apply', 'starting'].includes(value)) return 'working';
+  if (['waiting_input', 'waiting_dependency', 'waiting_schedule', 'waiting_approval', 'waiting_event', 'waiting_time', 'waiting', 'held', 'paused', 'budget_paused', 'awaiting_review', 'partial', 'uncertain', 'candidate'].includes(value)) return 'question';
+  if (['failed', 'blocked', 'error'].includes(value)) return 'error';
+  return '';
+}
+
+export const coordinationLabel = mode => ({
+  off: '关闭',
+  notify: '仅通知',
+  assist: '使用项目事实答复',
+  handoff: '允许同项目转派'
+}[mode] ?? mode ?? '关闭');
+
+let dialogReturnFocus = null;
+function rememberFocus(dialog) {
+  if (!dialog.open && document.activeElement instanceof HTMLElement && !dialog.contains(document.activeElement)) {
+    dialogReturnFocus = document.activeElement;
+  }
+}
+function bindFocusRestore(dialog) {
+  if (dialog._focusRestoreBound) return;
+  dialog._focusRestoreBound = true;
+  dialog.addEventListener('close', () => {
+    const target = dialogReturnFocus;
+    dialogReturnFocus = null;
+    if (!target || !target.isConnected) return;
+    requestAnimationFrame(() => {
+      if (!dialog.open && !$('confirm-dialog')?.open && !$('palette')?.open && document.activeElement === document.body) {
+        target.focus({ preventScroll: true });
+      }
+    });
+  });
+}
+
 export function displayDialog(title, nodes = [], footerButtons = [], opts = {}) {
   const dialog = $('dialog');
+  rememberFocus(dialog);
+  bindFocusRestore(dialog);
   dialog._removeCancelGuard?.();
   if (dialog.open) dialog.close();
   dialog.className = opts.wide ? 'dialog-wide' : opts.compact ? 'dialog-compact' : '';
@@ -243,6 +283,8 @@ export function displayDialog(title, nodes = [], footerButtons = [], opts = {}) 
 
 export function form(title, fields, submit, onSave, opts = {}) {
   const dialog = $('dialog');
+  rememberFocus(dialog);
+  bindFocusRestore(dialog);
   dialog._removeCancelGuard?.();
   if (dialog.open) dialog.close();
   dialog.className = opts.wide ? 'dialog-wide' : opts.compact ? 'dialog-compact' : '';

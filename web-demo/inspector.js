@@ -1,6 +1,6 @@
 import {
-  $, api, at, btn, copyText, el, iconBtn,
-  nativeBindingUnverified, phase, resolveActiveContext, state, url
+  $, api, at, btn, coordinationLabel, copyText, el, iconBtn,
+  nativeBindingUnverified, phase, phaseTone, resolveActiveContext, state, url
 } from './lib.js';
 import { hasDesktopSettings } from './desktop-settings.js';
 import { daily, memories } from './main-settings.js';
@@ -204,7 +204,7 @@ export function createInspector(actions) {
         return el('div', 'record',
           el('div', 'record-head',
             el('strong', '', assignee),
-            el('span', 'badge ' + (task.status === 'verified' || task.status === 'completed' ? 'online' : task.status === 'waiting_input' ? 'question' : 'working'), phase(task.status))
+            el('span', 'badge ' + (phaseTone(task.status) || 'working'), phase(task.status))
           ),
           el('p', 'muted', (task.goal || '').slice(0, 90)),
           btn('打开工作话题', () => actions.openTask(task.id), 'secondary btn-xs', 'task')
@@ -316,16 +316,21 @@ export function createInspector(actions) {
     const taskCard = snap?.task ? el('section', 'inspector-section',
       el('div', 'inspector-section-title',
         el('span', '', '任务与交付'),
-        el('span', 'badge info', phase(snap.task.status))
+        el('span', 'badge ' + (phaseTone(snap.task.status) || 'info'), phase(snap.task.status))
       ),
       el('p', 'text', snap.task.goal || ''),
-      snap.task.brief?.doneWhen?.length
-        ? el('div', 'kv-list',
-            ...snap.task.brief.doneWhen.map((c, idx) => kvRow('条件 ' + (idx + 1), el('span', '', c)))
-          )
-        : null,
-      snap.task.brief?.coordination
-        ? kvRow('协调模式', el('span', '', snap.task.brief.coordination.mode + (snap.task.brief.coordination.paused ? '（已暂停）' : '')))
+      el('div', 'kv-list',
+        snap.run?.status ? kvRow('运行状态', el('span', 'badge ' + phaseTone(snap.run.status), phase(snap.run.status))) : null,
+        kvRow('成果提交', el('span', '', snap.submittedArtifacts ? '已提交成果' : '尚未提交')),
+        snap.task.brief?.coordination
+          ? kvRow('协调模式', el('span', '', coordinationLabel(snap.task.brief.coordination.mode) + (snap.task.brief.coordination.paused ? '（已暂停）' : '')))
+          : null,
+        ...(snap.task.brief?.doneWhen?.length
+          ? snap.task.brief.doneWhen.map((c, idx) => kvRow('条件 ' + (idx + 1), el('span', '', c)))
+          : [])
+      ),
+      snap.task.originThreadId && snap.task.originThreadId !== t?.id
+        ? el('div', 'actions', btn('返回原会话', () => actions.openThread(snap.task.originThreadId), 'secondary btn-xs', 'chevronLeft'))
         : null
     ) : null;
 

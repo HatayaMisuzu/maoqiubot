@@ -11,6 +11,7 @@ import { home } from './home.js';
 import { automationView } from './automation.js';
 import { agentManagement } from './agent-management.js';
 import { openModelHub, openWorkboard } from './work-planning.js';
+import { extensions } from './extensions.js';
 import { desktopSettings, hasDesktopSettings } from './desktop-settings.js';
 import { mainModels } from './main-settings.js';
 import { openSelfOptimizeDialog } from './self-optimize.js';
@@ -82,6 +83,8 @@ const actions = {
   openChatSettings: () => chats.chatSettings(findThreadAny(state.thread)),
   openDesktopSettings,
   openWorkboard: () => openWorkboard(actions),
+  openModelHub: () => openModelHub(actions),
+  openExtensions: back => extensions(back),
   openMainModels: () => mainModels(refresh, load, null, { askBot: () => promptMainBot('请帮我检查当前主聊模型配置，并告诉我是否需要调整参数或切换更合适的模型。') }),
   openSelfOptimize: back => openSelfOptimizeDialog(actions, back),
   openCreateSubbot: opts => openCreateSubbotDialog(actions, opts),
@@ -245,6 +248,7 @@ window.addEventListener('keydown', e => {
 });
 
 function renderSessionFooter() {
+  state.connection = connection;
   const dotCls = connection === '实时连接' ? 'dot live' : connection === '连接失败' || connection === '需要登录' ? 'dot error' : 'dot working';
   const authControl = connection === '需要登录' || connection === '连接失败'
     ? btn('访问凭据', login, 'ghost', 'key')
@@ -1000,8 +1004,8 @@ async function flushRefresh() {
     }
     const redraw = full || instances || projects || main || updates.some(event =>
       (state.view === 'home' && (event.kind === 'home' || event.kind === 'automation' || event.taskId || ['project_spec', 'team', 'deliverable', 'bot_message'].includes(event.kind))) ||
-      (state.view === 'automation' && ['automation', 'goal', 'daily', 'run', 'task', 'subbot'].includes(event.kind)) ||
-      (state.view === 'chat' && (event.threadId === state.thread || ['context', 'bot_message'].includes(event.kind))) ||
+      (state.view === 'automation' && ['automation', 'goal', 'daily', 'run', 'task', 'subbot', 'workboard'].includes(event.kind)) ||
+      (state.view === 'chat' && (event.threadId === state.thread || ['context', 'bot_message', 'model'].includes(event.kind))) ||
       (event.taskId && (state.snapshot?.linkedTasks?.[event.taskId] || state.snapshot?.thread?.taskId === event.taskId)));
     if (redraw) await refresh();
   } catch (e) {

@@ -1,6 +1,6 @@
 import {
   $, api, at, banner, btn, confirmDialog, copyText, displayDialog,
-  download, el, form, getSubbots, getWorkBots, icon, iconBtn, isSubbot, items, nativeBindingUnverified, notice, phase,
+  download, el, form, getSubbots, getWorkBots, icon, iconBtn, isSubbot, items, nativeBindingUnverified, notice, phase, phaseTone,
   resolveActiveContext, state, upload, url
 } from './lib.js';
 import { renderMarkdown } from './markdown.js';
@@ -1517,6 +1517,9 @@ export const chat = actions => {
     ].filter(Boolean).join(' · ');
 
     const modelBtn = modelPicker(snap, agent);
+    const originBackBtn = snap?.task?.originThreadId && snap.task.originThreadId !== t?.id
+      ? btn('返回原会话', () => actions.openThread(snap.task.originThreadId), 'ghost', 'chevronLeft')
+      : null;
     const toolButtons = ctx.isMain
       ? [
         btn('委派任务', delegate, 'secondary', 'task'),
@@ -1524,10 +1527,14 @@ export const chat = actions => {
       ]
       : ctx.isSubbot
         ? [
+          ...(originBackBtn ? [originBackBtn] : []),
           btn('工作记忆', () => actions.openSubbotMemories?.(agent.id), 'secondary', 'file'),
           btn('小毛球设置', () => actions.openSubbotSettings?.(agent.id), 'secondary', 'sliders')
         ]
-        : (modelBtn ? [modelBtn] : []);
+        : [
+          ...(originBackBtn ? [originBackBtn] : []),
+          ...(modelBtn ? [modelBtn] : [])
+        ];
     if (agent && agent.id !== 'main' && !ctx.isSubbot) {
       toolButtons.push(btn('Bot 设置', () => botSettings(agent), 'secondary', 'sliders'));
     }
@@ -1698,9 +1705,21 @@ export const chat = actions => {
 
       if (m.taskId && m.taskId !== t?.taskId) {
         const task = snap.linkedTasks?.[m.taskId];
-        const status = phase(task?.status || m.data?.status);
-        const taskBtn = btn('查看工作话题', () => openTask(m.taskId), 'task-card', 'task');
-        if (status) taskBtn.append(el('span', 'badge', status));
+        const rawStatus = task?.status || m.data?.status;
+        const status = phase(rawStatus);
+        const tone = phaseTone(rawStatus);
+        const assigneeName = task?.instanceId ? (instance(task.instanceId)?.name || task.instanceId) : null;
+        const goalPreview = task?.goal ? String(task.goal).replace(/\s+/g, ' ').slice(0, 56) : null;
+        const subLine = [assigneeName, goalPreview].filter(Boolean).join(' · ');
+        const taskBtn = btn('', () => openTask(m.taskId), 'task-card', 'task');
+        taskBtn.append(
+          el('span', 'task-card-body',
+            el('span', 'task-card-title', '查看工作话题'),
+            subLine ? el('span', 'task-card-sub', subLine) : null
+          ),
+          status ? el('span', 'badge' + (tone ? ' ' + tone : ''), status) : null,
+          icon('chevronRight')
+        );
         article.append(taskBtn);
       }
 

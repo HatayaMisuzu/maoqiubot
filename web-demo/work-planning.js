@@ -1,4 +1,4 @@
-import { $, api, at, btn, confirmDialog, displayDialog, el, form, notice, resolveActiveContext, state } from './lib.js';
+import { $, api, at, btn, confirmDialog, displayDialog, el, form, notice, phaseTone, resolveActiveContext, state } from './lib.js';
 import { extensions } from './extensions.js';
 
 const status = {
@@ -10,10 +10,13 @@ const status = {
 };
 const toOptions = labels => Object.entries(labels).map(([id, name]) => ({ id, name }));
 const textList = text => text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-const line = (label, value) => el('div', 'kv-row', el('span', 'kv-key', label), el('span', 'kv-val', String(value ?? '未知')));
+const line = (label, value) => el('div', 'kv-row', el('span', 'kv-key', label), el('span', 'kv-val', value instanceof Node ? value : String(value ?? '未知')));
+/** @param {string} raw @param {Record<string, string>} [labelMap] */
+const statusBadge = (raw, labelMap = status) => el('span', 'badge' + (phaseTone(raw) ? ' ' + phaseTone(raw) : ''), labelMap[raw] || raw || '未知');
 const blank = hint => el('p', 'muted', hint);
 const actionsRow = (...children) => el('div', 'actions', ...children.filter(Boolean));
 const card = (title, ...children) => el('article', 'record', el('div', 'record-head', el('strong', '', title)), ...children.filter(Boolean));
+const badgeCard = (title, badgeNode, ...children) => el('article', 'record', el('div', 'record-head', el('strong', '', title), badgeNode), ...children.filter(Boolean));
 
 function context() {
   const { thread } = resolveActiveContext();
@@ -57,8 +60,8 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
       [steps[index], steps[index + offset]] = [steps[index + offset], steps[index]];
       return save('update', { details: { steps }, reason: '调整步骤顺序' });
     };
-    const stepCard = (s, index) => card(s.title,
-      line('步骤状态', { todo: '待办', doing: '进行中', verified: '已核对', cancelled: '已取消' }[s.state]),
+    const stepLabels = { todo: '待办', doing: '进行中', verified: '已核对', cancelled: '已取消' };
+    const stepCard = (s, index) => badgeCard(s.title, statusBadge(s.state, stepLabels),
       s.executor ? line('执行者', s.executor) : null, s.acceptance ? line('验收条件', s.acceptance) : null,
       s.dependsOn.length ? line('依赖', s.dependsOn.map(key => d.steps.find(x => x.id === key)?.title || key).join('、')) : null,
       s.evidence ? blank(s.evidence) : null,
@@ -66,7 +69,7 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
         index < d.steps.length - 1 && btn('下移', () => move(index, 1), 'ghost btn-xs'),
         btn('更新步骤', () => form('更新步骤', [
           { key: 'title', label: '步骤', value: s.title, required: true },
-          { key: 'state', label: '状态', value: s.state, options: toOptions({ todo: '待办', doing: '进行中', verified: '已核对', cancelled: '已取消' }) },
+          { key: 'state', label: '状态', value: s.state, options: toOptions(stepLabels) },
           { key: 'executor', label: '执行者', value: s.executor },
           { key: 'acceptance', label: '验收条件', value: s.acceptance },
           { key: 'evidence', label: '真实依据或取消原因', value: s.evidence, type: 'textarea' }
@@ -87,11 +90,14 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
       }))
     } }), { back: () => show(id) });
     displayDialog(d.title, [
-      el('div', 'kv-list', line('计划状态', status[item.state] || item.state), line('运行状态', item.run?.status ? status[item.run.status] || item.run.status : '未派发'),
+      el('div', 'kv-list',
+        line('计划状态', statusBadge(item.state)),
+        line('运行状态', item.run?.status ? statusBadge(item.run.status) : el('span', 'badge', '未派发')),
         line('实际核对步骤', item.progress.verified + ' / ' + item.progress.total),
-        item.nextStep ? line('下一步骤', item.nextStep.title) : null, item.notBefore ? line('下次检查', at(item.notBefore)) : null),
+        item.nextStep ? line('下一步骤', item.nextStep.title) : null,
+        item.notBefore ? line('下次检查', at(item.notBefore)) : null),
       d.objective ? el('p', '', d.objective) : null, d.notes ? blank(d.notes) : null,
-      item.waitReason ? el('p', 'muted', item.waitReason) : null,
+      item.waitReason ? el('div', 'info-callout', item.waitReason) : null,
       d.criteria.length ? card('验收条件', ...d.criteria.map(c => el('p', '', c))) : null,
       ...d.steps.map(stepCard), btn('添加步骤', add, 'secondary btn-xs', 'plus'),
       item.receipts.length ? el('h3', '', '运行证据') : null,
@@ -173,13 +179,30 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
     ['已结束', ['completed', 'failed', 'cancelled', 'archived', 'stopped']],
     ['其他状态', items.map(item => item.state).filter(value => !Object.hasOwn(status, value))]
   ];
+  const activeCount = items.filter(i => ['active', 'queued', 'running', 'awaiting_review', 'partial', 'waiting_input', 'uncertain', 'pausing', 'cancelling'].includes(i.state)).length;
+  const waitCount = items.filter(i => ['waiting', 'waiting_dependency', 'waiting_event', 'waiting_time', 'paused', 'blocked', 'budget_paused'].includes(i.state)).length;
+  const doneCount = items.filter(i => ['completed', 'archived'].includes(i.state)).length;
   displayDialog('任务与计划中心', [
-    blank(ctx.scope),
+    el('div', 'section-heading-row',
+      el('span', 'meta-pill', '作用范围 · ' + ctx.scope),
+      items.length ? el('small', 'muted', `共 ${items.length} 项`) : null
+    ),
+    items.length ? el('div', 'kpi-strip',
+      el('div', 'kpi-card', el('small', '', '待办与进行'), el('strong', '', String(items.filter(i => i.state === 'todo').length + activeCount))),
+      el('div', 'kpi-card', el('small', '', '执行与核对'), el('strong', '', String(activeCount))),
+      el('div', 'kpi-card', el('small', '', '等待与暂停'), el('strong', '', String(waitCount))),
+      el('div', 'kpi-card', el('small', '', '已完成/归档'), el('strong', '', String(doneCount)))
+    ) : null,
     ...groups.flatMap(([label, statuses]) => {
       const scoped = items.filter(item => statuses.includes(item.state));
-      return scoped.length ? [el('h3', '', label), ...scoped.map(item => card(item.details.title,
-        blank((status[item.state] || item.state) + (item.authorized ? ' · 已授权托管' : '')),
-        item.waitReason ? blank(item.waitReason) : null, btn('查看计划', () => show(item.id), 'secondary btn-xs')))] : [];
+      return scoped.length ? [el('h3', '', `${label}（${scoped.length}）`), ...scoped.map(item => badgeCard(item.details.title,
+        el('div', 'actions',
+          item.authorized ? el('span', 'badge brand', '已授权托管') : null,
+          statusBadge(item.state)
+        ),
+        item.progress?.total ? el('small', 'muted', `已核对步骤 ${item.progress.verified} / ${item.progress.total}`) : null,
+        item.waitReason ? blank(item.waitReason) : null,
+        actionsRow(btn('查看计划', () => show(item.id), 'secondary btn-xs'))))] : [];
     }),
     items.length ? null : blank('此范围还没有事项。')
   ], [btn('新建事项', () => editor(), 'primary', 'plus'), btn(showArchived ? '隐藏归档' : '查看归档', () => openWorkboard(actions, !showArchived, ctx), 'ghost')], { wide: true });
@@ -362,26 +385,44 @@ export async function openModelHub(actions, ctx = context()) {
       await list();
     }, { back: list, wide: true });
   };
+  const channelStateLabels = { candidate: '待核验', available: '可调度', disabled: '已停用' };
+  const enabledRoutesCount = routes.filter(r => r.details.enabled).length;
   displayDialog('模型资源中心', [
-    blank(ctx.scope),
-    ...channels.map(ch => card(ch.details.name,
-      line('渠道状态', { candidate: '待核验', available: '可调度', disabled: '已停用' }[ch.details.state]),
-      line('有效期', ch.details.expiresAt ? at(ch.details.expiresAt) : '未提供'),
-      line('额度归属', ch.details.quotaOwner ? ch.details.quotaOwner + '（关联渠道合并计量）' : '独立登记，未关联共享权益'),
-      line('额度上限', ch.details.limit == null ? '未知' : ch.details.limit + ' ' + ch.details.unit),
-      line('额度周期', { rolling: '滚动窗口或累计', daily: '每天零时', monthly: '每月首日零时' }[ch.details.reset || 'rolling'] +
-        (ch.details.windowHours ? ' · ' + ch.details.windowHours + ' 小时' : '') + ' · ' + ch.details.timezone),
-      line('API 请求观测', ch.observed.calls + ' 次' + (ch.observed.callsKnown ? '' : '；原生逐次请求数未知')),
-      line('原生运行观测', ch.observed.nativeRuns + ' 次运行（不等于模型请求数）'),
-      line('上游 Token', !ch.observed.calls && !ch.observed.nativeRuns ? '尚无本地调用记录' :
-        ch.observed.tokensKnown ? ch.observed.tokens + '（完整用量回执）' :
-        '总量未知；' + ch.observed.reported + ' 笔用量回执，账本包含保守预留'),
-      line('上游账户余额', '未知；本地观测不包含账户在工作台之外的消耗'),
-      [ch.details.concurrency != null && '并发 ' + ch.details.concurrency, ch.details.rpm != null && 'RPM ' + ch.details.rpm,
-        ch.details.tpm != null && 'TPM ' + ch.details.tpm, ch.details.sessionCalls != null && '每会话请求 ' + ch.details.sessionCalls]
-        .some(Boolean) ? line('执行约束', [ch.details.concurrency != null && '并发 ' + ch.details.concurrency,
-          ch.details.rpm != null && 'RPM ' + ch.details.rpm, ch.details.tpm != null && 'TPM ' + ch.details.tpm,
-          ch.details.sessionCalls != null && '每会话请求 ' + ch.details.sessionCalls].filter(Boolean).join(' · ')) : null,
+    el('div', 'section-heading-row',
+      el('span', 'meta-pill', '作用范围 · ' + ctx.scope),
+      el('small', 'muted', '用量与余额仅展示真实回执，缺失项保持未知')
+    ),
+    el('div', 'kpi-strip',
+      el('div', 'kpi-card', el('small', '', '资源渠道'), el('strong', '', String(channels.length))),
+      el('div', 'kpi-card', el('small', '', '启用工作组合'), el('strong', '', `${enabledRoutesCount} / ${routes.length}`)),
+      el('div', 'kpi-card', el('small', '', '近期运行'), el('strong', '', String(recent.length)))
+    ),
+    channels.length ? el('h3', '', `资源渠道（${channels.length}）`) : null,
+    ...channels.map(ch => badgeCard(ch.details.name,
+      statusBadge(ch.details.state, channelStateLabels),
+      el('div', 'kv-list',
+        line('有效期', ch.details.expiresAt ? at(ch.details.expiresAt) : '未提供'),
+        line('额度上限', ch.details.limit == null ? '未知' : ch.details.limit + ' ' + ch.details.unit),
+        line('API 请求观测', ch.observed.calls + ' 次' + (ch.observed.callsKnown ? '' : '；原生逐次请求数未知')),
+        line('原生运行观测', ch.observed.nativeRuns + ' 次运行（不等于模型请求数）'),
+        line('上游 Token', !ch.observed.calls && !ch.observed.nativeRuns ? '尚无本地调用记录' :
+          ch.observed.tokensKnown ? ch.observed.tokens + '（完整用量回执）' :
+          '总量未知；' + ch.observed.reported + ' 笔用量回执，账本包含保守预留'),
+        line('上游账户余额', '未知；本地观测不包含账户在工作台之外的消耗')
+      ),
+      el('details', 'tech-fold',
+        el('summary', '', '额度归属、周期与执行约束'),
+        el('div', 'kv-list',
+          line('额度归属', ch.details.quotaOwner ? ch.details.quotaOwner + '（关联渠道合并计量）' : '独立登记，未关联共享权益'),
+          line('额度周期', { rolling: '滚动窗口或累计', daily: '每天零时', monthly: '每月首日零时' }[ch.details.reset || 'rolling'] +
+            (ch.details.windowHours ? ' · ' + ch.details.windowHours + ' 小时' : '') + ' · ' + ch.details.timezone),
+          [ch.details.concurrency != null && '并发 ' + ch.details.concurrency, ch.details.rpm != null && 'RPM ' + ch.details.rpm,
+            ch.details.tpm != null && 'TPM ' + ch.details.tpm, ch.details.sessionCalls != null && '每会话请求 ' + ch.details.sessionCalls]
+            .some(Boolean) ? line('执行约束', [ch.details.concurrency != null && '并发 ' + ch.details.concurrency,
+              ch.details.rpm != null && 'RPM ' + ch.details.rpm, ch.details.tpm != null && 'TPM ' + ch.details.tpm,
+              ch.details.sessionCalls != null && '每会话请求 ' + ch.details.sessionCalls].filter(Boolean).join(' · ')) : null
+        )
+      ),
       ch.details.notes ? blank(ch.details.notes) : null,
       actionsRow(!ctx.projectId && btn('编辑渠道', () => channelEditor(ch), 'secondary btn-xs'),
         !ch.details.paid && ch.details.state !== 'disabled' && btn('测试并绑定工作 API', () => setupApi(ch), 'secondary btn-xs'),
@@ -389,33 +430,38 @@ export async function openModelHub(actions, ctx = context()) {
         ch.details.state !== 'disabled' && btn('配置并登记原生', () => setupNative(ch, true), 'secondary btn-xs'),
         btn('登记工作组合', () => routeEditor(null, ch.id), 'ghost btn-xs')))),
     native.instances.length ? el('details', 'form-advanced', el('summary', '', '原生配置状态'),
-      ...native.instances.map(plan => card(plan.instanceName,
-        line('配置状态', nativeStates[plan.status] || plan.status),
+      ...native.instances.map(plan => badgeCard(plan.instanceName, statusBadge(plan.status, nativeStates),
         line('当前生效供应商', plan.activeProviderId || '未知'),
         plan.savedIntent?.hasUnappliedChanges ? line('待应用供应商', plan.savedIntent.providerId || '未知') : null,
         plan.busy ? blank('实例正在工作；配置应用沿用待生效策略，目录发现需等待空闲。') : null,
         plan.isolatedReason ? line('恢复隔离原因', plan.isolatedReason) : null,
         plan.status === 'failed' && !plan.isolatedReason ? blank('上次应用失败，请核对当前生效配置；可在高级 Agent 设置查看回滚与诊断。') : null))) : null,
+    routes.length ? el('h3', '', `工作组合（${routes.length}）`) : null,
     ...routes.map(route => {
       const check = verification.find(v => v.routeId === route.id);
       const instance = state.instances.find(item => item.id === route.details.instanceId);
+      const instanceDisplay = instance?.name && instance.name !== route.details.instanceId
+        ? `${instance.name} (${route.details.instanceId})`
+        : route.details.instanceId;
       const model = hostModels.models.find(item => item.id === route.details.modelRef);
       const apiBot = !route.details.providerId && instance?.adapterKey === 'subbot';
       const plan = native.instances.find(item => item.instanceId === route.details.instanceId);
       const research = route.details.research;
       const item = researchItems.find(item => item.id === research?.itemId);
-      return card(route.details.name,
-      line('实际绑定要求', route.details.modelVersion + ' · ' + route.details.instanceId),
-      line('调度状态', route.details.enabled ? '启用' : '暂停'),
-      plan ? line('原生配置', nativeStates[plan.status] || plan.status) : null,
-      line('待核验能力', check?.pending.map(cap => capabilityLabels[cap] || cap).join('、') || '无'),
-      check?.reason ? line('等待或不可调度原因', check.reason) : null,
-      check?.conflicts.length ? line('冲突或失败', check.conflicts.map(cap => capabilityLabels[cap] || cap).join('、')) : null,
-      line('能力研究授权', research?.enabled ? '已授权工作资源' : '未授权新增研究'),
-      research ? line('研究范围', research.capabilities.map(cap => capabilityLabels[cap] || cap).join('、') + ' · 调用预算 ' + research.maxCalls) : null,
-      item ? line('研究任务状态', (status[item.state] || item.state) + (item.authorized ? ' · 已授权托管' : ' · 未托管')) : null,
-      item?.waitReason ? line('研究等待原因', item.waitReason) : null,
-      item?.notBefore ? line('研究下次检查', at(item.notBefore)) : null,
+      return badgeCard(route.details.name,
+      el('span', 'badge ' + (route.details.enabled ? 'online' : ''), route.details.enabled ? '启用' : '暂停'),
+      el('div', 'kv-list',
+        line('实际绑定要求', route.details.modelVersion + ' · ' + instanceDisplay),
+        plan ? line('原生配置', statusBadge(plan.status, nativeStates)) : null,
+        line('待核验能力', check?.pending.map(cap => capabilityLabels[cap] || cap).join('、') || '无'),
+        check?.reason ? line('等待或不可调度原因', check.reason) : null,
+        check?.conflicts.length ? line('冲突或失败', check.conflicts.map(cap => capabilityLabels[cap] || cap).join('、')) : null,
+        line('能力研究授权', research?.enabled ? '已授权工作资源' : '未授权新增研究'),
+        research ? line('研究范围', research.capabilities.map(cap => capabilityLabels[cap] || cap).join('、') + ' · 调用预算 ' + research.maxCalls) : null,
+        item ? line('研究任务状态', (status[item.state] || item.state) + (item.authorized ? ' · 已授权托管' : ' · 未托管')) : null,
+        item?.waitReason ? line('研究等待原因', item.waitReason) : null,
+        item?.notBefore ? line('研究下次检查', at(item.notBefore)) : null
+      ),
       research?.enabled && !item ? blank(!flags.workboard ? '研究等待启用任务与计划中心。' :
         research.itemId ? '关联研究任务不在当前列表，可到任务与计划中心核对。' : '尚无关联研究任务，宿主会按证据缺失或过期情况创建。') : null,
       ...route.details.evidence.slice(-8).reverse().map(e => {
@@ -434,12 +480,16 @@ export async function openModelHub(actions, ctx = context()) {
         apiBot && model?.structured && btn('探测结构化输出', probe(route, 'structured'), 'secondary btn-xs'),
         apiBot && model?.tools && btn('探测工具调用', probe(route, 'tools'), 'secondary btn-xs')));
     }),
-    recent.length ? el('h3', '', '近期工作运行') : null,
-    ...recent.map(run => card(run.reportedModel || routes.find(r => r.id === run.routeId)?.details.modelVersion || run.routeId,
-      blank(run.reason.text), line('运行与验收', (status[run.status] || run.status) + ' · ' + (status[run.taskStatus] || run.taskStatus)),
-      line('模型请求计数', ['subbot', 'model-api'].includes(state.instances.find(item => item.id ===
-        routes.find(route => route.id === run.routeId)?.details.instanceId)?.adapterKey) ? run.calls : '未知（原生运行不等于模型请求数）'),
-      line('上游 Token', run.totalTokens == null ? '未知（无上游回执）' : run.totalTokens),
+    recent.length ? el('h3', '', `近期工作运行（${recent.length}）`) : null,
+    ...recent.map(run => badgeCard(run.reportedModel || routes.find(r => r.id === run.routeId)?.details.modelVersion || run.routeId,
+      statusBadge(run.taskStatus || run.status),
+      blank(run.reason.text),
+      el('div', 'kv-list',
+        line('运行与验收', (status[run.status] || run.status) + ' · ' + (status[run.taskStatus] || run.taskStatus)),
+        line('模型请求计数', ['subbot', 'model-api'].includes(state.instances.find(item => item.id ===
+          routes.find(route => route.id === run.routeId)?.details.instanceId)?.adapterKey) ? run.calls : '未知（原生运行不等于模型请求数）'),
+        line('上游 Token', run.totalTokens == null ? '未知（无上游回执）' : run.totalTokens)
+      ),
       actionsRow(btn('查看任务', async () => { $('dialog').close(); await actions.openTask(run.taskId); }, 'secondary btn-xs'),
         run.taskStatus === 'completed' && btn('登记实测证据', async () => { await request({ action: 'verify_run', runId: run.runId }); await list(); }, 'secondary btn-xs')))),
     !channels.length ? blank('还没有可查看的渠道。可在个人主聊说明资源用途、有效期与限制，请毛球登记。') : null
