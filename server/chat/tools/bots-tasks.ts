@@ -1,5 +1,5 @@
 import { listAgentInstancesOverview } from '../../agent-models/index.ts'
-import { fail, must, one, required } from '../../db/index.ts'
+import { fail, must, one, required } from '../../db/primitives.ts'
 import {
   control,
   delegate,

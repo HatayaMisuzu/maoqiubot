@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { extname, join, relative } from 'node:path'
-import { fail, id } from '../db/index.ts'
+import { fail, id } from '../db/primitives.ts'
 import { documentExecutable, runDocumentProcess } from '../deliverables/dependencies.ts'
 import { authorizedFilePath, hasSecretPath, protectedFileName } from './files.ts'
 

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, must, now, one, required } from '../db/index.ts'
+import { changed, fail, id, must, now, one, required } from '../db/primitives.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { readText } from '../plugins/files.ts'
 

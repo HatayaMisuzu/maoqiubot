@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, inTransaction, must, now, one, required } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, now, one, required } from '../db/primitives.ts'
 import { resetChatContext } from '../home/visibility.ts'
 import { recordBotTaskEvent } from './teams.ts'
 

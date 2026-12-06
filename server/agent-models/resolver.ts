@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { agentHome, agentHomeVariable } from '../../contracts/agent-runtime.ts'
-import { fail, one } from '../db/index.ts'
+import { fail, one } from '../db/primitives.ts'
 import {
   readCodexNativeConfig,
   readDshNativeConfig,

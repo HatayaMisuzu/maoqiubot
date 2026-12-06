@@ -1,4 +1,4 @@
-import { fail, required } from '../db/index.ts'
+import { fail, required } from '../db/primitives.ts'
 
 export function body(value: unknown, label: string): Record<string, any> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(label + '须为对象')

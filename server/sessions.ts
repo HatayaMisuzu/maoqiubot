@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, must, now, one, required, unpack } from './db/index.ts'
+import { changed, fail, id, must, now, one, required, unpack } from './db/primitives.ts'
 import { assertBotAllowed } from './tasks/bots.ts'
 import { assertNativeBindingScope, createThread, getThread, homeRead, message, messages, queueNativeBindingRelease } from './tasks/index.ts'
 import { modelSettings, selectedModel, type ModelConfig } from './chat/model-settings.ts'

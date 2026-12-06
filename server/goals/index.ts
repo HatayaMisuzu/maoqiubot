@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, inTransaction, must, now, one, required, unpack } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, now, one, required, unpack } from '../db/primitives.ts'
 import { createThread, getTask, getThread, message } from '../tasks/index.ts'
 import { activateDeferredSchedulesForGoal, createSchedule, cancelSchedule, pauseSchedule, resumeSchedule } from '../automation/index.ts'
 import type { NormalizedUsage } from '../context/budget.ts'
@@ -32,6 +32,21 @@ export type GoalStatus =
   | 'draft' | 'ready' | 'running' | 'waiting_dependency' | 'waiting_schedule'
   | 'waiting_approval' | 'paused' | 'budget_paused' | 'blocked'
   | 'completed' | 'failed' | 'cancelled'
+
+const PAUSABLE_GOAL_STATUSES: ReadonlySet<string> = new Set([
+  'ready', 'running', 'waiting_dependency', 'waiting_schedule', 'waiting_approval'
+])
+const TERMINAL_GOAL_STATUSES: ReadonlySet<string> = new Set([
+  'completed', 'failed', 'cancelled'
+])
+
+export function isPausableGoalStatus(status: unknown): boolean {
+  return typeof status === 'string' && PAUSABLE_GOAL_STATUSES.has(status)
+}
+
+export function isStoppableGoalStatus(status: unknown): boolean {
+  return typeof status === 'string' && !TERMINAL_GOAL_STATUSES.has(status)
+}
 
 export type GoalRollingBudget = {
   windowMs: number
@@ -2129,11 +2144,57 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     }
   }
 
+  function handleScheduleWake(goalId: string, triggerKey: string, payload?: Record<string, unknown>): boolean {
+    const g = one(db, 'SELECT status,maintenancePolicy FROM goals WHERE id=?', goalId)
+    const mp = g?.maintenancePolicy ? JSON.parse(String(g.maintenancePolicy)) : null
+    if (mp?.enabled || g?.status === 'running') {
+      const enq = enqueueGoalEvent(goalId, {
+        source: 'schedule',
+        eventType: String((payload?.event as any)?.event?.type || 'schedule_wake'),
+        eventId: String((payload?.event as any)?.event?.eventId || triggerKey),
+        payload
+      })
+      return Boolean(enq?.queued)
+    }
+    return Boolean(wakeGoal(goalId, triggerKey, 'schedule', payload))
+  }
+
+  function onHostLifecycleEvent(event: {
+    projectId?: string | null
+    type: string
+    eventKey: string
+    taskId?: string | null
+    runId?: string | null
+    kind?: string
+    status?: string
+    summary?: string
+  }) {
+    if (!event.projectId) return
+    const subscribers = db.prepare(
+      "SELECT id,maintenancePolicy FROM goals WHERE projectId=? AND maintenancePolicy IS NOT NULL AND status NOT IN ('completed','cancelled','paused','budget_paused')"
+    ).all(event.projectId) as any[]
+    for (const sub of subscribers) {
+      try {
+        const mp = JSON.parse(String(sub.maintenancePolicy))
+        if (mp?.enabled && Array.isArray(mp.eventSubscriptions) && mp.eventSubscriptions.includes(event.type)) {
+          enqueueGoalEvent(String(sub.id), {
+            source: 'host',
+            eventType: event.type,
+            eventId: event.eventKey,
+            payload: { taskId: event.taskId, runId: event.runId, kind: event.kind, status: event.status, summary: event.summary }
+          })
+        }
+      } catch {}
+    }
+  }
+
   return {
     tick,
     wakeGoal,
+    handleScheduleWake,
     enqueueGoalEvent,
     applyGoalTurnOutcome,
-    onTaskRunEvent
+    onTaskRunEvent,
+    onHostLifecycleEvent
   }
 }

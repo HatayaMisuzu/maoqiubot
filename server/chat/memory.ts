@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed,fail,id,must,normalizeFactKey,now,owner,required } from '../db/index.ts'
+import { changed,fail,id,must,normalizeFactKey,now,owner,required } from '../db/primitives.ts'
 import { homeApi,memoryFact } from '../home/index.ts'
 
 const types=['preference','note','decision','requirement']

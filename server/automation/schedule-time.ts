@@ -1,4 +1,4 @@
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 
 export type CronSpec = {
   minutes: Set<number>

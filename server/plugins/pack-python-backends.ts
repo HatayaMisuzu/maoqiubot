@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { basename, join, relative, sep } from 'node:path'
 import { readFileSync } from 'node:fs'
 import type { ControlledContext, ControlledTool } from './controlled-backend.ts'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 
 const string = { type: 'string', minLength: 1, maxLength: 220 }
 const integer = { type: 'integer', minimum: 0, maximum: 9 }

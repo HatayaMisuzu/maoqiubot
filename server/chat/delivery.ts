@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { lstatSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { must, one, unpack } from '../db/index.ts'
+import { must, one, unpack } from '../db/primitives.ts'
 import { homeRead, latestRun } from '../tasks/index.ts'
 import { allowedRoot, localFiles } from './files.ts'
 import { verifyDeliverableOnDisk } from '../deliverables/index.ts'

@@ -1,4 +1,4 @@
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 import { readLocal, writeLocal, modelSettings } from '../chat/model-settings.ts'
 
 export type ContextSettings = {

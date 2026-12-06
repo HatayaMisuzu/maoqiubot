@@ -1,32 +1,19 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, must, now, one, required, transaction } from '../db/index.ts'
+import { changed, fail, must, one, transaction } from '../db/primitives.ts'
 import { compatibleProvider } from '../chat/compatible.ts'
 import { computeBudget, specBudgetChars } from '../context/budget.ts'
 import { contextSettings } from '../context/settings.ts'
 import { selectedModel } from '../chat/model-settings.ts'
 import { apiResponseUsage } from '../db/bot-usage.ts'
 import { addProjectContext, applyEvent, checkQueuedInput, homeRead, markUncertain, projectWorkspace, queuedInputBotAction, stripDraftProjectSpecs } from './index.ts'
-import { assertBotAllowed, saveBotSettings, type BotAction } from './bots.ts'
+import { assertBotAllowed, apiBotNode, registerApiBot, type BotAction } from './bots.ts'
+export { apiBotNode, registerApiBot }
 import type { NodeEvent } from '../../contracts/node.ts'
 import { assertHubRun, assertUnmanagedBackgroundModel, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
 import type { PluginHost } from '../plugins/host.ts'
 
 // These instances dispatch in-process, using only the owner's saved model configuration.
-export const apiBotNode='@model-api'
 const maxActiveRequests=4
-export function registerApiBot(db:DatabaseSync,dir:string,body:any){
-  const modelId=required(body.modelId,'模型 ID')
-  const config=selectedModel(dir,modelId)
-  if(!config)fail('请选择已保存的外部模型配置')
-  const instanceId='api-'+modelId
-  const result=db.prepare(`INSERT OR IGNORE INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId)
-    VALUES(?,?,?,'model-api','','["run","cancel"]',?,1,'{"contextOwner":"workbench","nativeActions":[]}',?)`)
-    .run(instanceId,apiBotNode,config.model.name,now(),modelId)
-  const bot=must(db,'SELECT id,name FROM instances WHERE id=? AND nodeId=?',instanceId,apiBotNode)
-  if(result.changes)saveBotSettings(db,instanceId,{allowDelegate:false})
-  changed(db,'instance',{instanceId})
-  return bot
-}
 
 export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
   const active=new Map<string,{controller:AbortController;revalidate:()=>void;cancel:()=>void}>()

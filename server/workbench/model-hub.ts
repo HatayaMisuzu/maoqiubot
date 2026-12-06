@@ -1,18 +1,21 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
-import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/primitives.ts'
 import { modelSettings, selectedModel, type ModelConfig } from '../chat/model-settings.ts'
 import { getAgentProvider } from '../agent-models/store.ts'
 import { resolveAndValidateDispatch } from '../agent-models/resolver.ts'
 import { getSubbot, resolveSubbotModel } from '../subbots/index.ts'
-import { assertBotAllowed, saveBotSettings } from '../tasks/bots.ts'
-import { registerApiBot } from '../tasks/api-bots.ts'
+import { assertBotAllowed, registerApiBot, saveBotSettings } from '../tasks/bots.ts'
 import { projectWorkspace } from '../tasks/index.ts'
 import { probeCapability, probeHubModel } from '../chat/compatible.ts'
 import { apiResponseUsage } from '../db/bot-usage.ts'
 import { resolveLocalWallTime, zonedParts } from '../automation/schedule-time.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { body, instant, option, publicLink, str, strings, whole } from './inputs.ts'
+
+export function recoverInterruptedHubBackgroundCalls(db: DatabaseSync) {
+  db.exec("UPDATE model_hub_background_calls SET outcome='failed_or_uncertain' WHERE outcome='submitted'")
+}
 
 const capabilities = ['text', 'code', 'reasoning', 'research', 'tools', 'long_context', 'vision', 'structured', 'native_collaboration'] as const
 export type Evidence = {

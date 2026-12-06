@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, inTransaction, must, now, one, required } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, now, one, required } from '../db/primitives.ts'
 
 export type AgentAdapterKey = 'codex' | 'dsh' | 'hermes'
 export type AgentProviderAuthMode = 'official' | 'api_key' | 'env_key' | 'native'

@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { ToolContext, DeclarativeTool } from '../../contracts/plugin.ts'
 import { hasSecretPath } from '../chat/files.ts'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 import { declarativeTool } from './api-tool.ts'
 import type { ControlledContext, ControlledTool } from './controlled-backend.ts'
 import { validateSchema } from './registry.ts'
@@ -95,7 +95,7 @@ function backendStatus(id: string): ControlledTool {
       ocrReady: false, asrReady: false, nextAction: 'FFmpeg/ffprobe 需在 PATH；OCR/ASR 不自动安装或下载模型。' }
     if (id === 'local-workbench') return { mode: 'server-machine', platform: process.platform,
       processReady: true, desktopBridgeAvailable: Boolean(ctx.core.desktop), interactiveDesktopReady: 'probe-on-call',
-      guiConfigured: process.platform === 'win32' && object(ctx.config.uia) && (await import('../chat/tools/shared.ts')).chatPolicy(ctx.core.dir).desktop === true,
+      guiConfigured: process.platform === 'win32' && object(ctx.config.uia) && (await import('../chat/policy.ts')).chatPolicy(ctx.core.dir).desktop === true,
       guiReady: 'dependency-desktop-and-process-identity-checked-on-call',
       nextAction: 'UIA仅前台、宿主desktop授权、所有者固定PID/启动身份/action；操作的是工作台服务器的交互桌面。' }
     if (id === 'service-connect') return { mode: 'reviewed-declarative-get', connections: Array.isArray(ctx.config.connections)
@@ -155,7 +155,7 @@ const localTools = () => [
     properties({ action: { enum: ['windows', 'tree', 'focus', 'close', 'click', 'type_text'] },
       handle: { type: 'integer', minimum: 1 }, index: { type: 'integer', minimum: 0, maximum: 199 }, text: text(4096) }, ['action']), async (ctx, args) => {
       if (ctx.core.actor !== 'user' || process.platform !== 'win32') fail('PLATFORM_UNAVAILABLE: UIA仅前台所有者在Windows工作台服务器执行', 403)
-      const { chatPolicy } = await import('../chat/tools/shared.ts')
+      const { chatPolicy } = await import('../chat/policy.ts')
       if (!chatPolicy(ctx.core.dir).desktop) fail('AUTHORIZATION_DENIED: 尚未启用工作台desktop授权', 403)
       const configuration = ctx.config.uia
       if (!object(configuration) || !Array.isArray(configuration.targets) || !configuration.targets.length ||

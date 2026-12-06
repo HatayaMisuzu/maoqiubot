@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { one } from '../db/index.ts'
+import { one } from '../db/primitives.ts'
 import { hasHistoryFts } from '../db/nextgen.ts'
 import type { ModelConfig } from '../chat/model-settings.ts'
 import type { PluginHost } from '../plugins/host.ts'

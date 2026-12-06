@@ -1,5 +1,5 @@
 import type { DeclarativeTool,ToolDefinition } from '../../contracts/plugin.ts'
-import { fail,required } from '../db/index.ts'
+import { fail,required } from '../db/primitives.ts'
 import { networkUrl,readHttp } from './http.ts'
 import { validateSchema } from './registry.ts'
 

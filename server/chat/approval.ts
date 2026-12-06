@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, inTransaction, must, one, required } from '../db/index.ts'
+import { changed, fail, inTransaction, must, one, required } from '../db/primitives.ts'
 import { message } from '../tasks/index.ts'
 import type { ToolCall, ToolExchange } from './provider.ts'
 import { readLocal } from './model-settings.ts'

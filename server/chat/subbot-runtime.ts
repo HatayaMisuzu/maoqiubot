@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { assertHubRun, assertUnmanagedBackgroundModel, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
 import { readRole, roleInstructions } from '../workbench/roles.ts'
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, must, now, one, transaction, unpack } from '../db/index.ts'
+import { changed, fail, id, must, now, one, transaction, unpack } from '../db/primitives.ts'
 import { addTaskRecord, prepareProjectContext, recallMemory } from '../home/index.ts'
 import {
   checkQueuedInput, createThread, emitTaskLifecycleEvent, getTask, getThread, homeRead, markUncertain,
@@ -1216,6 +1216,18 @@ export function subbotWorker(
             taskId: task.id, runId, source: 'subbot', kind: 'delivery',
             body: `任务「${task.goal}」${preservedStatus === 'awaiting_review' ? '待验收' : '部分完成'}：${summary.slice(0, 800)}`
           })
+          onTaskStatusChangedForDependencies(db, task.id, preservedStatus)
+          emitTaskLifecycleEvent(db, {
+            eventKey: `subbot-run-preserved:${runId}:${preservedStatus}`,
+            type: 'task.delivery',
+            kind: preservedStatus,
+            taskId: task.id,
+            runId,
+            threadId: thread.id,
+            projectId: task.projectId ?? null,
+            status: preservedStatus,
+            summary: summary.slice(0, 500)
+          })
           changed(db, 'run', { taskId: task.id, runId, threadId: thread.id, instanceId: subbotId, status: preservedStatus })
         })
         opts.onActivity?.()
@@ -1228,6 +1240,17 @@ export function subbotWorker(
           if (task) {
             db.prepare("UPDATE tasks SET status='cancelled' WHERE id=?").run(task.id)
             onTaskStatusChangedForDependencies(db, task.id, 'cancelled')
+            emitTaskLifecycleEvent(db, {
+              eventKey: `subbot-run-cancelled:${runId}`,
+              type: 'run.cancelled',
+              kind: 'cancelled',
+              taskId: task.id,
+              runId,
+              threadId: thread.id,
+              projectId: task.projectId ?? null,
+              status: 'cancelled',
+              summary: '小毛球任务已取消。'
+            })
           }
           message(db, thread.id, 'system', 'activity', '小毛球任务已取消。', { runId }, [], task?.id ?? null)
           changed(db, 'run', { taskId: task?.id ?? null, runId, threadId: thread.id, instanceId: subbotId, status: 'cancelled' })
@@ -1306,6 +1329,18 @@ export function subbotWorker(
           if (c.taskId) {
             db.prepare("UPDATE tasks SET status='cancelled' WHERE id=?").run(c.taskId)
             onTaskStatusChangedForDependencies(db, String(c.taskId), 'cancelled')
+            const taskMeta = one(db, 'SELECT projectId FROM tasks WHERE id=?', c.taskId)
+            emitTaskLifecycleEvent(db, {
+              eventKey: `subbot-run-cancelled:${runId}`,
+              type: 'run.cancelled',
+              kind: 'cancelled',
+              taskId: String(c.taskId),
+              runId,
+              threadId: String(c.threadId),
+              projectId: taskMeta?.projectId ?? null,
+              status: 'cancelled',
+              summary: '小毛球任务已取消。'
+            })
           }
           changed(db, 'run', { threadId: c.threadId, runId, taskId: c.taskId, status: 'cancelled' })
         })

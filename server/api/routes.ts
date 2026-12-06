@@ -3,13 +3,12 @@ import { workboardAction } from '../workbench/workboard.ts'
 import { modelHubAction, recordHubVerifiedRun } from '../workbench/model-hub.ts'
 import { subbotRoleAction } from '../workbench/roles.ts'
 import { homeApi } from '../home/index.ts'
-import { id, required, changed, fail, one, must, unpack } from '../db/index.ts'
+import { id, required, changed, fail, one, must, unpack } from '../db/primitives.ts'
 import { createThread, draftDelegate, delegate, sendInput, control, reconcileRun, reportCommunication, taskCommunications, getThread, latestRun, message, messages, messagePage, hasRunArtifacts, taskView, reviewDelivery, modelView, selectModel, prepareModels, importNativeSession, manageCoordination } from '../tasks/index.ts'
 import { hash,secret } from './auth.ts'
 import { persona, savePersona } from '../chat/persona.ts'
 import { modelSettings, updateModelSettings } from '../chat/model-settings.ts'
-import { chatPolicy, saveChatPolicy } from '../chat/tools.ts'
-import { migrateLegacyChatPolicy, rollbackLegacyChatPolicy } from '../chat/tools/shared.ts'
+import { chatPolicy, migrateLegacyChatPolicy, rollbackLegacyChatPolicy, saveChatPolicy } from '../chat/policy.ts'
 import { stopScopeWork } from '../tasks/stop-scope.ts'
 import { pendingChat, resolveOperation } from '../chat/approval.ts'
 import { budgetOverride, continueBudget } from '../chat/budget.ts'
@@ -17,8 +16,7 @@ import { projectWorkspaces } from '../tasks/workspaces.ts'
 import { dailyAction, listDaily } from '../chat/daily.ts'
 import { memoryCandidates, reviewMemory } from '../chat/memory.ts'
 import { listThreads, mainThread, threadLifecycle, threadImpact, shareThread, createExplicitHandoff, exportThread } from '../sessions.ts'
-import { botSettings, listBots, saveBotSettings } from '../tasks/bots.ts'
-import { registerApiBot } from '../tasks/api-bots.ts'
+import { botSettings, listBots, registerApiBot, saveBotSettings } from '../tasks/bots.ts'
 import { contextSettings, saveContextSettings } from '../context/settings.ts'
 import { contextStatus } from '../context/compaction.ts'
 import { dreamingStatus } from '../context/dreaming.ts'
@@ -27,7 +25,7 @@ import { listConditionCheckers } from '../automation/checkers.ts'
 import { createGoal, deleteGoal, getGoal, listGoals, pauseGoal, resumeGoal, stopGoal, updateGoal } from '../goals/index.ts'
 import { listGoalHandoffs } from '../goals/handoff.ts'
 import {
-  applyOptimizationProposal, concludeLowRiskTrial, createOptimizationProposal, diagnoseWorkbench,
+  concludeLowRiskTrial, createOptimizationProposal, diagnoseWorkbench,
   dismissOptimizationProposal, latestDiagnostic, listOptimizations,
   revertOptimizationProposal, startLowRiskTrial, unifiedWorkbenchConfig, updateModelSafeParams
 } from '../self-improve/index.ts'
@@ -199,7 +197,6 @@ export function route(db:DatabaseSync,ctx:any){
     if(key==='optimizations'&&sub){
       if(tail==='dismiss'&&method==='POST')return dismissOptimizationProposal(db,sub)
       if(tail==='revert'&&method==='POST')return revertOptimizationProposal(db,dataDir,sub,{plugins})
-      if(tail==='apply'&&method==='POST')return applyOptimizationProposal(db,dataDir,sub,{plugins})
       if(tail==='trial-start'&&method==='POST')return startLowRiskTrial(db,dataDir,sub,{baselineMetrics:b.baselineMetrics,plugins})
       if(tail==='trial-conclude'&&method==='POST'){
         if(typeof b.improved!=='boolean')fail('请提供试用对比结果 improved')

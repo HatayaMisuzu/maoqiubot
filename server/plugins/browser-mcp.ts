@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { InMemoryTransport } from '@modelcontextprotocol/client'
 import { createConnection } from '@playwright/mcp'
 import type { LaunchOptions } from 'playwright'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 import { addressAllowed, checkedAddresses, networkUrl } from './http.ts'
 
 type BrowserContext=Awaited<ReturnType<NonNullable<Parameters<typeof createConnection>[1]>>>

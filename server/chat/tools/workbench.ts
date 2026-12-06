@@ -1,4 +1,4 @@
-import { changed, fail, one, required } from '../../db/index.ts'
+import { changed, fail, one, required } from '../../db/primitives.ts'
 import { updateModelSettings } from '../model-settings.ts'
 import { persona, savePersona } from '../persona.ts'
 import { budgetOverride } from '../budget.ts'

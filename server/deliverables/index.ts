@@ -3,7 +3,7 @@ import { linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, sta
 import { dirname, extname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { unzipSync, zipSync } from 'fflate'
-import { changed, fail, id, inTransaction, must, now, required } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, now, required } from '../db/primitives.ts'
 import { allowedRoot, authorizedFilePath } from '../chat/files.ts'
 
 export type DeliverableFormat = 'md' | 'docx' | 'pdf' | 'xlsx' | 'html' | 'pptx'

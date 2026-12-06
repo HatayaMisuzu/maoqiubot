@@ -1,6 +1,6 @@
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fail, id } from '../db/index.ts'
+import { fail, id } from '../db/primitives.ts'
 
 const defaultPersona='你叫小毛球。用中文自然交流，语气温和直接。能简洁说明时优先简洁，需要做选择时说清依据与不确定性。'
 const limit=4000

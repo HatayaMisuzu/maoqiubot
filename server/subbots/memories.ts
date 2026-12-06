@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, inTransaction, must, normalizeFactKey, now, one, required } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, normalizeFactKey, now, one, required } from '../db/primitives.ts'
 import { assertSubbotScopeAllowed } from './index.ts'
 
 export type BotMemoryKind = 'fact' | 'experience' | 'preference' | 'todo' | 'handoff'

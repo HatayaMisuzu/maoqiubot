@@ -1,10 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, inTransaction, must, now, one, required } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, now, one, required } from '../db/primitives.ts'
 import { modelSettings, readLocal, selectedModel, type ModelConfig } from '../chat/model-settings.ts'
 import { allowedRoot } from '../chat/files.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import type { BudgetPresetId, ExplicitSubbotLimitKey, SubbotPermissions } from '../chat/principal.ts'
 import { BUDGET_PRESETS } from '../chat/subbot-execution.ts'
+import { releaseClaimedInboxEvents } from '../automation/event-inbox.ts'
+import { invalidateThreadDerivedContext } from '../context/segments.ts'
 
 export const subbotNode = '@subbot'
 export const subbotAdapterKey = 'subbot'
@@ -948,6 +950,14 @@ export function pauseBoundAutomationsForSubbot(
       WHERE kind='automation_turn' AND status='queued'
         AND json_extract(payload,'$.scheduleId')=?
     `).run(s.id)
+    const unstartedOccs = db.prepare(`
+      SELECT id FROM automation_occurrences WHERE scheduleId=? AND status='queued' AND startedAt IS NULL
+    `).all(s.id) as { id: string }[]
+    for (const occ of unstartedOccs) releaseClaimedInboxEvents(db, occ.id)
+    db.prepare(`
+      UPDATE automation_occurrences SET status='cancelled', finishedAt=?, error=?
+      WHERE scheduleId=? AND status='queued' AND startedAt IS NULL
+    `).run(ts, reason, s.id)
     pausedSchedules.push(String(s.id))
     changed(db, 'automation', { scheduleId: s.id, action: 'paused', reason })
   }
@@ -964,11 +974,19 @@ export function pauseBoundAutomationsForSubbot(
       SET status='paused', pauseReason=?, nextWakeAt=NULL, revision=revision+1, updatedAt=?
       WHERE id=?
     `).run(reason, ts, g.id)
+    const unstartedIters = db.prepare(`
+      SELECT id FROM goal_iterations WHERE goalId=? AND status='queued' AND startedAt IS NULL
+    `).all(g.id) as { id: string }[]
+    for (const iter of unstartedIters) releaseClaimedInboxEvents(db, iter.id)
     db.prepare(`
       UPDATE chat_jobs SET status='cancelled', operation=NULL
       WHERE kind='goal_turn' AND status='queued'
         AND json_extract(payload,'$.goalId')=?
     `).run(g.id)
+    db.prepare(`
+      UPDATE goal_iterations SET status='cancelled', finishedAt=?, error=?
+      WHERE goalId=? AND status='queued' AND startedAt IS NULL
+    `).run(ts, reason, g.id)
     pausedGoals.push(String(g.id))
     changed(db, 'goal', { goalId: g.id, action: 'paused', reason })
   }
@@ -1222,10 +1240,29 @@ export function subbotLifecycle(
         UPDATE runs SET status='cancelled'
         WHERE instanceId=? AND status='queued'
       `).run(subbotId)
-      db.prepare(`
+      const cancelledTasks = db.prepare(`
         UPDATE tasks SET status='cancelled'
         WHERE instanceId=? AND status IN ('queued','waiting_dependency')
-      `).run(subbotId)
+        RETURNING id
+      `).all(subbotId).map((r: any) => String(r.id))
+      if (cancelledTasks.length && one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='task_dependencies'")) {
+        const depQueue = [...cancelledTasks]
+        while (depQueue.length) {
+          const upId = depQueue.shift()!
+          const deps = db.prepare(`
+            SELECT t.id, t.workThreadId FROM task_dependencies d JOIN tasks t ON t.id=d.taskId
+            WHERE d.dependsOnTaskId=? AND t.status='waiting_dependency'
+          `).all(upId) as any[]
+          for (const dep of deps) {
+            db.prepare("UPDATE tasks SET status='blocked' WHERE id=? AND status='waiting_dependency'").run(dep.id)
+            db.prepare("UPDATE runs SET status='blocked' WHERE taskId=? AND status='queued'").run(dep.id)
+            db.prepare("UPDATE commands SET status='held', detail=? WHERE taskId=? AND status='waiting_dep'")
+              .run(`前置依赖任务 ${upId} 变为 cancelled`, dep.id)
+            changed(db, 'run', { taskId: dep.id, threadId: dep.workThreadId, status: 'blocked' })
+            depQueue.push(String(dep.id))
+          }
+        }
+      }
       const affected = pauseBoundAutomationsForSubbot(db, subbotId, `小毛球「${current.displayName}」已归档`)
       changed(db, 'subbot', { subbotId, action: 'archived' })
       changed(db, 'instance', { instanceId: subbotId })
@@ -1285,10 +1322,10 @@ export function subbotLifecycle(
       if (purgeThreads) {
         const threadIds = db.prepare("SELECT id FROM threads WHERE instanceId=? AND state<>'purged'").all(subbotId).map((r: any) => String(r.id))
         for (const tid of threadIds) {
-          db.prepare("UPDATE context_segments SET status='invalidated' WHERE threadId=?").run(tid)
-          db.prepare('DELETE FROM history_index_entries WHERE threadId=?').run(tid)
+          invalidateThreadDerivedContext(db, tid)
           db.prepare('DELETE FROM context_runs WHERE threadId=?').run(tid)
           db.prepare('DELETE FROM thread_summaries WHERE threadId=?').run(tid)
+          db.prepare("DELETE FROM memory_candidates WHERE threadId=? AND status='pending'").run(tid)
           db.prepare("UPDATE messages SET kind='deleted_message', text='', refs='[]', data='{}' WHERE threadId=?").run(tid)
           db.prepare("UPDATE threads SET state='purged', title='已清理会话', contextRevision=contextRevision+1 WHERE id=?").run(tid)
           purgedThreads++

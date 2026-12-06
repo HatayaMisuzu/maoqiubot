@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { id, inTransaction, one, unpack } from '../db/index.ts'
+import { id, inTransaction, one, unpack } from '../db/primitives.ts'
 
 export type InboxScopeKind = 'schedule' | 'goal'
 

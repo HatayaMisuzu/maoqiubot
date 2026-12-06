@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed,fail,must,one,required } from '../db/index.ts'
+import { changed,fail,must,one,required } from '../db/primitives.ts'
 import { resetChatContext } from '../home/visibility.ts'
 
 export function projectWorkspaces(db:DatabaseSync,key:string,method:string,b:any){

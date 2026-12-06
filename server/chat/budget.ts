@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { fail,must,transaction } from '../db/index.ts'
+import { fail,must,transaction } from '../db/primitives.ts'
 import { readLocal } from './model-settings.ts'
 import { message } from '../tasks/index.ts'
 import type { ToolExchange } from './provider.ts'

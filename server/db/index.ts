@@ -1,5 +1,4 @@
 import { DatabaseSync } from 'node:sqlite'
-import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { initHome } from '../home/index.ts'
@@ -12,35 +11,23 @@ import { initAgentModelsCloseoutSchema, initAgentModelsSchema, initGoalAcceptanc
 import { initMultiBotSchema } from './multibot.ts'
 import { initDeliverableVersions } from './deliverable-versions.ts'
 import { initModelHubBackgroundCalls, initWorkboardAndModelHub } from '../workbench/schema.ts'
-import type { Principal } from '../home/common.ts'
+import { migrate, normalizeFactKey } from './primitives.ts'
 
-export const id = () => randomUUID()
-export const now = () => new Date().toISOString()
-export function fail(message: string, status = 400): never {
-  throw Object.assign(new Error(message), { status })
-}
-export function required(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !value.trim()) fail('缺少有效的 ' + label)
-  return value.trim()
-}
-export function transaction<T>(db: DatabaseSync, fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE')
-  try { const result = fn(); db.exec('COMMIT'); return result }
-  catch (e) { db.exec('ROLLBACK'); throw e }
-}
-export function inTransaction<T>(db: DatabaseSync, fn: () => T): T {
-  return db.isTransaction ? fn() : transaction(db, fn)
-}
-export function migrate(db:DatabaseSync, migrations:readonly ((db:DatabaseSync)=>void)[]) {
-  transaction(db,()=>{
-    const version=Number(db.prepare('PRAGMA user_version').get()?.user_version)
-    if(version>migrations.length)throw Error('数据库版本高于当前工作台支持的版本')
-    for(let i=version;i<migrations.length;i++){
-      migrations[i](db)
-      db.exec('PRAGMA user_version='+(i+1))
-    }
-  })
-}
+export {
+  changed,
+  fail,
+  id,
+  inTransaction,
+  migrate,
+  must,
+  normalizeFactKey,
+  now,
+  one,
+  owner,
+  required,
+  transaction,
+  unpack
+} from './primitives.ts'
 export function scrubCachedGrantTokens(db:DatabaseSync) {
   db.exec(`UPDATE requests SET result=json_object('_sensitiveResult','grant-token')
     WHERE json_valid(result)
@@ -114,9 +101,6 @@ export function openDatabase(dir: string) {
     return db
   }catch(e){db.close();throw e}
 }
-export function normalizeFactKey(value:string){
-  return value.normalize('NFKC').trim().replace(/\s+/gu,' ').toLowerCase()
-}
 function initLegacySchema(db: DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS instances(id TEXT PRIMARY KEY, nodeId TEXT NOT NULL, name TEXT, adapterKey TEXT, workspaceRef TEXT, availableActions TEXT, lastSeen TEXT, online INTEGER DEFAULT 0);
@@ -144,17 +128,3 @@ function initLegacySchema(db: DatabaseSync) {
     if(!columns.some(c=>c.name===name))db.exec('ALTER TABLE instances ADD COLUMN '+name+' '+schema)
   }
 }
-export function changed(db: DatabaseSync, kind: string, body: Record<string,unknown>) {
-  db.prepare('INSERT INTO events(kind,body) VALUES(?,?)').run(kind, JSON.stringify(body))
-}
-export const unpack = (row: any, fields: string[]) => {
-  if (!row) return row
-  const result = { ...row }
-  for (const field of fields) if (typeof result[field] === 'string') result[field] = JSON.parse(result[field])
-  return result
-}
-export function one(db: DatabaseSync, sql: string, ...args: any[]): any { return db.prepare(sql).get(...args) }
-export function must(db: DatabaseSync, sql: string, ...args: any[]) {
-  return one(db,sql,...args) ?? fail('记录不存在',404)
-}
-export const owner:Principal = {id:'owner',owner:true,projects:[]}

@@ -1,6 +1,6 @@
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fail, id, required } from '../db/index.ts'
+import { fail, id, required } from '../db/primitives.ts'
 
 export const protocols=['openai-compatible','openai-responses','anthropic','gemini'] as const
 export type ModelProtocol=typeof protocols[number]

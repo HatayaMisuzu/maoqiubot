@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { now, one } from '../db/index.ts'
+import { now, one } from '../db/primitives.ts'
 import { hasHistoryFts } from '../db/nextgen.ts'
 import { effectiveDataSharing } from '../chat/principal.ts'
 import { selectedModel } from '../chat/model-settings.ts'

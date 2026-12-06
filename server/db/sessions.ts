@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { id, now } from './index.ts'
+import { id, now } from './primitives.ts'
 
 export function initSessions(db:DatabaseSync) {
   db.exec(`

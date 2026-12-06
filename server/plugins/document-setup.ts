@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 import { documentDependencies, documentToolStatus, runDocumentProcess } from '../deliverables/dependencies.ts'
 
 const installer=fileURLToPath(new URL('../../plugins/document-tools/install.ps1',import.meta.url))

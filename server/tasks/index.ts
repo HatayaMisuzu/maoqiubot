@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { relative } from 'node:path'
 import { budgetOverride } from '../chat/budget.ts'
 import type { NodeEvent, Actor, Audience, Communication, NativeCommandResult } from '../../contracts/node.ts'
-import { id, now, fail, required, changed, must, one, unpack, owner } from '../db/index.ts'
+import { id, now, fail, required, changed, must, one, unpack, owner } from '../db/primitives.ts'
 import { recordBotUsage } from '../db/bot-usage.ts'
 import { addTaskRecord, homeApi, prepareProjectContext } from '../home/index.ts'
 import {assertBotAllowed,assertBotProjectAllowed} from './bots.ts'
@@ -16,7 +16,7 @@ import type { StructuredBotMessage } from '../subbots/teams.ts'
 
 export type TaskLifecycleHookEvent = {
   eventKey: string
-  type: 'task.communication' | 'task.delivery' | 'run.completed' | 'run.failed' | 'run.blocked' | 'run.input_required'
+  type: 'task.communication' | 'task.delivery' | 'run.completed' | 'run.failed' | 'run.blocked' | 'run.cancelled' | 'run.input_required'
   kind: string
   taskId: string
   runId?: string
@@ -1340,7 +1340,7 @@ export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
     else db.prepare("UPDATE commands SET status='held' WHERE runId=? AND status='waiting'").run(run.id)
   }
 }
-export function reviewDelivery(db:DatabaseSync,key:string,b:any, source:'user'|'host'='user'){
+export function reviewDelivery(db:DatabaseSync,key:string,b:any, source:'user'|'host'='user', extraData?:Record<string,unknown>){
   const {task,run}=taskView(db,key),criteria=task.brief.doneWhen
   if(!run||b.runId!==run.id||run.status!=='completed')fail('请核对最近已结束的运行',409)
   if(task.projectId&&task.specSnapshot&&JSON.parse(task.specSnapshot).versionDigest!==authoritativeProjectSpecs(db,task.projectId).versionDigest)
@@ -1355,7 +1355,7 @@ export function reviewDelivery(db:DatabaseSync,key:string,b:any, source:'user'|'
   const text=checks.map((c:any)=>(c.met?'已验证':'待补齐')+' · '+c.criterion+'：'+c.evidence).join('\n')
   db.prepare('UPDATE tasks SET status=? WHERE id=?').run(status,key)
   onTaskStatusChangedForDependencies(db,key,status)
-  const reviewId=message(db,task.workThreadId,source==='host'?'system':'user','review',text,{checks,runId:run.id,status,source},[],key)
+  const reviewId=message(db,task.workThreadId,source==='host'?'system':'user','review',text,{checks,runId:run.id,status,source,...(extraData??{})},[],key)
   if(task.originThreadId!==task.workThreadId)message(db,task.originThreadId,'assistant','task_update',text,{workThreadId:task.workThreadId,status},[],key)
   addTaskRecord(db,task.projectId,key,'result',text,{runId:run.id,instanceId:task.instanceId,status,remaining,verified:checks.filter((c:any)=>c.met),doneWhen:criteria,verificationSource:source,reviewId})
   return {taskId:key,status,checks}

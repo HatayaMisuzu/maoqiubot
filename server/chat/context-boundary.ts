@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { one } from '../db/index.ts'
+import { one } from '../db/primitives.ts'
 
 /**
  * Return the durable context boundary for a thread.  Both the interactive

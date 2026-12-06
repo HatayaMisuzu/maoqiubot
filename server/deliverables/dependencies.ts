@@ -3,7 +3,7 @@ import { realpathSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 
 export const documentDependencies = {
   markitdown: {

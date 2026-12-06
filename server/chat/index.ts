@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
-import { one, must, transaction, fail, id, now, unpack } from '../db/index.ts'
+import { one, must, transaction, fail, id, now, unpack } from '../db/primitives.ts'
 import { getThread, homeRead, message, taskView, validateChatMaterials } from '../tasks/index.ts'
 import { prepareProjectContext, recallMemory } from '../home/index.ts'
 import { persona } from './persona.ts'

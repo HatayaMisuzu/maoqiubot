@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { now, one, owner } from '../db/index.ts'
+import { now, one, owner } from '../db/primitives.ts'
 import type { Principal } from '../home/common.ts'
 
 export const secret=()=>randomBytes(32).toString('base64url')

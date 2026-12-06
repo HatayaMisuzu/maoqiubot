@@ -5,7 +5,7 @@ import { request as http } from 'node:http'
 import { request as https } from 'node:https'
 import { connect as tls } from 'node:tls'
 import ipaddr from 'ipaddr.js'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 
 type Address={address:string;family:number}
 type Network='public'|'api'|'lan'

@@ -1,4 +1,4 @@
-import { fail, one, required } from '../../db/index.ts'
+import { fail, one, required } from '../../db/primitives.ts'
 import {
   checkMainBotSubbotAuthorization,
   createSubbot,

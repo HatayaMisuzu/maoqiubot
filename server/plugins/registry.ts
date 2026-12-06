@@ -1,7 +1,7 @@
 import { Ajv } from 'ajv'
 import type { ValidateFunction } from 'ajv'
 import { Ajv2020 } from 'ajv/dist/2020.js'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 import type { ChatToolDefinition } from '../chat/provider.ts'
 
 const ajv=new Ajv({strict:false,ownProperties:true,validateSchema:true})

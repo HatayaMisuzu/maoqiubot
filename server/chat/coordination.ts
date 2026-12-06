@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { fail,must,one,transaction,unpack } from '../db/index.ts'
+import { fail,must,one,transaction,unpack } from '../db/primitives.ts'
 import { prepareProjectContext } from '../home/index.ts'
 import { continueCoordinatedSubbot,delegate,getTask,getThread,latestRun,message,sendInput } from '../tasks/index.ts'
 import { canPreauthorizeFactCoordination,getSubbot,isSubbotId } from '../subbots/index.ts'

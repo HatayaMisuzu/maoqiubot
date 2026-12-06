@@ -1,4 +1,4 @@
-import { fail, one, required } from '../../db/index.ts'
+import { fail, one, required } from '../../db/primitives.ts'
 import { createThread, getThread, taskView } from '../../tasks/index.ts'
 import { listDeliverables } from '../../deliverables/index.ts'
 import { createExplicitHandoff, historyRead, historySearch, shareThread } from '../../sessions.ts'

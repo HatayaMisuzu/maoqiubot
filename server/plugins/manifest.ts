@@ -1,6 +1,6 @@
 import type { PluginManifest } from '../../contracts/plugin.ts'
 import { pluginApiVersion, workbenchFeatures } from '../../contracts/plugin.ts'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 import { declarativeTool } from './api-tool.ts'
 import { packagePath,readText,relativePath } from './files.ts'
 import { validateSchema } from './registry.ts'

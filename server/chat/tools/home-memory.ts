@@ -1,8 +1,8 @@
-import { fail, one, required } from '../../db/index.ts'
+import { fail, one, required } from '../../db/primitives.ts'
 import { offerMemory, saveUserMemory } from '../memory.ts'
 import { createSchedule, hydrateSchedule, listSchedules, updateSchedule } from '../../automation/index.ts'
 import { homeApi } from '../../home/index.ts'
-import { owner } from '../../db/index.ts'
+import { owner } from '../../db/primitives.ts'
 import { chatPolicy, define, home, idPath, isSubbot, recordForScope, scopeQuery, trail, type Core, type Tool } from './shared.ts'
 
 const DEFAULT_PROTECTED_SPACE_FIELDS = ['favorite', 'hidden', 'userNote', 'notes']

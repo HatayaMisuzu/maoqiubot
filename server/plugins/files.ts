@@ -3,7 +3,7 @@ import { lstatSync,mkdirSync,readFileSync,readdirSync,realpathSync,writeFileSync
 import { basename,dirname,join,relative,resolve,sep,win32 } from 'node:path'
 import { unzipSync } from 'fflate'
 import { parse } from 'yaml'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 
 const maxPackageBytes=8*1024*1024
 export const skillName=/^[a-z0-9]+(?:-[a-z0-9]+)*$/

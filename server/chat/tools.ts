@@ -1,4 +1,4 @@
-import { fail, one, required } from '../db/index.ts'
+import { fail, one, required } from '../db/primitives.ts'
 import type { ChatToolDefinition } from './provider.ts'
 import { parseTool, toolEntry, type RegisteredTool } from '../plugins/registry.ts'
 import { routingBots } from '../tasks/bots.ts'

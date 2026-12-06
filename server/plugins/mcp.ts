@@ -7,7 +7,7 @@ import { Client, SdkError, SdkErrorCode, StreamableHTTPClientTransport, Unauthor
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { Agent } from 'undici'
 import type { Core } from '../chat/tools.ts'
-import { fail, required } from '../db/index.ts'
+import { fail, required } from '../db/primitives.ts'
 import { homeApi } from '../home/index.ts'
 import { browserLaunchOptions, browserOrigin, browserTools, browserVersion, browserWrites, checkBrowserArgs, openBrowserMcp, resetPersistentBrowserProfile } from './browser-mcp.ts'
 import { addressAllowed, checkedAddresses, networkUrl } from './http.ts'

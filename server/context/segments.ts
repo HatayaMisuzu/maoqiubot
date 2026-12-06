@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { fail, id, now, one } from '../db/index.ts'
+import { fail, id, now, one } from '../db/primitives.ts'
 import { estimateValueTokens } from './budget.ts'
 
 export const segmentSchemaVersion = 2

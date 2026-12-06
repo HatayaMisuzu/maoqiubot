@@ -10,7 +10,7 @@ import type {
 } from '../../contracts/plugin.ts'
 import type { Core } from '../chat/tools.ts'
 import { readLocal,writeLocal } from '../chat/model-settings.ts'
-import { fail,id,required } from '../db/index.ts'
+import { fail,id,required } from '../db/primitives.ts'
 import { declarativeTool } from './api-tool.ts'
 import { fingerprint,packagePath,readText,relativePath,skillMetadata,tree,writeTree,zipTree } from './files.ts'
 import { pluginManifest } from './manifest.ts'

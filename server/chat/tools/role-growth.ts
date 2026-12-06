@@ -1,4 +1,4 @@
-import { fail } from '../../db/index.ts'
+import { fail } from '../../db/primitives.ts'
 import { readRole, roleGrowthAction } from '../../workbench/roles.ts'
 import { define, type Tool } from './shared.ts'
 

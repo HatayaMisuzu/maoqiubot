@@ -1,11 +1,26 @@
 import type {DatabaseSync} from 'node:sqlite'
-import {fail, must, now, one} from '../db/index.ts'
+import { fail, must, now, one, changed, required } from '../db/primitives.ts'
 import {selectedModel} from '../chat/model-settings.ts'
 import type {PluginHost} from '../plugins/host.ts'
 import {assertSubbotScopeAllowed, getSubbot, subbotAdapterKey} from '../subbots/index.ts'
 
 export type BotAction='direct'|'delegate'
 export type BotCategory='main'|'agent'|'api'|'subbot'
+
+export const apiBotNode='@model-api'
+export function registerApiBot(db:DatabaseSync,dir:string,body:any){
+  const modelId=required(body.modelId,'模型 ID')
+  const config=selectedModel(dir,modelId)
+  if(!config)fail('请选择已保存的外部模型配置')
+  const instanceId='api-'+modelId
+  const result=db.prepare(`INSERT OR IGNORE INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId)
+    VALUES(?,?,?,'model-api','','["run","cancel"]',?,1,'{"contextOwner":"workbench","nativeActions":[]}',?)`)
+    .run(instanceId,apiBotNode,config.model.name,now(),modelId)
+  const bot=must(db,'SELECT id,name FROM instances WHERE id=? AND nodeId=?',instanceId,apiBotNode)
+  if(result.changes)saveBotSettings(db,instanceId,{allowDelegate:false})
+  changed(db,'instance',{instanceId})
+  return bot
+}
 
 export function initBotSchema(db:DatabaseSync){
   const instanceColumns=db.prepare('PRAGMA table_info(instances)').all()

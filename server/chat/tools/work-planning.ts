@@ -1,4 +1,4 @@
-import { fail } from '../../db/index.ts'
+import { fail } from '../../db/primitives.ts'
 import { modelSettings } from '../model-settings.ts'
 import { modelHubAction, probeModelHub } from '../../workbench/model-hub.ts'
 import { nativeHubResource } from '../../workbench/native-resource.ts'

@@ -1,4 +1,4 @@
-import { fail, required } from '../../db/index.ts'
+import { fail, required } from '../../db/primitives.ts'
 import { calculate, dailyAction } from '../daily.ts'
 import {
   cancelSchedule,
@@ -22,7 +22,7 @@ import {
   stopGoal,
   updateGoal
 } from '../../goals/index.ts'
-import { one } from '../../db/index.ts'
+import { one } from '../../db/primitives.ts'
 import { stopScopeWork } from '../../tasks/stop-scope.ts'
 import { define, scopeId, type Tool } from './shared.ts'
 

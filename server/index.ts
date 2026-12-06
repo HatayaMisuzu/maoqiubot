@@ -13,7 +13,8 @@ import {
   type RuntimeErrorCategory
 } from './runtime-diagnostics.ts'
 import { route } from './api/routes.ts'
-import { probeModelHub, refreshHubEvidence } from './workbench/model-hub.ts'
+import { handleAgentModelsRoute } from './api/agent-models-routes.ts'
+import { probeModelHub, recoverInterruptedHubBackgroundCalls, refreshHubEvidence } from './workbench/model-hub.ts'
 import { nativeHubResource } from './workbench/native-resource.ts'
 import { advanceHubResearch } from './workbench/evidence-research.ts'
 import { attachNodes } from './api/nodes.ts'
@@ -21,7 +22,7 @@ import { mainWorker } from './chat/index.ts'
 import type { ChatProvider } from './chat/provider.ts'
 import { selectedModel } from './chat/model-settings.ts'
 import { discoverModels, probeCapability, probeModel } from './chat/compatible.ts'
-import { checkQueuedInput, control, createThread, getThread, homeRead, nativeSessionCatalogTarget, onTaskLifecycleEvent, sendInput } from './tasks/index.ts'
+import { checkQueuedInput, getThread, homeRead, nativeSessionCatalogTarget, onTaskLifecycleEvent } from './tasks/index.ts'
 import { stopScopeWork, type StopScopeInput } from './tasks/stop-scope.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
@@ -35,7 +36,7 @@ import type { DshMonitorDatabase } from './tasks/dsh-monitor.ts'
 import { dueReminders } from './chat/daily.ts'
 import { expireApprovals } from './chat/approval.ts'
 import type { DesktopBridge } from './chat/tools.ts'
-import { chatPolicy } from './chat/tools.ts'
+import { chatPolicy } from './chat/policy.ts'
 import { compactionWorker, handleCompactCommand } from './context/compaction.ts'
 import { indexMissingEmbeddings, rebuildHistoryIndex } from './context/index-store.ts'
 import { runRetrievalPipeline } from './context/retrieval.ts'
@@ -52,29 +53,12 @@ import { convertDocument, readDocument } from './deliverables/documents.ts'
 import { applyOptimizationProposal } from './self-improve/index.ts'
 import { adoptExperienceToSkill, revertExperienceSkill } from './self-improve/experience.ts'
 import {
-  applyInstanceBinding,
-  deleteAgentProvider,
-  discoverAgentModels,
-  listAgentInstancesOverview,
-  listAgentProviders,
-  listLegacyImports,
-  manageProviderModels,
   migratePlaintextCredentials,
-  previewLegacyMigration,
   processPendingAppliesForInstance,
   recoverInterruptedAgentApply,
-  resetAgentSelectionOrBinding,
-  resolveAgentExecutionPlan,
-  reuseLegacyImport,
-  rollbackInstanceBinding,
-  routeAgentTaskTarget,
-  runLegacyMigration,
-  saveAgentProvider,
-  selectThreadOrRunModel,
-  testAgentInstance,
-  updateInstanceDefaults,
   type AgentModelRuntimeHooks
 } from './agent-models/index.ts'
+import { runAgentInferenceProbe } from './agent-models/inference-probe.ts'
 
 const webRoot=fileURLToPath(new URL('../web-demo/',import.meta.url))
 const favicon=fileURLToPath(new URL('../desktop/icon.ico',import.meta.url))
@@ -157,7 +141,7 @@ export function startServer(opts:{
   const hostLock=acquireHostLock(dataDir,host,port)
   let db:ReturnType<typeof openDatabase>
   try{db=openDatabase(dataDir)}catch(e){hostLock.release();throw e}
-  db.exec("UPDATE model_hub_background_calls SET outcome='failed_or_uncertain' WHERE outcome='submitted'")
+  recoverInterruptedHubBackgroundCalls(db)
   let closing=false
   const diagnostics=createRuntimeDiagnostics(dataDir,{
     installProcessMonitor:opts.installProcessMonitor===true,
@@ -195,20 +179,7 @@ export function startServer(opts:{
     notify:opts.desktop?.notify,
     plugins,
     providerOverride:opts.chatProvider,
-    onGoalWake:(goalId,triggerKey,payload)=>{
-      const g=one(db,'SELECT status,maintenancePolicy FROM goals WHERE id=?',goalId)
-      const mp=g?.maintenancePolicy?JSON.parse(String(g.maintenancePolicy)):null
-      if(mp?.enabled||g?.status==='running'){
-        const enq=goals.enqueueGoalEvent(goalId,{
-          source:'schedule',
-          eventType:String((payload?.event as any)?.event?.type||'schedule_wake'),
-          eventId:String((payload?.event as any)?.event?.eventId||triggerKey),
-          payload
-        })
-        return Boolean(enq?.queued)
-      }
-      return Boolean(goals.wakeGoal(goalId,triggerKey,'schedule',payload))
-    },
+    onGoalWake:(goalId,triggerKey,payload)=>goals.handleScheduleWake(goalId,triggerKey,payload),
     onSystemJobQueued:triggerSystemTurns
   })
   const unsubscribeTaskEvents=onTaskLifecycleEvent(db,event=>{
@@ -239,22 +210,7 @@ export function startServer(opts:{
           .catch(()=>{})
       }
     }
-    if(event.projectId){
-      const subscribers=db.prepare("SELECT id,maintenancePolicy FROM goals WHERE projectId=? AND maintenancePolicy IS NOT NULL AND status NOT IN ('completed','cancelled','paused','budget_paused')").all(event.projectId) as any[]
-      for(const sub of subscribers){
-        try{
-          const mp=JSON.parse(String(sub.maintenancePolicy))
-          if(mp?.enabled&&Array.isArray(mp.eventSubscriptions)&&mp.eventSubscriptions.includes(event.type)){
-            goals.enqueueGoalEvent(String(sub.id),{
-              source:'host',
-              eventType:event.type,
-              eventId:event.eventKey,
-              payload:{taskId:event.taskId,runId:event.runId,kind:event.kind,status:event.status,summary:event.summary}
-            })
-          }
-        }catch{}
-      }
-    }
+    goals.onHostLifecycleEvent(event)
   })
   let ticket=secret(), ticketExpires=Date.now()+5*60000
   const sessions=new Set<string>()
@@ -280,102 +236,10 @@ export function startServer(opts:{
     pauseInstanceDispatch: (instanceIds: string[], paused: boolean) => nodes.pauseInstanceDispatch(instanceIds, paused),
     syncDesktopInstanceMode: opts.desktop?.syncInstanceMode,
     legacyRoots: opts.desktop?.legacyAgentManagerRoots,
-    runInferenceProbe: async ({ instanceId, providerId, modelId, reasoningEffort }) => {
-      const inst = one(db, 'SELECT * FROM instances WHERE id=?', instanceId)
-      if (!inst || !inst.online) {
-        return { ok: false, errorCode: 'INSTANCE_OFFLINE', message: '实例当前离线，无法执行真实推理探测。' }
-      }
-      let probeThread: any = null
-      let probeRunId: string | null = null
-      try {
-        probeThread = transaction(db, () =>
-          createThread(db, dataDir, {
-            instanceId,
-            projectId: null,
-            title: '[探测] 模型推理验证',
-            source: 'direct',
-            ...(modelId ? { modelId, allowManualModel: true } : {}),
-            ...(reasoningEffort ? { reasoningEffort } : {}),
-            ...(providerId ? { providerId } : {}),
-            selectionScope: 'run'
-          })
-        )
-        const dispatched = transaction(db, () =>
-          sendInput(db, dataDir, probeThread, {
-            text: '请仅回复 OK，不要调用任何工具、不要修改任何文件或执行命令。'
-          })
-        )
-        probeRunId = String((dispatched as any).runId || '')
-        if (!probeRunId) {
-          return { ok: false, errorCode: 'PROBE_DISPATCH_FAILED', message: '探测任务未能建立运行回执。' }
-        }
-        nodes.flush()
-        broadcast()
-
-        const deadline = Date.now() + 30_000
-        let finalStatus = 'queued'
-        while (Date.now() < deadline && db.isOpen) {
-          const row = one(db, 'SELECT status FROM runs WHERE id=?', probeRunId)
-          finalStatus = String(row?.status || 'failed')
-          if (['completed', 'failed', 'cancelled', 'blocked', 'uncertain'].includes(finalStatus)) break
-          await new Promise(r => setTimeout(r, 80))
-        }
-
-        if (!['completed', 'failed', 'cancelled', 'blocked', 'uncertain'].includes(finalStatus)) {
-          try {
-            transaction(db, () => control(db, dataDir, probeRunId!, { kind: 'cancel' }))
-            nodes.flush()
-          } catch {}
-          return { ok: false, errorCode: 'PROBE_TIMEOUT', message: '真实推理探测等待超时（30 秒），已尝试取消本次探测。' }
-        }
-
-        const tm = one(db, 'SELECT current,currentEffort,effectiveSource FROM thread_models WHERE threadId=?', probeThread.id)
-        const errMsg = one(db, "SELECT text FROM messages WHERE threadId=? AND kind='error' ORDER BY rowid DESC LIMIT 1", probeThread.id)
-        const replyMsg = one(db, "SELECT text FROM messages WHERE threadId=? AND role='assistant' AND kind='text' ORDER BY rowid DESC LIMIT 1", probeThread.id)
-        const effectiveModel = tm?.current ? String(tm.current) : null
-        const effectiveEffort = tm?.currentEffort ? String(tm.currentEffort) : null
-        const source = tm?.effectiveSource ? String(tm.effectiveSource) : null
-        const rerouted = source === 'rerouted' || Boolean(effectiveModel && modelId && effectiveModel !== modelId)
-        const modelConfirmed = Boolean(effectiveModel && (source === 'native_confirmed' || source === 'model_confirmed' || source === 'rerouted'))
-        const effortConfirmed = Boolean(reasoningEffort && effectiveEffort === reasoningEffort && (source === 'native_confirmed' || source === 'effort_confirmed'))
-
-        if (finalStatus !== 'completed') {
-          return {
-            ok: false,
-            errorCode: `PROBE_${finalStatus.toUpperCase()}`,
-            message: errMsg?.text ? String(errMsg.text) : `探测运行终态为 ${finalStatus}。`,
-            effectiveModel,
-            effectiveEffort,
-            providerConfirmed: false,
-            modelConfirmed,
-            effortConfirmed,
-            rerouted
-          }
-        }
-        return {
-          ok: true,
-          message: `真实 Agent 推理探测完成${replyMsg?.text ? `（回执摘要：${String(replyMsg.text).slice(0, 60)}）` : ''}。`,
-          effectiveModel,
-          effectiveEffort,
-          providerConfirmed: true,
-          modelConfirmed,
-          effortConfirmed,
-          rerouted
-        }
-      } catch (e) {
-        return {
-          ok: false,
-          errorCode: 'PROBE_ERROR',
-          message: `真实推理探测失败：${(e as Error).message}`
-        }
-      } finally {
-        if (probeThread?.id && db.isOpen) {
-          try {
-            db.prepare("UPDATE threads SET state='archived' WHERE id=?").run(probeThread.id)
-          } catch {}
-        }
-      }
-    }
+    runInferenceProbe: input => runAgentInferenceProbe(db, dataDir, input, {
+      flushNodes: () => nodes.flush(),
+      broadcast
+    })
   }
   const toolServices={desktop:opts.desktop,agentModelHooks,listSessions:(inst:any,cursor:string|null,projectId:string|null)=>nodes.listSessions(inst,cursor,projectId),
     readUsage:(instanceId:string)=>nodes.readUsage(instanceId),
@@ -693,6 +557,7 @@ export function startServer(opts:{
         const targetThread=one(db,'SELECT * FROM threads WHERE id=?',threadMsgMatch[1])
         if(targetThread&&isInternalBotInstance(db,String(targetThread.instanceId))){
           if(!principal.owner||!isLocal(req))fail('上下文压缩命令限本机所有者',403)
+          if(['deleted','purged'].includes(String(targetThread.state)))fail('会话已移出工作台；可在最近删除查看可恢复的会话',410)
           await plugins.ready
           const ctrl=new AbortController()
           res.once('close',()=>{if(!res.writableEnded)ctrl.abort()})
@@ -716,155 +581,9 @@ export function startServer(opts:{
       }
       if(path.startsWith('/agent-models/')){
         if(!principal.owner||!isLocal(req))fail('外接 Agent 模型与供应商管理限本机所有者',403)
-        if(method==='GET'&&path==='/agent-models/overview'){
-          return json(res,200,listAgentInstancesOverview(db,dataDir))
-        }
-        if(method==='GET'&&path==='/agent-models/providers'){
-          return json(res,200,{items:listAgentProviders(db,dataDir)})
-        }
-        if(method==='POST'&&path==='/agent-models/providers'){
-          const saved=saveAgentProvider(db,dataDir,b)
-          broadcast()
-          return json(res,200,saved)
-        }
-        const provDeleteMatch=path.match(/^\/agent-models\/providers\/([\w.-]{1,64})$/)
-        if(method==='DELETE'&&provDeleteMatch){
-          const out=deleteAgentProvider(db,dataDir,provDeleteMatch[1])
-          broadcast()
-          return json(res,200,out)
-        }
-        const provModelsMatch=path.match(/^\/agent-models\/providers\/([\w.-]{1,64})\/models$/)
-        if(method==='POST'&&provModelsMatch){
-          const action=String(b.action||'add') as 'add'|'remove'|'disable'|'enable'|'replace'
-          if(!['add','remove','disable','enable','replace'].includes(action))fail('无效的模型列表操作')
-          const out=manageProviderModels(db,dataDir,provModelsMatch[1],action,b)
-          broadcast()
-          return json(res,200,{provider:out})
-        }
-        if(method==='POST'&&path==='/agent-models/discover'){
-          const out=await discoverAgentModels(db,dataDir,{
-            instanceId:typeof b.instanceId==='string'&&b.instanceId?b.instanceId:undefined,
-            providerId:typeof b.providerId==='string'&&b.providerId?b.providerId:undefined
-          },agentModelHooks)
-          broadcast()
-          return json(res,200,out)
-        }
-        if(method==='GET'&&path==='/agent-models/legacy-imports'){
-          const kind=url.searchParams.get('kind')
-          const validKind=kind==='mcp'||kind==='skill'||kind==='prompt'?kind:undefined
-          return json(res,200,{items:listLegacyImports(db,validKind)})
-        }
-        const legacyReuseMatch=path.match(/^\/agent-models\/legacy-imports\/([\w-]{1,64})\/reuse$/)
-        if(method==='POST'&&legacyReuseMatch){
-          const action=String(b.action||'export') as 'enable'|'disable'|'apply_native'|'export'
-          if(!['enable','disable','apply_native','export'].includes(action))fail('无效的历史条目操作')
-          const out=reuseLegacyImport(db,dataDir,{
-            id:legacyReuseMatch[1],
-            action,
-            targetInstanceId:typeof b.targetInstanceId==='string'&&b.targetInstanceId?b.targetInstanceId:null
-          })
-          broadcast()
-          return json(res,200,out)
-        }
-        if(method==='POST'&&path==='/agent-models/route'){
-          const allLocal=db.prepare("SELECT id FROM instances WHERE id!='main' AND adapterKey IN ('codex','dsh','hermes')").all().map((r:any)=>String(r.id))
-          const out=await routeAgentTaskTarget(db,dataDir,{
-            allowedInstanceIds:allLocal,
-            adapterKey:b.adapterKey==='codex'||b.adapterKey==='dsh'||b.adapterKey==='hermes'?b.adapterKey:null,
-            providerId:typeof b.providerId==='string'&&b.providerId?b.providerId:null,
-            modelId:typeof b.modelId==='string'&&b.modelId?b.modelId:null,
-            reasoningEffort:typeof b.reasoningEffort==='string'&&b.reasoningEffort?b.reasoningEffort:null,
-            preferredInstanceId:typeof b.preferredInstanceId==='string'&&b.preferredInstanceId?b.preferredInstanceId:null,
-            allowLocalSwitch:b.allowLocalSwitch!==false
-          },agentModelHooks)
-          broadcast()
-          return json(res,200,out)
-        }
-        if(method==='GET'&&path==='/agent-models/migration/preview'){
-          const custom=url.searchParams.get('root')
-          return json(res,200,previewLegacyMigration(db,dataDir,custom?[custom]:undefined,agentModelHooks))
-        }
-        if(method==='POST'&&path==='/agent-models/migration/import'){
-          const roots=Array.isArray(b.roots)?b.roots.filter((x:unknown):x is string=>typeof x==='string'&&x.trim().length>0):undefined
-          const selectedFingerprints=Array.isArray(b.selectedFingerprints)?b.selectedFingerprints.filter((x:unknown):x is string=>typeof x==='string'):undefined
-          const out=runLegacyMigration(db,dataDir,{roots,selectedFingerprints},agentModelHooks)
-          broadcast()
-          return json(res,200,out)
-        }
-        const instMatch=path.match(/^\/agent-models\/instances\/([\w-]{1,128})(?:\/(resolve|defaults|select|apply|rollback|reset|test))?$/)
-        if(instMatch){
-          const [,instanceId,subAction]=instMatch
-          if(method==='GET'&&!subAction){
-            return json(res,200,resolveAgentExecutionPlan(db,dataDir,{instanceId,threadId:url.searchParams.get('threadId')||null}))
-          }
-          if(method==='POST'&&subAction==='resolve'){
-            return json(res,200,resolveAgentExecutionPlan(db,dataDir,{
-              instanceId,
-              threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
-              requestedProviderId:typeof b.providerId==='string'&&b.providerId?b.providerId:null,
-              requestedModelId:typeof b.modelId==='string'&&b.modelId?b.modelId:null,
-              requestedEffort:typeof b.reasoningEffort==='string'&&b.reasoningEffort?b.reasoningEffort:null
-            }))
-          }
-          if(method==='POST'&&subAction==='defaults'){
-            const out=updateInstanceDefaults(db,dataDir,{
-              instanceId,
-              adapterKey:b.adapterKey,
-              providerId:b.providerId!==undefined?(b.providerId||null):undefined,
-              defaultModel:b.defaultModel!==undefined?(b.defaultModel||null):undefined,
-              defaultEffort:b.defaultEffort!==undefined?(b.defaultEffort||null):undefined
-            })
-            broadcast()
-            return json(res,200,out)
-          }
-          if(method==='POST'&&subAction==='select'){
-            const out=selectThreadOrRunModel(db,dataDir,{
-              instanceId,
-              threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
-              providerId:b.providerId!==undefined?(b.providerId||null):undefined,
-              modelId:b.modelId!==undefined?(b.modelId||null):undefined,
-              reasoningEffort:b.reasoningEffort!==undefined?(b.reasoningEffort||null):undefined,
-              scope:b.scope==='thread'?'thread':'run'
-            })
-            broadcast()
-            return json(res,200,out)
-          }
-          if(method==='POST'&&subAction==='apply'){
-            const out=await applyInstanceBinding(db,dataDir,instanceId,agentModelHooks)
-            broadcast()
-            return json(res,200,out)
-          }
-          if(method==='POST'&&subAction==='rollback'){
-            const out=await rollbackInstanceBinding(db,dataDir,instanceId,agentModelHooks)
-            broadcast()
-            return json(res,200,out)
-          }
-          if(method==='POST'&&subAction==='reset'){
-            const out=resetAgentSelectionOrBinding(db,dataDir,{
-              instanceId,
-              threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
-              scope:b.scope==='instance'?'instance':'thread'
-            })
-            broadcast()
-            return json(res,200,out)
-          }
-          if(method==='POST'&&subAction==='test'){
-            const kind=['config','handshake','discover','inference'].includes(String(b.kind))
-              ? (String(b.kind) as 'config'|'handshake'|'discover'|'inference')
-              : 'config'
-            const out=await testAgentInstance(db,dataDir,{
-              instanceId,
-              kind,
-              threadId:typeof b.threadId==='string'&&b.threadId?b.threadId:null,
-              providerId:typeof b.providerId==='string'&&b.providerId?b.providerId:null,
-              modelId:typeof b.modelId==='string'&&b.modelId?b.modelId:null,
-              reasoningEffort:typeof b.reasoningEffort==='string'&&b.reasoningEffort?b.reasoningEffort:null
-            },agentModelHooks)
-            broadcast()
-            return json(res,200,out)
-          }
-        }
-        fail('未知的 Agent 模型管理接口',404)
+        return json(res,200,await handleAgentModelsRoute({
+          db,dataDir,method,path,query:url.searchParams,body:b,hooks:agentModelHooks,broadcast
+        }))
       }
       if(method==='GET'&&nativeHistory){
         if(!principal.owner||!isLocal(req))fail('原生消息限本机所有者读取',403)
@@ -943,7 +662,7 @@ export function startServer(opts:{
       }
       json(res,200,result)
       if(method!=='GET'){
-        if(path==='/chat/cancel'){chat.abort(result.jobId);subbots.abort(result.jobId)}
+        if(path==='/chat/cancel'){chat.abort(result.jobId);subbots.abort(result.jobId);systemTurns.abort(result.jobId)}
         const subbotMutMatch=path.match(/^\/subbots\/([\w-]{1,128})(?:\/lifecycle)?$/)
         if(subbotMutMatch){
           subbots.abortSubbot(subbotMutMatch[1],'小毛球状态或权限已变更，已立即中止进行中的执行')

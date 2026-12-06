@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, inTransaction, now, one } from '../db/index.ts'
+import { changed, fail, inTransaction, now, one } from '../db/primitives.ts'
 import { cancelSchedule, pauseSchedule } from '../automation/index.ts'
 import { pauseGoal, stopGoal } from '../goals/index.ts'
 import { onTaskStatusChangedForDependencies } from '../subbots/teams.ts'

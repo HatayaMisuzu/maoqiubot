@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, inTransaction, now, one, unpack } from '../db/index.ts'
+import { changed, fail, inTransaction, now, one, unpack } from '../db/primitives.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import type { Core } from '../chat/tools/shared.ts'
 import { canonicalizeOfferUrl } from '../home/spaces.ts'

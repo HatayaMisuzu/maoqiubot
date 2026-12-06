@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed,fail,id,must,required,transaction } from '../db/index.ts'
+import { changed,fail,id,must,required,transaction } from '../db/primitives.ts'
 import { message } from '../tasks/index.ts'
 
 type Fraction={n:bigint;d:bigint}

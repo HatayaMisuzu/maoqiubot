@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node
 import { basename, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { DatabaseSync as DbType } from 'node:sqlite'
-import { changed, fail } from '../db/index.ts'
+import { changed, fail } from '../db/primitives.ts'
 import {
   fingerprintCredential,
   listAgentProviders,

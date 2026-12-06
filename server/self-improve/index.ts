@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, inTransaction, must, now, one, required } from '../db/index.ts'
-import { chatPolicy, saveChatPolicy } from '../chat/tools.ts'
+import { changed, fail, id, inTransaction, must, now, one, required } from '../db/primitives.ts'
+import { chatPolicy, saveChatPolicy } from '../chat/policy.ts'
 import { modelSettings, updateModelSettings } from '../chat/model-settings.ts'
 import { persona, savePersona } from '../chat/persona.ts'
 import { contextSettings, saveContextSettings } from '../context/settings.ts'

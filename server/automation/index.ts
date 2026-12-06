@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
-import { changed, fail, id, inTransaction, must, now, one, required, transaction, unpack } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, now, one, required, transaction, unpack } from '../db/primitives.ts'
 import { createThread, getThread, message } from '../tasks/index.ts'
 import { listDaily } from '../chat/daily.ts'
 import type { ChatProvider } from '../chat/provider.ts'

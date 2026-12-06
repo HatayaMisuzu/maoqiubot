@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { fail, now, one } from '../db/index.ts'
+import { fail, now, one } from '../db/primitives.ts'
 import type { ModelConfig } from '../chat/model-settings.ts'
 import type { ChatAttachment, ChatToolDefinition, ToolExchange } from '../chat/provider.ts'
 import type { PluginHost } from '../plugins/host.ts'

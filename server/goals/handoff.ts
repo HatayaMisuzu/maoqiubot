@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { id, now, one, unpack } from '../db/index.ts'
+import { id, now, one, unpack } from '../db/primitives.ts'
 import type { AcceptanceResult } from './evidence.ts'
 
 export type VerifiedAchievement = {

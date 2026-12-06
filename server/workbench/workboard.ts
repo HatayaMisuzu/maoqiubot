@@ -1,9 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/index.ts'
+import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/primitives.ts'
 import { control, delegate, getThread, handoffTask, reviewDelivery } from '../tasks/index.ts'
-import { pauseGoal, resumeGoal, stopGoal } from '../goals/index.ts'
+import { isPausableGoalStatus, isStoppableGoalStatus, pauseGoal, resumeGoal, stopGoal } from '../goals/index.ts'
 import { checkDelivery } from '../chat/delivery.ts'
-import { chatPolicy } from '../chat/tools/shared.ts'
+import { chatPolicy } from '../chat/policy.ts'
 import { modelSettings, selectedModel } from '../chat/model-settings.ts'
 import { compatibleProvider } from '../chat/compatible.ts'
 import { apiResponseUsage } from '../db/bot-usage.ts'
@@ -303,10 +303,10 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
       [input.action as 'pause' | 'resume' | 'cancel' | 'archive'] ?? existing?.disposition ?? 'open'
     if (existing?.goalId) {
       const goal = must(db, 'SELECT status,revision FROM goals WHERE id=?', existing.goalId)
-      if (input.action === 'pause' && ['active', 'running', 'waiting', 'waiting_event', 'waiting_time'].includes(goal.status))
+      if (input.action === 'pause' && isPausableGoalStatus(goal.status))
         pauseGoal(db, existing.goalId, goal.revision, '用户暂停任务板事项')
       if (input.action === 'resume' && goal.status === 'paused') resumeGoal(db, existing.goalId, goal.revision, Date.now(), { dir, plugins })
-      if (input.action === 'cancel' && !['completed', 'stopped', 'cancelled'].includes(goal.status))
+      if (input.action === 'cancel' && isStoppableGoalStatus(goal.status))
         stopGoal(db, existing.goalId, goal.revision, '用户取消任务板事项')
     }
     if (existing?.taskId && (input.action === 'cancel' || input.action === 'revoke' && existing.authorized)) {
@@ -506,11 +506,7 @@ function verifyRoutine(db: DatabaseSync, dir: string, plugins: PluginHost, item:
   const checks = evaluateWorkAcceptance(db, dir, task, run, item.details.criteria, item.details.acceptanceChecks ?? [])
     .map(check => semantic.find(review => review.criterion === check.criterion) ?? check)
   const review = () => {
-    reviewDelivery(db, String(task.id), { runId: run.id, checks }, 'host')
-    db.prepare(`UPDATE messages SET data=json_set(data,'$.workboardScope',?) WHERE id=(
-      SELECT id FROM messages WHERE taskId=? AND threadId=? AND kind='review' AND role='system'
-      AND json_extract(data,'$.runId')=? AND json_extract(data,'$.source')='host' ORDER BY rowid DESC LIMIT 1)`)
-      .run(workAcceptanceScope(item.details), task.id, task.workThreadId, run.id)
+    reviewDelivery(db, String(task.id), { runId: run.id, checks }, 'host', { workboardScope: workAcceptanceScope(item.details) })
   }
   if (!checks.length || checks.some(c => !c.met)) {
     if (item.details.automation?.recover && checks.length) {

@@ -1,4 +1,4 @@
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 import type { ModelConfig } from './model-settings.ts'
 import type { ChatAttachment, ChatToolDefinition, ToolCall, ToolExchange } from './provider.ts'
 

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { fail } from '../db/index.ts'
+import { fail } from '../db/primitives.ts'
 import type { ModelConfig } from './model-settings.ts'
 import type { ChatProvider, Generation } from './provider.ts'
 import { webResearchInstruction } from './provider.ts'

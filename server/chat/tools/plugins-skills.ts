@@ -1,4 +1,4 @@
-import { fail } from '../../db/index.ts'
+import { fail } from '../../db/primitives.ts'
 import { readText, relativePath } from '../../plugins/files.ts'
 import { canShareScope, define, home, isSubbot, type Tool } from './shared.ts'
 

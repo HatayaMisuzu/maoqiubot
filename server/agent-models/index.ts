@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { fail, now, one, transaction } from '../db/index.ts'
+import { changed, fail, now, one, transaction } from '../db/primitives.ts'
 import { importCcSwitchMigration, previewCcSwitchMigration } from './migration.ts'
 import {
   applyCodexNativeProviderConfig,
@@ -641,8 +641,9 @@ export function selectThreadOrRunModel(
 
   const scope = input.scope ?? 'run'
   if (input.threadId) {
-    const thread = one(db, 'SELECT id, instanceId FROM threads WHERE id=?', input.threadId)
+    const thread = one(db, 'SELECT id, instanceId, state FROM threads WHERE id=?', input.threadId)
     if (!thread) fail('话题不存在', 404)
+    if (['deleted', 'purged'].includes(String(thread.state))) fail('会话已移出工作台，无法修改模型选择', 410)
     if (thread.instanceId !== input.instanceId) fail('话题与目标实例不匹配', 409)
     setThreadModelSelection(db, input.threadId, {
       providerId: input.providerId !== undefined ? input.providerId : undefined,
@@ -650,6 +651,7 @@ export function selectThreadOrRunModel(
       reasoningEffort: input.reasoningEffort !== undefined ? input.reasoningEffort : undefined,
       scope
     })
+    changed(db, 'model', { threadId: input.threadId })
     return {
       scope,
       persisted: true,

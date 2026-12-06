@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename } from 'node:path'
-import { fail, required } from '../../db/index.ts'
+import { fail, required } from '../../db/primitives.ts'
 
 const execFileAsync = promisify(execFile)
 import { allowedRoot, localFiles } from '../files.ts'
