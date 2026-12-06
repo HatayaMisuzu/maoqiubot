@@ -1,7 +1,7 @@
 {
   "id": "repo-workbench",
   "name": "仓库与工程工作台",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "hostApi": 1,
   "description": "SDK v1 可选插件；发行版审查的受控后端、明确权限与真实能力状态。按当前主体授权目录调用 GitWorkbench 的 status/diff/log/branches/remotes。只读；拒绝危险 Git 配置、真实 hooks 及涉及受保护文件的 diff；不推送。",
   "entry": "index.mjs",

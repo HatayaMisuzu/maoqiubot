@@ -66,6 +66,7 @@ type Need = {
   maxCalls?: number, allowPaid?: boolean
   previousRunId?: string
   allowedInstances?: ReadonlySet<string>
+  excludedRoutes?: ReadonlySet<string>
   requiredTools?: string[]
 }
 
@@ -115,6 +116,17 @@ function publicBinding(config: ModelConfig | undefined): string | null {
     contextWindow, inputChars, outputTokens, sharePersonal, shareProject, shareAttachments])).digest('hex')
 }
 
+export function assertSeparateWorkApi(dir: string, config: NonNullable<ReturnType<typeof selectedModel>>) {
+  const activeId = modelSettings(dir).activeId
+  if (config.model.id === activeId) fail('工作模型与当前主聊使用同一配置', 409)
+  if (activeId === 'codex' || activeId.startsWith('plugin:')) return
+  let main: ReturnType<typeof selectedModel>
+  try { main = selectedModel(dir, activeId) }
+  catch (error) { if ((error as { status?: number }).status) return; throw error }
+  if (config.apiKey && main?.apiKey === config.apiKey && new URL(main.model.baseUrl).origin === new URL(config.model.baseUrl).origin)
+    fail('工作 API 与主聊在同一服务入口使用同一凭据，请改用已授权的独立工作资源', 409)
+}
+
 export function resolveHubBinding(db: DatabaseSync, dir: string, route: RouteRow, checkScope = true, plugins?: PluginHost) {
   const d = route.details
   const inst = must(db, 'SELECT id,adapterKey,profileId,online,capabilities FROM instances WHERE id=?', d.instanceId)
@@ -132,6 +144,7 @@ export function resolveHubBinding(db: DatabaseSync, dir: string, route: RouteRow
       fail('工作模型引用与主聊或无法隔离的运行层冲突', 409)
     const cfg = selectedModel(dir, d.modelRef)
     if (!cfg || cfg.model.model !== d.modelVersion || d.providerId || d.effort) fail('工作 API 模型和版本与宿主设置不匹配', 409)
+    assertSeparateWorkApi(dir, cfg)
     if (adapter === 'subbot' && !resolveSubbotModel(dir, { modelMode: 'explicit', modelId: d.modelRef }, plugins).available)
       fail('小毛球工作配置不可用', 409)
     if (route.projectId ? !cfg.model.shareProject : !cfg.model.sharePersonal) fail('模型未获本任务范围的数据共享授权', 403)
@@ -147,7 +160,7 @@ export function resolveHubBinding(db: DatabaseSync, dir: string, route: RouteRow
   // A native client can have an independent subscription. Its locally inherited
   // Codex login cannot establish separation from a Codex main chat.
   if (adapter === 'codex' && modelSettings(dir).activeId === 'codex' && provider.authMode !== 'api_key')
-    fail('此原生 Codex 组合无法确认与主聊凭据独立', 409)
+    fail('此原生 Codex 组合继承本机登录，宿主无法核对其权益与主聊的关系。请在 Agent 设置选择实际生效的独立 API 供应商，或选用其他工作资源', 409)
   const binding = JSON.stringify([adapter, plan.providerId, plan.modelId, plan.reasoningEffort, plan.expectedProviderKey,
     plan.appliedVersion, provider.baseUrl, provider.protocol, provider.updatedAt])
   return { adapter, binding, config: null, params: {
@@ -248,6 +261,11 @@ function freshEvidence(route: Route, binding: string, at: number) {
   })
 }
 
+function authenticationRefusal(route: Route, binding: string) {
+  return route.evidence.find(e => e.kind === 'local' && e.capability === 'text' && e.result === 'fail' &&
+    e.version === route.modelVersion && e.binding === binding && /^上游认证拒绝 HTTP (401|403)$/.test(e.conditions))
+}
+
 function routingConfiguration(route: Route) {
   const { evidence, name, recheckHours, research, ...settings } = route
   return JSON.stringify(settings)
@@ -258,7 +276,7 @@ export function chooseModelHubRoute(db: DatabaseSync, dir: string, need: Need, a
   const rows = db.prepare('SELECT * FROM model_hub_routes WHERE projectId IS ? ORDER BY id').all(need.projectId)
   for (const raw of rows) {
     const route: RouteRow = unpack(raw, ['details']), d = route.details
-    if (need.routeId && need.routeId !== route.id || need.instanceId && need.instanceId !== d.instanceId ||
+    if (need.excludedRoutes instanceof Set && need.excludedRoutes.has(route.id) || need.routeId && need.routeId !== route.id || need.instanceId && need.instanceId !== d.instanceId ||
         need.allowedInstances && !need.allowedInstances.has(d.instanceId)) continue
     try {
       if (!d.enabled) fail('组合已停用', 409)
@@ -270,6 +288,8 @@ export function chooseModelHubRoute(db: DatabaseSync, dir: string, need: Need, a
           one(db, `SELECT 1 FROM chat_jobs j JOIN threads t ON t.id=j.threadId
             WHERE t.instanceId=? AND j.status IN ('queued','working') LIMIT 1`, d.instanceId)) fail('实例正在处理其他工作', 409)
       const { binding, adapter, config, params } = resolveBinding(db, dir, route, true, plugins)
+      const refusal = authenticationRefusal(d, binding)
+      if (refusal) fail(refusal.conditions + '，等待授权变化后重新探测', 409)
       if (need.requiredTools?.length) {
         if (adapter !== 'subbot') fail('此任务需要宿主工具，当前执行载体无法核对这些工具的权限', 409)
         const permissions = getSubbot(db, dir, d.instanceId, plugins).permissions
@@ -357,6 +377,7 @@ export function assertHubRun(db: DatabaseSync, dir: string, runId: string, plugi
     fail('工作资源配置或授权已变化', 409)
   const { binding, config, adapter } = resolveBinding(db, dir, route, true, plugins)
   if (binding !== grant.binding) fail('实际工作模型绑定已改变，请重新核验', 409)
+  if (authenticationRefusal(route.details, binding)) fail('上游拒绝对此工作模型的认证，等待重新探测', 409)
   availableChannel(db, channel, at, false)
   return { grant, channel, config, adapter, callLimit }
 }
@@ -383,6 +404,18 @@ export function finishHubCall(db: DatabaseSync, call: ReturnType<typeof beginHub
     .run(typeof usage === 'number' && Number.isSafeInteger(usage) && usage >= 0 ? usage : null, error ? 'failed_or_uncertain' : 'responded',
       call.runId, call.ordinal)
   deferChannel(db, call.channelId, error)
+  const status = (error as { upstreamStatus?: number } | undefined)?.upstreamStatus
+  if (status !== 401 && status !== 403) return
+  inTransaction(db, () => {
+    const grant = one(db, `SELECT h.*,t.projectId FROM model_hub_runs h JOIN runs r ON r.id=h.runId
+      JOIN threads t ON t.id=r.threadId WHERE h.runId=?`, call.runId)
+    if (!grant) return
+    const route = getRoute(db, grant.routeId, grant.projectId)
+    if (JSON.parse(grant.reason).configuration !== routingConfiguration(route.details)) return
+    addHubEvidence(db, route, { kind: 'local', capability: 'text', version: route.details.modelVersion,
+      binding: grant.binding, at: now(), expiresAt: null, url: null, publishedAt: null, confidence: 'high', result: 'fail',
+      conditions: '上游认证拒绝 HTTP ' + status, conclusion: '实际工作运行 ' + call.runId })
+  })
 }
 
 function deferChannel(db: DatabaseSync, channelId: string, error?: unknown) {
@@ -463,7 +496,8 @@ export function hubBackgroundBinding(db: DatabaseSync, dir: string, plugins: Plu
       const channel = getChannel(db, route.channelId)
       if (channel.details.paid) continue
       const { config, binding } = resolveBinding(db, dir, route, true, plugins)
-      if (!config || freshEvidence(d, binding, at).some(e => e.kind === 'local' && e.result === 'fail' && e.capability === 'text')) continue
+      if (!config || authenticationRefusal(d, binding) ||
+          freshEvidence(d, binding, at).some(e => e.kind === 'local' && e.result === 'fail' && e.capability === 'text')) continue
       availableChannel(db, channel, at, true)
       const isStart = !input.sourceId || !one(db, 'SELECT 1 FROM model_hub_background_calls WHERE sourceId=? LIMIT 1', input.sourceId)
       capacity(db, channel, at, tokenReservation(config), isStart)
@@ -519,6 +553,7 @@ export async function probeModelHub(db: DatabaseSync, dir: string, plugins: Plug
   if (modelRef === modelSettings(dir).activeId) fail('探测使用独立工作模型', 409)
   const config = selectedModel(dir, modelRef)
   if (!config || !(projectId ? config.model.shareProject : config.model.sharePersonal)) fail('工作模型配置不可用或未获准在当前范围使用', 403)
+  assertSeparateWorkApi(dir, config)
   const instanceId = route?.details.instanceId ?? (details.instanceId ? str(details.instanceId, '工作实例') : 'api-' + modelRef)
   const existing = one(db, 'SELECT 1 FROM instances WHERE id=?', instanceId)
   if (existing && allowed && !allowed.has(instanceId)) fail('实例不在授权范围', 403)
@@ -549,6 +584,7 @@ export async function probeModelHub(db: DatabaseSync, dir: string, plugins: Plug
     if (!plugins.hasFeature('model-hub') || getChannel(db, channel.id).revision !== channel.revision ||
         JSON.stringify(selectedModel(dir, modelRef)) !== JSON.stringify(config) || modelSettings(dir).activeId === modelRef ||
         route && getRoute(db, route.id, projectId).revision !== route.revision) fail('探测期间资源配置或授权已变化', 409)
+    assertSeparateWorkApi(dir, config)
     checkInstance()
     const testing = channel.details.state === 'candidate' ? { ...channel, details: { ...channel.details, state: 'available' as const } } : channel
     return beginBackgroundCall(db, testing, config.model, sourceId, 'probe', null, at)
@@ -580,12 +616,15 @@ export async function probeModelHub(db: DatabaseSync, dir: string, plugins: Plug
     if (getChannel(db, channel.id).revision !== channel.revision || JSON.stringify(selectedModel(dir, modelRef)) !== JSON.stringify(config) ||
         modelSettings(dir).activeId === modelRef || route && getRoute(db, route.id, projectId).revision !== route.revision)
       fail('探测期间配置或授权已变化，请重新核验', 409)
+    assertSeparateWorkApi(dir, config)
     checkInstance()
     const reported = result?.reportedModel ?? null
     const ok = result?.ok === true && (reported === null || reported === config.model.model)
+    const status = (error as { upstreamStatus?: number } | undefined)?.upstreamStatus
+    const refusal = status === 401 || status === 403 ? '上游认证拒绝 HTTP ' + status : null
     const outcome = { ok, reportedModel: reported, requestedModel: config.model.model,
       identity: reported === null ? 'unreported' : reported === config.model.model ? 'upstream_reported' : 'mismatch',
-      probeId: sourceId, reason: ok ? null : error ? '工作端点请求失败' : '响应或上游报告的模型与探测条件不符' }
+      probeId: sourceId, reason: ok ? null : refusal ?? (error ? '工作端点请求失败' : '响应或上游报告的模型与探测条件不符') }
     if (!ok && provisioning) return outcome
     if (provisioning && !existing) {
       if (one(db, 'SELECT 1 FROM instances WHERE id=?', instanceId)) fail('工作实例刚刚被创建，请核对原配置', 409)
@@ -597,8 +636,9 @@ export async function probeModelHub(db: DatabaseSync, dir: string, plugins: Plug
       allowed && !existing ? new Set([...allowed, instanceId]) : allowed) as RouteRow
     const binding = resolveBinding(db, dir, saved, true, plugins).binding
     const verified = addEvidence(db, saved, {
-      kind: 'local', at: new Date(at).toISOString(), url: null, publishedAt: null, expiresAt: null, capability, version: saved.details.modelVersion,
-      conditions: '持有凭据引用的实际端点 · 固定响应专项检查', confidence: reported === config.model.model ? 'high' : 'medium',
+      kind: 'local', at: new Date(at).toISOString(), url: null, publishedAt: null, expiresAt: null,
+      capability: refusal ? 'text' : capability, version: saved.details.modelVersion,
+      conditions: refusal ?? '持有凭据引用的实际端点 · 固定响应专项检查', confidence: reported === config.model.model || refusal ? 'high' : 'medium',
       result: ok ? 'pass' : 'fail', binding, conclusion: '探测 ' + sourceId + ' · 上游报告 ' + (reported ?? '未提供') + (outcome.reason ? ' · ' + outcome.reason : '')
     })
     return { ...outcome, route: verified }
@@ -615,7 +655,7 @@ export async function refreshHubEvidence(db: DatabaseSync, dir: string, plugins:
       const channel = getChannel(db, route.channelId)
       if (channel.details.state !== 'available' || channel.details.paid) continue
       const { binding, config } = resolveBinding(db, dir, route, true, plugins)
-      if (!config) continue
+      if (!config || authenticationRefusal(route.details, binding)) continue
       const previous = route.details.evidence.find(e => e.kind === 'local' && e.capability === 'text' && e.binding === binding)
       if (previous && at - Date.parse(previous.at) < route.details.recheckHours! * 3_600_000 &&
           (!previous.expiresAt || Date.parse(previous.expiresAt) > at)) continue
@@ -769,6 +809,7 @@ export function recordHubVerifiedRun(db: DatabaseSync, dir: string, runId: strin
   catch (e) { if (capability === 'tools') return null; throw e }
   if (capability === 'tools' && grant.binding !== binding) return null
   if (grant.binding !== binding) fail('运行使用的模型绑定已变化，证据不能转移到新绑定', 409)
+  if (authenticationRefusal(route.details, binding)) return null
   return addEvidence(db, route, {
     kind: 'local', at: now(), url: null, publishedAt: null, expiresAt: null, capability, version: route.details.modelVersion,
     result: 'pass', conditions: capability === 'tools' ? '宿主核对任务当次计算工具参数与精确结果' : '真实任务且交付验收通过',

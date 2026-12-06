@@ -25,7 +25,7 @@ import { checkQueuedInput, control, createThread, getThread, homeRead, nativeSes
 import { stopScopeWork, type StopScopeInput } from './tasks/stop-scope.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
-import { advanceWorkboard } from './workbench/workboard.ts'
+import { advanceSemanticReview, advanceWorkboard } from './workbench/workboard.ts'
 import { managePluginCatalog, pluginCatalog } from './plugins/catalog.ts'
 import { documentSetup } from './plugins/document-setup.ts'
 import { coordinationWorker } from './chat/coordination.ts'
@@ -1038,6 +1038,7 @@ export function startServer(opts:{
       await coordination.tick()
       archiveCompletedEphemeralSubbots(db,dataDir,plugins)
       await tickHubEvidence()
+      await advanceSemanticReview(db,dataDir,plugins,clock(),evidenceSignal.signal)
     }
     broadcast()
   }
@@ -1060,7 +1061,10 @@ export function startServer(opts:{
     runSync('dueReminders',()=>dueReminders(db,opts.desktop?.notify))
     runAsync('automation.tick',()=>automation.tick())
     runSync('goals.tick',()=>goals.tick())
-    if(opts.chat!==false)runSync('workboard.tick',()=>advanceWorkboard(db,dataDir,plugins,clock()))
+    if(opts.chat!==false){
+      runSync('workboard.tick',()=>advanceWorkboard(db,dataDir,plugins,clock()))
+      runAsync('workboard.review',()=>advanceSemanticReview(db,dataDir,plugins,clock(),evidenceSignal.signal))
+    }
     runSync('dispatchPendingBotMessages',()=>dispatchPendingBotMessages(db,dataDir,onWakeSubbot,opts.chat!==false))
     runSync('broadcast',()=>broadcast())
     if(opts.chat!==false){

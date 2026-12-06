@@ -88,7 +88,7 @@ async function fixture(t, decision, options = {}) {
   const main = await api('/threads/main')
   const save = async model => {
     const value = await api('/chat/models', { action: 'save', name: model, model, structured: true, tools: true,
-      sharePersonal: true, shareProject: true, baseUrl: 'http://127.0.0.1:' + upstream.address().port + '/v1', apiKey: 'controlled-work-key' })
+      sharePersonal: true, shareProject: true, baseUrl: 'http://127.0.0.1:' + upstream.address().port + '/v1', apiKey: 'fixture-key-' + model })
     return value.models.find(m => m.model === model).id
   }
   const mainModel = await save('main-fixture')

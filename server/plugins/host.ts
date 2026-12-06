@@ -152,7 +152,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     }
     return saved
   }
-  function hasValidBackgroundGrant(item:Entry,pkg:Package,toolName:string,c:Core):PluginBackgroundGrant|null{
+  function hasValidBackgroundGrant(item:Entry,pkg:Package,toolName:string,c:Core,write=false):PluginBackgroundGrant|null{
     const grants=item.backgroundGrants
     if(!Array.isArray(grants)||!grants.length)return null
     const nowMs=Date.now()
@@ -160,7 +160,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     for(const grant of grants){
       if(grant.digest!==pkg.digest)continue
       if(grant.expiresAt&&!(Date.parse(grant.expiresAt)>nowMs))continue
-      if(grant.projectId!==null&&grant.projectId!==projectId)continue
+      if((write||grant.projectId!==null)&&grant.projectId!==projectId)continue
       if(!grant.tools.includes(toolName))continue
       if((pkg.manifest.entry||pkg.manifest.controlledBackend)&&pkg.source!=='bundled'&&grant.allowExternalCode!==true)continue
       if(c.actor==='system'&&(grant.principalKind==='system'||grant.principalKind==='any')){
@@ -172,6 +172,10 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
       }
     }
     return null
+  }
+  function isControlledRoutineWrite(manifest:PluginManifest,toolName:string){
+    return manifest.controlledBackend===true&&controlledBackendTools(manifest.id).some(tool=>
+      tool.name===toolName&&tool.risk==='confirm'&&tool.file==='write'&&tool.routine===true&&!tool.network)
   }
   function toolAllowedForContext(pkg:Package,manifest:PluginManifest,toolName:string,toolRisk:'read'|'confirm',toolNet:'network.public'|'network.api'|undefined,c:Core):boolean{
     const liveItem=entry(manifest.id)
@@ -189,9 +193,12 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
           if(!grants?.allowedPlugins.includes('web')||!grants.allowExternalShare)return false
         }
       }else{
-        const bgGrant=hasValidBackgroundGrant(liveItem,pkg,toolName,c)
+        const write=toolRisk==='confirm'
+        const localName=toolName.slice(manifest.id.length+2)
+        if(write&&(toolNet||!isControlledRoutineWrite(manifest,localName)))return false
+        const bgGrant=hasValidBackgroundGrant(liveItem,pkg,toolName,c,write)
         if(!bgGrant||!c.principal?.backgroundAuth)return false
-        if(toolRisk!=='read'||bgGrant.autoApproveReads!==true)return false
+        if(!write&&bgGrant.autoApproveReads!==true)return false
         const permissions=c.principal.subbotPermissions
         if(c.principal.executorKind==='subbot'&&!permissions?.allowedPlugins.includes(manifest.id))return false
         if(toolNet&&(manifest.entry||!c.model||!(c.thread.projectId?c.model.shareProject:c.model.sharePersonal)||
@@ -1073,8 +1080,9 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
             :fail('请明确指定需要预授权的工具名称')
           const catalog=active.get(name)?.toolMetas??dormant.get(name)?.cache.tools??[]
           const namespace=name.replaceAll('-','_')+'__'
-          if(!tools.length||tools.some(tool=>!catalog.some(meta=>namespace+meta.name===tool&&meta.risk==='read'&&(!meta.network||!pkg.manifest.entry))))
-            fail('请选择已审查的具体只读工具；外部代码网络工具须交互执行',403)
+          if(!tools.length||tools.some(tool=>!catalog.some(meta=>namespace+meta.name===tool&&
+            (meta.risk==='read'&&(!meta.network||!pkg.manifest.entry)||!meta.network&&isControlledRoutineWrite(pkg.manifest,meta.name)))))
+            fail('请选择已审查的具体只读工具或受控新文件工具；外部写入和高风险操作须交互执行',403)
           const principalKind=['system','subbot','any'].includes(String(body.principalKind))
             ?(String(body.principalKind) as 'system'|'subbot'|'any'):'system'
           const projectId=typeof body.projectId==='string'&&body.projectId.trim()?body.projectId.trim():null

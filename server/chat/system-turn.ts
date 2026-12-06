@@ -1148,7 +1148,8 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         } else {
           progress.consecutiveEmptyOrReplay = isEmptyToolResult(toolName, res) ? progress.consecutiveEmptyOrReplay + 1 : 0
         }
-        message(db, thread.id, 'system', 'tool', `${toolName} · 自动任务已执行`, { replyTo: current.id, tool: toolName, ok: true, automation: true })
+        message(db, thread.id, 'system', 'tool', `${toolName} · 自动任务已执行`, { replyTo: current.id, tool: toolName, ok: true, automation: true,
+          ...(toolName === 'skill_read' && typeof res?.id === 'string' ? { skillId: res.id } : {}) })
         const outcome = { tool: toolName, ok: true, result: res }
         if (decision.nativeCall) exchanges.push({ call: decision.nativeCall as ToolCall, result: outcome })
         else toolResults.push(outcome)
@@ -1224,7 +1225,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         WHERE id=?
       `).run(occurrenceStatus, endIso, delegatedTaskId, delegatedRunId, effectiveSummary.slice(0, 1000), digest,
         totalUsage ? JSON.stringify(totalUsage) : null, deliveryReport ? JSON.stringify(deliveryReport) : null, modelCalls, finalError, occ.id)
-      if (roleSchedule && roleBinding) observeRoleRun(db, roleSchedule, occ.id, roleBinding, thread.id, current.id, endIso, sourceQuality)
+      if (roleSchedule && roleBinding) observeRoleRun(db, roleSchedule, occ.id, roleBinding, thread.id, current.id, endIso, sourceQuality, dir, opts.plugins)
       // If intervalMode === 'after_complete', schedule next run relative to completion time
       const nextRunUpdate = liveSchedule ? afterCompleteNextRun(liveSchedule) : null
       db.prepare(`

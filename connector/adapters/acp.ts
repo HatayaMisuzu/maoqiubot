@@ -75,6 +75,7 @@ export class Acp extends Native implements Adapter {
   private cancelBeforePrompt=new Set<string>()
   private selectingModel=new Map<string,Run>()
   private modelPermissions=new Map<string,number|string>()
+  private toolTitles=new WeakMap<Run,Map<string,string>>()
   private cacheModels(sessionId:string,state:AcpModelState){
     this.modelState.set(sessionId,state)
     const run=this.active.get(sessionId)
@@ -301,7 +302,9 @@ export class Acp extends Native implements Adapter {
         this.modelPermissions.set(p.sessionId,msg.id)
         target.emit('activity',{sessionId:target.sessionId,controlReady:true,text:'等待确认原生模型切换'})
       }
-      this.ask(target,p.toolCall?.title||this.instance.name+' 请求授权',(p.options||[]).map((x:any)=>({id:x.optionId,label:x.name})),
+      const knownTitle=run&&this.toolTitles.get(run)?.get(p.toolCall?.toolCallId)
+      const title=p.toolCall?.title||knownTitle||this.instance.name+' 请求授权'
+      this.ask(target,String(title).slice(0,500),(p.options||[]).map((x:any)=>({id:x.optionId,label:x.name})),
         async choice=>{
           if(selection && !this.modelPermissions.delete(p.sessionId))throw Error('模型切换授权已撤销')
           await this.rpc.write({id:msg.id,result:{outcome:{outcome:'selected',optionId:choice}}})
@@ -314,6 +317,11 @@ export class Acp extends Native implements Adapter {
       } else if(['tool_call','tool_call_update'].includes(u.sessionUpdate)) {
         this.confirm(run)
         this.flush(run)
+        if(typeof u.toolCallId==='string'&&typeof u.title==='string'&&u.title.trim()){
+          let titles=this.toolTitles.get(run)
+          if(!titles){titles=new Map();this.toolTitles.set(run,titles)}
+          titles.set(u.toolCallId,u.title)
+        }
         run.emit('activity',{text:u.title||u.toolCallId,itemId:u.toolCallId,status:u.status,stage:u.sessionUpdate})
       }
     } else if(msg.id!=null) this.rpc.send({id:msg.id,error:{code:-32601,message:'Unsupported client method'}})

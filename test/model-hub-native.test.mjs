@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -128,6 +129,58 @@ test('Model Hub native tool reads actual session options, registers route withou
   await until(() => f.app.db.prepare("SELECT id FROM runs WHERE id=? AND status='completed'").get(dispatched.result.runId), 'Hub-dispatched native task did not complete')
   assert.equal(f.app.db.prepare('SELECT routeId FROM model_hub_runs WHERE runId=?').get(dispatched.result.runId).routeId, result.route.id)
   assert.equal(f.calls().filter(c => c.method === 'session/prompt').length, 1)
+  assert.equal(f.app.db.prepare("SELECT count(*) n FROM runs WHERE instanceId='main'").get().n, 0)
+})
+
+test('A refused work API hands the same task to an ACP Agent, then another verified route opens a fresh native session', async t => {
+  const f = await fixture(t)
+  let requests = 0
+  const endpoint = createServer((req, res) => { requests++; req.resume(); res.writeHead(403).end('{}') })
+  endpoint.listen(0, '127.0.0.1')
+  t.after(() => { endpoint.closeAllConnections(); endpoint.close() })
+  await once(endpoint, 'listening')
+  const model = (await f.api('/chat/models', { action: 'save', name: 'Rejected fixture', model: 'refused', sharePersonal: true,
+    baseUrl: 'http://127.0.0.1:' + endpoint.address().port + '/v1', apiKey: 'fixture-key' })).models.find(m => m.model === 'refused')
+  const apiInstance = await f.api('/instances/api', { modelId: model.id })
+  await f.api(`/instances/${apiInstance.id}/settings`, { allowDelegate: true })
+  const route = await f.api('/model-hub', { action: 'route', channelId: f.channel.id, details: { name: 'Refused work',
+    enabled: true, instanceId: apiInstance.id, modelRef: model.id, modelVersion: 'refused' } })
+  const nativeRoutes = []
+  for (const modelRef of ['work-pro', 'work-mini']) nativeRoutes.push((await f.api('/model-hub', { action: 'provision_native',
+    channelId: f.channel.id, details: { instanceId: 'native', modelRef, name: modelRef } })).route)
+  const work = (b, status) => f.api('/workboard', { threadId: f.main.id, ...b }, status)
+  const criterion = '核对实物与报告'
+  let item = await work({ action: 'create', details: { title: '专业协作交接', objective: '整理核验结论', criteria: [criterion], routeId: route.id } })
+  const dispatch = await work({ action: 'dispatch', id: item.id, expectedRevision: item.revision })
+  const taskId = dispatch.result.taskId
+  const response = await until(() => f.app.db.prepare("SELECT status,detail FROM commands WHERE runId=? AND kind='run' AND status IN ('failed','done','uncertain')")
+    .get(dispatch.result.runId), '403 was not settled')
+  assert.equal(f.app.db.prepare('SELECT status FROM tasks WHERE id=?').get(taskId).status, 'failed', response.detail)
+  const choice = await f.api('/model-hub', { action: 'choose', details: { routeId: route.id } })
+  assert.equal(choice.selected, null)
+  assert.match(choice.excluded[0].reason, /403/)
+  assert.equal(requests, 1)
+  item = await work({ action: 'get', id: item.id })
+  let previous = item.run.id
+  let originalSession
+  for (const candidate of nativeRoutes) {
+    const next = await work({ action: 'continue', id: item.id, expectedRevision: item.revision, handoff: true,
+      routeId: candidate.id, runId: previous, reason: '补充独立核对依据' })
+    assert.equal(next.result.taskId, taskId)
+    assert.equal(next.result.handoff.fromRunId, previous)
+    await until(() => f.app.db.prepare("SELECT id FROM commands WHERE runId=? AND kind='run' AND status='done'").get(next.result.runId),
+      'handed-off ACP prompt did not finish')
+    const read = await f.api('/threads/' + next.result.workThreadId)
+    assert.equal(read.model.current, candidate.details.modelRef)
+    assert.ok(read.thread.sessionId)
+    if (originalSession) assert.notEqual(read.thread.sessionId, originalSession)
+    originalSession = read.thread.sessionId
+    item = await work({ action: 'get', id: item.id })
+    await work({ action: 'review', id: item.id, expectedRevision: item.revision, details: { runId: next.result.runId,
+      checks: [{ criterion, met: false, evidence: '需要进一步核对' }] } })
+    previous = next.result.runId
+  }
+  assert.equal(f.calls().filter(call => call.method === 'session/prompt').length, 2)
   assert.equal(f.app.db.prepare("SELECT count(*) n FROM runs WHERE instanceId='main'").get().n, 0)
 })
 

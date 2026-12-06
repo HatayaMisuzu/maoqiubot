@@ -77,6 +77,7 @@ test('N10/N13: 实际Goal和连续Automation由内部小毛球调用Python文件
   const calls = new Map()
   const receipts = []
   const tool = 'data_lab__query_files'
+  const exporter = 'data_lab__export_analysis'
   const provider = {
     name: 'deterministic background decisions / real Python backend',
     async generate(prompt, _attachments, wire) {
@@ -129,6 +130,15 @@ test('N10/N13: 实际Goal和连续Automation由内部小毛球调用Python文件
         priorGoalRecordId = saved.result.id
         return { action: 'propose_complete', text: '后台数据已真实查询并入库', evidence: [{ evidenceKind: 'home_record', refId: saved.result.id }] }
       }
+      const output = results.find(item => item.tool === exporter)
+      if (!output) {
+        if (!results.some(item => item.tool === 'tool_schema_read' && item.result?.name === exporter) && !wire.tools.some(item => item.name === exporter))
+          return toolDecision('tool_schema_read', { name: exporter })
+        return toolDecision(exporter, { readRoot: 0, datasets: [{ name: 'samples', path: 'samples.csv' }],
+          sql: 'SELECT sum(value) AS total_amount FROM samples', writeRoot: 0, output: `summary-${event.occurrenceId}.json` })
+      }
+      assert.equal(output.ok, true, JSON.stringify(output))
+      assert.ok(existsSync(join(workspace, `summary-${event.occurrenceId}.json`)))
       const saved = results.find(item => item.tool === 'home_collection_entries')
       if (!saved) return toolDecision('home_collection_entries', { action: 'upsert', id: collectionId,
         sourceKey: `https://fixture.invalid/data/${event.occurrenceId}`, values: { title: `实际Python文件汇总=136；运行=${event.occurrenceId}` } })
@@ -158,16 +168,16 @@ test('N10/N13: 实际Goal和连续Automation由内部小毛球调用Python文件
   const staged = await api('/chat/plugins', { action: 'stage', path: fileURLToPath(new URL('../plugins/packs/batch1/data-lab', import.meta.url)) })
   await api('/chat/plugins', { action: 'activate', id: 'data-lab', digest: staged.digest, trustCode: true })
   await api('/chat/plugins', { action: 'configure', id: 'data-lab', config: { pythonExecutable: testPython } })
-  await api('/chat/policy', { readRoots: [workspace] })
+  await api('/chat/policy', { readRoots: [workspace], writeRoots: [workspace] })
   const project = await api('/projects', { name: '真实后台文件汇总' })
   const thread = await api('/threads', { projectId: project.id, title: '后台数据维护' })
   const space = await api(`/spaces/${project.spaceId}`)
   collectionId = space.structure.collections[0].id
   await api('/chat/plugins', { action: 'grant_background', id: 'data-lab', digest: staged.digest,
-    projectId: project.id, tools: [tool], allowExternalCode: true, principalKind: 'any' })
+    projectId: project.id, tools: [tool, exporter], allowExternalCode: true, principalKind: 'any' })
   const permissions = defaultSubbotPermissions()
   const bot = await api('/subbots', { displayName: '后台文件分析员', rolePrompt: '读取实际数据并持久化结果', projectIds: [project.id],
-    permissions: { ...permissions, allowedPlugins: ['data-lab'], readRoots: [workspace], allowedTools: [...permissions.allowedTools, tool] } })
+    permissions: { ...permissions, allowedPlugins: ['data-lab'], readRoots: [workspace], writeRoots: [workspace], allowedTools: [...permissions.allowedTools, tool] } })
   const children = () => process._getActiveHandles().filter(handle => handle.constructor?.name === 'ChildProcess' && handle.exitCode === null && handle.signalCode === null).length
   const samples = []
   const sample = () => {
@@ -195,7 +205,7 @@ test('N10/N13: 实际Goal和连续Automation由内部小毛球调用Python文件
   assert.match(JSON.parse(record.snapshot).body, /合计=136/)
   const schedule = await api('/automations/schedules', { name: '后台Python持续维护', originThreadId: thread.id, executorBotId: bot.id,
     actionKind: 'agent_turn', instruction: '从已授权CSV求和并写入授权集合', triggerKind: 'interval', triggerConfig: { intervalMs: 60000 },
-    allowedTools: [tool, 'home_collection_entries'], spaceDelivery: { collectionId, allowedFields: ['title'], requireDeliveryCheck: false } })
+    allowedTools: [tool, exporter, 'home_collection_entries'], spaceDelivery: { collectionId, allowedFields: ['title'], requireDeliveryCheck: false } })
   for (let round = 0; round < 3; round++) {
     const run = await api(`/automations/schedules/${schedule.id}/run`, {})
     await until(() => app.db.prepare("SELECT 1 FROM automation_occurrences WHERE id=? AND status='completed'").get(run.occurrenceId), 'Automation真实回执')

@@ -1,5 +1,6 @@
 import { resolveAndValidateDispatch } from '../agent-models/resolver.ts'
 import type { DatabaseSync } from 'node:sqlite'
+import { relative } from 'node:path'
 import { budgetOverride } from '../chat/budget.ts'
 import type { NodeEvent, Actor, Audience, Communication, NativeCommandResult } from '../../contracts/node.ts'
 import { id, now, fail, required, changed, must, one, unpack, owner } from '../db/index.ts'
@@ -891,6 +892,63 @@ function continueTask(db:DatabaseSync,dir:string,origin:any,inst:any,projectId:s
   return {taskId:task.id,workThreadId:thread.id,runId:run.id,status:'queued',continued:true}
 }
 
+export function handoffTask(db: DatabaseSync, dir: string, input: {
+  taskId: string, runId: string, originThreadId: string, projectId: string | null, instanceId: string,
+  goal: string, routeReason: string, restrictions: string, automatic: boolean,
+  modelId?: string, providerId?: string, reasoningEffort?: string, selectionScope?: 'run'
+}) {
+  const { origin, inst, projectId } = delegationTarget(db, input)
+  const task = getTask(db, input.taskId)
+  const previousThread = getThread(db, task.workThreadId)
+  const previous = latestRun(db, previousThread.id)
+  if (task.originThreadId !== origin.id || task.projectId !== projectId || previous?.id !== input.runId ||
+      previous?.taskId !== task.id || !terminal.has(previous.status) || !['failed','blocked','cancelled','partial'].includes(task.status))
+    fail('请先结束并核对原任务运行', 409)
+  checkManualRetry(db, previous, {})
+  if (one(db, `SELECT 1 FROM runs WHERE taskId=? AND status NOT IN ('completed','failed','cancelled','blocked')`, task.id) ||
+      one(db, `SELECT 1 FROM commands WHERE taskId=? AND status IN ('queued','sent','received','uncertain','waiting')`, task.id))
+    fail('原任务仍有未结束的执行或送达待核对', 409)
+  const oldInstance = instance(db, task.instanceId)
+  const oldRoot = String(task.brief.workspaceRef ?? '')
+  if (oldRoot && (!inst.workspaceRef || oldInstance.nodeId !== inst.nodeId || relative(oldRoot, inst.workspaceRef)))
+    fail('接手执行者无法使用原任务的授权工作区', 409)
+  if (!oldRoot && inst.workspaceRef && input.automatic && !projectId)
+    fail('自动接手不能为个人任务选择新的本地工作区', 409)
+  if (input.automatic && oldRoot && previous.status !== 'completed' && one(db,
+    `SELECT 1 FROM commands WHERE runId=? AND kind='run' AND status<>'withdrawn'`, previous.id))
+    fail('原生工作区可能存在未确认变更，等待核对后接手', 409)
+  if (task.brief.materials?.length || task.brief.attachmentIds?.length)
+    fail('原任务含执行者专属资料，接手前须重新授权资料范围', 409)
+
+  const lastReview = one(db, `SELECT data FROM messages WHERE taskId=? AND threadId=? AND kind='review'
+    AND json_extract(data,'$.runId')=? ORDER BY rowid DESC LIMIT 1`, task.id, previousThread.id, previous.id)
+  const artifacts = db.prepare(`SELECT id,format,status,version FROM deliverables WHERE taskId=? AND projectId IS ?
+    ORDER BY updatedAt DESC LIMIT 20`).all(task.id, projectId)
+  const handoff = { fromRunId: previous.id, fromThreadId: previousThread.id, fromInstanceId: task.instanceId,
+    status: task.status, checks: lastReview ? JSON.parse(lastReview.data).checks.map(({ criterion, met }: any) => ({ criterion, met })) : [], artifacts }
+  const thread = createThread(db, dir, { ...input, title: task.goal.slice(0, 70), source: 'delegated' })
+  const brief = { ...task.brief, workspaceRef: oldRoot || inst.workspaceRef, handoff,
+    routing: { action: 'handoff', reason: input.routeReason } }
+  db.prepare('UPDATE tasks SET instanceId=?,workThreadId=?,brief=? WHERE id=?')
+    .run(inst.id, thread.id, JSON.stringify(brief), task.id)
+  db.prepare('UPDATE threads SET taskId=? WHERE id=?').run(task.id, thread.id)
+  db.prepare("UPDATE commands SET status='withdrawn' WHERE taskId=? AND status='held'").run(task.id)
+
+  const run = startRun(db, { ...thread, taskId: task.id })
+  const communication: Communication = { sender: input.automatic ? system : user, recipient: botAudience(inst.id),
+    type: 'task_continue', visibility: 'bot_internal', runId: run.id, taskId: task.id, threadId: thread.id, projectId }
+  const text = JSON.stringify({ taskId: task.id, goal: task.goal, next: input.goal, handoff,
+    constraints: [...brief.constraints, input.restrictions].filter(Boolean), doneWhen: brief.doneWhen,
+    workspaceRef: brief.workspaceRef,
+    recovery: '此为新的执行会话。先核对实际工作区与已有成果及副作用。保留已核实成果，勿重放已成功或结果待确认的写入与对外操作。' })
+  const mid = message(db, thread.id, 'user', 'brief', text, { handoff, priorRunId: previous.id }, [], task.id, communication)
+  enqueue(db, run, 'run', { text, communication: { ...communication, messageId: mid } }, 'queued', dir)
+  message(db, origin.id, 'assistant', 'task_card', input.goal, { handoff, runId: run.id, workThreadId: thread.id, instanceId: inst.id },
+    [], task.id, { sender: system, type: 'task_continuation' })
+  addTaskRecord(db, projectId, task.id, 'resume', input.goal, { runId: run.id, handoff, reason: input.routeReason })
+  return { taskId: task.id, workThreadId: thread.id, runId: run.id, status: 'queued', continued: true, handoff }
+}
+
 export function continueCoordinatedSubbot(db:DatabaseSync,dir:string,task:any,report:StructuredBotMessage){
   if(!isSubbotId(db,task.instanceId)||report.recipientBotId!==task.instanceId||report.taskId!==task.id||
     report.projectId!==task.projectId||report.senderKind!=='main_bot'||report.kind!=='reply')fail('协调答复与任务范围不匹配',403)
@@ -910,6 +968,8 @@ export function sendInput(db:DatabaseSync,dir:string,thread:any,b:any,sourceMess
   structured?:{id:string;sender:Actor}){
   if(one(db,'SELECT 1 FROM task_drafts WHERE threadId=?',thread.id))fail('请通过委派表单提交此草稿',409)
   if(thread.state!=='active'||thread.nativeInvalid)fail('已归档、删除或失效的话题不能继续执行',409)
+  if(thread.taskId&&one(db,'SELECT 1 FROM tasks WHERE id=? AND workThreadId<>? AND originThreadId<>?',thread.taskId,thread.id,thread.id))
+    fail('此工作会话已交接，请在当前工作会话续接',409)
   if(thread.instanceId!=='main')assertBotAllowed(db,thread.instanceId,sourceMessageId?'delegate':'direct',thread.projectId)
   projectWorkspace(db,thread.projectId,thread.instanceId)
   const target=thread.instanceId==='main'?undefined:instance(db,thread.instanceId)

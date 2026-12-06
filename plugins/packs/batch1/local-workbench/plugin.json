@@ -1,7 +1,7 @@
 {
   "id": "local-workbench",
   "name": "本机工作台",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "hostApi": 1,
   "description": "受控本机系统摘要、固定进程与前台Windows UIA；复用真实主体、目录、desktop和所有者固定PID/启动身份/action授权，不开放任意模型命令。",
   "entry": "index.mjs",

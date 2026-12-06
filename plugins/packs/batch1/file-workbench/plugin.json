@@ -1,7 +1,7 @@
 {
   "id": "file-workbench",
   "name": "文件与归档工作台",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "hostApi": 1,
   "description": "真实文件清单、差异和受控copy/move/rename计划；摘要绑定预览、另存不覆盖与可逆移动回退。",
   "entry": "index.mjs",

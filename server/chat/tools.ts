@@ -489,7 +489,10 @@ export function toolCall(c: Core, name: string, raw: string, pluginAuthorization
     }
   } else if (c.actor === 'system' && c.principal?.backgroundAuth) {
     const bg = c.principal.backgroundAuth
-    if (name === 'home_collection_entries' && bg.spaceDelivery && ['create', 'update', 'upsert'].includes(String(args.action))) {
+    if (entry.controlledRoutineWrite === true && c.plugins?.tools.get(name) === entry) {
+      // Availability above requires the live, scoped grant for this host tool.
+      confirm = false
+    } else if (name === 'home_collection_entries' && bg.spaceDelivery && ['create', 'update', 'upsert'].includes(String(args.action))) {
       confirm = false
     } else if (name === 'task_delegate' && bg.allowDelegate) {
       confirm = false

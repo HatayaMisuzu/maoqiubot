@@ -437,6 +437,54 @@ for await (const line of createInterface({input:process.stdin})) {
   assert.equal(adapter.accepted.has('run'),false)
 })
 
+test('ACP keeps concurrent native approvals visible in order without answering either automatically', async t => {
+  const acp = String.raw`
+const {createInterface}=require('node:readline')
+const send=frame=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...frame})+'\n')
+let prompt
+const sessionId='approval-fixture'
+for await (const line of createInterface({input:process.stdin})) {
+  const {id,method,result}=JSON.parse(line)
+  if(method==='initialize')send({id,result:{protocolVersion:1}})
+  if(method==='session/new')send({id,result:{sessionId}})
+  if(method==='session/prompt'){
+    prompt=id
+    for(const [i,title] of [[101,'First proposed action'],[102,'Second proposed action']]){
+      const toolCallId='call-'+i
+      send({method:'session/update',params:{sessionId,update:{sessionUpdate:'tool_call',toolCallId,title}}})
+      send({id:i,method:'session/request_permission',params:{sessionId,toolCall:{toolCallId},options:[
+        {optionId:'deny',name:'Reject'},{optionId:'once',name:'Allow once'}]}})
+    }
+  }
+  if(id===101&&result?.outcome.optionId!=='deny')process.exit(2)
+  if(id===102){
+    if(result?.outcome.optionId!=='once')process.exit(3)
+    send({id:prompt,result:{stopReason:'end_turn'}})
+  }
+}
+`
+  const adapter = new Dsh({ id:'fixture', name:'DSH fixture', adapterKey:'dsh', workspaceRef:process.cwd(), command:process.execPath,
+    args:['--input-type=commonjs','-e',`(async()=>{${acp}})()`] })
+  t.after(() => adapter.close())
+  await adapter.probe()
+  const sessionId = await adapter.open()
+  const pending = []
+  const run = { sessionId, command: { id:'command', runId:'run', threadId:'thread', kind:'run', instanceId:'fixture', payload:{} },
+    emit: (kind, data) => { if (kind === 'input_required') pending.push(data) } }
+  const running = adapter.run(run, { text:'fixture', files:[] })
+  for (let i=0; i<100 && adapter.requests.size<2; i++) await delay(20)
+  assert.equal(adapter.requests.size, 2)
+  assert.equal(pending.length, 1)
+  assert.match(pending[0].text, /^First proposed action/)
+  await adapter.answer(run, pending[0].requestId, 'deny')
+  assert.equal(pending.length, 2)
+  assert.match(pending[1].text, /^Second proposed action/)
+  await assert.rejects(adapter.answer(run, pending[0].requestId, 'once'), /请求已过期/)
+  await adapter.answer(run, pending[1].requestId, 'once')
+  await running
+  assert.equal(adapter.requests.size, 0)
+})
+
 test('connector credential cleanup isolates live grants and removes only expired orphaned files',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'maoqiu-grant-test-'))
   const root=join(dir,'connector-grants')

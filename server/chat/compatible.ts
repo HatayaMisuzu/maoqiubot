@@ -116,7 +116,8 @@ async function requestOnce(
       if(response.status>=300&&response.status<400)fail('模型端点尝试重定向，请填写最终地址',502)
       if([401,403].includes(response.status)){
         const reason=upstreamErrorSummary(detail)
-        fail(reason?'模型认证失败：'+reason:'模型认证失败，请检查密钥及模型权限',502)
+        throw Object.assign(new Error(reason?'模型认证失败：'+reason:'模型认证失败，请检查密钥及模型权限'),
+          {status:502,upstreamStatus:response.status})
       }
       if(response.status===402)fail('模型服务报告额度不足',502)
       if(response.status===429){
@@ -132,7 +133,8 @@ async function requestOnce(
           throw Object.assign(new Error('模型报告输入超出上下文长度限制'),{status:413,code:'context_length_exceeded'})
         }
       }
-      fail('模型服务拒绝请求（HTTP '+response.status+'），请检查模型 ID 和能力设置',502)
+      throw Object.assign(new Error('模型服务拒绝请求（HTTP '+response.status+'），请检查模型 ID 和能力设置'),
+        {status:502,upstreamStatus:response.status})
     }
     if(!body)return await receive(response)
     const streaming=response.headers.get('content-type')?.includes('text/event-stream')===true

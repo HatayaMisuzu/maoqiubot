@@ -102,10 +102,12 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
       linkToThread('打开工作会话', work?.workThreadId, actions),
       item.task && item.run?.status === 'completed' && ['awaiting_review', 'partial'].includes(item.task.status) && d.criteria.length
         ? btn('验收', review, 'primary') : null,
-      item.task && item.disposition === 'open' && ['failed', 'cancelled', 'partial'].includes(item.task.status)
+      item.task && item.disposition === 'open' && ['failed', 'blocked', 'cancelled', 'partial'].includes(item.task.status)
         ? btn('续接原任务', () => form('续接原任务', [
-          { key: 'reason', label: '本次补做的工作', type: 'textarea', required: true }
-        ], '确认续接', values => save('continue', { reason: values.reason, runId: item.run.id }), { back: () => show(id) }), 'secondary') : null,
+          { key: 'reason', label: '本次补做的工作', type: 'textarea', required: true },
+          { key: 'instanceId', label: '工作会话', options: [{ id: '', name: '续接原会话' }, ...state.instances
+            .filter(b => b.id !== 'main' && b.online).map(b => ({ id: b.id, name: '交接给 ' + (b.name || b.id) }))] }
+        ], '确认续接', values => save('continue', { ...values, handoff: Boolean(values.instanceId), runId: item.run.id }), { back: () => show(id) }), 'secondary') : null,
       btn('编辑计划', () => editor(item), 'secondary'),
       !work && d.kind === 'task' && item.disposition === 'open' ? btn('手动派发', () => form('派发工作任务', [
         { key: 'instanceId', label: '执行者', options: [{ id: '', name: '按工作资源自动选择' }, ...state.instances
@@ -113,10 +115,13 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
       ], '派发', v => save('dispatch', v), { back: () => show(id) }), 'secondary') : null,
       item.authorized ? btn('撤销托管', () => save('revoke'), 'secondary') : null,
       !item.authorized && !work && d.kind === 'task' && item.disposition === 'open' ? btn('授权托管', () => form('允许在空闲时执行', [
-        { key: 'review', label: '交付验收', options: toOptions({ manual: '由用户核对', host: '按客观规则自动验收' }) },
+        { key: 'review', label: '交付验收', options: toOptions({ manual: '由用户核对', host: '自动验收' }) },
+        { key: 'semanticReviewRouteId', label: '语义审阅工作资源 ID（可选）' },
         { key: 'archive', label: '通过后归档', options: toOptions({ no: '保留在已完成', yes: '自动归档' }) },
-        { key: 'recover', label: '验收未通过', options: toOptions({ no: '等待核对', yes: '自动续接原工作现场修复' }) }
-      ], '授权此计划', v => save('authorize', { autoVerify: v.review === 'host', autoArchive: v.archive === 'yes', autoRecover: v.recover === 'yes' }), { back: () => show(id) }), 'secondary') : null,
+        { key: 'recover', label: '验收未通过', options: toOptions({ no: '等待核对', yes: '自动续接修复' }) },
+        { key: 'handoff', label: '工作资源中断', options: toOptions({ no: '等待核对', yes: '允许已授权工作资源接手' }) }
+      ], '授权此计划', v => save('authorize', { autoVerify: v.review === 'host', autoArchive: v.archive === 'yes', autoRecover: v.recover === 'yes',
+        autoHandoff: v.handoff === 'yes', ...(v.review === 'host' && v.semanticReviewRouteId ? { semanticReviewRouteId: v.semanticReviewRouteId } : {}) }), { back: () => show(id) }), 'secondary') : null,
       item.disposition === 'open' ? btn('暂停', () => save('pause'), 'ghost') :
         item.disposition === 'paused' ? btn('恢复', () => save('resume'), 'ghost') : null,
       !['completed', 'cancelled', 'cancelling', 'archived'].includes(item.state) && item.disposition !== 'cancelled' ? btn('取消事项', async () => {

@@ -215,6 +215,11 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
     if(input)checkQueuedInput(db,dataDir,c,{...rest,attachmentIds,communication,importSessionId})
     if(input&&managedWorkThread(db,c.threadId)&&!assertHubRun(db,dataDir,c.runId,plugins))
       fail('托管会话须核验原资源用量和授权后再续接',409)
+    if(c.kind==='answer'&&c.status==='queued'){
+      if(c.runStatus!=='waiting_input'||!one(db,"SELECT 1 FROM runs WHERE id=? AND json_extract(pendingRequest,'$.requestId')=?",c.runId,requestId))
+        fail('原生授权已失效或运行正在取消',409)
+      if(managedWorkThread(db,c.threadId))assertHubRun(db,dataDir,c.runId,plugins)
+    }
     if(c.status!=='queued'&&!previous)fail('旧版本发送记录缺少冻结材料，需人工核对',409)
     if(c.adapterKey==='codex'&&(!c.runtimeScopeId||previous&&!previous.runtimeScopeId)||
       previous?.runtimeScopeId&&(!scopedCommands||previous.runtimeScopeId!==c.runtimeScopeId))

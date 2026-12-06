@@ -86,8 +86,13 @@ test('F12–F15/F17: 两批交付 ZIP 经真实宿主安装、目录发现、Sch
     ['file_workbench__compare_manifests', { before: [], after: [{ path: 'report.md', size: 3, sha256: hash }] },
       { before: [], after: [{ path: '../bad', size: -1, sha256: hash }] }, value => assert.deepEqual(value.data.added, ['report.md'])],
     ['local_workbench__system_summary', {}, { unrelated: true }, value => assert.equal(value.data.platform, process.platform)],
-    ['repo_workbench__diff_summary', { patch: 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- body\n+++ body\n' },
-      { patch: false }, value => assert.deepEqual([value.data.additions, value.data.deletions], [1, 1])],
+    ['repo_workbench__diff_summary', { patch: 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- body\n+++ body\n' +
+      '@@ -7,0 +8,2 @@\n+other\n+line\n\\ No newline at end of file\n-- \n2.48.0\n' +
+      'diff --git a/b b/b\nBinary files a/b and b/b differ\n' },
+      { patch: false }, value => {
+        assert.deepEqual([value.data.additions, value.data.deletions], [3, 1])
+        assert.equal(value.data.files[1].binary, true)
+      }],
     ['web_research__query_plan', { terms: ['AI model'], domains: ['example.org'] }, { terms: ['AI model'], after: '2026-99-99' },
       value => assert.deepEqual(value.data.queries, ['"AI model" site:example.org'])],
     ['web_research__source_table', sourceInput, { sources: [{ ...sourceInput.sources[0], url: 'file:///private' }] },

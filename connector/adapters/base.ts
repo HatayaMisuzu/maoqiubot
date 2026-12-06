@@ -7,7 +7,10 @@ export abstract class Native {
   rpc: Rpc
   sessions=new Set<string>()
   active=new Map<string,Run>()
-  requests=new Map<string,{run:Run,choices:string[],reply:(choice:string)=>Promise<void>}>()
+  requests=new Map<string,{
+    run:Run,text:string,options:{id:string,label:string}[],choices:string[],
+    reply:(choice:string)=>Promise<void>,shown:boolean,answering:boolean
+  }>()
   constructor(instance:Instance) {
     this.instance=instance
     this.rpc=new Rpc(instance)
@@ -23,15 +26,23 @@ export abstract class Native {
   ask(run:Run,text:string,options:{id:string,label:string}[],reply:(choice:string)=>Promise<void>) {
     const requestId=randomUUID()
     const choices=options.map(x=>x.id)
-    this.requests.set(requestId,{run,choices,reply})
-    run.emit('input_required',{requestId,text,options,choices})
+    this.requests.set(requestId,{run,text,options,choices,reply,shown:false,answering:false})
+    this.showRequest(run)
+  }
+  private showRequest(run:Run) {
+    const next=[...this.requests].find(([,request])=>request.run===run)
+    if(!next||next[1].shown)return
+    const [requestId,request]=next
+    request.shown=true
+    run.emit('input_required',{requestId,text:request.text,options:request.options,choices:request.choices})
   }
   async answer(run:Run,id:string,choice:string) {
     const pending=this.requests.get(id)
-    if(!pending || pending.run !== run || !pending.choices.includes(choice))
+    if(!pending || pending.run !== run || !pending.shown || pending.answering || !pending.choices.includes(choice))
       throw Object.assign(new Error('请求已过期或选项无效'),{code:-32602})
-    this.requests.delete(id)
-    await pending.reply(choice)
+    pending.answering=true
+    try { await pending.reply(choice) }
+    finally { this.requests.delete(id);this.showRequest(run) }
   }
   finish(run:Run) {
     this.active.delete(run.sessionId)

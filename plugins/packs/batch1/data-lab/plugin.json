@@ -1,7 +1,7 @@
 {
   "id": "data-lab",
   "name": "Data Lab",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "hostApi": 1,
   "description": "受控文件数据SELECT汇总、JSON导出与SVG/PNG图表；实际后端执行，输出核验与附件登记。",
   "entry": "index.mjs",

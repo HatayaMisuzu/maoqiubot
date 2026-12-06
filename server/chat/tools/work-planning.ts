@@ -23,6 +23,7 @@ export const workPlanningTools: Tool[] = [
       autoVerify: 'boolean',
       autoArchive: 'boolean',
       autoRecover: 'boolean',
+      autoHandoff: 'boolean',
       instanceId: 'string',
       includeArchived: 'boolean'
     },

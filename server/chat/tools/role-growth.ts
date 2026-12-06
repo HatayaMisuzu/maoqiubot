@@ -5,7 +5,7 @@ import { define, type Tool } from './shared.ts'
 export const roleGrowthTools: Tool[] = [
   define(
     'subbot_role_improve',
-    '只维护当前执行者自己的长期岗位专业资产。inspect 查看真实运行、错误及成长候选；propose 提交 experienceId、baselineId、expectedRevision、patch（workflow/knowledge/channels/skills/prompt）、metric 及 validation，宿主在正常日程试用并比较。超出轻量能力时用 delegate：相同实证字段、task {objective,criteria,acceptanceChecks,requiredTools,maxCalls,routeId?}、patchPath（工作区JSON补丁文件），复用已授权专业实例的任务板和模型路由；查看返回 itemId 的实际状态，完成后 propose 只能从宿主验收过的补丁文件进入试用。未验收或失败不提升为Skill。不能改变职责、验收或权限；没有实证障碍时无需调用。',
+    '维护当前岗位的专业资产。inspect 查看真实运行、错误及候选；propose 提交 experienceId、baselineId、expectedRevision、patch（workflow/knowledge/channels/skills/tools/prompt）、metric 及 validation。先发现并核对候选工具 Schema 或 Skill，仅采用当前岗位和日程已授权的能力。宿主在正常日程试用，凭实际调用回执比较。专业改进用 delegate：相同实证字段、task {objective,criteria,acceptanceChecks,requiredTools,maxCalls,routeId?}、patchPath（工作区 JSON 补丁文件）；核对返回 itemId 的状态，完成后 propose 读取宿主验收过的补丁。岗位职责、验收和权限由原入口管理。',
     {
       action: 'string',
       experienceId: 'string',

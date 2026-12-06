@@ -4,21 +4,34 @@ export function summarizeDiff(patch, signal) {
   if (typeof patch !== 'string' || Buffer.byteLength(patch) > 262144) throw Error('INVALID_DIFF: 最多 256 KiB');
   const files = [];
   let current;
-  let inHunk = false;
+  let oldLines = 0;
+  let newLines = 0;
   for (const line of patch.split('\n')) {
     signal?.throwIfAborted();
     if (line.startsWith('diff --git ')) {
       current = { header: line.slice(0, 500), additions: 0, deletions: 0, binary: false };
       files.push(current);
-      inHunk = false;
+      oldLines = newLines = 0;
     } else if (current && (line.startsWith('Binary files ') || line === 'GIT binary patch')) {
       current.binary = true;
-      inHunk = false;
+      oldLines = newLines = 0;
     } else if (current && line.startsWith('@@ ')) {
-      inHunk = true;
-    } else if (current && inHunk) {
-      if (line.startsWith('+')) current.additions++;
-      if (line.startsWith('-')) current.deletions++;
+      const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+      oldLines = hunk ? Number(hunk[1] ?? 1) : 0;
+      newLines = hunk ? Number(hunk[2] ?? 1) : 0;
+    } else if (current && (oldLines || newLines)) {
+      if (line[0] === '+' && newLines > 0) {
+        current.additions++;
+        newLines--;
+      } else if (line[0] === '-' && oldLines > 0) {
+        current.deletions++;
+        oldLines--;
+      } else if (line[0] === ' ' && oldLines > 0 && newLines > 0) {
+        oldLines--;
+        newLines--;
+      } else if (!line.startsWith('\\ ')) {
+        oldLines = newLines = 0;
+      }
     }
   }
   return { fileCount: files.length, additions: files.reduce((s, f) => s + f.additions, 0), deletions: files.reduce((s, f) => s + f.deletions, 0), files };

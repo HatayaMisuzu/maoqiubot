@@ -95,7 +95,26 @@ export function parseWorkAcceptanceChecks(raw: unknown, criteria: string[]): Wor
 }
 
 export function canAutoVerify(criteria: string[], rules: WorkAcceptanceCheck[]) {
-  return criteria.length > 0 && criteria.every(criterion => calculationCriterion(criterion) || rules.some(rule => rule.criterion === criterion))
+  return criteria.length > 0 && !semanticCriteria(criteria, rules).length
+}
+
+export function semanticCriteria(criteria: string[], rules: WorkAcceptanceCheck[]) {
+  return criteria.filter(criterion => !calculationCriterion(criterion) && !rules.some(rule => rule.criterion === criterion))
+}
+
+export function semanticDeliverables(db: DatabaseSync, dir: string, taskId: string, projectId: string | null, runId: string, maxChars: number) {
+  const files = db.prepare(`SELECT d.id FROM deliverables d WHERE d.taskId=? AND d.projectId IS ? AND d.runId=?
+    AND d.status='verified' AND NOT EXISTS (SELECT 1 FROM deliverables newer WHERE newer.taskId=d.taskId AND newer.runId=d.runId
+      AND newer.title=d.title AND newer.format=d.format AND (newer.updatedAt>d.updatedAt OR newer.updatedAt=d.updatedAt AND newer.rowid>d.rowid))
+    ORDER BY d.id`).all(taskId, projectId, runId)
+  if (!files.length) fail('缺少本次运行中可回读的已核验交付物', 409)
+  return files.map(({ id }) => {
+    const actual = verifyDeliverableOnDisk(db, dir, String(id), maxChars + 1)
+    const { excerpt, sha256 } = actual.liveVerification
+    if (!actual.ok || !excerpt.trim() || excerpt.length > maxChars || actual.verification?.details?.engine === 'libreoffice')
+      fail('交付物内容缺失、超出审阅容量或磁盘版本已变化', 409)
+    return { id: actual.id, version: actual.version, sha256, text: excerpt }
+  })
 }
 
 function samePath(a: string, b: string) {

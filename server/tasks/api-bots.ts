@@ -147,10 +147,13 @@ export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
         return
       }
       const detail=(error as Error).message
+      const rejected=[401,403,429].includes((error as {upstreamStatus?:number}).upstreamStatus??0)
+      const uncertain=submitted&&!rejected
       transaction(db,()=>{
-        if(submitted)markUncertain(db,cmd,'API 请求已发出，未取得完整回复：'+detail)
+        if(uncertain)markUncertain(db,cmd,'API 请求已发出，未取得完整回复：'+detail)
+        else if(rejected)event(2,'failed',{text:detail})
         else event(1,'blocked',{text:detail})
-        db.prepare('UPDATE commands SET status=?,detail=? WHERE id=?').run(submitted?'uncertain':'failed',detail,cmd.id)
+        db.prepare('UPDATE commands SET status=?,detail=? WHERE id=?').run(uncertain?'uncertain':'failed',detail,cmd.id)
       })
     }finally{
       active.delete(runId)

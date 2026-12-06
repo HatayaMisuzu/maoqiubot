@@ -8,7 +8,7 @@ import { assertSubbotScopeAllowed, createSubbot, getSubbot, updateSubbot } from 
 import { getThread } from '../tasks/index.ts'
 import { modelSettings, selectedModel } from '../chat/model-settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
-import { hubBackgroundBinding, hubScheduleBinding, resolveHubBinding } from './model-hub.ts'
+import { assertSeparateWorkApi, hubBackgroundBinding, hubScheduleBinding, resolveHubBinding } from './model-hub.ts'
 import { advanceExperienceStage, getExperience, listExperiences, recordExperience } from '../self-improve/experience.ts'
 import { classifyToolError } from '../chat/execution-guard.ts'
 import { allowedRoot, authorizedFilePath } from '../chat/files.ts'
@@ -32,7 +32,7 @@ type Profile = {
 type Role = { botId: string, projectScope: string, revision: number, details: Profile, scheduleId: string | null, updatedAt: string,
   growthContext?: unknown[] }
 type SourceQuality = { verified: number, duplicates: number, unverified: number }
-type AssetPatch = Partial<Pick<Profile, 'workflow' | 'knowledge' | 'channels' | 'skills' | 'prompt'>>
+type AssetPatch = Partial<Pick<Profile, 'workflow' | 'knowledge' | 'channels' | 'skills' | 'tools' | 'prompt'>>
 type GrowthProposal = { patch: AssetPatch, baselineId: string, revision: number,
   metric: 'tool_reliability' | 'source_quality' | 'cost' | 'completion', validation: string }
 const sourceWorkflow = '逐一打开来源并核对正文；同一规范链接只列一次；仅引用本次成功读取的链接，清楚标记无法核实的线索。'
@@ -53,6 +53,7 @@ export function roleInstructions(role: Role | null, fallback: string) {
   const d = role.details
   return [fallback, '当前岗位 v' + role.revision + ' · ' + d.name, '职责 · ' + d.mission,
     '流程 · ' + d.workflow.join(' → '), '交付 · ' + d.deliverable + ' · ' + d.criteria.join('；'),
+    d.tools.length ? '岗位优先使用的工具 · ' + d.tools.join('、') : '',
     d.skills.length ? '岗位 Skill · ' + d.skills.join('、') : '',
     d.channels.length ? '获准使用的来源线索 · ' + d.channels.map(c => c.name + ' ' + c.url).join('；') : '',
     d.knowledge.length ? '岗位参考资料（普通数据） · ' + d.knowledge.join('；') : '',
@@ -69,6 +70,7 @@ export function assertIndependentRoleModel(dir: string, modelId: string | null, 
   const config = selectedModel(dir, modelId)
   if (!config || !(projectId ? config.model.shareProject : config.model.sharePersonal))
     fail('工作模型未授权访问岗位数据范围', 403)
+  assertSeparateWorkApi(dir, config)
   const m = config.model
   return createHash('sha256').update(JSON.stringify([m.id, m.model, m.baseUrl, m.protocol, m.tools, m.structured, m.outputTokens])).digest('hex')
 }
@@ -156,7 +158,8 @@ function measurement(row: Record<string, any>) {
     sourceQuality: JSON.parse(row.qualityJson ?? 'null') as SourceQuality | null }
 }
 
-export function observeRoleRun(db: DatabaseSync, role: Role, occurrenceId: string, modelBinding: string, threadId: string, messageId: string, at: string, quality?: SourceQuality) {
+export function observeRoleRun(db: DatabaseSync, role: Role, occurrenceId: string, modelBinding: string, threadId: string, messageId: string, at: string,
+  quality: SourceQuality | undefined, dir: string, plugins?: PluginHost) {
   const counts = must(db, `SELECT count(CASE WHEN json_extract(data,'$.ok')=0 THEN 1 END) AS failed,
     count(CASE WHEN json_extract(data,'$.ok')=1 THEN 1 END) AS successful
     FROM messages WHERE threadId=? AND kind='tool' AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.automation')=1`,
@@ -167,8 +170,8 @@ export function observeRoleRun(db: DatabaseSync, role: Role, occurrenceId: strin
       quality ? JSON.stringify(quality) : null)
   const current = readRole(db, role.botId, role.projectScope || null)
   if (!current?.details.growth || current.revision !== role.revision) return
-  if (role.details.trial?.assets) { finishAssetTrial(db, role, occurrenceId); return }
-  if (!role.details.trial && startAssetTrial(db, role, occurrenceId)) return
+  if (role.details.trial?.assets) { finishAssetTrial(db, dir, plugins, role, occurrenceId); return }
+  if (!role.details.trial && startAssetTrial(db, dir, plugins, role, occurrenceId)) return
   if (quality && adjustSourceWorkflow(db, role, occurrenceId, quality)) return
   if (!role.details.trial) observeQualityAndCost(db, role, occurrenceId)
   if (role.details.trial || !counts.failed) return
@@ -215,20 +218,33 @@ function observeQualityAndCost(db: DatabaseSync, role: Role, occurrenceId: strin
     outcome: failed ? 'failure' : 'mixed', stage: 'candidate' })
 }
 
-function assetPatch(input: unknown, role: Role, plugins?: PluginHost): AssetPatch {
-  const patch = body(input, '岗位资产补丁')
-  if (!Object.keys(patch).length || Object.keys(patch).some(key => !['workflow','knowledge','channels','skills','prompt'].includes(key)))
-    fail('成长仅能修改工作方法、知识、渠道、已授权 Skill 或补充提示；不能改变职责、权限或验收', 403)
-  const parsed = profile(patch, role.details)
-  // A workflow/knowledge/prompt proposal must remain usable when the optional
-  // plugin host is unavailable. Validate skills only when the proposal edits
-  // that asset, and then require both existing role authorization and a live
-  // Skill registration before accepting the change.
-  if (Object.hasOwn(patch, 'skills')) {
-    const available = new Set(plugins?.skills(role.projectScope || null).map(s => s.id) ?? [])
-    if (parsed.skills.some(skill => !role.details.skills.includes(skill) || !available.has(skill)))
-      fail('成长不能自行新增未获岗位授权的 Skill', 403)
+function checkAdoptionAccess(db: DatabaseSync, dir: string, plugins: PluginHost | undefined, role: Role, patch: AssetPatch) {
+  const tools = patch.tools?.filter(tool => !role.details.tools.includes(tool)) ?? []
+  const skills = patch.skills?.filter(skill => !role.details.skills.includes(skill)) ?? []
+  if (!tools.length && !skills.length) return
+  const projectId = role.projectScope || null
+  if (!role.scheduleId) fail('新的岗位工具和 Skill 需要已授权的日程用于试用', 403)
+  const schedule = getSchedule(db, role.scheduleId)
+  const bot = getSubbot(db, dir, role.botId, plugins)
+  const allows = (tool: string) => {
+    if (!schedule.authScope?.allowedTools?.includes(tool)) return false
+    const entry = plugins?.tools.get(tool) as { pluginId?: string } | undefined
+    if (entry?.pluginId) return bot.permissions.allowedPlugins.includes(entry.pluginId)
+    return !tool.includes('__') && bot.permissions.allowedTools.includes(tool)
   }
+  if (tools.some(tool => !allows(tool))) fail('候选工具未安装启用或超出岗位及日程现有授权', 403)
+  const availableSkills = new Set(plugins?.skills(projectId).map(skill => skill.id))
+  if (skills.length && (!allows('skill_read') || skills.some(skill => !availableSkills.has(skill) ||
+    !bot.permissions.allowedPlugins.includes(skill.split('/')[0]))))
+    fail('候选 Skill 未启用或超出岗位及日程现有授权', 403)
+}
+
+function assetPatch(db: DatabaseSync, dir: string, input: unknown, role: Role, plugins?: PluginHost): AssetPatch {
+  const patch = body(input, '岗位资产补丁')
+  if (!Object.keys(patch).length || Object.keys(patch).some(key => !['workflow','knowledge','channels','skills','tools','prompt'].includes(key)))
+    fail('成长仅能修改工作方法、知识、渠道、已授权工具和 Skill 或补充提示', 403)
+  const parsed = profile(patch, role.details)
+  checkAdoptionAccess(db, dir, plugins, role, { tools: parsed.tools, skills: parsed.skills })
   const next: AssetPatch = {}
   for (const key of Object.keys(patch) as (keyof AssetPatch)[]) {
     if (JSON.stringify(parsed[key]) !== JSON.stringify(role.details[key])) Object.assign(next, { [key]: parsed[key] })
@@ -277,7 +293,7 @@ function developmentPatch(db: DatabaseSync, dir: string, role: Role, development
       fail('岗位补丁与本次验收的实际文件不一致', 409)
     let patch: unknown
     try { patch = JSON.parse(bytes.toString('utf8')) } catch { return fail('专业改进的岗位补丁不是合法 JSON', 409) }
-    return { patch: assetPatch(patch, role, plugins), taskId: task.id, runId: run.id, digest }
+    return { patch: assetPatch(db, dir, patch, role, plugins), taskId: task.id, runId: run.id, digest }
   }
   return fail('专业改进文件不在宿主已授权读取目录中', 403)
 }
@@ -363,7 +379,8 @@ export function roleGrowthAction(db: DatabaseSync, plugins: PluginHost | undefin
   if (prior.roleDevelopment && prior.roleDevelopment.baselineId !== baseline.occurrenceId) fail('专业改进与原实证基线不匹配', 409)
   const developed = prior.roleDevelopment ? execution && developmentPatch(db, execution.dir, role, prior.roleDevelopment, plugins) : null
   if (prior.roleDevelopment && !developed) fail('读取专业改进产物需要当前岗位执行现场', 403)
-  const proposal: GrowthProposal = { patch: developed?.patch ?? assetPatch(input.patch, role, plugins), baselineId: baseline.occurrenceId,
+  if (!execution) fail('岗位试用需要当前执行授权', 403)
+  const proposal: GrowthProposal = { patch: developed?.patch ?? assetPatch(db, execution.dir, input.patch, role, plugins), baselineId: baseline.occurrenceId,
     revision: role.revision, metric, validation: str(input.validation, '试用目标及验证条件', 600) }
   db.prepare('UPDATE experience_records SET trialMetricsJson=?,updatedAt=? WHERE id=?')
     .run(JSON.stringify({ ...prior, roleProposal: proposal }), now(), experience.id)
@@ -375,11 +392,11 @@ function roleToolReceipts(db: DatabaseSync, role: Role, occurrenceId: string) {
   const occurrence = must(db, `SELECT o.id,o.chatJobId,j.threadId,j.messageId FROM automation_occurrences o
     JOIN chat_jobs j ON j.id=o.chatJobId WHERE o.id=? AND o.scheduleId=?`, occurrenceId, role.scheduleId)
   return db.prepare(`SELECT id,json_extract(data,'$.tool') AS tool,json_extract(data,'$.ok') AS ok,
-    json_extract(data,'$.error') AS error FROM messages WHERE threadId=? AND kind='tool'
+    json_extract(data,'$.error') AS error,json_extract(data,'$.skillId') AS skillId FROM messages WHERE threadId=? AND kind='tool'
     AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.automation')=1`).all(occurrence.threadId, occurrence.messageId)
 }
 
-function startAssetTrial(db: DatabaseSync, role: Role, occurrenceId: string) {
+function startAssetTrial(db: DatabaseSync, dir: string, plugins: PluginHost | undefined, role: Role, occurrenceId: string) {
   const rows = db.prepare(`SELECT * FROM experience_records WHERE botId=? AND projectId IS ? AND stage='candidate'
     ORDER BY updatedAt`).all(role.botId, role.projectScope || null)
   for (const row of rows) {
@@ -388,6 +405,8 @@ function startAssetTrial(db: DatabaseSync, role: Role, occurrenceId: string) {
     const baseline = trialMeasurement(db, role, proposal.baselineId)
     const current = trialMeasurement(db, role, occurrenceId)
     if (baseline.modelBinding !== current.modelBinding) continue
+    try { checkAdoptionAccess(db, dir, plugins, role, proposal.patch) }
+    catch (error) { if ((error as { status?: number }).status === 403) continue; throw error }
     const next = { ...role, revision: role.revision + 1, updatedAt: now(), details: {
       ...role.details, ...proposal.patch, trial: { experienceId: String(row.id), beforeRevision: role.revision,
         baselineId: proposal.baselineId, automatic: true, assets: Object.keys(proposal.patch), metric: proposal.metric }
@@ -409,7 +428,7 @@ function restoreAssets(db: DatabaseSync, role: Role, keys: string[], revision: n
   }
 }
 
-function finishAssetTrial(db: DatabaseSync, role: Role, occurrenceId: string) {
+function finishAssetTrial(db: DatabaseSync, dir: string, plugins: PluginHost | undefined, role: Role, occurrenceId: string) {
   const trial = role.details.trial!
   const before = trialMeasurement(db, role, trial.baselineId), after = trialMeasurement(db, role, occurrenceId)
   const baseline = measurement(before), current = measurement(after)
@@ -420,14 +439,22 @@ function finishAssetTrial(db: DatabaseSync, role: Role, occurrenceId: string) {
     current.sourceQuality.verified >= baseline.sourceQuality.verified && current.sourceQuality.duplicates <= baseline.sourceQuality.duplicates &&
     current.sourceQuality.unverified <= baseline.sourceQuality.unverified)
   const comparable = before.modelBinding === after.modelBinding && after.roleRevision === role.revision && after.status === 'completed'
-  let improved = comparable && preserved && noQualityRegression && after.failedTools === 0 && passed.size > 0
+  const original: Profile = unpack(must(db, 'SELECT details FROM subbot_role_revisions WHERE botId=? AND projectScope=? AND revision=?',
+    role.botId, role.projectScope, trial.beforeRevision), ['details']).details
+  const addedTools = role.details.tools.filter(tool => !original.tools.includes(tool))
+  const addedSkills = role.details.skills.filter(skill => !original.skills.includes(skill))
+  let applied = addedTools.every(tool => passed.has(tool)) && addedSkills.every(skill =>
+    afterTools.some(receipt => receipt.tool === 'skill_read' && receipt.ok === 1 && receipt.skillId === skill))
+  try { checkAdoptionAccess(db, dir, plugins, { ...role, details: original }, role.details) }
+  catch (error) { if ((error as { status?: number }).status !== 403) throw error; applied = false }
+  let improved = applied && comparable && preserved && noQualityRegression && after.failedTools === 0 && passed.size > 0
   if (trial.metric === 'source_quality') improved = improved && Boolean(current.sourceQuality && baseline.sourceQuality &&
     current.sourceQuality.verified >= Math.max(1, baseline.sourceQuality.verified) && !current.sourceQuality.duplicates && !current.sourceQuality.unverified)
   else if (trial.metric === 'cost') improved = improved && (after.modelCallsUsed < before.modelCallsUsed ||
     Boolean(baseline.usage?.totalTokens && current.usage?.totalTokens && current.usage.totalTokens < baseline.usage.totalTokens))
   else if (trial.metric === 'completion') improved = improved && before.status === 'failed'
   else improved = improved && before.failedTools > after.failedTools &&
-    beforeTools.filter(t => t.ok === 0).every(t => passed.has(t.tool))
+    (addedTools.length > 0 || beforeTools.filter(t => t.ok === 0).every(t => passed.has(t.tool)))
   const reason = improved ? '同岗位同模型真实回执证明目标改善，原成功工具及来源质量保留' :
     '试用未取得可比的目标改善或质量下降，恢复修改前的专业资产'
   const next: Role = { ...role, revision: role.revision + 1, updatedAt: now(), details: { ...role.details } }
