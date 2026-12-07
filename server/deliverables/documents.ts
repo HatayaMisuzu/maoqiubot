@@ -243,8 +243,8 @@ export async function convertDocument(db: DatabaseSync, dir: string, input: any,
         access, format, conversion.output, conversion.result)
       const result = { ...item, ok: true, deliverableId: item.id, source: selected.source,
         engine: format === 'pdf' ? 'libreoffice' : 'pandoc', durationMs: Date.now() - start }
-      if (request) db.prepare('INSERT INTO requests VALUES(?,?,?,?)')
-        .run(request.principalId, request.requestId, request.signature, JSON.stringify(result))
+      if (request) db.prepare('INSERT INTO requests(principal,requestId,signature,result,createdAt) VALUES(?,?,?,?,?)')
+        .run(request.principalId, request.requestId, request.signature, JSON.stringify(result), now())
       return result
     })
   } finally {

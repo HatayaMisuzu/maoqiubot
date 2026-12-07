@@ -5,6 +5,7 @@ export type NormalizedUsage = {
   inputTokens: number | null
   outputTokens: number | null
   totalTokens: number | null
+  cachedInputTokens?: number
   reported: boolean
 }
 
@@ -40,8 +41,17 @@ export function normalizeUsage(raw: unknown): NormalizedUsage {
   const input = num(u.prompt_tokens) ?? num(u.input_tokens) ?? num(u.promptTokenCount) ?? num(u.inputTokens)
   const output = num(u.completion_tokens) ?? num(u.output_tokens) ?? num(u.candidatesTokenCount) ?? num(u.outputTokens)
   const total = num(u.total_tokens) ?? num(u.totalTokenCount) ?? num(u.totalTokens) ?? (input !== null && output !== null ? input + output : null)
+  const promptDetails = u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object' ? u.prompt_tokens_details as Record<string, unknown> : null
+  const inputDetails = u.input_tokens_details && typeof u.input_tokens_details === 'object' ? u.input_tokens_details as Record<string, unknown> : null
+  const cachedInputTokens = num(promptDetails?.cached_tokens) ?? num(inputDetails?.cached_tokens) ?? num(u.cache_read_input_tokens) ?? num(u.cachedContentTokenCount) ?? num(u.cachedInputTokens)
   const reported = input !== null || output !== null || total !== null
-  return { inputTokens: input, outputTokens: output, totalTokens: total, reported }
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    totalTokens: total,
+    ...(cachedInputTokens !== null ? { cachedInputTokens } : {}),
+    reported
+  }
 }
 
 /**

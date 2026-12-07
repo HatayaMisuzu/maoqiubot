@@ -5,7 +5,8 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { archiveExistingDist, publishDesktopPackage } from '../scripts/package-desktop.mjs'
+import { archiveExistingDist, pruneArchivedPackages, publishDesktopPackage, trimDesktopLocales } from '../scripts/package-desktop.mjs'
+import { createConnectorLog } from '../desktop/connector-log.cjs'
 
 const packageName = 'Xiaomaoqiu-win32-x64'
 const operations = { cpSync, renameSync, rmSync }
@@ -30,7 +31,7 @@ function stageRelease(path) {
     'THIRD_PARTY_NOTICES.md', 'connector/config.example.json', 'server/chat/decision.json', 'server/chat/goal-decision.json', 'scripts/project-api.ts',
     'scripts/backup.ts', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs', 'desktop/agent-manager.cjs',
     'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs', 'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs',
-    'server/index.ts', 'server/db/index.ts',
+    'desktop/connector-log.cjs', 'server/index.ts', 'server/db/index.ts', 'server/db/maintenance.ts', 'server/db/secret-protection.ts',
     'server/agent-models/index.ts', 'server/agent-models/store.ts', 'server/agent-models/native-config.ts',
     'server/agent-models/resolver.ts', 'server/agent-models/migration.ts',
     'server/plugins/sandbox-worker.ts', 'server/plugins/sandbox-client.ts',
@@ -59,6 +60,56 @@ function archiveMarker(archiveDir) {
   const [archived] = readdirSync(archiveDir)
   return join(archiveDir, archived, 'marker')
 }
+
+test('仅裁剪多余 Chromium 语言包并验证保留的中文包', t => {
+  const paths = setup(t)
+  stageRelease(paths.stagedRelease)
+  const locales = join(paths.stagedRelease, 'locales')
+  for (const name of ['zh-CN.pak', 'ja.pak', 'fr.pak', 'README']) write(join(locales, name))
+  trimDesktopLocales(paths.stagedRelease)
+  assert.deepEqual(readdirSync(locales).sort(), ['README', 'en-US.pak', 'zh-CN.pak'])
+  write(join(locales, 'zh-CN.pak'), '')
+  assert.throws(() => publishDesktopPackage(paths), /zh-CN\.pak/)
+  assert.equal(readFileSync(join(paths.target, 'marker'), 'utf8'), marker)
+})
+
+test('归档按时间与数字序号轮转，保留手工留档和联接，零表示禁用', t => {
+  const { archiveDir, root } = setup(t)
+  const dated = ['20261201-120000', '20261201-120000-2', '20261201-120000-10', '20261202-090000']
+    .map(stamp => `${packageName}-${stamp}`)
+  const manual = ['stability-snapshot', `${packageName}-manual`]
+  for (const name of [...dated, ...manual]) write(join(archiveDir, name, 'marker'))
+  const linked = `${packageName}-20261101-000000`
+  symlinkSync(join(archiveDir, manual[0]), join(archiveDir, linked), process.platform === 'win32' ? 'junction' : 'dir')
+  assert.deepEqual(pruneArchivedPackages({ archiveDir, maxKeep: 0 }), [])
+  assert.equal(readdirSync(archiveDir).length, dated.length + manual.length + 1)
+  assert.deepEqual(pruneArchivedPackages({ archiveDir, maxKeep: 2 }), [dated[1], dated[0]].map(name => join(archiveDir, name)))
+  assert.deepEqual(readdirSync(archiveDir).sort(), [linked, ...dated.slice(2), ...manual].sort())
+  assert.ok(existsSync(join(archiveDir, linked, 'marker')))
+  assert.throws(() => pruneArchivedPackages({ archiveDir: root, maxKeep: 1.5 }), /非负整数/)
+})
+
+test('连接器日志脱敏并按字节轮转，保留一个旧文件', t => {
+  const { root } = setup(t)
+  const file = join(root, 'diagnostics', 'connector.log')
+  const log = createConnectorLog(root, { maxBytes: 110, nodeToken: 'literal-fixture-secret' })
+  log.write('shutdown: NODE_TOKEN=literal-fixture-')
+  log.write('secret\n')
+  assert.match(readFileSync(file, 'utf8'), /NODE_TOKEN=\[REDACTED\]/)
+  log.write('-----BEGIN PRIVATE KEY-----\nprivate fixture\n-----END PRIVATE KEY-----\n')
+  log.write('Authorization: Bearer fixture-auth-value\n')
+  assert.match(readFileSync(file + '.1', 'utf8'), /shutdown/)
+  log.write('连接器处理异常，具体错误已记录')
+  log.end()
+  const current = readFileSync(file, 'utf8')
+  const previous = readFileSync(file + '.1', 'utf8')
+  assert.match(current, /连接器处理异常/)
+  assert.match(previous, /Authorization/)
+  for (const entry of [current, previous]) {
+    assert.doesNotMatch(entry, /fixture|private/i)
+    assert.ok(Buffer.byteLength(entry) <= 110)
+  }
+})
 
 test('默认发布只留完整新包，自定义输出保留其他内容', t => {
   for (const archiveAll of [true, false]) {

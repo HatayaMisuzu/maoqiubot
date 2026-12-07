@@ -5,7 +5,7 @@ import { getThread, homeRead, message, taskView, validateChatMaterials } from '.
 import { prepareProjectContext, recallMemory } from '../home/index.ts'
 import { persona } from './persona.ts'
 import { codexChat } from './provider.ts'
-import type { ChatProvider, ToolCall } from './provider.ts'
+import type { ChatProvider, ChatToolDefinition, ToolCall } from './provider.ts'
 import { modelSettings, selectedModel } from './model-settings.ts'
 import { compatibleProvider } from './compatible.ts'
 import { chatPolicy, selectActiveTools, toolCall } from './tools.ts'
@@ -502,66 +502,103 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           persistCheckpoint(null,true)
         }
       }
+      const usePromptCache=Boolean(config&&!providerOverride&&!pluginModel)
+      const cacheKey=usePromptCache?'maoqiu:main:'+createHash('sha256').update(thread.id+':'+selected).digest('hex').slice(0,24):undefined
+      let frozenPrefix:{
+        payloadJson:string;tools:ChatToolDefinition[];
+        toolResultsCount:number;discoveredCount:number;contextVersion:number;pluginRevision:number|undefined;overflowRetryUsed:boolean
+      }|null=null
       for(;;){
         check()
         hardStepLimit=Math.min(hardStepLimit,chatPolicy(dir).toolHardLimit??100)
         softStepLimit=Math.min(softStepLimit,hardStepLimit)
-        const build=(skipAutoRecall=false,emergencyTighten=false)=>buildContext({
-          db,dir,thread,current,currentEvent:meta.currentEvent,persona:meta.persona,
-          model:config?.model??null,modelId:selected,
-          sharing:{
-            mayShareProject,maySharePersonal,mayShareAttachments,
-            mayShareHistory:mayShareHistory&&!historyCleared,
-            personalInProject:Boolean(policy.personalInProject)
-          },
-          availableTools:meta.availableTools,authoritativeSpecs:specSnapshot,
-          toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit,
-            ...(progress.stepsWithoutProgress>=12?{loopGuard:evaluateLoopGuard(progress)}:{})},
-          toolResults,exchanges,project:meta.project,memory:meta.memory,
-          explicitMaterials:meta.explicitMaterials,sharedMaterialIds:meta.sharedMaterialIds,
-          attachments:meta.attachments,rawAttachments:attachments,
-          tasks:meta.tasks,activeGoals:meta.activeGoals,instances:meta.instances,
-          recentWeb:meta.recentWeb,skills:meta.skills,
-          experiences:(thread.projectId?mayShareProject:maySharePersonal)
-            ?recallExperiencesForTask(db,{projectId:thread.projectId??null,query:String(current.text??''),includeGlobal:maySharePersonal,limit:5})
-            :[],
-          fileRoots:meta.fileRoots,
-          budgetPausedJobs:meta.budgetPausedJobs,
-          resetSequence,resetVersion:authorizedContext,plugins,
-          lastReportedUsage,signal:abort.signal,skipAutoRecall,emergencyTighten
-        })
-        let built=await build(overflowRetryUsed,overflowRetryUsed)
-        if(built.hardExceeded&&(built.compactionEligible||built.rollupEligible)&&!hardCompactionAttempted&&!providerOverride){
-          hardCompactionAttempted=true
-          const compacted=await runCompactionOnce({db,dir,threadId:thread.id,trigger:'hard_threshold',providerOverride,plugins,signal:abort.signal})
-          if(compacted.status==='done')built=await build(overflowRetryUsed,overflowRetryUsed)
-        }else if(built.softExceeded&&(built.compactionEligible||built.rollupEligible)&&!providerOverride){
-          queueCompaction(db,thread.id,'soft_threshold')
+        const canReuseFrozen=Boolean(
+          usePromptCache&&exchanges.length>0&&frozenPrefix&&
+          frozenPrefix.toolResultsCount===toolResults.length&&
+          frozenPrefix.discoveredCount===discoveredTools.size&&
+          frozenPrefix.contextVersion===authorizedContext&&
+          frozenPrefix.pluginRevision===plugins?.revision&&
+          frozenPrefix.overflowRetryUsed===overflowRetryUsed
+        )
+        let built:Awaited<ReturnType<typeof buildContext>>|null=null
+        let payloadJson:string
+        let requestTools:ChatToolDefinition[]
+        if(canReuseFrozen&&frozenPrefix){
+          payloadJson=frozenPrefix.payloadJson
+          requestTools=frozenPrefix.tools
+        }else{
+          const build=(skipAutoRecall=false,emergencyTighten=false)=>buildContext({
+            db,dir,thread,current,currentEvent:meta.currentEvent,persona:meta.persona,
+            model:config?.model??null,modelId:selected,
+            sharing:{
+              mayShareProject,maySharePersonal,mayShareAttachments,
+              mayShareHistory:mayShareHistory&&!historyCleared,
+              personalInProject:Boolean(policy.personalInProject)
+            },
+            availableTools:meta.availableTools,authoritativeSpecs:specSnapshot,
+            toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit,
+              ...(progress.stepsWithoutProgress>=12?{loopGuard:evaluateLoopGuard(progress)}:{})},
+            toolResults,exchanges,project:meta.project,memory:meta.memory,
+            explicitMaterials:meta.explicitMaterials,sharedMaterialIds:meta.sharedMaterialIds,
+            attachments:meta.attachments,rawAttachments:attachments,
+            tasks:meta.tasks,activeGoals:meta.activeGoals,instances:meta.instances,
+            recentWeb:meta.recentWeb,skills:meta.skills,
+            experiences:(thread.projectId?mayShareProject:maySharePersonal)
+              ?recallExperiencesForTask(db,{projectId:thread.projectId??null,query:String(current.text??''),includeGlobal:maySharePersonal,limit:5})
+              :[],
+            fileRoots:meta.fileRoots,
+            budgetPausedJobs:meta.budgetPausedJobs,
+            resetSequence,resetVersion:authorizedContext,plugins,
+            lastReportedUsage,signal:abort.signal,skipAutoRecall,emergencyTighten
+          })
+          built=await build(overflowRetryUsed,overflowRetryUsed)
+          if(built.hardExceeded&&(built.compactionEligible||built.rollupEligible)&&!hardCompactionAttempted&&!providerOverride){
+            hardCompactionAttempted=true
+            const compacted=await runCompactionOnce({db,dir,threadId:thread.id,trigger:'hard_threshold',providerOverride,plugins,signal:abort.signal})
+            if(compacted.status==='done')built=await build(overflowRetryUsed,overflowRetryUsed)
+          }else if(built.softExceeded&&(built.compactionEligible||built.rollupEligible)&&!providerOverride){
+            queueCompaction(db,thread.id,'soft_threshold')
+          }
+          check()
+          const input=built.payload
+          summaryThrough=built.summaryThrough
+          usedMemories=(input.memory??[]).map(({id,revision,projectId}:any)=>({id,revision,projectId}))
+          requestTools=config?.model.contextWindow?(input.availableTools??[]):enabledTools
+          payloadJson=JSON.stringify(input)
+          if(usePromptCache){
+            frozenPrefix={
+              payloadJson,tools:requestTools,
+              toolResultsCount:toolResults.length,discoveredCount:discoveredTools.size,
+              contextVersion:authorizedContext,pluginRevision:plugins?.revision,overflowRetryUsed
+            }
+          }
         }
-        check()
-        const input=built.payload
-        summaryThrough=built.summaryThrough
-        usedMemories=(input.memory??[]).map(({id,revision,projectId}:any)=>({id,revision,projectId}))
         let output:unknown
         streamText=''
+        lastPreviewAt=0
+        let lastStreamCheckAt=Date.now()
         const webAvailable=Boolean(plugins?.tools.has('web__search')||plugins?.tools.has('web__read'))
         const prompt=instruction+(webAvailable?webResearchInstruction:'')+(policy.memory&&policy.memoryCandidates?
           '。普通回复中可附一个 memoryCandidate，body 必须来自当前用户原话，只提议稳定偏好、长期约定或项目规则。敏感内容和工具数据不能成为候选。':'')
         progress.modelDecisions++
-        try{output=await provider.generate(prompt+'\n'+JSON.stringify(input),attachments,{signal:abort.signal,tools:config?.model.contextWindow?(input.availableTools??[]):enabledTools,exchanges,delta:delta=>{
-          if(abort.signal.aborted)return
-          streamText=(streamText+delta).slice(0,20000)
-          const at=Date.now()
-          if(at-lastPreviewAt>=80){
-            try{check()}catch{return}
-            lastPreviewAt=at;preview?.(thread.id,current.id,streamText)
-          }
-        }})}
+        try{output=await provider.generate(prompt+'\n'+payloadJson,attachments,{signal:abort.signal,tools:requestTools,exchanges,cacheKey,
+          delta:delta=>{
+            if(abort.signal.aborted)return
+            streamText=(streamText+delta).slice(0,20000)
+            const at=Date.now()
+            if(lastPreviewAt===0||at-lastPreviewAt>=40){
+              if(at-lastStreamCheckAt>=500){
+                try{check();lastStreamCheckAt=at}catch{return}
+              }
+              lastPreviewAt=at;preview?.(thread.id,current.id,streamText)
+            }
+          }})}
         catch(e){
           check()
           if(!overflowRetryUsed&&isContextLengthError(e)){
             overflowRetryUsed=true
-            if(built.compactionEligible||built.rollupEligible){
+            frozenPrefix=null
+            if(built&&(built.compactionEligible||built.rollupEligible)){
               await runCompactionOnce({db,dir,threadId:thread.id,trigger:'overflow_retry',providerOverride,plugins,signal:abort.signal})
             }
             continue

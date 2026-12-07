@@ -1,16 +1,55 @@
 import { fail } from '../db/primitives.ts'
 import type { ModelConfig } from './model-settings.ts'
-import type { ChatAttachment, ChatToolDefinition, ToolCall, ToolExchange } from './provider.ts'
+import type { ChatAttachment, ChatToolDefinition, HistoryMessage, ToolCall, ToolExchange } from './provider.ts'
 
 type Body = Record<string, unknown>
 type Input = {
   system:string; user:string; images:ChatAttachment[]; tools:ChatToolDefinition[];
-  exchanges:ToolExchange[]; stream:boolean; structured?:object
+  exchanges:ToolExchange[]; stream:boolean; structured?:object;
+  history?:HistoryMessage[]; cacheKey?:string
 }
 type Output = {text:string; call?:ToolCall; usage?:unknown; reportedModel?:unknown}
 const nativeTools=(tools:ChatToolDefinition[])=>tools.map(({name,description,parameters})=>({name,description,parameters}))
 const json=(value:unknown)=>JSON.stringify(value??null)
 const imageUrl=(image:ChatAttachment)=>'data:'+image.contentType+';base64,'+image.data
+
+function normalizeHistory(history?:HistoryMessage[]):HistoryMessage[]{
+  if(!Array.isArray(history)||!history.length)return []
+  const merged:HistoryMessage[]=[]
+  for(const item of history){
+    if(!item||(item.role!=='user'&&item.role!=='assistant'))continue
+    const text=typeof item.text==='string'?item.text.trim():''
+    if(!text)continue
+    const prev=merged.at(-1)
+    if(prev&&prev.role===item.role)prev.text+='\n\n'+text
+    else merged.push({role:item.role,text})
+  }
+  return merged
+}
+
+function anthropicHistory(history:HistoryMessage[]){
+  const turns=normalizeHistory(history)
+  while(turns.length&&turns[0].role!=='user')turns.shift()
+  if(turns.length&&turns.at(-1)!.role==='user')turns.pop()
+  return turns.map((turn,index)=>({
+    role:turn.role,
+    content:[{
+      type:'text',
+      text:turn.text,
+      ...(index===turns.length-1&&turns.length>=2?{cache_control:{type:'ephemeral'}}:{})
+    }]
+  }))
+}
+
+function geminiHistory(history:HistoryMessage[]){
+  const turns=normalizeHistory(history)
+  while(turns.length&&turns[0].role!=='user')turns.shift()
+  if(turns.length&&turns.at(-1)!.role==='user')turns.pop()
+  return turns.map(turn=>({
+    role:turn.role==='assistant'?'model':'user',
+    parts:[{text:turn.text}]
+  }))
+}
 
 export function protocolHeaders(model:ModelConfig,key?:string){
   switch(model.protocol){
@@ -20,38 +59,60 @@ export function protocolHeaders(model:ModelConfig,key?:string){
   }
 }
 export function generationRequest(model:ModelConfig,i:Input):{path:string;body:Body}{
-  const {system,user,images,tools,exchanges,stream,structured}=i
+  const {system,user,images,tools,exchanges,stream,structured,history,cacheKey}=i
+  const cleanHistory=normalizeHistory(history)
   const temperature=model.temperature===undefined?{}:{temperature:model.temperature}
   const request=(body:Body,path=model.chatPath)=>({body,path})
   switch(model.protocol){
     case 'openai-responses':
       return request({model:model.model,store:false,instructions:system,max_output_tokens:model.outputTokens,stream,...temperature,
-        input:[{role:'user',content:[{type:'input_text',text:user},...images.map(a=>({type:'input_image',image_url:imageUrl(a),detail:'auto'}))]},
+        ...(cacheKey?{prompt_cache_key:cacheKey}:{}),
+        input:[
+          ...cleanHistory.map(turn=>({
+            role:turn.role,
+            content:[{type:turn.role==='assistant'?'output_text':'input_text',text:turn.text}]
+          })),
+          {role:'user',content:[{type:'input_text',text:user},...images.map(a=>({type:'input_image',image_url:imageUrl(a),detail:'auto'}))]},
           ...exchanges.flatMap(({call,result})=>[...(call.assistant as any[]),{type:'function_call_output',call_id:call.id,output:json(result)}])],
         ...(tools.length?{parallel_tool_calls:false,tools:nativeTools(tools).map(t=>({type:'function',...t,strict:false}))}:{}),
         ...(structured?{text:{format:{type:'json_schema',name:'maoqiu_decision',schema:structured,strict:true}}}:{})})
-    case 'anthropic':
-      return request({model:model.model,system,max_tokens:model.outputTokens,stream,...temperature,
-        messages:[{role:'user',content:[{type:'text',text:user},...images.map(a=>({type:'image',source:{type:'base64',media_type:a.contentType,data:a.data}}))]},
+    case 'anthropic': {
+      const mappedTools=nativeTools(tools).map(({parameters,...t},index,list)=>({
+        ...t,
+        input_schema:parameters,
+        ...(index===list.length-1?{cache_control:{type:'ephemeral'}}:{})
+      }))
+      return request({
+        model:model.model,
+        system:[{type:'text',text:system,cache_control:{type:'ephemeral'}}],
+        max_tokens:model.outputTokens,stream,...temperature,
+        messages:[
+          ...anthropicHistory(cleanHistory),
+          {role:'user',content:[{type:'text',text:user},...images.map(a=>({type:'image',source:{type:'base64',media_type:a.contentType,data:a.data}}))]},
           ...exchanges.flatMap(({call,result})=>[{role:'assistant',content:call.assistant},
             {role:'user',content:[{type:'tool_result',tool_use_id:call.id,content:json(result)}]}])],
-        ...(tools.length?{tool_choice:{type:'auto',disable_parallel_tool_use:true},
-          tools:nativeTools(tools).map(({parameters,...t})=>({...t,input_schema:parameters}))}:{}),
-        ...(structured?{output_config:{format:{type:'json_schema',schema:structured}}}:{})})
+        ...(mappedTools.length?{tool_choice:{type:'auto',disable_parallel_tool_use:true},tools:mappedTools}:{}),
+        ...(structured?{output_config:{format:{type:'json_schema',schema:structured}}}:{})
+      })
+    }
     case 'gemini': {
       const path=model.chatPath.replace('{model}',encodeURIComponent(model.model.replace(/^models\//,'')))+
         (stream?':streamGenerateContent?alt=sse':':generateContent')
       return request({
         systemInstruction:{parts:[{text:system}]},generationConfig:{maxOutputTokens:model.outputTokens,...temperature,
           ...(structured?{responseMimeType:'application/json',responseJsonSchema:structured}:{})},
-        contents:[{role:'user',parts:[{text:user},...images.map(a=>({inlineData:{mimeType:a.contentType,data:a.data}}))]},
+        contents:[
+          ...geminiHistory(cleanHistory),
+          {role:'user',parts:[{text:user},...images.map(a=>({inlineData:{mimeType:a.contentType,data:a.data}}))]},
           ...exchanges.flatMap(({call,result})=>[{role:'model',parts:call.assistant},
             {role:'user',parts:[{functionResponse:{name:call.name,...(call.id?{id:call.id}:{}),response:{result}}}]}])],
         ...(tools.length?{tools:[{functionDeclarations:nativeTools(tools).map(({parameters,...t})=>({...t,parametersJsonSchema:parameters}))}]}:{})
       },path)
     }
     default:
-      return request({model:model.model,messages:[{role:'system',content:system},
+      return request({model:model.model,messages:[
+        {role:'system',content:system},
+        ...cleanHistory.map(turn=>({role:turn.role,content:turn.text})),
         {role:'user',content:images.length?[{type:'text',text:user},...images.map(a=>({type:'image_url',image_url:{url:imageUrl(a)}}))]:user},
         ...exchanges.flatMap(({call,result})=>[{role:'assistant',content:null,
           tool_calls:[{id:call.id,type:'function',function:{name:call.name,arguments:call.arguments}}]},

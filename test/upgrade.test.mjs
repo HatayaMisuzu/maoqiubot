@@ -1685,7 +1685,7 @@ test('旧版主库及连接器库迁移可重复打开，备份恢复前检查�
   legacyConnector.close()
   for(let i=0;i<2;i++){
     const migrated=openDatabase(old)
-    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,22)
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,23)
     const oldBinding=migrated.prepare('SELECT sessionId,nativeRuntimeScopeId FROM threads WHERE id=?').get('old-thread')
     assert.equal(oldBinding.sessionId,'old-session')
     assert.equal(oldBinding.nativeRuntimeScopeId,null)
@@ -1701,7 +1701,7 @@ test('旧版主库及连接器库迁移可重复打开，备份恢复前检查�
   }
   writeFileSync(join(old,'persona.md'),'测试人格')
   const legacyCache=new DatabaseSync(join(old,'workbench.sqlite'))
-  legacyCache.prepare('INSERT INTO requests VALUES(?,?,?,?)').run('fixture','old-grant','old-signature',
+  legacyCache.prepare('INSERT INTO requests(principal,requestId,signature,result) VALUES(?,?,?,?)').run('fixture','old-grant','old-signature',
     JSON.stringify({token:'fixture-old-grant-token',projectId:p.id,expiresAt:'future'}))
   legacyCache.close()
   const backup=join(root,'backup'),restored=join(root,'restored')

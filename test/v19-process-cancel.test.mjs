@@ -112,17 +112,17 @@ test('N03/N13: 父进程先退出而taskkill失败时仍可重试确认进程树
     if (kills === 1) {
       process.kill(job.pid, 'SIGTERM')
       const deadline = Date.now() + 5000
-      const reportFailureAfterParentExit = () => {
-        try {
-          process.kill(job.pid, 0)
-          if (Date.now() < deadline) { setTimeout(reportFailureAfterParentExit, 10); return }
+      const reportFailureAfterParentClose = () => {
+        // A vanished Windows PID can precede Node's child-process close event.
+        if (manager.status(job.id).state === 'cancelled') {
+          callback(Object.assign(new Error('injected taskkill race'), { code: 1 }))
+        } else if (Date.now() < deadline) {
+          setTimeout(reportFailureAfterParentClose, 10)
+        } else {
           callback(Error('parent process failed to close'))
-        } catch (error) {
-          if (error.code !== 'ESRCH') throw error
-          setTimeout(() => callback(Object.assign(new Error('injected taskkill race'), { code: 1 })), 20)
         }
       }
-      reportFailureAfterParentExit()
+      reportFailureAfterParentClose()
       return
     }
     // Model taskkill confirming the still-live descendant on a retry after its

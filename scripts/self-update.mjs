@@ -213,7 +213,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const candidateDir = args.get('candidate')
   const dataDir = args.get('data')
   const backupRoot = args.get('backup-root')
-  const healthUrl = args.get('health-url') || 'http://127.0.0.1:4177/api/v1/events/latest'
+  const healthUrl = args.get('health-url') || 'http://127.0.0.1:4317/api/v1/events/latest'
   const entry = args.get('entry')
   if (!stableDir || !candidateDir || !dataDir || !backupRoot) {
     console.error('用法: node scripts/self-update.mjs --stable <dir> --candidate <dir> --data <dir> --backup-root <dir> [--health-url <url>] [--entry <rel-entry>]')

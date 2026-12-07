@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, session, shell, utilityProcess } = require('electron')
+const { app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, globalShortcut, ipcMain, nativeImage, safeStorage, screen, session, shell, utilityProcess } = require('electron')
 const { once } = require('node:events')
 const { randomUUID } = require('node:crypto')
 const { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } = require('node:fs')
@@ -8,6 +8,7 @@ const { pathToFileURL } = require('node:url')
 const { createAgentManager } = require('./agent-manager.cjs')
 const { recoverCodexSwitch } = require('./codex-switch-recovery.cjs')
 const { maintainConnector } = require('./connector-maintenance.cjs')
+const { createConnectorLog } = require('./connector-log.cjs')
 const { discoverHermes, probeHermes } = require('./hermes-discovery.cjs')
 const { validateIpcPayload } = require('./ipc-schemas.cjs')
 const { agentHome } = require('../contracts/agent-runtime.ts')
@@ -24,10 +25,81 @@ if (process.env.MAOQIU_DESKTOP_PROFILE) {
   app.setPath('userData', profile)
 }
 
+const TOGGLE_SHORTCUT = 'Alt+Shift+M'
 let workbench, connector, window, tray, agentManager
 let closing = false
 let allowExit = false
-let origin, connectorExit, connectorGeneration, restarting
+let origin, connectorExit, connectorGeneration, restarting, saveStateTimer
+
+function windowStatePath() {
+  return join(app.getPath('userData'), 'window-state.json')
+}
+
+function loadWindowState() {
+  const fallback = { width: 1200, height: 840, maximized: false }
+  try {
+    const raw = JSON.parse(readFileSync(windowStatePath(), 'utf8'))
+    const width = Number.isSafeInteger(raw?.width) && raw.width >= 390 && raw.width <= 7680 ? raw.width : fallback.width
+    const height = Number.isSafeInteger(raw?.height) && raw.height >= 530 && raw.height <= 4320 ? raw.height : fallback.height
+    const maximized = raw?.maximized === true
+    if (Number.isSafeInteger(raw?.x) && Number.isSafeInteger(raw?.y)) {
+      const visible = screen.getAllDisplays().some(display => {
+        const b = display.workArea
+        return raw.x + width > b.x + 80 && raw.x < b.x + b.width - 80 && raw.y + height > b.y + 80 && raw.y < b.y + b.height - 80
+      })
+      if (visible) return { x: raw.x, y: raw.y, width, height, maximized }
+    }
+    return { width, height, maximized }
+  } catch {
+    return fallback
+  }
+}
+
+function saveWindowState() {
+  if (!window || window.isDestroyed()) return
+  try {
+    const maximized = window.isMaximized()
+    const bounds = maximized ? window.getNormalBounds() : window.getBounds()
+    const file = windowStatePath()
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = file + '.tmp'
+    writeFileSync(tmp, JSON.stringify({
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.max(390, Math.round(bounds.width)),
+      height: Math.max(530, Math.round(bounds.height)),
+      maximized
+    }, null, 2) + '\n', { mode: 0o600 })
+    renameSync(tmp, file)
+  } catch {}
+}
+
+function scheduleSaveWindowState() {
+  clearTimeout(saveStateTimer)
+  saveStateTimer = setTimeout(saveWindowState, 300)
+}
+
+function toggleWindow() {
+  if (!window || window.isDestroyed()) return
+  if (window.isVisible() && window.isFocused()) {
+    if (tray) window.hide()
+    else window.minimize()
+  } else {
+    show()
+  }
+}
+
+function updateTrayTooltip() {
+  if (!tray || tray.isDestroyed()) return
+  tray.setToolTip(connectorExit ? '小毛球 Bot 工作台（连接器异常，右键可重启）' : '小毛球 Bot 工作台')
+}
+
+function registerToggleShortcut() {
+  if (process.env.MAOQIU_DISABLE_GLOBAL_SHORTCUT === '1') return
+  try {
+    globalShortcut.register(TOGGLE_SHORTCUT, toggleWindow)
+  } catch {}
+}
 
 function isProjectDirectory(path) {
   try {
@@ -82,9 +154,12 @@ function createWindow(root, login, restartConnector) {
   privateSession.setPermissionCheckHandler(() => false)
   privateSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
 
+  const savedBounds = loadWindowState()
   window = new BrowserWindow({
     title: '小毛球 Bot 工作台',
-    width: 1200, height: 840, minWidth: 390, minHeight: 530,
+    width: savedBounds.width, height: savedBounds.height,
+    ...(typeof savedBounds.x === 'number' && typeof savedBounds.y === 'number' ? { x: savedBounds.x, y: savedBounds.y } : {}),
+    minWidth: 390, minHeight: 530,
     show: false, autoHideMenuBar: true,
     ...(icon.isEmpty() ? {} : { icon }),
     backgroundColor: '#fafafa',
@@ -94,9 +169,39 @@ function createWindow(root, login, restartConnector) {
       contextIsolation: true,
       sandbox: true,
       preload: join(root, 'desktop', 'preload.cjs'),
-      devTools: false
+      devTools: process.env.MAOQIU_DEVTOOLS === '1'
     }
   })
+  window.webContents.on('context-menu', (_event, params) => {
+    /** @type {import('electron').MenuItemConstructorOptions[]} */
+    const items = []
+    if (params.isEditable) {
+      items.push(
+        { label: '撤销', role: 'undo', enabled: params.editFlags.canUndo },
+        { label: '重做', role: 'redo', enabled: params.editFlags.canRedo },
+        { type: 'separator' },
+        { label: '剪切', role: 'cut', enabled: params.editFlags.canCut },
+        { label: '复制', role: 'copy', enabled: params.editFlags.canCopy },
+        { label: '粘贴', role: 'paste', enabled: params.editFlags.canPaste },
+        { type: 'separator' },
+        { label: '全选', role: 'selectAll', enabled: params.editFlags.canSelectAll }
+      )
+    } else if (params.selectionText?.trim()) {
+      items.push(
+        { label: '复制', role: 'copy' },
+        { label: '全选', role: 'selectAll' }
+      )
+    }
+    if (params.linkURL && /^https?:\/\//i.test(params.linkURL)) {
+      if (items.length) items.push({ type: 'separator' })
+      items.push({ label: '复制链接地址', click: () => clipboard.writeText(params.linkURL) })
+    }
+    if (items.length) Menu.buildFromTemplate(items).popup({ window })
+  })
+  window.on('resize', scheduleSaveWindowState)
+  window.on('move', scheduleSaveWindowState)
+  window.on('maximize', scheduleSaveWindowState)
+  window.on('unmaximize', scheduleSaveWindowState)
   window.webContents.setWindowOpenHandler(({ url }) => {
     const destination = URL.parse(url)
     if (destination && ['https:', 'http:'].includes(destination.protocol) && destination.origin !== origin) {
@@ -113,11 +218,13 @@ function createWindow(root, login, restartConnector) {
 
   if (!icon.isEmpty()) {
     tray = new Tray(icon)
-    tray.setToolTip('小毛球 Bot 工作台')
+    updateTrayTooltip()
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: '打开小毛球', click: show },
+      { label: `打开 / 隐藏小毛球 (${TOGGLE_SHORTCUT})`, click: toggleWindow },
+      { type: 'separator' },
       { label: '重启 Agent 连接器', click: () => {
         void Promise.resolve().then(restartConnector).then(result => {
+          updateTrayTooltip()
           if (result.lastError) dialog.showErrorBox('无法重启连接器', result.lastError)
         }).catch(error => dialog.showErrorBox('无法重启连接器', error.message))
       } },
@@ -126,12 +233,17 @@ function createWindow(root, login, restartConnector) {
     tray.on('double-click', show)
   }
   window.on('close', event => {
+    saveWindowState()
     if (tray && !closing) {
       event.preventDefault()
       window.hide()
     }
   })
-  window.once('ready-to-show', show)
+  window.once('ready-to-show', () => {
+    if (savedBounds.maximized) window.maximize()
+    show()
+  })
+  registerToggleShortcut()
   return window.loadURL(login)
 }
 
@@ -156,7 +268,16 @@ async function start() {
   addInstalledCodexToPath()
   Menu.setApplicationMenu(null)
   const { startServer } = await import(pathToFileURL(join(paths.root, 'server', 'index.ts')).href)
+  const { loadLegacyDesktopSecrets } = await import(pathToFileURL(join(paths.root, 'server', 'db', 'secret-protection.ts')).href)
+  const unprotectLegacySecret = await loadLegacyDesktopSecrets(paths.dataDir)
+  const canEncrypt = process.env.MAOQIU_DISABLE_DPAPI !== '1' && safeStorage.isEncryptionAvailable() &&
+    (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text')
   workbench = startServer({ host: '127.0.0.1', port: 0, dataDir: paths.dataDir, desktop: {
+    ...(canEncrypt ? {
+      protectSecret: value => safeStorage.encryptString(value).toString('base64'),
+      unprotectSecret: value => safeStorage.decryptString(Buffer.from(value, 'base64'))
+    } : {}),
+    unprotectLegacySecret,
     status: () => {
       const result = view()
       return { connectorRunning:result.connectorRunning, lastError:result.lastError,
@@ -190,7 +311,12 @@ async function start() {
     worktreeSource: instance => worktreeSource(settings(), instance),
     restart: async () => { await restartConnector(); return {connectorRunning:!!connector} },
     openPath: path => shell.openPath(path),
-    notify: body => { if(Notification.isSupported())new Notification({title:'小毛球提醒',body}).show() }
+    notify: body => {
+      if (!Notification.isSupported()) return
+      const item = new Notification({ title: '小毛球提醒', body })
+      item.on('click', () => show())
+      item.show()
+    }
   } })
   workbench.pauseLocalDispatch(true)
   workbench.expectLocalGeneration(null)
@@ -399,28 +525,39 @@ function launchConnector(paths, config, port) {
   const env = { ...process.env }
   delete env.OWNER_TOKEN
   connectorExit = undefined
+  updateTrayTooltip()
   connectorGeneration = randomUUID()
   workbench.expectLocalGeneration(connectorGeneration)
+  const nodeToken = workbench.auth.cfg.nodes.local
   const scopes = workbench.db.prepare("SELECT id,runtimeScopeId FROM instances WHERE nodeId='local' AND runtimeScopeId IS NOT NULL").all()
   const child = utilityProcess.fork(join(paths.root, 'desktop', 'connector.mjs'), [config], {
     cwd: paths.workspace,
     serviceName: '小毛球 Agent 连接器',
-    stdio: 'ignore',
+    stdio: 'pipe',
     env: {
       ...env,
-      NODE_TOKEN: workbench.auth.cfg.nodes.local,
+      NODE_TOKEN: nodeToken,
       MAOQIU_NODE_URL: 'ws://127.0.0.1:' + port + '/api/v1/node',
       MAOQIU_CONNECTOR_GENERATION: connectorGeneration,
       MAOQIU_EXPECTED_AGENT_SCOPES: JSON.stringify(Object.fromEntries(scopes.map(({id,runtimeScopeId}) => [id,runtimeScopeId])))
     }
   })
   connector = child
+  const stderr = createConnectorLog(paths.dataDir, { nodeToken })
+  child.stdout?.on('error', () => {}).resume()
+  child.stderr?.setEncoding('utf8').on('data', chunk => stderr.write(chunk))
+    .once('end', () => stderr.end()).on('error', () => stderr.end())
   let fatal = false
-  child.on('error', () => { fatal = true })
+  child.on('error', () => {
+    fatal = true
+    const diagnostic = createConnectorLog(paths.dataDir)
+    diagnostic.write('Connector utility process failed.\n')
+  })
   child.once('exit', code => {
     if (connector !== child) return
     connector = undefined
     if (!closing) connectorExit = (fatal ? '连接器异常退出' : '连接器已退出') + '（代码 ' + code + '）。可在 Agent 设置或托盘中重启。'
+    updateTrayTooltip()
   })
 }
 
@@ -454,6 +591,9 @@ async function stopConnector(force = false) {
   }
 }
 async function stop() {
+  clearTimeout(saveStateTimer)
+  saveWindowState()
+  try { globalShortcut.unregisterAll() } catch {}
   await restarting?.catch(() => {})
   await stopConnector(true)
   if (workbench) await workbench.close()

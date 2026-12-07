@@ -218,6 +218,8 @@ export async function runConditionChecker(params: {
       const evidence = { repo, kind, items }
       const etag = res.etag
       if (typeof etag === 'string' && etag) {
+        githubEtagCache.delete(cacheKey)
+        if (githubEtagCache.size >= 256) githubEtagCache.delete(githubEtagCache.keys().next().value!)
         githubEtagCache.set(cacheKey, { etag, digest, summary, evidence })
       }
       return { matched: items.length > 0, summary, evidence, digest }

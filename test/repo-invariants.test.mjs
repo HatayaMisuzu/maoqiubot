@@ -10,10 +10,20 @@ import {
   checkGitignoreAndTracked,
   checkMarkdownHygiene,
   checkPluginManifestsAndSkills,
-  checkRepoInvariants
+  checkRepoInvariants,
+  checkScriptPorts
 } from '../scripts/check-repo-invariants.mjs';
 
 const repoRoot = resolve(import.meta.dirname, '..');
+
+test('拦截已追踪脚本中的旧默认端口', t => {
+  const root = mkdtempSync(join(tmpdir(), 'maoqiu-inv-ports-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const tracked = ['scripts/check-repo-invariants.mjs', 'scripts/self-update.mjs', 'scripts/nested/start.ts', 'scripts/start.ps1', 'scripts/current.ts'];
+  for (const file of [...tracked, 'scripts/untracked.ts']) write(root, file, file.endsWith('current.ts') ? '4317' : '4177');
+  assert.deepEqual(checkScriptPorts(root, tracked), tracked.slice(1, 4).map(file =>
+    `${file} references stale port 4177 instead of default port 4317`));
+});
 
 function write(root, rel, content) {
   const target = join(root, rel);

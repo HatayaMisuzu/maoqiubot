@@ -20,6 +20,7 @@ import { chatPolicy, type Policy } from '../policy.ts'
 
 import type { AgentModelRuntimeHooks } from '../../agent-models/index.ts'
 import type { StopScopeInput, StopScopeReceipt } from '../../tasks/stop-scope.ts'
+import type { SecretProtector } from '../../db/secret-protection.ts'
 
 export {
   chatPolicy,
@@ -30,7 +31,7 @@ export {
   type Policy
 } from '../policy.ts'
 
-export type DesktopBridge = {
+export type DesktopBridge = Partial<SecretProtector> & {
   status(): unknown
   restart(): Promise<unknown>
   save(settings: unknown): unknown

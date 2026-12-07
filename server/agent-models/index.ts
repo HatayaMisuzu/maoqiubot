@@ -395,7 +395,7 @@ export function listAgentInstancesOverview(
   return {
     providers,
     instances,
-    credentialStorage: getCredentialStorageCapabilities(),
+    credentialStorage: getCredentialStorageCapabilities(dir),
     legacyImports: listLegacyImports(db)
   }
 }

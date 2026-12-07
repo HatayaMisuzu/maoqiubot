@@ -183,6 +183,9 @@ test('语义审阅使用实际交付物和单独授权的 API，并拒绝编造�
     await f.work({ action: 'authorize', id: item.id, expectedRevision: item.revision, autoVerify: true,
       autoArchive: true, semanticReviewRouteId: reviewer.id })
     await f.tick()
+    await eventually(() => f.work({ action: 'get', id: item.id }),
+      found => found.task?.status === 'awaiting_review' || found.disposition === 'archived', '待审交付物未生成')
+    await f.tick()
     const state = await eventually(() => f.work({ action: 'get', id: item.id }),
       found => found.disposition === 'archived' || found.waitReason?.includes('语义审阅未能确认'), '语义验收未结束')
     if (title === '可信审阅') assert.equal(state.disposition, 'archived', JSON.stringify(state))

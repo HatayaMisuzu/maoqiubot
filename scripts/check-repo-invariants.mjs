@@ -242,6 +242,19 @@ export function checkMarkdownHygiene(root, tracked) {
   return errors;
 }
 
+export function checkScriptPorts(root, tracked) {
+  const errors = [];
+  for (const file of tracked) {
+    if (!/^scripts\/.*\.(?:mjs|ts|ps1)$/iu.test(file) || file === 'scripts/check-repo-invariants.mjs') continue;
+    const full = join(root, file);
+    if (!existsSync(full) || !statSync(full).isFile()) continue;
+    if (/\b4177\b/u.test(readFileSync(full, 'utf8'))) {
+      errors.push(`${file} references stale port 4177 instead of default port 4317`);
+    }
+  }
+  return errors;
+}
+
 export function checkRepoInvariants(root, options = {}) {
   const tracked = options.tracked ?? trackedFiles(root);
   const checkDocs = options.checkDocs ?? true;
@@ -250,6 +263,7 @@ export function checkRepoInvariants(root, options = {}) {
     ...checkDesktopPackagingContract(root),
     ...checkPluginManifestsAndSkills(root),
     ...checkScriptsAndCi(root),
+    ...checkScriptPorts(root, tracked),
     ...(checkDocs ? checkMarkdownHygiene(root, tracked) : [])
   ];
   return { ok: errors.length === 0, errors };

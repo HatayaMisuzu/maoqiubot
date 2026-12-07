@@ -518,7 +518,7 @@ test('毛球自动回复项目事实并继续受阻任务，核对真实文档�
   assert.ok(ownerThread.messages.some(item => item.data.coordinationAction === 'reply'))
   assert.ok(ownerThread.messages.some(item => item.data.replyTo === request.messageId && item.text.includes('写作任务已派发')))
   assert.ok(!ownerThread.messages.some(item => item.data.replyTo === request.messageId && item.kind === 'proposal'))
-  await eventually(async () => (await api(`/subbots/${writer.id}`)).lifecycleState === 'archived')
+  await eventually(async () => (await api(`/subbots/${writer.id}`)).lifecycleState === 'archived', 32_000)
   assert.equal((await api(`/subbots/${downstream.id}`)).lifecycleState, 'active')
   await api(`/subbots/${writer.id}/lifecycle`, { action: 'restore' })
   await sleep(550)

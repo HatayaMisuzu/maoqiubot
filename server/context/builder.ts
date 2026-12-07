@@ -627,8 +627,48 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
     // Observability persistence must never break chat generation
   }
 
+const CACHE_PREFIX_KEY_ORDER = [
+  'persona',
+  'authoritativeSpecs',
+  'availableTools',
+  'fileRoots',
+  'skills',
+  'instances',
+  'project',
+  'previousSummary',
+  'segments',
+  'recent',
+  'memory',
+  'tasks',
+  'activeGoals',
+  'recalledExperiences',
+  'recalledHistory',
+  'olderMessages',
+  'budgetPausedJobs',
+  'goalHandoff',
+  'recentWeb',
+  'explicitMaterials',
+  'sharedMaterialIds',
+  'attachments',
+  'toolResults',
+  'toolBudget',
+  'currentEvent',
+  'currentUserRequest'
+] as const
+
+function orderPayloadForPromptCache(raw: Record<string, any>): Record<string, any> {
+  const ordered: Record<string, any> = {}
+  for (const key of CACHE_PREFIX_KEY_ORDER) {
+    if (Object.hasOwn(raw, key) && raw[key] !== undefined) ordered[key] = raw[key]
+  }
+  for (const key of Object.keys(raw)) {
+    if (!Object.hasOwn(ordered, key) && raw[key] !== undefined) ordered[key] = raw[key]
+  }
+  return ordered
+}
+
   return {
-    payload: out,
+    payload: orderPayloadForPromptCache(out),
     budget,
     estimatedInputTokens,
     estimatedChars,

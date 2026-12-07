@@ -33,7 +33,7 @@ test('Origin errors are client responses, query-aware retries stay stable, and g
     const cached=app.db.prepare('SELECT result FROM requests WHERE requestId=?').get('grant-token-test').result
     assert.equal(JSON.parse(cached)._sensitiveResult,'grant-token')
     assert.equal(JSON.parse(cached).token,undefined)
-    app.db.prepare('INSERT INTO requests VALUES(?,?,?,?)').run('owner','legacy-sensitive','legacy-signature',JSON.stringify({id:'legacy',projectId:project.id,token:'synthetic-token',expiresAt:'2099-01-01T00:00:00Z'}))
+    app.db.prepare('INSERT INTO requests(principal,requestId,signature,result) VALUES(?,?,?,?)').run('owner','legacy-sensitive','legacy-signature',JSON.stringify({id:'legacy',projectId:project.id,token:'synthetic-token',expiresAt:'2099-01-01T00:00:00Z'}))
     app.db.exec(`ALTER TABLE goals DROP COLUMN acceptanceChecks;
       ALTER TABLE goals DROP COLUMN acceptanceResults;
       ALTER TABLE goal_handoffs DROP COLUMN acceptanceResults;

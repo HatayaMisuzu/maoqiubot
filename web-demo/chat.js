@@ -1,7 +1,7 @@
 import {
   $, api, at, banner, btn, confirmDialog, copyText, displayDialog,
   download, el, form, getSubbots, getWorkBots, icon, iconBtn, isSubbot, items, nativeBindingUnverified, notice, phase, phaseTone,
-  resolveActiveContext, state, upload, url
+  resolveActiveContext, state, url
 } from './lib.js';
 import { renderMarkdown } from './markdown.js';
 import { desktopSettings, hasDesktopSettings } from './desktop-settings.js';
@@ -9,78 +9,37 @@ import { daily, mainModels, mainPermissions, memories } from './main-settings.js
 import { openContextSettings } from './context-panel.js';
 import { extensions } from './extensions.js';
 
-const drafts = new Map();
-const uploads = new WeakMap();
-// Thumbnail object URLs belong to a draft, rather than to an individual
-// composer render. This lets redraws reuse URLs and gives every draft a
-// deterministic disposal point when its files leave the draft or the
-// composer is torn down.
-const thumbnailUrls = new Map();
-let mountedThumbnailDraft = null;
-function revokeThumbnail(draft, file) {
-  const urls = thumbnailUrls.get(draft);
-  const url = urls?.get(file);
-  if (!url) return;
-  URL.revokeObjectURL(url);
-  urls.delete(file);
-  if (!urls.size) thumbnailUrls.delete(draft);
-}
-function disposeThumbnails(draft) {
-  const urls = thumbnailUrls.get(draft);
-  if (!urls) return;
-  for (const value of urls.values()) URL.revokeObjectURL(value);
-  thumbnailUrls.delete(draft);
-}
+import {
+  atTarget, chatTarget, currentDraft, discardEmptyDraft, disposeThumbnails, draftKey, draftThumbnail, getDraftByKey,
+  mountDraftThumbnails, moveDraft, revokeThumbnail, uploadedId
+} from './chat-drafts.js';
+import { actorLabel, commLabel, humanToolName, isVisibleMessage, referenceTypes, summarizeApprovalArgs } from './chat-messages.js';
+import { attachComposerAssist } from './chat-composer-assist.js';
+
 const expandedMessages = new Set();
 const selectedMessages = new Set();
+const optimisticMessages = new Map();
+const bufferedPreviews = new Map();
+const jobStartedAt = new Map();
+let activityTimer = null;
 let selectionThreadId = null;
 
-const draftKeyFor = (instanceId, projectId) => 'new:' + JSON.stringify([instanceId || 'main', projectId || null]);
-const draftKey = () => state.thread || draftKeyFor(state.instance || 'main', state.project || '');
-const getDraftByKey = key => {
-  if (!drafts.has(key)) drafts.set(key, { text: '', files: [], refs: [], modelId: null });
-  return drafts.get(key);
-};
-const currentDraft = () => getDraftByKey(draftKey());
-
-function chatTarget() {
-  const thread = state.snapshot?.thread;
-  if (state.view !== 'chat' || (state.thread ? thread?.id !== state.thread : !state.draft)) return null;
-  const key = draftKey();
-  return {
-    hash: location.hash, revision: state.routeRevision, key, draft: getDraftByKey(key),
-    id: thread?.id || null, instanceId: thread?.instanceId || state.instance,
-    projectId: thread ? thread.projectId || null : state.project || null
-  };
+function stopActivityTimer() {
+  if (activityTimer) {
+    clearInterval(activityTimer);
+    activityTimer = null;
+  }
 }
 
-function atTarget(target) {
-  return state.view === 'chat' && state.routeRevision === target.revision && location.hash === target.hash &&
-    draftKey() === target.key && (!target.id || state.snapshot?.thread?.id === target.id);
-}
-
-async function uploadedId(file, projectId) {
-  if (!uploads.has(file)) uploads.set(file, new Map());
-  const scopes = uploads.get(file);
-  if (!scopes.has(projectId)) scopes.set(projectId, { requestId: crypto.randomUUID() });
-  const entry = scopes.get(projectId);
-  if (!entry.id) entry.id = (await upload(file, projectId, entry.requestId)).id;
-  return entry.id;
+function formatElapsed(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${min} 分 ${rem} 秒`;
 }
 
 const instance = id => state.instances.find(i => i.id === id);
-const actorLabel = actor => actor?.kind === 'user' ? '你' : actor?.id === 'main' && actor?.kind !== 'tool' ? '毛球' :
-  actor?.kind === 'tool' ? '工具回执' : actor?.kind === 'system' ? '工作台' : instance(actor?.id)?.name || actor?.id || '工作台';
-const commTypes = {
-  assignment: '委派', question: '澄清问题', request: '协作请求', progress: '进度', blocked: '阻塞',
-  handoff: '交接', delivery: '交付', reply: '回复', control: '转达', review: '验收', recovery: '恢复记录',
-  task_continue: '续派任务', bot_message: 'Bot 对话', user_message: '用户发言',
-  input_required: '请求回应', question_notice: '追问通知', blocked_notice: '阻塞通知',
-  request_notice: '协作请求通知', clarification_notice: '澄清通知', delivery_notice: '交付通知'
-};
-const commLabel = comm => actorLabel(comm.sender) + ' → ' + actorLabel(comm.recipient) +
-  (commTypes[comm.type] ? ' · ' + commTypes[comm.type] : '');
-
 const controls = (run, payload) => api('/runs/' + url(run.id) + '/commands', payload);
 const finished = run => !run || ['completed', 'failed', 'blocked', 'cancelled'].includes(run.status);
 const reading = snapshot => snapshot?.run?.modelSetup && !finished(snapshot.run) && snapshot.run.status !== 'uncertain';
@@ -97,111 +56,6 @@ const keepNative = { id: '', name: '跟随原生会话' };
 const modelOptions = (snapshot, agent) => snapshot?.model?.options ?? agent?.capabilities?.models ?? [];
 const modelPath = id => '/threads/' + url(id) + '/model';
 const previewError = snapshot => snapshot?.model?.previewError || snapshot?.run?.modelSetupError;
-const referenceTypes = { message: '消息', record: '记录', source: '原件', attachment: '附件' };
-const toolLabels = {
-  workbench_config_get: '读取工作台配置',
-  workbench_context_manage: '管理上下文与记忆整理',
-  workbench_model_manage: '管理主聊模型配置',
-  workbench_persona_manage: '调整小毛球人格设定',
-  workbench_bot_configure: '配置工作 Bot 策略',
-  workbench_policy_manage: '调整主聊权限与预算',
-  workbench_self_diagnose: '执行工作台自检诊断',
-  workbench_optimization_manage: '管理工作台优化提案',
-  task_delegate: '委派任务给工作 Bot',
-  task_control: '控制运行中的任务',
-  task_list: '查看任务列表',
-  task_progress: '查看任务进度',
-  task_check_delivery: '核对任务交付成果',
-  memory_save: '保存长期记忆',
-  memory_update: '更新长期记忆',
-  memory_forget: '遗忘长期记忆',
-  memory_search: '检索长期记忆',
-  home_project_create: '创建新项目',
-  home_record_save: '保存项目记录',
-  home_record_update: '更新项目记录',
-  home_space_change: '调整空间布局',
-  home_collection_entries: '读写空间集合条目',
-  home_dynamic_space_setup: '建立或更新动态空间',
-  project_work_stop: '按范围停止关联工作',
-  automation_manage: '管理自动任务计划',
-  goal_manage: '管理持续推进目标',
-  bot_native_import: '导入原生会话',
-  bot_thread_model: '切换工作话题模型',
-  bot_workspaces: '配置项目工作区',
-  bot_desktop_save: '保存桌面实例配置',
-  bot_desktop_reconnect: '重启本机连接器',
-  local_files_read: '读取授权文件',
-  local_files_write: '写入授权文件',
-  local_files_open: '打开本机文件',
-  local_files_reveal: '在资源管理器中定位文件',
-  desktop_windows_list: '查看当前桌面应用窗口',
-  project_work_context: '找回项目工作现场',
-  plugin_activate: '启用插件扩展',
-  plugin_switch: '切换插件状态',
-  plugin_scaffold: '生成插件草稿',
-  utility_daily: '管理待办与提醒',
-  tool_catalog_search: '检索已授权工具目录',
-  tool_schema_read: '读取工具参数定义',
-  subbot_manage: '管理小毛球',
-  team_manage: '管理协作小组',
-  project_spec_manage: '管理项目共享规范',
-  bot_memory_manage: '管理隔离工作记忆',
-  bot_message_send: '发送协作消息',
-  bot_messages_list: '查看协作消息',
-  supervision_overview: '查看毛球监督总览',
-  local_files_search: '搜索授权本地文件',
-  local_files_edit: '编辑授权本地文件',
-  data_process: '结构化数据处理',
-  deliverable_create: '生成并校验交付物',
-  deliverable_update: '更新交付物版本',
-  deliverable_verify: '核验交付物完整性',
-  deliverable_list: '查看项目交付物',
-  agent_model_manage: '管理外接 Agent 模型与供应商'
-};
-const humanToolName = name => toolLabels[name] || name;
-
-function summarizeApprovalArgs(args) {
-  if (!args || typeof args !== 'object') return [];
-  const rows = [];
-  const push = (k, v) => {
-    if (v === undefined || v === null || v === '') return;
-    rows.push([k, typeof v === 'string' ? v : JSON.stringify(v)]);
-  };
-  if (args.action) {
-    const actionMap = {
-      select: '切换选择', update_params: '调整参数', toggle: '切换启用状态',
-      update_settings: '更新配置', update: '更新', append_rule: '追加交互规范',
-      reset: '恢复默认', propose_update: '更新权限策略', apply: '应用优化提案',
-      revert: '回滚优化', create: '创建', delete: '删除', pause: '暂停', resume: '恢复',
-      set_thread_budget: '调整会话工具预算', reset_context: '重置上下文',
-      register_api_bot: '注册为工作 Bot',
-      update_defaults: '修改实例默认模型与供应商', rollback: '回滚上一份配置'
-    };
-    push('操作', actionMap[args.action] || String(args.action));
-  }
-  if (args.title) push('标题', String(args.title));
-  if (args.goal) push('目标', String(args.goal).slice(0, 140));
-  if (args.instanceId) push('工作 Bot', instance(args.instanceId)?.name || String(args.instanceId));
-  if (args.providerId) push('供应商', String(args.providerId));
-  if (args.modelId) push('模型', String(args.modelId));
-  if (args.reasoningEffort) push('推理强度', String(args.reasoningEffort));
-  if (args.text) push('内容', String(args.text).slice(0, 160));
-  if (args.body) push('内容', String(args.body).slice(0, 160));
-  if (args.settings && typeof args.settings === 'object') {
-    push('变更项', Object.entries(args.settings).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('，').slice(0, 220));
-  }
-  if (args.params && typeof args.params === 'object') {
-    push('变更参数', Object.entries(args.params).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('，').slice(0, 220));
-  }
-  if (args.policy && typeof args.policy === 'object') {
-    push('权限调整', Object.entries(args.policy).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('，').slice(0, 220));
-  }
-  if (!rows.length) {
-    for (const [k, v] of Object.entries(args).slice(0, 4)) push(k, v);
-  }
-  return rows;
-}
-
 function modelName(models, id, withProvider = false) {
   const label = models.find(item => item.id === id)?.label || id;
   if (id.startsWith('[')) {
@@ -286,19 +140,6 @@ export const chat = actions => {
     collapsed: false
   };
 
-  function isVisibleMessage(m, t) {
-    if (m.kind === 'deleted_message') return false;
-    const comm = m.data?.communication;
-    const hasLinkedOtherTask = Boolean(m.taskId && m.taskId !== t?.taskId);
-    const hasClarificationNotice = Boolean(m.data?.communicationId && m.data?.workThreadId &&
-      ['clarification_notice', 'question_notice', 'blocked_notice', 'request_notice'].includes(comm?.type));
-    return !(!m.text && ['completed', 'accepted'].includes(m.kind) &&
-      !m.data?.webReferences?.length && !m.data?.webResult &&
-      !m.data?.usedMemories?.length && !m.data?.deliveryCheck &&
-      !m.data?.attachmentIds?.length && !m.refs?.length &&
-      !hasClarificationNotice && !m.data?.workThreadId && !hasLinkedOtherTask);
-  }
-
   async function rewindAndEdit(t, m, allVisible) {
     const idx = allVisible.findIndex(item => item.id === m.id);
     const later = idx >= 0 ? allVisible.slice(idx + 1) : [];
@@ -378,8 +219,18 @@ export const chat = actions => {
   }
 
   function preview(event) {
+    if (!event?.threadId) return;
+    if (event.text) {
+      bufferedPreviews.delete(event.threadId);
+      if (bufferedPreviews.size >= 16) bufferedPreviews.delete(bufferedPreviews.keys().next().value);
+      bufferedPreviews.set(event.threadId, { ...event, receivedAt: Date.now() });
+    } else if (bufferedPreviews.get(event.threadId)?.messageId === event.messageId) {
+      bufferedPreviews.delete(event.threadId);
+    }
     if (state.view !== 'chat' || event.threadId !== state.thread) return;
-    if (event.text && !state.snapshot?.mainChat?.pending?.some(job => job.messageId === event.messageId && ['queued', 'working'].includes(job.status))) return;
+    const isPending = state.snapshot?.mainChat?.pending?.some(job => job.messageId === event.messageId && ['queued', 'working'].includes(job.status));
+    const isSendingHere = optimisticMessages.has(draftKey());
+    if (event.text && !isPending && !isSendingHere) return;
     if (!event.text && previewEvent?.messageId !== event.messageId) return;
     previewEvent = event.text ? event : null;
     if (!previewEvent) {
@@ -387,10 +238,10 @@ export const chat = actions => {
       return;
     }
     const elapsed = Date.now() - lastPreviewAt;
-    if (elapsed >= 80) {
+    if (lastPreviewAt === 0 || elapsed >= 40) {
       flushPreview();
     } else if (!previewTimer) {
-      previewTimer = setTimeout(flushPreview, 80 - elapsed);
+      previewTimer = setTimeout(flushPreview, 40 - elapsed);
     }
   }
 
@@ -700,10 +551,7 @@ export const chat = actions => {
       await api('/tasks', { ...payload, requestId: submission.id });
       await actions.load({ full: false, threadOwners: ['main', target.instanceId, data.instanceId] });
       if (atTarget(target)) {
-        if (unsavedOrigin && drafts.get(target.key) === unsavedOrigin && !unsavedOrigin.sending) {
-          drafts.set(originThreadIdValue, unsavedOrigin);
-          drafts.delete(target.key);
-        }
+        moveDraft(target.key, originThreadIdValue, unsavedOrigin);
         await actions.openThread(originThreadIdValue);
       } else actions.renderChrome();
     });
@@ -1403,9 +1251,22 @@ export const chat = actions => {
 
   function drawWelcome(ctx, agent) {
     if (ctx.isMain) {
+      const subbots = getSubbots().filter(b => (b.subbot?.lifecycleState || 'active') === 'active');
+      const workBots = getWorkBots().filter(b => b.settings?.enabled !== false);
+      const onlineBots = workBots.filter(b => b.online);
+      const modelUnavailable = state.snapshot?.mainChat?.modelAvailable === false;
+      const pulsePills = [
+        state.projects.length ? el('span', 'meta-pill', `项目空间 ${state.projects.length}`) : null,
+        subbots.length ? el('span', 'meta-pill', `活跃小毛球 ${subbots.length}`) : null,
+        workBots.length ? el('span', 'meta-pill', `外接 Agent ${onlineBots.length}/${workBots.length} 在线`) : null
+      ].filter(Boolean);
+
       return el('div', 'chat-start chat-start-minimal',
         banner('今天想一起', '做什么？'),
-        agent?.capabilities?.error ? el('p', 'form-err', agent.capabilities.error) : null
+        pulsePills.length ? el('div', 'welcome-pulse', ...pulsePills) : null,
+        modelUnavailable || agent?.capabilities?.error
+          ? el('p', 'form-err', agent?.capabilities?.error || state.snapshot?.mainChat?.modelReason || '当前主聊模型尚未就绪，可点击左下角模型药丸切换配置。')
+          : null
       );
     }
 
@@ -1944,9 +1805,24 @@ export const chat = actions => {
         continue;
       }
       const speakerName = ctx.isMain ? '毛球' : (agent?.name || '小毛球');
+      if (!jobStartedAt.has(job.messageId)) {
+        const parsedStart = job.createdAt ? Date.parse(job.createdAt) : NaN;
+        jobStartedAt.set(job.messageId, Number.isFinite(parsedStart) ? parsedStart : Date.now());
+      }
+      const startedAt = jobStartedAt.get(job.messageId);
+      const elapsedNode = el('small', 'muted activity-elapsed', '已耗时 ' + formatElapsed(Date.now() - startedAt));
+      elapsedNode.dataset.startedAt = String(startedAt);
+      const stageLabel = job.status === 'queued'
+        ? '已入队，等待处理…'
+        : previewEvent?.messageId === job.messageId && previewEvent?.text
+          ? speakerName + ' 正在输出回复…'
+          : speakerName + ' 正在思考与执行工具…';
       stream.append(el('div', 'pending-card tone-working',
         el('div', 'status-card-head',
-          el('span', 'status-card-title', el('i', 'dot working'), job.status === 'queued' ? '等待处理…' : speakerName + '正在回复…'),
+          el('div', 'activity-head-main',
+            el('span', 'status-card-title', el('i', 'dot working'), stageLabel),
+            elapsedNode
+          ),
           btn('取消生成', async () => {
             await api('/chat/cancel', { messageId: job.messageId });
             await actions.refresh();
@@ -1955,9 +1831,56 @@ export const chat = actions => {
       ));
     }
 
-    const activePreview = previewEvent?.threadId === t?.id && snap.mainChat?.pending?.some(job =>
-      job.messageId === previewEvent?.messageId && ['queued', 'working'].includes(job.status));
+    const activePendingIds = new Set((snap.mainChat?.pending || [])
+      .filter(j => !j.proposal && ['queued', 'working'].includes(j.status))
+      .map(j => j.messageId));
+    for (const id of [...jobStartedAt.keys()]) {
+      if (!activePendingIds.has(id)) jobStartedAt.delete(id);
+    }
+    if (activePendingIds.size > 0) {
+      if (!activityTimer) {
+        activityTimer = setInterval(() => {
+          const nodes = document.querySelectorAll('#content .activity-elapsed[data-started-at]');
+          if (!nodes.length) {
+            stopActivityTimer();
+            return;
+          }
+          for (const node of nodes) {
+            const ts = Number(node.getAttribute('data-started-at'));
+            if (Number.isFinite(ts)) node.textContent = '已耗时 ' + formatElapsed(Date.now() - ts);
+          }
+        }, 1000);
+      }
+    } else {
+      stopActivityTimer();
+    }
+
+    const optimistic = optimisticMessages.get(draftKey());
+    if (optimistic) {
+      stream.append(el('article', 'msg user optimistic-msg',
+        el('div', 'msg-meta', el('span', '', '你'), el('small', 'optimistic-tag', '正在发送…')),
+        el('div', 'msg-body', el('p', 'text', optimistic.text)),
+        optimistic.fileNames?.length
+          ? el('div', 'chips', ...optimistic.fileNames.map(name => el('span', 'chip', name)))
+          : null
+      ));
+    }
+
+    if (!previewEvent && t?.id) {
+      const buffered = bufferedPreviews.get(t.id);
+      if (buffered && Date.now() - buffered.receivedAt < 30_000 &&
+          snap.mainChat?.pending?.some(job => job.messageId === buffered.messageId && ['queued', 'working'].includes(job.status))) {
+        previewEvent = buffered;
+      }
+    }
+    const activePreview = Boolean(
+      previewEvent?.threadId === t?.id &&
+      snap.mainChat?.pending?.some(job => job.messageId === previewEvent?.messageId && ['queued', 'working'].includes(job.status))
+    );
     if (!activePreview) {
+      if (t?.id && bufferedPreviews.get(t.id)?.messageId === previewEvent?.messageId) {
+        bufferedPreviews.delete(t.id);
+      }
       previewEvent = null;
       if (previewTimer) { clearTimeout(previewTimer); previewTimer = null; }
     }
@@ -2007,15 +1930,11 @@ export const chat = actions => {
 
   function drawComposer() {
     const target = chatTarget();
-    if (mountedThumbnailDraft && mountedThumbnailDraft !== target?.draft) {
-      disposeThumbnails(mountedThumbnailDraft);
-      mountedThumbnailDraft = null;
-    }
+    mountDraftThumbnails(target?.draft ?? null);
     if (!target) {
       $('compose').replaceChildren();
       return;
     }
-    mountedThumbnailDraft = target.draft;
     const replaceWithoutComposer = (...children) => {
       disposeThumbnails(target.draft);
       $('compose').replaceChildren(...children);
@@ -2143,12 +2062,8 @@ export const chat = actions => {
           renderFiles();
         }, 'chip');
         if (f.type?.startsWith('image/')) {
-          let urls = thumbnailUrls.get(draft);
-          if (!urls) { urls = new Map(); thumbnailUrls.set(draft, urls); }
-          let url = urls.get(f);
-          if (!url) { url = URL.createObjectURL(f); urls.set(f, url); }
           const thumb = el('img', 'chip-thumb');
-          thumb.src = url;
+          thumb.src = draftThumbnail(draft, f);
           thumb.alt = '';
           chip.prepend(thumb);
         }
@@ -2176,10 +2091,16 @@ export const chat = actions => {
       input.style.height = 'auto';
       input.style.height = Math.min(180, input.scrollHeight) + 'px';
     }
+    let assist = null;
     input.oninput = () => {
       if (!atTarget(target) || input.readOnly) return;
       draft.text = input.value;
       resizeInput();
+      assist?.update();
+    };
+    input.onclick = () => assist?.update();
+    input.onkeyup = e => {
+      if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) assist?.update();
     };
     input.onpaste = event => {
       const pasted = Array.from(event.clipboardData?.files || []);
@@ -2223,7 +2144,11 @@ export const chat = actions => {
       let sent = false;
       draft.sending = true;
       delete draft.error;
+      assist?.close();
+      optimisticMessages.set(target.key, { text, fileNames: inputFiles.map(f => f.name), requestId });
+      forceScrollBottom = true;
       updateStatus();
+      drawContent();
       try {
         if (attempt.riskId && !attempt.acknowledged) {
           const ok = await confirmDialog({
@@ -2269,30 +2194,39 @@ export const chat = actions => {
         draft.refs = draft.refs.filter(ref => !inputRefs.includes(ref));
         if (draft.modelId === modelId) draft.modelId = null;
         delete draft.attempt;
-        if (drafts.get(target.key) === draft && !draft.text && !draft.files.length && !draft.refs.length && !draft.modelId) {
-          disposeThumbnails(draft);
-          drafts.delete(target.key);
-        } else if (created) draft.pendingId = id;
+        if (!discardEmptyDraft(target.key, draft) && created) draft.pendingId = id;
       } catch (error) {
         draft.unknownCreate = creating && (!error.status || error.status >= 500);
         if (error.status && error.status < 500) attempt.submitted = false;
         draft.error = (error.message || '发送失败') + (draft.unknownCreate ? '。请重试同一条消息以确认结果。' : '');
       } finally {
         draft.sending = false;
+        if (!sent) optimisticMessages.delete(target.key);
         if (state.view === 'chat' && draftKey() === target.key && (sent || !input.isConnected)) {
           $('compose').dataset.key = '';
           draw();
-        } else if (input.isConnected) updateStatus();
+        } else if (input.isConnected) {
+          updateStatus();
+          if (!sent) drawContent();
+        }
       }
       if (!sent) return;
       try {
         if (created) await actions.load({ full: false, threadOwners: [target.instanceId] });
-        if (!atTarget(target)) return;
+        if (!atTarget(target)) {
+          optimisticMessages.delete(target.key);
+          return;
+        }
+        optimisticMessages.delete(target.key);
         if (created) await actions.openThread(id);
         else await actions.refresh();
         if (state.view === 'chat' && state.thread === id && !$('dialog').open) $('input')?.focus({ preventScroll: true });
       } catch (error) {
-        if (atTarget(target)) notice('消息已发送，刷新失败：' + error.message, 'error');
+        optimisticMessages.delete(target.key);
+        if (atTarget(target)) {
+          drawContent();
+          notice('消息已发送，刷新失败：' + error.message, 'error');
+        }
       }
     }, 'primary send', 'send');
     send.title = '发送';
@@ -2309,6 +2243,7 @@ export const chat = actions => {
     }
 
     input.onkeydown = e => {
+      if (assist?.handleKeydown(e)) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         send.click();
@@ -2342,23 +2277,47 @@ export const chat = actions => {
       )
       : null;
 
+    const quickRow = ctx.isMain && !activeMainJob
+      ? el('div', 'composer-quick-row',
+        btn('梳理待办与提醒', () => {
+          seedDraftText('帮我梳理一下当前待办、提醒和进行中的事项，按优先级列给我。');
+          input.focus();
+        }, 'composer-quick-chip', 'clock'),
+        btn('定时与持续目标', () => actions.openAutomation?.(), 'composer-quick-chip', 'sparkles'),
+        btn('毛球之家', () => actions.openHome?.(), 'composer-quick-chip', 'folder'),
+        btn('委派任务', () => actions.delegateTask?.(), 'composer-quick-chip', 'task')
+      )
+      : null;
+
+    const composerInner = el('div', 'composer-inner',
+      files,
+      input,
+      feedback,
+      el('div', 'composer-bar',
+        addAttachment,
+        picker,
+        modelPill,
+        el('small', 'key-hint', 'Enter 发送 · / 指令 · @ 提及'),
+        stopBtn,
+        send
+      )
+    );
     const composerBox = el('div', 'composer',
       rewindBanner,
       draftBar,
-      el('div', 'composer-inner',
-        files,
-        input,
-        feedback,
-        el('div', 'composer-bar',
-          addAttachment,
-          picker,
-          modelPill,
-          el('small', 'key-hint', 'Enter 发送 · Shift + Enter 换行'),
-          stopBtn,
-          send
-        )
-      )
+      quickRow,
+      composerInner
     );
+    assist = attachComposerAssist({
+      input,
+      host: composerInner,
+      isMain: ctx.isMain,
+      actions,
+      onTextChange: () => {
+        draft.text = input.value;
+        resizeInput();
+      }
+    });
 
     composerBox.ondragover = e => { e.preventDefault(); composerBox.classList.add('drag-over'); };
     composerBox.ondragleave = () => composerBox.classList.remove('drag-over');
@@ -2396,8 +2355,8 @@ export const chat = actions => {
   return {
     draw,
     dispose: () => {
-      if (mountedThumbnailDraft) disposeThumbnails(mountedThumbnailDraft);
-      mountedThumbnailDraft = null;
+      stopActivityTimer();
+      mountDraftThumbnails(null);
     },
     newThread,
     delegate,

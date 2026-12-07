@@ -9,10 +9,12 @@ export type ChatAttachment={id:string,name:string,contentType:string,data:string
 export type ChatToolDefinition={name:string,description:string,parameters:object}
 export type ToolCall={id:string;name:string;arguments:string;assistant?:unknown}
 export type ToolExchange={call:ToolCall;result:unknown}
+export type HistoryMessage={role:'user'|'assistant';text:string}
 export type Generation={
   signal?:AbortSignal;tools?:ChatToolDefinition[];delta?:(text:string)=>void;plain?:boolean;
   exchanges?:ToolExchange[];systemOverride?:string;decisionMode?:'goal';timeoutMs?:number;maxRetries?:number;
-  recoverInvalidToolArguments?:boolean
+  recoverInvalidToolArguments?:boolean;
+  persona?:string;historyMessages?:HistoryMessage[];cacheKey?:string
 }
 export type ChatProvider={
   name:string

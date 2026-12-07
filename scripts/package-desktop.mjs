@@ -28,7 +28,8 @@ const requiredAppFiles = [
   ...runtimeFiles, 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs',
   'desktop/agent-manager.cjs', 'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs',
   'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs',
-  'server/index.ts', 'server/db/index.ts',
+  'desktop/connector-log.cjs',
+  'server/index.ts', 'server/db/index.ts', 'server/db/maintenance.ts', 'server/db/secret-protection.ts',
   'server/agent-models/index.ts', 'server/agent-models/store.ts', 'server/agent-models/native-config.ts',
   'server/agent-models/resolver.ts', 'server/agent-models/migration.ts',
   'server/plugins/sandbox-worker.ts', 'server/plugins/sandbox-client.ts', 'connector/index.ts', 'connector/store.ts', 'connector/win-launcher.ts',
@@ -203,7 +204,7 @@ function assertWindowsPackageIdle(entries) {
   const running = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8', windowsHide: true, timeout: 15_000 })
   for (const path of running.trim().split(/\r?\n/).filter(Boolean)) {
     const executable = pathExists(path) ? realpathSync(path) : path
-    if (path === '?' || entries.some(entry => containsPath(entry, executable))) {
+    if (!entries || path === '?' || entries.some(entry => containsPath(entry, executable))) {
       throw Error('检测到正在运行且可能使用旧包的工作台，请从托盘退出该工作台后重试。')
     }
   }
@@ -243,6 +244,37 @@ function assertFile(file) {
   if (!stat?.isFile() || !stat.size) throw Error(`桌面打包缺少有效资源 ${file}`)
 }
 
+export function trimDesktopLocales(release) {
+  const dir = checkedDirectory(join(release, 'locales'))
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isFile() && /\.pak$/i.test(entry.name) && !['en-US.pak', 'zh-CN.pak'].includes(entry.name)) {
+      rmSync(join(dir, entry.name))
+    }
+  }
+}
+
+export function pruneArchivedPackages({ archiveDir, keepName = packageDirName, maxKeep, operations = moveOperations }) {
+  if (!Number.isSafeInteger(maxKeep) || maxKeep < 0) throw Error('归档保留数量须为非负整数')
+  if (maxKeep === 0) return []
+  archiveDir = checkedDirectory(archiveDir)
+  assertDisjointPaths(archiveDir)
+  if (!pathExists(archiveDir)) return []
+  const archives = readdirSync(archiveDir, { withFileTypes: true }).flatMap(entry => {
+    if (!entry.isDirectory() || !entry.name.startsWith(keepName + '-')) return []
+    const match = /^(\d{8}-\d{6})(?:-([1-9]\d*))?$/.exec(entry.name.slice(keepName.length + 1))
+    return match ? [{ name: entry.name, stamp: match[1], sequence: BigInt(match[2] ?? 1) }] : []
+  })
+  archives.sort((a, b) => b.stamp.localeCompare(a.stamp) || (a.sequence < b.sequence ? 1 : a.sequence > b.sequence ? -1 : 0))
+  return archives.slice(maxKeep).map(({ name }) => {
+    const path = checkedDirectory(join(archiveDir, name))
+    if (!containsPath(archiveDir, path) || !pathExists(path)?.isDirectory()) {
+      throw Error(`拒绝清理无效归档目录 ${path}`)
+    }
+    operations.rmSync(path, { recursive: true })
+    return path
+  })
+}
+
 function assertExecutable(file) {
   assertFile(file)
   const dos = Buffer.alloc(64)
@@ -263,6 +295,8 @@ function assertDesktopPackage(release, runtimePackages) {
   for (const file of ['ffmpeg.dll', 'icudtl.dat', 'resources.pak', 'snapshot_blob.bin', 'v8_context_snapshot.bin', 'locales/en-US.pak', 'LICENSE', 'LICENSES.chromium.html']) {
     assertFile(join(release, file))
   }
+  const chineseLocale = join(release, 'locales', 'zh-CN.pak')
+  if (pathExists(chineseLocale)) assertFile(chineseLocale)
   const app = checkedDirectory(join(release, 'resources', 'app'))
   for (const file of requiredAppFiles) assertFile(join(app, file))
   const manifest = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8'))
@@ -334,6 +368,12 @@ function createExclude(runtimePackages, privateLocations) {
 }
 
 async function runCli() {
+  const keepArchives = process.env.MAOQIU_PACKAGE_KEEP_ARCHIVES ?? '5'
+  const maxKeep = Number(keepArchives)
+  if (!/^\d+$/.test(keepArchives) || !Number.isSafeInteger(maxKeep)) {
+    throw Error('MAOQIU_PACKAGE_KEEP_ARCHIVES 须为非负整数')
+  }
+  assertWindowsPackageIdle()
   const defaultDist = join(root, 'dist')
   const out = checkedDirectory(process.env.MAOQIU_PACKAGE_OUT || defaultDist)
   const archiveDir = checkedDirectory(process.env.MAOQIU_PACKAGE_ARCHIVE || join(root, 'backups', 'desktop-packages'))
@@ -371,6 +411,7 @@ async function runCli() {
       asar: false, prune: false,
       ignore: createExclude(production.map(([path]) => path), privateLocations)
     })
+    trimDesktopLocales(stagedRelease)
     verifyBundledPluginPacks(join(stagedRelease, 'resources', 'app'))
     const { target, archived } = publishDesktopPackage({
       stagedRelease, out, archiveDir, archiveAll: isDefaultDist,
@@ -380,6 +421,9 @@ async function runCli() {
       console.log(`已留档旧包 ${item.name} -> ${item.to}`)
     }
     console.log('桌面应用 ' + join(target, name + '.exe'))
+    for (const path of pruneArchivedPackages({ archiveDir, maxKeep })) {
+      console.log('已轮转旧包 ' + path)
+    }
   } catch (error) {
     failure = error
     throw error

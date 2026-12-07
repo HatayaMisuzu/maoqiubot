@@ -39,7 +39,7 @@ export function openDatabase(dir: string) {
   mkdirSync(dir, { recursive: true })
   const db = new DatabaseSync(join(dir, 'workbench.sqlite'))
   try {
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON')
+    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON')
     migrate(db,[initLegacySchema,db=>{
       // Legacy releases could set v1 before finishing the initial schema.
       initLegacySchema(db)
@@ -100,6 +100,12 @@ export function openDatabase(dir: string) {
       if (!cols.has('updated_by')) db.exec('ALTER TABLE collection_entries ADD COLUMN updated_by TEXT')
       if (!cols.has('updated_origin')) db.exec('ALTER TABLE collection_entries ADD COLUMN updated_origin TEXT')
       upgradeHomeSearchIndex(db)
+    },db=>{
+      if (!db.prepare('PRAGMA table_info(requests)').all().some(column => column.name === 'createdAt')) {
+        db.exec('ALTER TABLE requests ADD COLUMN createdAt TEXT')
+      }
+      db.exec(`UPDATE requests SET createdAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE createdAt IS NULL;
+        CREATE INDEX IF NOT EXISTS requests_created ON requests(createdAt);`)
     }])
     db.exec('UPDATE instances SET online=0')
     db.function('maoqiu_fact_key',{deterministic:true},value=>typeof value==='string'?normalizeFactKey(value):null)

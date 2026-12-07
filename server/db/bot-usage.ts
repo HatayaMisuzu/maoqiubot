@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { ModelProtocol } from '../chat/model-settings.ts'
 
 export type BotUsageSource = 'api_response' | 'codex_turn'
-type Counts = {inputTokens:number|null;outputTokens:number|null;totalTokens:number|null}
+type Counts = {inputTokens:number|null;outputTokens:number|null;totalTokens:number|null;cachedInputTokens?:number}
 
 export function initBotUsage(db:DatabaseSync) {
   db.exec(`CREATE TABLE IF NOT EXISTS bot_usage_receipts (
@@ -27,23 +27,39 @@ function addCounts(first:number|null, second:number|null):number|null {
 
 export function apiResponseUsage(protocol:ModelProtocol, value:unknown):Counts {
   const usage=usageObject(value)
-  if(protocol==='openai-compatible')return {
-    inputTokens:count(usage.prompt_tokens),outputTokens:count(usage.completion_tokens),totalTokens:count(usage.total_tokens)
+  if(protocol==='openai-compatible'){
+    const cached=count(usageObject(usage.prompt_tokens_details).cached_tokens)
+    return {
+      inputTokens:count(usage.prompt_tokens),outputTokens:count(usage.completion_tokens),totalTokens:count(usage.total_tokens),
+      ...(cached!==null?{cachedInputTokens:cached}:{})
+    }
   }
-  if(protocol==='openai-responses')return {
-    inputTokens:count(usage.input_tokens),outputTokens:count(usage.output_tokens),totalTokens:count(usage.total_tokens)
+  if(protocol==='openai-responses'){
+    const cached=count(usageObject(usage.input_tokens_details).cached_tokens)
+    return {
+      inputTokens:count(usage.input_tokens),outputTokens:count(usage.output_tokens),totalTokens:count(usage.total_tokens),
+      ...(cached!==null?{cachedInputTokens:cached}:{})
+    }
   }
   if(protocol==='anthropic') {
     let inputTokens=count(usage.input_tokens)
+    const cached=count(usage.cache_read_input_tokens)
     for(const field of ['cache_creation_input_tokens','cache_read_input_tokens']) {
       if(usage[field]!=null)inputTokens=addCounts(inputTokens,count(usage[field]))
     }
     const outputTokens=count(usage.output_tokens)
-    return {inputTokens,outputTokens,totalTokens:addCounts(inputTokens,outputTokens)}
+    return {
+      inputTokens,outputTokens,totalTokens:addCounts(inputTokens,outputTokens),
+      ...(cached!==null?{cachedInputTokens:cached}:{})
+    }
   }
   const candidates=count(usage.candidatesTokenCount)
   const outputTokens=usage.thoughtsTokenCount==null ? candidates : addCounts(candidates,count(usage.thoughtsTokenCount))
-  return {inputTokens:count(usage.promptTokenCount),outputTokens,totalTokens:count(usage.totalTokenCount)}
+  const cached=count(usage.cachedContentTokenCount)
+  return {
+    inputTokens:count(usage.promptTokenCount),outputTokens,totalTokens:count(usage.totalTokenCount),
+    ...(cached!==null?{cachedInputTokens:cached}:{})
+  }
 }
 
 export function recordBotUsage(db:DatabaseSync,runId:string,recordedAt:string,source:BotUsageSource,value:unknown) {

@@ -82,13 +82,30 @@ export async function openWorkboard(actions, showArchived = false, ctx = context
       ], '添加', v => save('update', { details: { steps: [...d.steps, { ...v, dependsOn: v.dependsOn ? [v.dependsOn] : [] }] } }),
       { back: () => show(id) });
     }
-    const review = () => form('用户验收', d.criteria.map((criterion, index) => ({
-      key: 'e' + index, label: criterion, required: true, type: 'textarea', placeholder: '填写已核对的依据，缺失项以「待补」开头'
-    })), '保存验收', async values => save('review', { details: {
-      runId: item.run?.id, checks: d.criteria.map((criterion, index) => ({
-        criterion, evidence: values['e' + index], met: !values['e' + index].startsWith('待补')
-      }))
-    } }), { back: () => show(id) });
+    const review = () => form('用户验收', d.criteria.flatMap((criterion, index) => [
+      {
+        key: 'm' + index,
+        label: `验收结论 · ${criterion}`,
+        value: 'met',
+        options: [
+          { id: 'met', name: '已满足（通过）' },
+          { id: 'pending', name: '待补充（未通过）' }
+        ]
+      },
+      {
+        key: 'e' + index,
+        label: `核对依据 · ${criterion}`,
+        required: true,
+        type: 'textarea',
+        placeholder: '填写已核对的真实依据，或说明缺失/待补项'
+      }
+    ]), '保存验收', async values => save('review', { details: {
+      runId: item.run?.id, checks: d.criteria.map((criterion, index) => {
+        const evidence = String(values['e' + index] || '').trim();
+        const met = values['m' + index] !== 'pending' && !evidence.startsWith('待补');
+        return { criterion, evidence, met };
+      })
+    } }), { back: () => show(id), wide: true });
     displayDialog(d.title, [
       el('div', 'kv-list',
         line('计划状态', statusBadge(item.state)),

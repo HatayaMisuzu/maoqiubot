@@ -271,6 +271,34 @@ export function automationView(actions) {
       description: '按触发方式只展示相关参数；时区、补跑和预算等细节已收起，也可以直接对话让小毛球帮你创建。'
     });
 
+    const cronPresets = el('div', 'cron-presets',
+      el('small', 'muted', '常用频率：'),
+      ...[
+        ['每天 9:00', '0 9 * * *'],
+        ['工作日 9:00', '0 9 * * 1-5'],
+        ['每小时整点', '0 * * * *'],
+        ['每周一 9:00', '0 9 * * 1']
+      ].map(([label, expr]) => btn(label, () => {
+        ui.controls.cron.value = expr;
+        ui.controls.cron.dispatchEvent(new Event('input', { bubbles: true }));
+      }, 'ghost btn-xs'))
+    );
+    ui.controls.cron?.closest('label')?.after(cronPresets);
+
+    const durationPreview = el('small', 'muted duration-preview');
+    const syncDurationPreview = () => {
+      const ms = Number(ui.controls.maxDurationMs?.value);
+      if (!Number.isFinite(ms) || ms <= 0) {
+        durationPreview.textContent = '';
+        return;
+      }
+      const sec = Math.round(ms / 1000);
+      durationPreview.textContent = sec >= 60 ? `约 ${(sec / 60).toFixed(sec % 60 === 0 ? 0 : 1)} 分钟` : `约 ${sec} 秒`;
+    };
+    ui.controls.maxDurationMs?.closest('label')?.append(durationPreview);
+    ui.controls.maxDurationMs?.addEventListener('input', syncDurationPreview);
+    syncDurationPreview();
+
     const syncTriggerVisibility = () => {
       const kind = ui.controls.triggerKind.value;
       const show = (key, visible) => {
@@ -279,6 +307,7 @@ export function automationView(actions) {
       };
       show('runAt', kind === 'once');
       show('cron', kind === 'cron');
+      cronPresets.hidden = kind !== 'cron';
       show('intervalSeconds', kind === 'interval' || kind === 'condition');
       show('checkerId', kind === 'condition');
       show('checkerArgs', kind === 'condition');
@@ -583,6 +612,31 @@ export function automationView(actions) {
     sections.push(el('div', 'info-callout',
       data.hostNotice || '持续运行与定时触发需要工作台宿主保持运行。'
     ));
+
+    if (actions.promptMainBot) {
+      const nlInput = el('input', 'auto-nl-input');
+      nlInput.type = 'text';
+      nlInput.maxLength = 300;
+      nlInput.placeholder = '用一句话描述定时或持续目标，例如：每个工作日早上 9 点汇总项目进展并提醒我…';
+      nlInput.setAttribute('aria-label', '用自然语言创建自动化计划或目标');
+      const nlSubmit = () => {
+        const text = nlInput.value.trim();
+        if (!text) {
+          nlInput.focus();
+          return;
+        }
+        actions.promptMainBot(`请帮我把下面这个需求整理成合适的自动计划或持续目标，先向我确认触发时间、执行方式和范围后再创建：\n${text}`);
+      };
+      const nlForm = el('form', 'auto-nl-bar',
+        nlInput,
+        Object.assign(btn('让毛球代建', () => {}, 'primary btn-sm', 'sparkles'), { type: 'submit' })
+      );
+      nlForm.onsubmit = event => {
+        event.preventDefault();
+        nlSubmit();
+      };
+      sections.push(nlForm);
+    }
 
     if (filter === 'all' || filter === 'goals') {
       const goalNodes = data.goals.length

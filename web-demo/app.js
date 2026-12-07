@@ -36,7 +36,16 @@ let inspectorOpen = window.innerWidth > 1180 && localFlag('mao-inspector-open', 
 
 const threadOffsets = new Map();
 const threadHasMore = new Map();
+const threadSnapshotCache = new Map();
 const loadedArchives = new Set();
+
+function cacheThreadSnapshot(snap) {
+  if (!snap?.thread?.id) return;
+  const id = snap.thread.id;
+  threadSnapshotCache.delete(id);
+  if (threadSnapshotCache.size >= 24) threadSnapshotCache.delete(threadSnapshotCache.keys().next().value);
+  threadSnapshotCache.set(id, snap);
+}
 
 function applySavedSideWidth() {
   const saved = Number(localFlag('mao-side-width', 276));
@@ -855,6 +864,7 @@ async function refresh() {
     sidebarUi.expandBot(snap.thread.instanceId);
   }
   state.snapshot = snap;
+  if (snap) cacheThreadSnapshot(snap);
   chats.draw();
   renderChrome();
 }
@@ -878,6 +888,7 @@ async function loadOlder() {
   const height = content.scrollHeight;
   const top = content.scrollTop;
   state.snapshot = snap;
+  cacheThreadSnapshot(snap);
   chats.draw();
   content.scrollTop = top + content.scrollHeight - height;
 }
@@ -902,7 +913,12 @@ async function navigate() {
 
   const prevView = $('content').dataset.view;
   const routeRevision = state.routeRevision;
-  if (changed || prevView !== state.view || !$('content').children.length) {
+  const cachedSnap = state.view === 'chat' && state.thread ? threadSnapshotCache.get(state.thread) : null;
+  if (cachedSnap && cachedSnap.thread?.state !== 'deleted') {
+    $('content').dataset.view = 'chat';
+    state.snapshot = cachedSnap;
+    chats.draw();
+  } else if (changed || prevView !== state.view || !$('content').children.length) {
     $('content').dataset.view = state.view;
     $('heading').textContent = state.view === 'home' ? '毛球之家' : state.view === 'automation' ? '自动化中心' : '毛球';
     $('subhead').textContent = '';
@@ -917,6 +933,7 @@ async function navigate() {
     await refresh();
   } catch (e) {
     if (routeRevision !== state.routeRevision || location.hash !== observedRoute) return;
+    if (e.status === 410 && state.thread) threadSnapshotCache.delete(state.thread);
     if (e.status === 401) return unauthorized();
     chats.dispose();
     $('compose').replaceChildren();
@@ -987,11 +1004,12 @@ async function flushRefresh() {
     let projects = false;
     let main = false;
     for (const event of updates) {
-      if (event.kind === 'reconnected') full = true;
+      if (event.kind === 'reconnected') { full = true; threadSnapshotCache.clear(); }
       if (event.kind === 'context') inspectorUi.invalidateContext?.(event.threadId);
       if (event.kind === 'presence' || event.kind === 'instance' || event.kind === 'subbot') instances = true;
       if (event.kind === 'home' && /^\/projects(?:\/[^/]+)?$/.test(event.path)) projects = true;
       if (event.kind === 'thread') {
+        if (event.threadId && ['delete', 'purge', 'reset_context'].includes(event.action)) threadSnapshotCache.delete(event.threadId);
         const owner = event.instanceId || findThreadAny(event.threadId)?.instanceId;
         if (owner) owners.add(owner);
         else full = true;

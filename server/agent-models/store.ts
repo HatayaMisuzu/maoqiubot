@@ -1,14 +1,14 @@
-import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required } from '../db/primitives.ts'
+import { protectLocalSecret, secretProtectionMode, unprotectLocalSecret, type StoredSecret } from '../db/secret-protection.ts'
 
 export type AgentAdapterKey = 'codex' | 'dsh' | 'hermes'
 export type AgentProviderAuthMode = 'official' | 'api_key' | 'env_key' | 'native'
 export type AgentApplyState = 'unconfigured' | 'saved' | 'pending_apply' | 'applied' | 'verified' | 'failed'
-export type CredentialStorageMode = 'win_dpapi' | 'local_file_restricted'
+export type CredentialStorageMode = 'electron_safe_storage' | 'win_dpapi' | 'local_file_restricted'
 
 export type AgentModelEntry = {
   id: string
@@ -129,10 +129,7 @@ export type AgentInstanceBinding = {
   updatedAt: string
 }
 
-export type SavedAgentKey = {
-  protected?: 'win_dpapi' | 'local_file_0600'
-  ciphertext?: string
-  value?: string
+export type SavedAgentKey = StoredSecret & {
   origin: string
   adapterKey: AgentAdapterKey
   protocol?: string
@@ -190,72 +187,24 @@ const FORBIDDEN_ENV_EXACT = new Set([
 ])
 const FORBIDDEN_ENV_PREFIXES = ['MAOQIU_', 'ELECTRON_', 'NODE_', 'PLAYWRIGHT_', 'NPM_']
 
-let dpapiAvailableCache: boolean | null = null
-
-function dpapiProtect(plaintext: string): string | null {
-  if (process.platform !== 'win32' || process.env.MAOQIU_DISABLE_DPAPI === '1') return null
-  if (dpapiAvailableCache === false) return null
-  try {
-    const script =
-      'Add-Type -AssemblyName System.Security; ' +
-      '$raw = [Console]::In.ReadToEnd(); ' +
-      '$bytes = [Text.Encoding]::UTF8.GetBytes($raw); ' +
-      '$enc = [Security.Cryptography.ProtectedData]::Protect($bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); ' +
-      '[Console]::Out.Write([Convert]::ToBase64String($enc))'
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      input: plaintext,
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 8000,
-      maxBuffer: 1024 * 1024
-    }).trim()
-    if (!out) return null
-    dpapiAvailableCache = true
-    return out
-  } catch {
-    dpapiAvailableCache = false
-    return null
-  }
-}
-
-function dpapiUnprotect(ciphertext: string): string | null {
-  if (process.platform !== 'win32' || !ciphertext) return null
-  try {
-    const script =
-      'Add-Type -AssemblyName System.Security; ' +
-      '$b64 = [Console]::In.ReadToEnd().Trim(); ' +
-      '$enc = [Convert]::FromBase64String($b64); ' +
-      '$dec = [Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser); ' +
-      '[Console]::Out.Write([Text.Encoding]::UTF8.GetString($dec))'
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      input: ciphertext,
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 8000,
-      maxBuffer: 1024 * 1024
-    })
-    return out || null
-  } catch {
-    return null
-  }
-}
-
-export function getCredentialStorageCapabilities(): {
+export function getCredentialStorageCapabilities(dir = '.'): {
   mode: CredentialStorageMode
   label: string
   description: string
 } {
-  if (process.platform === 'win32' && process.env.MAOQIU_DISABLE_DPAPI !== '1') {
-    if (dpapiAvailableCache === null) {
-      const probe = dpapiProtect('maoqiu-dpapi-probe')
-      dpapiAvailableCache = Boolean(probe && dpapiUnprotect(probe) === 'maoqiu-dpapi-probe')
+  const mode = secretProtectionMode(dir)
+  if (mode === 'electron_safe_storage') {
+    return {
+      mode,
+      label: '桌面系统凭据保护',
+      description: 'API Key 由桌面应用使用系统凭据保护加密后保存。'
     }
-    if (dpapiAvailableCache) {
-      return {
-        mode: 'win_dpapi',
-        label: 'Windows DPAPI 本机用户保护',
-        description: 'API Key 使用当前 Windows 账户 DPAPI 保护后落盘，不存入 SQLite，也不回显明文。'
-      }
+  }
+  if (mode === 'win_dpapi') {
+    return {
+      mode,
+      label: 'Windows DPAPI 本机用户保护',
+      description: 'API Key 使用当前 Windows 账户 DPAPI 保护后落盘，不存入 SQLite，也不回显明文。'
     }
   }
   return {
@@ -296,16 +245,10 @@ function writeAgentKeyMap(dir: string, data: Record<string, SavedAgentKey>) {
   }
 }
 
-function decodeSavedKey(entry: SavedAgentKey | undefined): { value: string | null; protection: CredentialStorageMode | null } {
-  if (!entry) return { value: null, protection: null }
-  if (entry.protected === 'win_dpapi' && typeof entry.ciphertext === 'string' && entry.ciphertext) {
-    const plain = dpapiUnprotect(entry.ciphertext)
-    return { value: plain, protection: 'win_dpapi' }
-  }
-  if (typeof entry.value === 'string' && entry.value) {
-    return { value: entry.value, protection: 'local_file_restricted' }
-  }
-  return { value: null, protection: null }
+function storedProtection(entry: SavedAgentKey): CredentialStorageMode | null {
+  if (entry.protected === 'win_dpapi' || entry.protected === 'electron_safe_storage')
+    return typeof entry.ciphertext === 'string' && entry.ciphertext ? entry.protected : null
+  return typeof entry.value === 'string' && entry.value ? 'local_file_restricted' : null
 }
 
 export function saveProviderCredential(
@@ -321,67 +264,45 @@ export function saveProviderCredential(
     fail('凭据内容无效或包含非法控制字符')
   }
   const map = readAgentKeyMap(dir)
-  const protectedBlob = dpapiProtect(clean)
-  if (protectedBlob && dpapiUnprotect(protectedBlob) === clean) {
-    map[providerId] = {
-      protected: 'win_dpapi',
-      ciphertext: protectedBlob,
-      origin,
-      adapterKey,
-      ...(meta.protocol ? { protocol: meta.protocol } : {}),
-      ...(meta.authMode ? { authMode: meta.authMode } : {}),
-      updatedAt: now()
-    }
-  } else {
-    map[providerId] = {
-      protected: 'local_file_0600',
-      value: clean,
-      origin,
-      adapterKey,
-      ...(meta.protocol ? { protocol: meta.protocol } : {}),
-      ...(meta.authMode ? { authMode: meta.authMode } : {}),
-      updatedAt: now()
-    }
+  map[providerId] = {
+    ...protectLocalSecret(dir, clean),
+    origin,
+    adapterKey,
+    ...(meta.protocol ? { protocol: meta.protocol } : {}),
+    ...(meta.authMode ? { authMode: meta.authMode } : {}),
+    updatedAt: now()
   }
   writeAgentKeyMap(dir, map)
   return providerId
 }
 
 /**
- * Safely upgrades any legacy plaintext entries in agent-model-keys.json to Windows DPAPI
+ * Upgrades legacy plaintext entries in agent-model-keys.json to system protection
  * when available, verifying exact readback before atomically replacing the key file.
  */
 export function migratePlaintextCredentials(dir: string): { upgraded: number; remainingPlaintext: number; mode: CredentialStorageMode } {
-  const caps = getCredentialStorageCapabilities()
   const map = readAgentKeyMap(dir)
+  const caps = getCredentialStorageCapabilities(dir)
   let upgraded = 0
   let remainingPlaintext = 0
-  let changedAny = false
   for (const [k, entry] of Object.entries(map)) {
-    if (!entry || entry.protected === 'win_dpapi') continue
+    if (!entry || (entry.protected && entry.protected !== 'local_file_0600')) continue
     if (typeof entry.value !== 'string' || !entry.value) continue
-    if (caps.mode !== 'win_dpapi') {
-      remainingPlaintext++
-      continue
-    }
-    const blob = dpapiProtect(entry.value)
-    if (blob && dpapiUnprotect(blob) === entry.value) {
-      map[k] = {
-        protected: 'win_dpapi',
-        ciphertext: blob,
-        origin: entry.origin,
-        adapterKey: entry.adapterKey,
-        ...(entry.protocol ? { protocol: entry.protocol } : {}),
-        ...(entry.authMode ? { authMode: entry.authMode } : {}),
-        updatedAt: now()
+    if (caps.mode !== 'local_file_restricted') {
+      try {
+        const secret = protectLocalSecret(dir, entry.value)
+        if (secret.ciphertext) {
+          map[k] = { ...entry, ...secret, value: undefined, updatedAt: now() }
+          upgraded++
+          continue
+        }
+      } catch {
+        // Preserve an entry when protection or verification fails.
       }
-      upgraded++
-      changedAny = true
-    } else {
-      remainingPlaintext++
     }
+    remainingPlaintext++
   }
-  if (changedAny) writeAgentKeyMap(dir, map)
+  if (upgraded) writeAgentKeyMap(dir, map)
   return { upgraded, remainingPlaintext, mode: caps.mode }
 }
 
@@ -410,8 +331,7 @@ export function readProviderCredentialForOrigin(
   if (expectedMeta?.authMode && saved.authMode && saved.authMode !== expectedMeta.authMode) {
     return { value: null, originMismatch: true, protection: null }
   }
-  const decoded = decodeSavedKey(saved)
-  return { value: decoded.value, originMismatch: false, protection: decoded.protection }
+  return { value: unprotectLocalSecret(dir, saved), originMismatch: false, protection: storedProtection(saved) }
 }
 
 export function hasProviderCredential(dir: string, providerId: string, expectedOrigin: string | null): { has: boolean; protection: CredentialStorageMode | null } {
@@ -421,13 +341,8 @@ export function hasProviderCredential(dir: string, providerId: string, expectedO
   if (expectedOrigin && saved.origin && saved.origin !== expectedOrigin) {
     return { has: false, protection: null }
   }
-  if (saved.protected === 'win_dpapi' && typeof saved.ciphertext === 'string' && saved.ciphertext.length > 0) {
-    return { has: true, protection: 'win_dpapi' }
-  }
-  if (typeof saved.value === 'string' && saved.value.length > 0) {
-    return { has: true, protection: 'local_file_restricted' }
-  }
-  return { has: false, protection: null }
+  const protection = storedProtection(saved)
+  return { has: Boolean(protection), protection }
 }
 
 export function fingerprintCredential(value: string | null | undefined): string | null {

@@ -215,14 +215,19 @@ export function createInspector(actions) {
     const contextCard = t ? renderContextInspectorSection(t, actions, render) : null;
 
     const toolsCard = el('section', 'inspector-section',
-      el('div', 'inspector-section-title', el('span', '', '记忆与常用能力')),
+      el('div', 'inspector-section-title', el('span', '', '本会话记忆与事项')),
       el('div', 'settings-list',
         t ? btn('记忆候选', () => memories(t.id), 'settings-row', 'file') : null,
-        t ? btn('事项与提醒', () => daily(t.id), 'settings-row', 'clock') : null,
-        btn('小毛球管理授权', () => actions.openSubbotPolicy?.(), 'settings-row', 'shield'),
-        btn('自动化中心', () => actions.openAutomation?.(), 'settings-row', 'sparkles'),
-        btn('主聊人格设定', () => actions.editPersona(), 'settings-row', 'edit'),
-        btn('插件与 Skill', () => extensions(), 'settings-row', 'layers')
+        t ? btn('事项与提醒', () => daily(t.id), 'settings-row', 'clock') : null
+      ),
+      el('details', 'tech-fold',
+        el('summary', '', '工作台设置快捷入口'),
+        el('div', 'settings-list',
+          btn('小毛球管理授权', () => actions.openSubbotPolicy?.(), 'settings-row', 'shield'),
+          btn('自动化中心', () => actions.openAutomation?.(), 'settings-row', 'sparkles'),
+          btn('主聊人格设定', () => actions.editPersona(), 'settings-row', 'edit'),
+          btn('插件与 Skill', () => extensions(), 'settings-row', 'layers')
+        )
       )
     );
 
