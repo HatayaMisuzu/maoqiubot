@@ -57,14 +57,29 @@ function showInstance(instance, readQuota, onBotSettings) {
 
 function showUsage(row, names) {
   function summarize(value, coverage) {
-    if (value === null) return '未知';
+    if (value === null || value === undefined) return '未知';
     const partial = coverage < row.reportedRuns ? `（${coverage}/${row.reportedRuns} 次有数据）` : '';
     return number.format(value) + partial;
+  }
+  const cacheParts = [];
+  if (row.cachedInputTokens !== null && row.cachedInputTokens !== undefined) {
+    const canRate = row.inputTokens > 0 && row.cachedInputCoverage === row.inputCoverage && row.inputCoverage > 0;
+    const rateText = canRate ? ` (${Math.round((row.cachedInputTokens / row.inputTokens) * 100)}%)` : '';
+    cacheParts.push(`缓存命中 ${summarize(row.cachedInputTokens, row.cachedInputCoverage)}${rateText}`);
+  } else {
+    cacheParts.push('缓存命中 未知');
+  }
+  if (row.cacheCreationTokens !== null && row.cacheCreationTokens !== undefined) {
+    cacheParts.push(`缓存写入 ${summarize(row.cacheCreationTokens, row.cacheCreationCoverage)}`);
+  }
+  if (row.reasoningTokens !== null && row.reasoningTokens !== undefined) {
+    cacheParts.push(`推理 ${summarize(row.reasoningTokens, row.reasoningCoverage)}`);
   }
   return el('div', 'record',
     el('div', 'record-head', el('strong', '', row.model || '模型未知'), el('span', 'muted', row.day)),
     el('small', 'muted', `${names.get(row.instanceId) || row.instanceId} · ${sources[row.source]} · ${row.reportedRuns} 次有用量回执`),
-    el('small', 'muted', `输入 ${summarize(row.inputTokens, row.inputCoverage)} · 输出 ${summarize(row.outputTokens, row.outputCoverage)} · 总计 ${summarize(row.totalTokens, row.totalCoverage)} token`)
+    el('small', 'muted', `输入 ${summarize(row.inputTokens, row.inputCoverage)} · 输出 ${summarize(row.outputTokens, row.outputCoverage)} · 总计 ${summarize(row.totalTokens, row.totalCoverage)} token`),
+    el('small', 'muted', cacheParts.join(' · '))
   );
 }
 

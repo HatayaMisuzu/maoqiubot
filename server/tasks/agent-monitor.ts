@@ -48,7 +48,9 @@ export function agentMonitor(db:DatabaseSync,dataDir:string,options?:{days?:numb
 
   const receipts=db.prepare(`SELECT strftime('%Y-%m-%d',u.recordedAt,'localtime') AS day, i.adapterKey, i.id AS instanceId, u.model, u.source,
       COUNT(*) AS reportedRuns, SUM(u.inputTokens) AS inputTokens, SUM(u.outputTokens) AS outputTokens, SUM(u.totalTokens) AS totalTokens,
-      COUNT(u.inputTokens) AS inputCoverage, COUNT(u.outputTokens) AS outputCoverage, COUNT(u.totalTokens) AS totalCoverage
+      COUNT(u.inputTokens) AS inputCoverage, COUNT(u.outputTokens) AS outputCoverage, COUNT(u.totalTokens) AS totalCoverage,
+      SUM(u.cachedInputTokens) AS cachedInputTokens, SUM(u.cacheCreationTokens) AS cacheCreationTokens, SUM(u.reasoningTokens) AS reasoningTokens,
+      COUNT(u.cachedInputTokens) AS cachedInputCoverage, COUNT(u.cacheCreationTokens) AS cacheCreationCoverage, COUNT(u.reasoningTokens) AS reasoningCoverage
     FROM bot_usage_receipts u JOIN runs r ON r.id=u.runId JOIN instances i ON i.id=r.instanceId
     WHERE u.recordedAt>=? AND i.nodeId IN (?,?) GROUP BY day,i.adapterKey,i.id,u.model,u.source
     ORDER BY day DESC,i.adapterKey,i.id,u.model LIMIT 1001`).all(from.toISOString(),...localNodes)

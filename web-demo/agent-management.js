@@ -431,12 +431,23 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
     manualModelsInput.placeholder = '手动模型列表（每行或逗号分隔，如 gpt-5-codex, gpt-5）';
     manualModelsInput.value = (editing?.models || []).filter(m => !m.disabled).map(m => m.id).join('\n');
 
+    const headersInput = el('textarea', '');
+    headersInput.rows = 2;
+    headersInput.placeholder = '{"X-Title": "MaoQiu", "User-Agent": "maoqiu/1.0"}（仅非敏感请求头，清空保存可移除旧头）';
+    headersInput.value = editing?.headers && Object.keys(editing.headers).length ? JSON.stringify(editing.headers, null, 2) : '';
+    headersInput.disabled = isBuiltin;
+
+    const clearCredBox = el('input', '');
+    clearCredBox.type = 'checkbox';
+    clearCredBox.checked = false;
+    clearCredBox.disabled = isBuiltin || !editing?.hasCredential || editing?.authMode !== 'api_key';
+
     const enabledBox = el('input', '');
     enabledBox.type = 'checkbox';
     enabledBox.checked = editing ? Boolean(editing.enabled) : true;
     enabledBox.disabled = isBuiltin;
 
-    for (const ctrl of [nameInput, adapterSelect, authSelect, baseUrlInput, wireApiInput, envKeyInput, apiKeyInput, defaultModelInput, defaultEffortInput, manualModelsInput, enabledBox]) {
+    for (const ctrl of [nameInput, adapterSelect, authSelect, baseUrlInput, wireApiInput, envKeyInput, apiKeyInput, defaultModelInput, defaultEffortInput, manualModelsInput, headersInput, clearCredBox, enabledBox]) {
       ctrl.addEventListener('input', () => { providerFormDirty = true; });
       ctrl.addEventListener('change', () => { providerFormDirty = true; });
     }
@@ -446,6 +457,16 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
 
     const saveBtn = btn(isEdit ? '保存供应商修改' : '添加供应商', async () => {
       try {
+        let parsedHeaders = {};
+        if (headersInput.value.trim()) {
+          let rawH;
+          try { rawH = JSON.parse(headersInput.value.trim()); }
+          catch { throw Error('自定义请求头须为合法 JSON 对象。'); }
+          if (!rawH || typeof rawH !== 'object' || Array.isArray(rawH)) {
+            throw Error('自定义请求头须为 JSON 对象。');
+          }
+          parsedHeaders = rawH;
+        }
         const res = await api('/agent-models/providers', {
           ...(isEdit ? { id: editing.id } : {}),
           name: nameInput.value.trim(),
@@ -455,6 +476,8 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
           wireApi: wireApiInput.value.trim() || null,
           envKeyName: envKeyInput.value.trim() || null,
           ...(apiKeyInput.value.trim() ? { apiKey: apiKeyInput.value.trim() } : {}),
+          ...(clearCredBox.checked ? { clearCredential: true } : {}),
+          headers: parsedHeaders,
           defaultModel: defaultModelInput.value.trim() || null,
           defaultEffort: defaultEffortInput.value.trim() || null,
           models: parseModelInput(manualModelsInput.value),
@@ -491,9 +514,16 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
         el('label', 'field', el('span', 'field-label', 'Wire API / 协议'), wireApiInput),
         el('label', 'field', el('span', 'field-label', '环境变量名（可选）'), envKeyInput),
         el('label', 'field', el('span', 'field-label', 'API Key（只写不回显）'), apiKeyInput),
+        isEdit && !isBuiltin && editing?.authMode === 'api_key' && editing?.hasCredential
+          ? el('label', 'check-row', clearCredBox, el('span', '', '清除已保存的 API Key'))
+          : null,
         el('label', 'field', el('span', 'field-label', '默认模型（可选）'), defaultModelInput),
         el('label', 'field', el('span', 'field-label', '默认推理强度（可选）'), defaultEffortInput),
         el('label', 'field', el('span', 'field-label', '手动维护模型列表'), manualModelsInput),
+        el('details', 'fold-card',
+          el('summary', '', '高级原生请求头（按 Agent 原生格式写入 http_headers / headers / extra_headers）'),
+          el('label', 'field', el('span', 'field-label', '非敏感自定义请求头 JSON'), headersInput)
+        ),
         el('label', 'check-row', enabledBox, el('span', '', '启用此供应商')),
         msg,
         el('div', 'actions', saveBtn, cancelBtn)

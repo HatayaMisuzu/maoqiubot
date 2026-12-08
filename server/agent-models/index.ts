@@ -531,8 +531,23 @@ export async function discoverAgentModels(
       provider.authMode === 'env_key'
         ? (provider.envKeyName ? process.env[provider.envKeyName] ?? null : null)
         : (credCheck.value || (provider.envKeyName ? process.env[provider.envKeyName] ?? null : null))
-    const headers: Record<string, string> = { Accept: 'application/json', ...provider.headers }
-    if (token) headers.Authorization = `Bearer ${token}`
+    const headers: Record<string, string> = { Accept: 'application/json' }
+    const rawProto = String(provider.protocol || provider.wireApi || '').toLowerCase()
+    if (rawProto.includes('anthropic') || rawProto === 'messages') {
+      headers['anthropic-version'] = '2023-06-01'
+    }
+    for (const [k, v] of Object.entries(provider.headers ?? {})) {
+      headers[k] = v
+    }
+    if (token) {
+      if (rawProto.includes('anthropic') || rawProto === 'messages') {
+        headers['x-api-key'] = token
+      } else if (rawProto.includes('gemini') || rawProto.includes('google')) {
+        headers['x-goog-api-key'] = token
+      } else {
+        headers.Authorization = `Bearer ${token}`
+      }
+    }
     const endpoint = provider.baseUrl.replace(/\/$/, '') + '/models'
     const fetchImpl = hooks?.fetchFn ?? fetch
     const ctrl = new AbortController()

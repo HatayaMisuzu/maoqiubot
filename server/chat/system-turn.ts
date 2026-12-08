@@ -789,7 +789,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         throw error
       }
       const reported = output && typeof output === 'object' && 'usage' in output
-        ? normalizeUsage((output as any).usage) : null
+        ? normalizeUsage((output as any).usage, config?.model.protocol) : null
       finishHubBackgroundCall(db, hubCall, reported?.totalTokens ?? null)
       if (!reported?.reported || reported.inputTokens == null || reported.outputTokens == null || reported.totalTokens == null)
         unknownUsageCalls++
@@ -1341,7 +1341,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         throw error
       }
       const reported = output && typeof output === 'object' && 'usage' in output
-        ? normalizeUsage((output as any).usage) : null
+        ? normalizeUsage((output as any).usage, config?.model.protocol) : null
       if (!reported?.reported || reported.inputTokens == null || reported.outputTokens == null || reported.totalTokens == null)
         unknownUsageCalls++
       if (reported) totalUsage = mergeUsage(totalUsage, reported)

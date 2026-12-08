@@ -22,7 +22,7 @@ import { advanceHubResearch } from './workbench/evidence-research.ts'
 import { attachNodes } from './api/nodes.ts'
 import { mainWorker } from './chat/index.ts'
 import type { ChatProvider } from './chat/provider.ts'
-import { migratePlaintextChatModelKeys, selectedModel } from './chat/model-settings.ts'
+import { migratePlaintextChatModelKeys, recordModelProbeResult, selectedModel } from './chat/model-settings.ts'
 import { discoverModels, probeCapability, probeModel } from './chat/compatible.ts'
 import { checkQueuedInput, getThread, homeRead, nativeSessionCatalogTarget, onTaskLifecycleEvent } from './tasks/index.ts'
 import { stopScopeWork, type StopScopeInput } from './tasks/stop-scope.ts'
@@ -385,7 +385,9 @@ export function startServer(
     testModel: async (modelId: string, signal?: AbortSignal) => {
       const config = selectedModel(dataDir, modelId)
       if (!config) fail('本机 Codex 通过主聊发送消息测试，不支持独立连接探测', 409)
-      return await probeModel(config, signal)
+      const res = await probeModel(config, signal)
+      if (res.evidence) recordModelProbeResult(dataDir, config.model.id, res.evidence)
+      return res
     },
     discoverModelIds: async (modelId: string, signal?: AbortSignal) => {
       const config = selectedModel(dataDir, modelId)
@@ -395,7 +397,9 @@ export function startServer(
     probeModelCapability: async (modelId: string, capability: string, signal?: AbortSignal) => {
       const config = selectedModel(dataDir, modelId)
       if (!config) fail('本机 Codex 不支持独立能力探测', 409)
-      return await probeCapability(config, capability, signal)
+      const res = await probeCapability(config, capability, signal)
+      if (res.evidence) recordModelProbeResult(dataDir, config.model.id, res.evidence)
+      return res
     },
     stopScopeWork: (input: StopScopeInput) => {
       const receipt = stopScopeWork(db, dataDir, input, {
@@ -889,6 +893,9 @@ export function startServer(
           : path.endsWith('/capability')
             ? probeCapability(config, b.capability, signal)
             : probeModel(config, signal))
+        if (!path.endsWith('/discover') && result && typeof result === 'object' && 'evidence' in result && result.evidence) {
+          recordModelProbeResult(dataDir, config.model.id, result.evidence)
+        }
         return json(res, 200, result)
       }
       if (

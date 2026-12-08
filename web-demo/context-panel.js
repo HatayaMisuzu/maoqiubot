@@ -240,6 +240,22 @@ export function renderContextInspectorSection(thread, actions, onRender) {
         el('summary', '', '技术详情与手动配置'),
         el('div', 'kv-list',
           el('div', 'kv-row', el('span', 'kv-key', '估算用量'), el('span', 'kv-val', `${metricLabel}：${usedTok} / ${avail} tok`)),
+          b.reportedUsage?.reported ? el('div', 'kv-row',
+            el('span', 'kv-key', '缓存 / 推理'),
+            el('span', 'kv-val', (() => {
+              const u = b.reportedUsage;
+              const parts = [];
+              if (typeof u.cachedInputTokens === 'number') {
+                const rate = typeof u.cacheHitRate === 'number' ? ` (${Math.round(u.cacheHitRate * 100)}%)` : '';
+                parts.push(`命中 ${u.cachedInputTokens}${rate}`);
+              } else {
+                parts.push('缓存未知');
+              }
+              if (typeof u.cacheCreationTokens === 'number') parts.push(`写入 ${u.cacheCreationTokens}`);
+              if (typeof u.reasoningTokens === 'number') parts.push(`推理 ${u.reasoningTokens}`);
+              return parts.join(' · ');
+            })())
+          ) : null,
           el('div', 'kv-row', el('span', 'kv-key', '原文 / 分段'), el('span', 'kv-val', `${cached.messageCount} 条消息 · ${cached.segments?.length || 0} 分段`)),
           el('div', 'kv-row', el('span', 'kv-key', '索引 / 语义'), el('span', 'kv-val', `${cached.indexedCount} 索引 · ${cached.semanticEnabled ? `向量 ${cached.embeddingCount}` : '全文回退'}`)),
           el('div', 'kv-row', el('span', 'kv-key', '最近压缩'), el('span', 'kv-val',

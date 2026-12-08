@@ -174,7 +174,7 @@ export async function runDreamingPass(params: {
       output = await resolved.provider.generate(dreamingPrompt + '\n' + payload, [], {
         plain: true, systemOverride: dreamingPrompt, tools: [], signal, maxRetries: 0
       })
-      finishHubBackgroundCall(db, call, normalizeUsage((output as { usage?: unknown })?.usage)?.totalTokens ?? null)
+      finishHubBackgroundCall(db, call, normalizeUsage((output as { usage?: unknown })?.usage, resolved.hub?.config.protocol)?.totalTokens ?? null)
     } catch (error) { finishHubBackgroundCall(db, call, null, error); throw error }
     signal?.throwIfAborted()
     if (params.isCurrent && !params.isCurrent()) throw new Error('计划已修改，原记忆整理轮次已中止')

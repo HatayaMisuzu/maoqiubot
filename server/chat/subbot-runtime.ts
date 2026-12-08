@@ -14,13 +14,21 @@ import { compatibleProvider } from './compatible.ts'
 import { codexChat, webResearchInstruction, type ChatProvider, type ToolCall } from './provider.ts'
 import { chatPolicy, selectActiveTools, toolCall, type Core, type ToolServices } from './tools.ts'
 import { approvalTtlForTool, approvalTurnScopeKey, checkObjectRevisionMismatch, isHighRiskApprovalTool, proposeOperation, type Operation } from './approval.ts'
-import { emptyCheckpoint, initialBudget, type ChatCheckpoint, type HistorySource } from './budget.ts'
+import { emptyCheckpoint, initialBudget, type ChatCheckpoint, type HistorySource, type PendingToolCall } from './budget.ts'
+import {
+  buildPrefixGuardKey,
+  buildPromptCacheKey,
+  canonicalizeTools,
+  canReuseFrozenPrefix,
+  prepareNativePromptSegments,
+  type FrozenPromptPrefix
+} from './prompt-cache.ts'
 import { canRefreshReadReceipt, classifyToolError, ensureExecutionProgress, evaluateLoopGuard, isEmptyToolResult, recordToolProgress } from './execution-guard.ts'
 import { contextReset } from './context-boundary.ts'
 import { effectiveDataSharing, subbotPrincipal, type InitiatorKind, type InstructionOrigin } from './principal.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { buildContext, recordReportedUsage } from '../context/builder.ts'
-import { isContextLengthError, normalizeUsage, specBudgetChars } from '../context/budget.ts'
+import { accumulateUsage, isContextLengthError, normalizeUsage, specBudgetChars, type NormalizedUsage } from '../context/budget.ts'
 import { contextSettings } from '../context/settings.ts'
 import { agedSubbotWork, claimSubbotExecution, describeBudgetSource, formatBudgetSummary, MAX_TOOL_HARD_LIMIT, resolveEffectiveBudget } from './subbot-execution.ts'
 import { evaluateSubbotTaskAcceptance } from './delivery.ts'
@@ -44,6 +52,7 @@ type SubbotDecision = {
   constraints?: string[]
   doneWhen?: string[]
   nativeCall?: ToolCall
+  toolCalls?: PendingToolCall[]
   summary?: string
 }
 
@@ -167,7 +176,7 @@ export function subbotWorker(
       checkpoint.steps = Math.max(checkpoint.steps, Number(flight.step) || 0)
       if (!checkpoint.seen.includes(flight.fingerprint)) checkpoint.seen.push(flight.fingerprint)
       const outcome = { tool: flight.tool, ok: data.ok === true, ...(data.ok === true ? { result: data.result } : { error: data.error ?? '工具执行失败' }) }
-      if (flight.nativeCall && data.ok === true) checkpoint.exchanges.push({ call: flight.nativeCall, result: outcome })
+      if (flight.nativeCall) checkpoint.exchanges.push({ call: flight.nativeCall, result: outcome })
       else checkpoint.toolResults.push(outcome)
       checkpoint.consecutiveFailures = data.ok === true ? 0 : checkpoint.consecutiveFailures + 1
       db.prepare("UPDATE chat_jobs SET status='queued', checkpoint=?, inFlight=NULL WHERE id=?").run(JSON.stringify(checkpoint), job.id)
@@ -503,13 +512,12 @@ export function subbotWorker(
 
     const toolResults = checkpoint.toolResults
     const exchanges = checkpoint.exchanges
+    const pendingCalls: PendingToolCall[] = Array.isArray(checkpoint.pendingCalls) ? [...checkpoint.pendingCalls] : []
     const seen = new Set(checkpoint.seen)
     const fingerprint = (tool: string, args: string) => createHash('sha256').update(tool + '\u0000' + args).digest('hex')
     const stateRevisionKey = () => `${opts.plugins?.revision ?? 0}:${progress.effectiveProgressCount}:${discoveredTools.size}`
-    let lastReportedUsage: ReturnType<typeof normalizeUsage> | null = null
-    let totalInputTokens = 0
-    let totalOutputTokens = 0
-    let totalTokens = 0
+    let lastReportedUsage: NormalizedUsage | null = null
+    let cumulativeUsage: NormalizedUsage | null = null
     let overflowRetryUsed = false
     let hardCompactionAttempted = false
 
@@ -521,6 +529,7 @@ export function subbotWorker(
       checkpoint.seen = [...seen]
       checkpoint.toolResults = [...toolResults]
       checkpoint.exchanges = [...exchanges]
+      checkpoint.pendingCalls = [...pendingCalls]
       checkpoint.softStepLimit = softStepLimit
       checkpoint.hardStepLimit = hardStepLimit
       checkpoint.consecutiveFailures = consecutiveFailures
@@ -670,6 +679,11 @@ export function subbotWorker(
     const rolePrompt = roleInstructions(readRole(db, subbotId, thread.projectId ?? null), subbot.rolePrompt)
     const instruction = subbotSystemInstruction(subbot.displayName, subbotId, rolePrompt, instructionOrigin, plainTextOnly)
     const promptHeader = instruction + (subbot.permissions.allowedPlugins.includes('web') ? webResearchInstruction : '')
+    const usePromptCache = Boolean(config && !opts.providerOverride && !resolved.pluginModel)
+    const cacheKey = usePromptCache
+      ? buildPromptCacheKey({ scope: 'subbot', subbotId, threadId: thread.id, modelId: effectiveModelId, model: config!.model })
+      : undefined
+    let frozenPrefix: FrozenPromptPrefix | null = null
     let finalDecision: SubbotDecision = { action: 'reply', text: '' }
     let streamText = ''
     let lastPreviewAt = 0
@@ -677,158 +691,238 @@ export function subbotWorker(
     try {
     for (;;) {
       check()
-      if (modelCalls >= limits.modelCalls) fail(formatBudgetSummary({
-        usedSteps: steps, hardLimit: hardStepLimit, usedModelCalls: modelCalls, maxModelCalls: limits.modelCalls,
-        elapsedMs: previousElapsed + (performance.now() - turnStarted), maxDurationMs: limits.durationMs,
-        source: limits.sources.modelCalls, reason: '本轮小毛球模型调用预算已用尽，已保留已有回执'
-      }), 409)
-      const enabledTools = plainTextOnly ? [] : selectActiveTools(core, { contextWindow: config?.model.contextWindow })
-      const ownerReadSet = new Set(policy.readRoots)
-      const ownerWriteSet = new Set(policy.writeRoots)
-      const effectiveReadRoots = subbot.permissions.readRoots.filter(r => ownerReadSet.has(r))
-      const effectiveWriteRoots = subbot.permissions.writeRoots.filter(r => ownerWriteSet.has(r))
-
-      const build = (skipAutoRecall = false, emergencyTighten = false) => buildContext({
-        db, dir, thread, current,
-        currentEvent: {
-          id: current.id,
-          actor: 'subbot',
-          executorId: subbotId,
-          initiator,
-          instructionOrigin,
-          projectId: thread.projectId ?? null,
-          taskId: taskId ?? null,
-          teamId: teamId ?? null,
-          specVersionDigest: specSnapshot?.versionDigest ?? null
-        },
-        persona: subbot.displayName + '（内部小毛球）',
-        model: config?.model ?? null,
-        modelId: effectiveModelId,
-        sharing: {
-          mayShareProject,
-          maySharePersonal,
-          mayShareAttachments,
-          mayShareHistory: thread.projectId ? mayShareProject : maySharePersonal,
-          personalInProject: false
-        },
-        allowPersonalMemory: subbot.permissions.allowPersonalMemory,
-        allowHomeRead: subbot.permissions.allowHomeRead,
-        availableTools: enabledTools,
-        authoritativeSpecs: specSnapshot,
-        toolBudget: { used: steps, softLimit: softStepLimit, hardLimit: hardStepLimit,
-          ...(progress.stepsWithoutProgress >= 12 ? { loopGuard: evaluateLoopGuard(progress) } : {}) },
-        toolResults, exchanges,
-        project,
-        memory: [...botMemories, ...personalLongTerm],
-        explicitMaterials: receiveFiles ? materials.slice(0, 10) : [],
-        sharedMaterialIds: receiveFiles ? materials.filter(m => m.type === 'share').map(m => m.id) : [],
-        attachments: attachments.map(a => ({ id: a.id, name: a.name, text: /^text\//.test(a.contentType) ? Buffer.from(a.data, 'base64').subarray(0, 6000).toString('utf8') : undefined })),
-        rawAttachments: attachments,
-        tasks: [],
-        experiences: (thread.projectId ? mayShareProject && subbot.permissions.allowHomeRead : maySharePersonal)
-          ? recallExperiencesForTask(db, {
-              projectId: thread.projectId ?? null,
-              botId: subbotId,
-              query: String(current.text ?? ''),
-              includeGlobal: maySharePersonal,
-              limit: 5
-            })
-          : [],
-        instances: allowedDelegateBots,
-        recentWeb: [],
-        fileRoots: !model || mayShareAttachments ? { read: effectiveReadRoots, write: effectiveWriteRoots } : undefined,
-        resetSequence,
-        resetVersion: authorizedContext,
-        plugins: opts.plugins,
-        lastReportedUsage,
-        signal: abort.signal,
-        skipAutoRecall,
-        emergencyTighten
-      })
-
-      let built = await build(overflowRetryUsed, overflowRetryUsed)
-      if (!managed && built.hardExceeded && (built.compactionEligible || built.rollupEligible) && !hardCompactionAttempted && !opts.providerOverride) {
-        hardCompactionAttempted = true
-        const compacted = await runCompactionOnce({ db, dir, threadId: thread.id, trigger: 'hard_threshold', providerOverride: opts.providerOverride, plugins: opts.plugins, signal: abort.signal })
-        if (compacted.status === 'done') built = await build(overflowRetryUsed, overflowRetryUsed)
-      } else if (!managed && built.softExceeded && (built.compactionEligible || built.rollupEligible) && !opts.providerOverride) {
-        queueCompaction(db, thread.id, 'soft_threshold')
-      }
-
-      check()
-      const inputPayload = {
-        ...built.payload,
-        subbotIdentity: { id: subbotId, name: subbot.displayName }
-      }
-
-      streamText = ''
-      let output: unknown
-      const hubCall = managed && runId ? beginHubCall(db, dir, runId, opts.plugins) : null
-      try {
-        modelCalls++
-        persistCheckpoint()
-        output = await provider.generate(promptHeader + '\n' + JSON.stringify(inputPayload), attachments, {
-          signal: abort.signal,
-          timeoutMs: Number.isFinite(deadline) ? Math.max(5_000, Math.round(deadline - performance.now())) : undefined,
-          tools: config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools,
-          exchanges,
-          recoverInvalidToolArguments: true,
-          plain: plainTextOnly,
-          ...(managed ? { maxRetries: 0 } : {}),
-          systemOverride: plainTextOnly ? promptHeader : (config?.model.tools ? promptHeader : undefined),
-          delta: delta => {
-            if (abort.signal.aborted) return
-            streamText = (streamText + delta).slice(0, 20_000)
-            const at = Date.now()
-            if (at - lastPreviewAt >= 80) {
-              try { check() } catch { return }
-              lastPreviewAt = at
-              opts.preview?.(thread.id, current.id, streamText)
-            }
+      if (pendingCalls.length > 0) {
+        const nextCall = pendingCalls.shift()!
+        if (nextCall.invalidArguments) {
+          const invalidOutcome = {
+            tool: nextCall.tool, ok: false, executed: false, replayed: false,
+            errorCategory: 'invalid_arguments', retryable: false, error: '模型工具参数格式无效'
           }
-        })
-        finishHubCall(db, hubCall, normalizeUsage((output as { usage?: unknown } | null)?.usage).totalTokens)
-      } catch (e) {
-        finishHubCall(db, hubCall, null, e)
-        check()
-        if (!managed && !overflowRetryUsed && isContextLengthError(e)) {
-          overflowRetryUsed = true
-          if (built.compactionEligible || built.rollupEligible) {
-            await runCompactionOnce({ db, dir, threadId: thread.id, trigger: 'overflow_retry', providerOverride: opts.providerOverride, plugins: opts.plugins, signal: abort.signal })
-          }
+          if (nextCall.nativeCall) exchanges.push({ call: nextCall.nativeCall, result: invalidOutcome })
+          else toolResults.push(invalidOutcome)
+          persistCheckpoint()
           continue
         }
-        throw e
-      }
-
-      check()
-      if (output && typeof output === 'object' && 'usage' in output) {
-        const usage = normalizeUsage((output as any).usage)
-        if (usage.reported) {
-          lastReportedUsage = usage
-          totalInputTokens += usage.inputTokens ?? 0
-          totalOutputTokens += usage.outputTokens ?? 0
-          totalTokens += usage.totalTokens ?? ((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0))
-          recordReportedUsage(db, thread.id, usage)
-        }
-      }
-
-      finalDecision = parseSubbotDecision(output)
-      if (finalDecision.action === 'delegate') {
         finalDecision = {
           action: 'tool',
           text: '',
-          tool: 'task_delegate',
-          arguments: JSON.stringify({
-            instanceId: finalDecision.instanceId ?? '',
-            goal: finalDecision.goal || current.text,
-            constraints: finalDecision.constraints ?? [],
-            doneWhen: finalDecision.doneWhen ?? []
+          tool: nextCall.tool,
+          arguments: nextCall.arguments,
+          nativeCall: nextCall.nativeCall
+        }
+      } else {
+        if (modelCalls >= limits.modelCalls) fail(formatBudgetSummary({
+          usedSteps: steps, hardLimit: hardStepLimit, usedModelCalls: modelCalls, maxModelCalls: limits.modelCalls,
+          elapsedMs: previousElapsed + (performance.now() - turnStarted), maxDurationMs: limits.durationMs,
+          source: limits.sources.modelCalls, reason: '本轮小毛球模型调用预算已用尽，已保留已有回执'
+        }), 409)
+        const enabledTools = plainTextOnly ? [] : selectActiveTools(core, { contextWindow: config?.model.contextWindow })
+        const guardKey = buildPrefixGuardKey({
+          modelSnapshot: configSnapshot,
+          policySnapshot,
+          contextVersion: authorizedContext,
+          pluginRevision: opts.plugins?.revision,
+          discoveredTools,
+          toolResultsCount: toolResults.length,
+          overflowRetryUsed,
+          specDigest: specSnapshot?.versionDigest ?? null,
+          extraRevision: String(subbotRevision)
+        })
+        let built: Awaited<ReturnType<typeof buildContext>> | null = null
+        let payloadJson: string
+        let requestTools: ReturnType<typeof canonicalizeTools>
+        let promptPersona: string | undefined
+        let promptHistory: ReturnType<typeof prepareNativePromptSegments>['historyMessages'] | undefined
+
+        if (usePromptCache && canReuseFrozenPrefix(frozenPrefix, exchanges.length, guardKey)) {
+          payloadJson = frozenPrefix.payloadJson
+          requestTools = frozenPrefix.tools
+          promptPersona = frozenPrefix.persona || undefined
+          promptHistory = frozenPrefix.historyMessages.length ? frozenPrefix.historyMessages : undefined
+        } else {
+          const ownerReadSet = new Set(policy.readRoots)
+          const ownerWriteSet = new Set(policy.writeRoots)
+          const effectiveReadRoots = subbot.permissions.readRoots.filter(r => ownerReadSet.has(r))
+          const effectiveWriteRoots = subbot.permissions.writeRoots.filter(r => ownerWriteSet.has(r))
+
+          const build = (skipAutoRecall = false, emergencyTighten = false) => buildContext({
+            db, dir, thread, current,
+            currentEvent: {
+              id: current.id,
+              actor: 'subbot',
+              executorId: subbotId,
+              initiator,
+              instructionOrigin,
+              projectId: thread.projectId ?? null,
+              taskId: taskId ?? null,
+              teamId: teamId ?? null,
+              specVersionDigest: specSnapshot?.versionDigest ?? null
+            },
+            persona: subbot.displayName + '（内部小毛球）',
+            model: config?.model ?? null,
+            modelId: effectiveModelId,
+            sharing: {
+              mayShareProject,
+              maySharePersonal,
+              mayShareAttachments,
+              mayShareHistory: thread.projectId ? mayShareProject : maySharePersonal,
+              personalInProject: false
+            },
+            allowPersonalMemory: subbot.permissions.allowPersonalMemory,
+            allowHomeRead: subbot.permissions.allowHomeRead,
+            availableTools: enabledTools,
+            authoritativeSpecs: specSnapshot,
+            toolBudget: { used: steps, softLimit: softStepLimit, hardLimit: hardStepLimit,
+              ...(progress.stepsWithoutProgress >= 12 ? { loopGuard: evaluateLoopGuard(progress) } : {}) },
+            toolResults, exchanges,
+            project,
+            memory: [...botMemories, ...personalLongTerm],
+            explicitMaterials: receiveFiles ? materials.slice(0, 10) : [],
+            sharedMaterialIds: receiveFiles ? materials.filter(m => m.type === 'share').map(m => m.id) : [],
+            attachments: attachments.map(a => ({ id: a.id, name: a.name, text: /^text\//.test(a.contentType) ? Buffer.from(a.data, 'base64').subarray(0, 6000).toString('utf8') : undefined })),
+            rawAttachments: attachments,
+            tasks: [],
+            experiences: (thread.projectId ? mayShareProject && subbot.permissions.allowHomeRead : maySharePersonal)
+              ? recallExperiencesForTask(db, {
+                  projectId: thread.projectId ?? null,
+                  botId: subbotId,
+                  query: String(current.text ?? ''),
+                  includeGlobal: maySharePersonal,
+                  limit: 5
+                })
+              : [],
+            instances: allowedDelegateBots,
+            recentWeb: [],
+            fileRoots: !model || mayShareAttachments ? { read: effectiveReadRoots, write: effectiveWriteRoots } : undefined,
+            resetSequence,
+            resetVersion: authorizedContext,
+            plugins: opts.plugins,
+            lastReportedUsage,
+            signal: abort.signal,
+            skipAutoRecall,
+            emergencyTighten
           })
+
+          built = await build(overflowRetryUsed, overflowRetryUsed)
+          if (!managed && built.hardExceeded && (built.compactionEligible || built.rollupEligible) && !hardCompactionAttempted && !opts.providerOverride) {
+            hardCompactionAttempted = true
+            const compacted = await runCompactionOnce({ db, dir, threadId: thread.id, trigger: 'hard_threshold', providerOverride: opts.providerOverride, plugins: opts.plugins, signal: abort.signal })
+            if (compacted.status === 'done') built = await build(overflowRetryUsed, overflowRetryUsed)
+          } else if (!managed && built.softExceeded && (built.compactionEligible || built.rollupEligible) && !opts.providerOverride) {
+            queueCompaction(db, thread.id, 'soft_threshold')
+          }
+
+          check()
+          const inputPayload = {
+            ...built.payload,
+            subbotIdentity: { id: subbotId, name: subbot.displayName }
+          }
+          requestTools = canonicalizeTools(config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools)
+          if (usePromptCache) {
+            const segments = prepareNativePromptSegments(inputPayload)
+            payloadJson = segments.payloadJson
+            promptPersona = segments.persona || undefined
+            promptHistory = segments.historyMessages.length ? segments.historyMessages : undefined
+            frozenPrefix = {
+              guardKey,
+              persona: segments.persona,
+              historyMessages: segments.historyMessages,
+              payloadJson,
+              tools: requestTools
+            }
+          } else {
+            payloadJson = JSON.stringify(inputPayload)
+          }
+        }
+
+        streamText = ''
+        let output: unknown
+        const hubCall = managed && runId ? beginHubCall(db, dir, runId, opts.plugins) : null
+        try {
+          modelCalls++
+          persistCheckpoint()
+          output = await provider.generate(promptHeader + '\n' + payloadJson, attachments, {
+            signal: abort.signal,
+            timeoutMs: Number.isFinite(deadline) ? Math.max(5_000, Math.round(deadline - performance.now())) : undefined,
+            tools: requestTools,
+            exchanges,
+            cacheKey,
+            persona: promptPersona,
+            historyMessages: promptHistory,
+            recoverInvalidToolArguments: true,
+            plain: plainTextOnly,
+            ...(managed ? { maxRetries: 0 } : {}),
+            systemOverride: plainTextOnly ? promptHeader : (config?.model.tools ? promptHeader : undefined),
+            delta: delta => {
+              if (abort.signal.aborted) return
+              streamText = (streamText + delta).slice(0, 20_000)
+              const at = Date.now()
+              if (at - lastPreviewAt >= 80) {
+                try { check() } catch { return }
+                lastPreviewAt = at
+                opts.preview?.(thread.id, current.id, streamText)
+              }
+            }
+          })
+          finishHubCall(db, hubCall, normalizeUsage((output as { usage?: unknown } | null)?.usage, config?.model.protocol).totalTokens)
+        } catch (e) {
+          finishHubCall(db, hubCall, null, e)
+          check()
+          if (!managed && !overflowRetryUsed && isContextLengthError(e)) {
+            overflowRetryUsed = true
+            frozenPrefix = null
+            if (built && (built.compactionEligible || built.rollupEligible)) {
+              await runCompactionOnce({ db, dir, threadId: thread.id, trigger: 'overflow_retry', providerOverride: opts.providerOverride, plugins: opts.plugins, signal: abort.signal })
+            }
+            continue
+          }
+          throw e
+        }
+
+        check()
+        if (output && typeof output === 'object' && 'usage' in output) {
+          const usage = normalizeUsage((output as any).usage, config?.model.protocol)
+          if (usage.reported) {
+            lastReportedUsage = usage
+            cumulativeUsage = accumulateUsage(cumulativeUsage, usage)
+            recordReportedUsage(db, thread.id, usage)
+          }
+        }
+
+        finalDecision = parseSubbotDecision(output)
+        if (finalDecision.action === 'delegate') {
+          finalDecision = {
+            action: 'tool',
+            text: '',
+            tool: 'task_delegate',
+            arguments: JSON.stringify({
+              instanceId: finalDecision.instanceId ?? '',
+              goal: finalDecision.goal || current.text,
+              constraints: finalDecision.constraints ?? [],
+              doneWhen: finalDecision.doneWhen ?? []
+            })
+          }
+        }
+
+        if (finalDecision.action !== 'tool') break
+        if (Array.isArray(finalDecision.toolCalls) && finalDecision.toolCalls.length > 1) {
+          const [firstCall, ...restCalls] = finalDecision.toolCalls
+          pendingCalls.push(...restCalls)
+          if (firstCall.invalidArguments) {
+            const invalidOutcome = {
+              tool: firstCall.tool, ok: false, executed: false, replayed: false,
+              errorCategory: 'invalid_arguments', retryable: false, error: '模型工具参数格式无效'
+            }
+            if (firstCall.nativeCall) exchanges.push({ call: firstCall.nativeCall, result: invalidOutcome })
+            else toolResults.push(invalidOutcome)
+            persistCheckpoint()
+            continue
+          }
+          finalDecision = { ...finalDecision, tool: firstCall.tool, arguments: firstCall.arguments, nativeCall: firstCall.nativeCall }
+          persistCheckpoint()
         }
       }
 
-      if (finalDecision.action !== 'tool') break
       if (plainTextOnly) {
         const reason = `当前模型「${resolved.modelName}」仅支持纯文本，不具备工具调用能力，无法执行工具「${finalDecision.tool}」。`
         if (runId) fail(reason, 409)
@@ -837,6 +931,9 @@ export function subbotWorker(
       }
 
       if (steps >= hardStepLimit) {
+        if (finalDecision.nativeCall?.batchId && (finalDecision.nativeCall.batchIndex ?? 0) > 0) {
+          pendingCalls.unshift({ tool: finalDecision.tool!, arguments: finalDecision.arguments!, nativeCall: finalDecision.nativeCall })
+        }
         const ceilingResolved = resolveEffectiveBudget({ toolSteps: MAX_TOOL_HARD_LIMIT, modelCalls: Infinity, durationMs: Infinity, source: 'task' }, policy, subbot.permissions)
         const ceiling = ceilingResolved.toolSteps
         const summary = formatBudgetSummary({
@@ -940,7 +1037,17 @@ export function subbotWorker(
     }
 
     const replyText = finalDecision.text?.trim() || '（本轮已完成执行，无补充文本）'
-    const usageSummary = totalTokens > 0 ? { model: resolved.config?.model.model ?? resolved.effectiveModelId, inputTokens: totalInputTokens, outputTokens: totalOutputTokens, totalTokens } : null
+    const usageSummary = cumulativeUsage?.reported
+      ? {
+          model: resolved.config?.model.model ?? resolved.effectiveModelId,
+          inputTokens: cumulativeUsage.inputTokens,
+          outputTokens: cumulativeUsage.outputTokens,
+          totalTokens: cumulativeUsage.totalTokens,
+          ...(cumulativeUsage.cachedInputTokens !== undefined ? { cachedInputTokens: cumulativeUsage.cachedInputTokens } : {}),
+          ...(cumulativeUsage.cacheCreationTokens !== undefined ? { cacheCreationTokens: cumulativeUsage.cacheCreationTokens } : {}),
+          ...(cumulativeUsage.reasoningTokens !== undefined ? { reasoningTokens: cumulativeUsage.reasoningTokens } : {})
+        }
+      : null
     return { paused: false, text: replyText, specSnapshot, usage: usageSummary, resolved, toolSteps: steps }
   }
 

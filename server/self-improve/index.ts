@@ -94,9 +94,11 @@ const allowedActionKinds = new Set<OptimizationActionKind>([
 ])
 
 const safeModelParamKeys = new Set([
-  'name', 'model', 'inputChars', 'contextWindow', 'outputTokens', 'timeoutMs',
+  'name', 'providerPreset', 'model', 'inputChars', 'contextWindow', 'outputTokens', 'timeoutMs',
   'connectTimeoutMs', 'streamIdleTimeoutMs',
-  'outputLimitField', 'temperature', 'structured', 'tools', 'vision', 'stream',
+  'outputLimitField', 'temperature', 'sampling', 'reasoning', 'compat', 'cache',
+  'headers', 'extraBody', 'omitBodyFields',
+  'structured', 'tools', 'vision', 'stream',
   'shareProject', 'sharePersonal', 'shareAttachments', 'allowLanHttp', 'chatPath', 'modelsPath'
 ])
 
@@ -194,10 +196,13 @@ export function updateModelSafeParams(dir: string, modelId: string, patch: Recor
     action: 'save',
     id: existing.id,
     name: existing.name,
+    providerPreset: existing.providerPreset,
     protocol: existing.protocol,
     baseUrl: existing.baseUrl,
     model: existing.model,
+    auth: existing.auth,
     keyEnv: existing.keyEnv,
+    secretHeaderEnvs: existing.secretHeaderEnvs,
     chatPath: existing.chatPath,
     modelsPath: existing.modelsPath,
     headers: existing.headers,
@@ -205,8 +210,16 @@ export function updateModelSafeParams(dir: string, modelId: string, patch: Recor
     contextWindow: existing.contextWindow,
     outputTokens: existing.outputTokens,
     timeoutMs: existing.timeoutMs,
+    connectTimeoutMs: existing.connectTimeoutMs,
+    streamIdleTimeoutMs: existing.streamIdleTimeoutMs,
     outputLimitField: existing.outputLimitField,
     temperature: existing.temperature,
+    sampling: existing.sampling,
+    reasoning: existing.reasoning,
+    compat: existing.compat,
+    cache: existing.cache,
+    extraBody: existing.extraBody,
+    omitBodyFields: existing.omitBodyFields,
     structured: existing.structured,
     tools: existing.tools,
     vision: existing.vision,

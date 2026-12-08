@@ -188,16 +188,16 @@ test('主聊工具循环步间前缀字节级一致，多轮对话将 persona �
     assert.equal(captured.length, 2)
     // Within-turn step 1 and step 2 must have byte-for-byte identical system, tools, and initial user message!
     assert.equal(captured[0].messages[0].content, captured[1].messages[0].content)
+    assert.match(captured[0].messages[0].content, /测试静态人格标记-PREFIX-STABLE/)
     assert.equal(captured[0].messages[1].content, captured[1].messages[1].content)
     assert.equal(JSON.stringify(captured[0].tools), JSON.stringify(captured[1].tools))
-    // Static prefix keys (persona, availableTools, ...) come BEFORE per-turn dynamic keys (currentEvent, currentUserRequest)
-    const keys1 = Object.keys(JSON.parse(captured[0].messages[1].content))
-    assert.equal(keys1[0], 'persona')
-    assert.ok(keys1.indexOf('persona') < keys1.indexOf('currentUserRequest'))
-    assert.ok(keys1.indexOf('recent') < keys1.indexOf('currentEvent'))
-    assert.equal(keys1.at(-1), 'currentUserRequest')
+    // Persona and recent history are NOT duplicated inside dynamic user JSON!
+    const parsedUser1 = JSON.parse(captured[0].messages[1].content)
+    assert.equal('persona' in parsedUser1, false)
+    assert.equal('recent' in parsedUser1, false)
+    assert.equal(Object.keys(parsedUser1).at(-1), 'currentUserRequest')
 
-    // Turn 2 shares a long identical prefix (system + persona + tools + ...) before dynamic tail changes
+    // Turn 2 shares identical static system + tools AND puts Turn 1 into native history messages!
     const m2 = await api(`/threads/${thread.id}/messages`, { text: '再确认一下刚才的结果' })
     for (let i = 0; i < 60; i++) {
       const snap = await api(`/threads/${thread.id}`)
@@ -207,13 +207,16 @@ test('主聊工具循环步间前缀字节级一致，多轮对话将 persona �
     assert.equal(captured.length, 3)
     const turn2 = captured[2]
     assert.equal(turn2.messages[0].content, captured[0].messages[0].content)
-    const u1 = captured[0].messages[1].content
-    const u2 = turn2.messages[1].content
-    const staticPrefixMarker = '"persona":"测试静态人格标记-PREFIX-STABLE"'
-    assert.ok(u1.startsWith('{' + staticPrefixMarker))
-    assert.ok(u2.startsWith('{' + staticPrefixMarker))
-    const parsedUser2 = JSON.parse(u2)
-    assert.ok(parsedUser2.recent.some(m => m.text === '结果是 42'))
+    assert.equal(JSON.stringify(turn2.tools), JSON.stringify(captured[0].tools))
+    // Native history messages: [system, user(turn1), assistant(turn1), user(turn2 dynamic JSON)]
+    assert.equal(turn2.messages.length, 4)
+    assert.equal(turn2.messages[1].role, 'user')
+    assert.equal(turn2.messages[1].content, '帮我算一下 6*7')
+    assert.equal(turn2.messages[2].role, 'assistant')
+    assert.equal(turn2.messages[2].content, '结果是 42')
+    const parsedUser2 = JSON.parse(turn2.messages[3].content)
+    assert.equal('persona' in parsedUser2, false)
+    assert.equal('recent' in parsedUser2, false)
     assert.equal(Object.keys(parsedUser2).at(-1), 'currentUserRequest')
   } finally {
     const close = app.close()

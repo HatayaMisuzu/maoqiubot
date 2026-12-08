@@ -114,9 +114,15 @@ function channelDetails(input: Record<string, any>): Channel {
 
 function publicBinding(config: ModelConfig | undefined): string | null {
   if (!config) return null
-  const { id, protocol, baseUrl, chatPath, model, tools, structured, vision, contextWindow, inputChars, outputTokens, sharePersonal, shareProject, shareAttachments } = config
-  return createHash('sha256').update(JSON.stringify([id, protocol, baseUrl, chatPath, model, tools, structured, vision,
-    contextWindow, inputChars, outputTokens, sharePersonal, shareProject, shareAttachments])).digest('hex')
+  const {
+    id, protocol, baseUrl, chatPath, model, tools, structured, vision, contextWindow, inputChars, outputTokens,
+    sharePersonal, shareProject, shareAttachments, auth, compat, reasoning, cache, extraBody, omitBodyFields
+  } = config
+  return createHash('sha256').update(JSON.stringify([
+    id, protocol, baseUrl, chatPath, model, tools, structured, vision,
+    contextWindow, inputChars, outputTokens, sharePersonal, shareProject, shareAttachments,
+    auth ?? null, compat ?? null, reasoning ?? null, cache ?? null, extraBody ?? null, omitBodyFields ?? null
+  ])).digest('hex')
 }
 
 export function assertSeparateWorkApi(dir: string, config: NonNullable<ReturnType<typeof selectedModel>>) {

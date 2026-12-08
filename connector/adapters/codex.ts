@@ -12,12 +12,22 @@ function inputs(input:Input) {
     : {type:'text',text:'用户附件 '+f.name+' ['+f.id+']\n'+f.path,text_elements:[]})]
 }
 const usageFields=['inputTokens','outputTokens','totalTokens'] as const
-type TokenCounts=Record<typeof usageFields[number],number>
+type TokenCounts=Record<typeof usageFields[number],number> & {cachedInputTokens?:number;reasoningTokens?:number}
 type TokenUsage=TokenCounts & {model:string|null}
+
+function optionalCount(v:unknown):number|undefined {
+  return typeof v==='number'&&Number.isSafeInteger(v)&&v>=0 ? v : undefined
+}
 
 function tokenCounts(value:any):TokenCounts|undefined {
   if(!value || !usageFields.every(key=>Number.isSafeInteger(value[key])&&value[key]>=0))return
-  return {inputTokens:value.inputTokens,outputTokens:value.outputTokens,totalTokens:value.totalTokens}
+  const cached=optionalCount(value.cachedInputTokens)??optionalCount(value.cached_input_tokens)
+  const reasoning=optionalCount(value.reasoningTokens)??optionalCount(value.reasoningOutputTokens)??optionalCount(value.reasoning_output_tokens)
+  return {
+    inputTokens:value.inputTokens,outputTokens:value.outputTokens,totalTokens:value.totalTokens,
+    ...(cached!==undefined?{cachedInputTokens:cached}:{}),
+    ...(reasoning!==undefined?{reasoningTokens:reasoning}:{})
+  }
 }
 
 function completedCommand(item:any):NativeCommandResult|undefined {
@@ -415,7 +425,15 @@ export class Codex extends Native implements Adapter {
       if(previous&&previous.turnId===p.turnId){
         if(usageFields.some(key=>total[key]<previous.total[key]))return
         if(usageFields.every(key=>total[key]===previous.total[key]))return
-        const used=tokenCounts(Object.fromEntries(usageFields.map(key=>[key,previous.used[key]+total[key]-previous.total[key]])))
+        const used=tokenCounts({
+          ...Object.fromEntries(usageFields.map(key=>[key,previous.used[key]+total[key]-previous.total[key]])),
+          ...(total.cachedInputTokens!==undefined&&previous.total.cachedInputTokens!==undefined&&total.cachedInputTokens>=previous.total.cachedInputTokens
+            ? {cachedInputTokens:(previous.used.cachedInputTokens??0)+total.cachedInputTokens-previous.total.cachedInputTokens}
+            : {}),
+          ...(total.reasoningTokens!==undefined&&previous.total.reasoningTokens!==undefined&&total.reasoningTokens>=previous.total.reasoningTokens
+            ? {reasoningTokens:(previous.used.reasoningTokens??0)+total.reasoningTokens-previous.total.reasoningTokens}
+            : {})
+        })
         if(used)this.turnUsage.set(run,{turnId:p.turnId,total,used:{...used,model:previous.used.model===currentModel?currentModel:null}})
       }else this.turnUsage.set(run,{turnId:p.turnId,total,used:{...latest,model:currentModel}})
     } else if(msg.method==='model/rerouted' && typeof p.toModel==='string') {

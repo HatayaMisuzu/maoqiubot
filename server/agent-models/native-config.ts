@@ -10,6 +10,7 @@ export type CodexNativeProviderSection = {
   wireApi: string | null
   envKey: string | null
   requiresOpenaiAuth: boolean | null
+  httpHeaders?: Record<string, string>
 }
 
 export type CodexNativeConfigSummary = {
@@ -37,6 +38,7 @@ export type DshNativeProviderSummary = {
   baseURL: string | null
   apiKeyEnv: string | null
   reasoning: string | null
+  headers?: Record<string, string>
   models: Array<{ id: string; name: string }>
 }
 
@@ -66,6 +68,7 @@ export type HermesNativeProviderSummary = {
   apiMode: string | null
   keyEnv: string | null
   defaultModel: string | null
+  extraHeaders?: Record<string, string>
   models: string[]
 }
 
@@ -123,7 +126,7 @@ function parseCodexTomlText(text: string): {
     const secMatch = line.match(/^\[([^\]]+)\](?:\s*#.*)?$/)
     if (secMatch) {
       currentSection = secMatch[1].trim()
-      const provMatch = currentSection.match(/^model_providers\.([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')$/)
+      const provMatch = currentSection.match(/^model_providers\.([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')(?:\.http_headers)?$/)
       if (provMatch) {
         const key = provMatch[1].replace(/^["']|["']$/g, '')
         if (!providers[key]) {
@@ -132,15 +135,25 @@ function parseCodexTomlText(text: string): {
       }
       continue
     }
-    const kv = line.match(/^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/)
+    const kv = line.match(/^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*=\s*(.+)$/)
     if (!kv) continue
-    const k = kv[1]
+    const k = kv[1].replace(/^["']|["']$/g, '')
     const v = kv[2]
 
     if (!currentSection) {
       if (k === 'model_provider') modelProvider = unquoteTomlValue(v)
       else if (k === 'model') model = unquoteTomlValue(v)
       else if (k === 'model_reasoning_effort') reasoningEffort = unquoteTomlValue(v)
+      continue
+    }
+    const hdrMatch = currentSection.match(/^model_providers\.([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\.http_headers$/)
+    if (hdrMatch) {
+      const key = hdrMatch[1].replace(/^["']|["']$/g, '')
+      const target = providers[key]
+      const val = unquoteTomlValue(v)
+      if (target && val !== null) {
+        target.httpHeaders = { ...(target.httpHeaders ?? {}), [k]: val }
+      }
       continue
     }
     const provMatch = currentSection.match(/^model_providers\.([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')$/)
@@ -355,16 +368,30 @@ export function applyCodexNativeProviderConfig(
     restLines.push(...newSectionLines, '')
   }
 
-  // Optional non-secret safe http_headers sub-table
-  const headerEntries = Object.entries(input.headers ?? {}).filter(([k, v]) => Boolean(k && v))
-  if (headerEntries.length) {
+  // Optional non-secret safe http_headers sub-table (replace or remove cleanly when input.headers is provided)
+  if (input.headers !== undefined) {
+    const headerEntries = Object.entries(input.headers).filter(([k, v]) => Boolean(k && v))
     const hdrRe = new RegExp(`^\\s*\\[model_providers\\.(?:${input.providerKey}|"${input.providerKey}"|'${input.providerKey}')\\.http_headers\\]\\s*(?:#.*)?$`)
     const hdrStart = restLines.findIndex(l => hdrRe.test(l))
-    const hdrLines = [
-      `[model_providers.${input.providerKey}.http_headers]`,
-      ...headerEntries.map(([k, v]) => `${escapeTomlString(k)} = ${escapeTomlString(v)}`)
-    ]
-    if (hdrStart >= 0) {
+    if (headerEntries.length) {
+      const hdrLines = [
+        `[model_providers.${input.providerKey}.http_headers]`,
+        ...headerEntries.map(([k, v]) => `${escapeTomlString(k)} = ${escapeTomlString(v)}`)
+      ]
+      if (hdrStart >= 0) {
+        let hdrEnd = restLines.length
+        for (let i = hdrStart + 1; i < restLines.length; i++) {
+          if (/^\s*\[/.test(restLines[i])) {
+            hdrEnd = i
+            break
+          }
+        }
+        restLines.splice(hdrStart, hdrEnd - hdrStart, ...hdrLines, '')
+      } else {
+        if (restLines.length && restLines[restLines.length - 1].trim() !== '') restLines.push('')
+        restLines.push(...hdrLines, '')
+      }
+    } else if (hdrStart >= 0) {
       let hdrEnd = restLines.length
       for (let i = hdrStart + 1; i < restLines.length; i++) {
         if (/^\s*\[/.test(restLines[i])) {
@@ -372,10 +399,7 @@ export function applyCodexNativeProviderConfig(
           break
         }
       }
-      restLines.splice(hdrStart, hdrEnd - hdrStart, ...hdrLines, '')
-    } else {
-      if (restLines.length && restLines[restLines.length - 1].trim() !== '') restLines.push('')
-      restLines.push(...hdrLines, '')
+      restLines.splice(hdrStart, hdrEnd - hdrStart)
     }
   }
 
@@ -540,6 +564,14 @@ function inspectDshPatchFile(filePath: string): {
                   .filter((m: any) => m && typeof m.id === 'string' && m.id.trim())
                   .map((m: any) => ({ id: String(m.id).trim(), name: typeof m.name === 'string' && m.name.trim() ? m.name.trim() : String(m.id).trim() }))
               : []
+            const parsedHeaders =
+              val.headers && typeof val.headers === 'object' && !Array.isArray(val.headers)
+                ? Object.fromEntries(
+                    Object.entries(val.headers as Record<string, unknown>).filter(
+                      ([hk, hv]) => typeof hk === 'string' && typeof hv === 'string'
+                    ) as [string, string][]
+                  )
+                : undefined
             providers[key] = {
               key,
               displayName: typeof val.displayName === 'string' ? val.displayName : null,
@@ -547,6 +579,7 @@ function inspectDshPatchFile(filePath: string): {
               baseURL: typeof val.baseURL === 'string' ? val.baseURL : null,
               apiKeyEnv: typeof val.apiKeyEnv === 'string' ? val.apiKeyEnv : null,
               reasoning: typeof val.reasoning === 'string' ? val.reasoning : null,
+              ...(parsedHeaders && Object.keys(parsedHeaders).length ? { headers: parsedHeaders } : {}),
               models
             }
           }
@@ -770,8 +803,12 @@ export function applyDshNativeProviderConfig(
     if (input.reasoningEffort) {
       nextProv.reasoning = input.reasoningEffort
     }
-    if (input.headers && Object.keys(input.headers).length) {
-      nextProv.headers = { ...(typeof prevProv.headers === 'object' && prevProv.headers ? prevProv.headers : {}), ...input.headers }
+    if (input.headers !== undefined) {
+      if (Object.keys(input.headers).length) {
+        nextProv.headers = { ...input.headers }
+      } else {
+        delete nextProv.headers
+      }
     }
     llmEntry.config.providers[input.providerKey] = nextProv
   }
@@ -870,6 +907,14 @@ export function readHermesNativeConfig(hermesHome: string): HermesNativeConfigSu
                 if (!mk.startsWith('__')) modelIds.push(mk)
               }
             }
+            const parsedExtraHeaders =
+              entry.extra_headers && typeof entry.extra_headers === 'object' && !Array.isArray(entry.extra_headers)
+                ? Object.fromEntries(
+                    Object.entries(entry.extra_headers as Record<string, unknown>).filter(
+                      ([hk, hv]) => typeof hk === 'string' && typeof hv === 'string'
+                    ) as [string, string][]
+                  )
+                : undefined
             providers[key] = {
               key,
               name: typeof entry.name === 'string' ? entry.name : key,
@@ -877,6 +922,7 @@ export function readHermesNativeConfig(hermesHome: string): HermesNativeConfigSu
               apiMode: typeof entry.api_mode === 'string' ? entry.api_mode : typeof entry.transport === 'string' ? entry.transport : null,
               keyEnv: typeof entry.key_env === 'string' ? entry.key_env : typeof entry.api_key_env === 'string' ? entry.api_key_env : null,
               defaultModel: typeof entry.default_model === 'string' ? entry.default_model : typeof entry.model === 'string' ? entry.model : null,
+              ...(parsedExtraHeaders && Object.keys(parsedExtraHeaders).length ? { extraHeaders: parsedExtraHeaders } : {}),
               models: modelIds
             }
           }
@@ -1018,8 +1064,12 @@ export function applyHermesNativeProviderConfig(
       ...(Object.keys(modelsMap).length ? { models: modelsMap } : {})
     }
     delete nextEntry.api_key // Prefer key_env + .env so raw API keys stay out of config.yaml
-    if (input.headers && Object.keys(input.headers).length) {
-      nextEntry.extra_headers = { ...(prevObj?.extra_headers ?? {}), ...input.headers }
+    if (input.headers !== undefined) {
+      if (Object.keys(input.headers).length) {
+        nextEntry.extra_headers = { ...input.headers }
+      } else {
+        delete nextEntry.extra_headers
+      }
     }
     doc.setIn(['providers', input.providerKey], doc.createNode(nextEntry))
 

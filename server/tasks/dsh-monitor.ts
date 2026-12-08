@@ -12,12 +12,13 @@ export function dshSessionUsage(db:DatabaseSync,sources:DshMonitorDatabase[],fro
   if(!sources.length)return {rows:[],truncated:false}
   const groups=new Map<string,{
     day:string; adapterKey:'dsh'; instanceId:string; model:string; source:'dsh_session'; reportedRuns:number;
-    inputTokens:number; outputTokens:number; totalTokens:number; inputCoverage:number; outputCoverage:number; totalCoverage:number
+    inputTokens:number; outputTokens:number; totalTokens:number; inputCoverage:number; outputCoverage:number; totalCoverage:number;
+    cachedInputTokens:number|null; cacheCreationTokens:number|null; cachedInputCoverage:number; cacheCreationCoverage:number
   }>()
   const bindings=db.prepare(`SELECT t.sessionId,i.id AS instanceId,i.runtimeScopeId FROM threads t JOIN instances i ON i.id=t.instanceId
     WHERE i.nodeId='local' AND i.adapterKey='dsh' AND i.runtimeScopeId IS NOT NULL AND t.sessionId IS NOT NULL
       AND t.state IN ('active','archived') AND t.nativeReleased=0 AND t.nativeInvalid IS NULL`).all()
-  const matched=new Map<string,{owner:string;model:string;day:string;input:number;output:number}|null>()
+  const matched=new Map<string,{owner:string;model:string;day:string;input:number;output:number;cachedRead:number|null;cacheCreation:number|null}|null>()
   let truncated=false
   for(const {databasePath,instances} of sources) {
     const expected=new Map(instances.map(instance=>[instance.id,instance.runtimeScopeId]))
@@ -54,7 +55,11 @@ export function dshSessionUsage(db:DatabaseSync,sources:DshMonitorDatabase[],fro
         const counts=[row.input_tokens,row.output_tokens,row.cache_read_tokens??0,row.cache_creation_tokens??0]
         if(!counts.every(value=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0&&value<=1e10))continue
         const [fresh,output,read,creation]=counts as number[]
-        matched.set(row.request_id,{owner,model:row.model.slice(0,256),day:row.day,input:fresh+read+creation,output})
+        matched.set(row.request_id,{
+          owner,model:row.model.slice(0,256),day:row.day,input:fresh+read+creation,output,
+          cachedRead:row.cache_read_tokens==null?null:read,
+          cacheCreation:row.cache_creation_tokens==null?null:creation
+        })
       }
     } catch {
       // The companion may still be initializing or updating this index. A later refresh can read it.
@@ -62,10 +67,11 @@ export function dshSessionUsage(db:DatabaseSync,sources:DshMonitorDatabase[],fro
   }
   for(const receipt of matched.values()){
     if(!receipt)continue
-    const {owner,model,day,input,output}=receipt
+    const {owner,model,day,input,output,cachedRead,cacheCreation}=receipt
     const key=JSON.stringify([owner,model,day])
     const group=groups.get(key)??{day,adapterKey:'dsh',instanceId:owner,model,source:'dsh_session',reportedRuns:0,
-      inputTokens:0,outputTokens:0,totalTokens:0,inputCoverage:0,outputCoverage:0,totalCoverage:0}
+      inputTokens:0,outputTokens:0,totalTokens:0,inputCoverage:0,outputCoverage:0,totalCoverage:0,
+      cachedInputTokens:null,cacheCreationTokens:null,cachedInputCoverage:0,cacheCreationCoverage:0}
     group.reportedRuns++
     group.inputCoverage++
     group.outputCoverage++
@@ -73,6 +79,14 @@ export function dshSessionUsage(db:DatabaseSync,sources:DshMonitorDatabase[],fro
     group.inputTokens+=input
     group.outputTokens+=output
     group.totalTokens+=input+output
+    if(cachedRead!==null){
+      group.cachedInputTokens=(group.cachedInputTokens??0)+cachedRead
+      group.cachedInputCoverage++
+    }
+    if(cacheCreation!==null){
+      group.cacheCreationTokens=(group.cacheCreationTokens??0)+cacheCreation
+      group.cacheCreationCoverage++
+    }
     groups.set(key,group)
   }
   return {rows:[...groups.values()],truncated}

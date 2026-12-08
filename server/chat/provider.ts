@@ -7,7 +7,24 @@ import { codexNativeEnvironment } from '../../contracts/codex-local.ts'
 
 export type ChatAttachment={id:string,name:string,contentType:string,data:string}
 export type ChatToolDefinition={name:string,description:string,parameters:object}
-export type ToolCall={id:string;name:string;arguments:string;assistant?:unknown}
+export type ProtocolReplayData={
+  protocol:'openai-compatible'|'openai-responses'|'anthropic'|'gemini'
+  model?:string
+  assistantMessage?:Record<string,unknown>
+  items?:unknown[]
+  blocks?:unknown[]
+  parts?:unknown[]
+}
+export type ToolCall={
+  id:string
+  name:string
+  arguments:string
+  assistant?:unknown
+  replay?:ProtocolReplayData
+  batchId?:string
+  batchIndex?:number
+  batchSize?:number
+}
 export type ToolExchange={call:ToolCall;result:unknown}
 export type HistoryMessage={role:'user'|'assistant';text:string}
 export type Generation={

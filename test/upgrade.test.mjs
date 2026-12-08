@@ -284,7 +284,7 @@ test('两次批准及服务重启保留原生调用回执，日常授权仅放�
   const results=[]
   const future=new Date(Date.now()+3600000).toISOString()
   const endpoint=await modelEndpoint(t,(_req,_res,input,json)=>{
-    const ctx=JSON.parse(input.messages.find(m=>m.role==='user').content)
+    const ctx=JSON.parse(input.messages.filter(m=>m.role==='user').at(-1).content)
     const tools=input.messages.filter(m=>m.role==='tool').map(m=>[m.tool_call_id,JSON.parse(m.content).result])
     results.push(tools)
     const call=(id,name,args)=>json({choices:[{finish_reason:'tool_calls',message:{
@@ -877,8 +877,10 @@ test('外部主聊支持模型发现、受控认证、流式事件、切换、�
   const secondCall=calls.find(call=>call.input?.model==='fixture/another')
   const secondContext=inputContext(secondCall.input)
   assert.equal(secondCall.input.max_tokens,1600)
-  assert.match(secondContext.persona,/简洁/)
-  assert.ok(secondContext.recent.some(m=>m.text==='流式回复'))
+  assert.match(secondCall.input.messages[0].content,/简洁/)
+  assert.equal('persona' in secondContext,false)
+  assert.ok(secondCall.input.messages.slice(1,-1).some(m=>m.role==='assistant'&&m.content==='流式回复'))
+  assert.equal('recent' in secondContext,false)
   assert.equal(secondCall.input.tools,undefined)
   assert.doesNotMatch(JSON.stringify(secondCall.input),/fixture-key-do-not-disclose/)
   const timeout=await api('/threads/'+thread.id+'/messages',{text:'超时'})
@@ -1003,7 +1005,7 @@ test('主聊使用宿主工具保存长期记忆，权限可撤销，遗忘使�
 test('兼容模型仅接收当前配置允许共享的历史和用户明确附加的资料',async t=>{
   const calls=[]
   const endpoint=await modelEndpoint(t,(_req,_res,input,json)=>{
-    calls.push(inputContext(input))
+    calls.push({input,context:inputContext(input)})
     json(modelChoice('合成回复'))
   })
   const {api}=await server(t,{chat:true})
@@ -1028,10 +1030,10 @@ test('兼容模型仅接收当前配置允许共享的历史和用户明确附�
     const current='CURRENT_USER_INPUT_'+index
     const sent=await api(path,{text:current,attachmentIds:[attachment.id]})
     await replyTo(api,thread.id,sent.messageId)
-    const context=calls.find(call=>call.currentUserRequest===current)
-    assert.ok(context)
-    assert.equal(JSON.stringify(context).includes(previous),Boolean(projectId?settings.shareProject:settings.sharePersonal))
-    assert.equal(context.attachments.some(file=>file.text===explicit),Boolean(settings.shareAttachments&&(!projectId||settings.shareProject)))
+    const matched=calls.find(call=>call.context.currentUserRequest===current)
+    assert.ok(matched)
+    assert.equal(JSON.stringify(matched.input).includes(previous),Boolean(projectId?settings.shareProject:settings.sharePersonal))
+    assert.equal(matched.context.attachments.some(file=>file.text===explicit),Boolean(settings.shareAttachments&&(!projectId||settings.shareProject)))
   }
 })
 
@@ -1685,7 +1687,7 @@ test('旧版主库及连接器库迁移可重复打开，备份恢复前检查�
   legacyConnector.close()
   for(let i=0;i<2;i++){
     const migrated=openDatabase(old)
-    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,23)
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,24)
     const oldBinding=migrated.prepare('SELECT sessionId,nativeRuntimeScopeId FROM threads WHERE id=?').get('old-thread')
     assert.equal(oldBinding.sessionId,'old-session')
     assert.equal(oldBinding.nativeRuntimeScopeId,null)

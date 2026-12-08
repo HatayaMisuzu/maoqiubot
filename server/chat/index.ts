@@ -27,7 +27,15 @@ import { offerMemory } from './memory.ts'
 import { routingBots } from '../tasks/bots.ts'
 import { webResearchInstruction } from './provider.ts'
 import { emptyCheckpoint, initialBudget } from './budget.ts'
-import type { ChatCheckpoint, HistorySource } from './budget.ts'
+import type { ChatCheckpoint, HistorySource, PendingToolCall } from './budget.ts'
+import {
+  buildPrefixGuardKey,
+  buildPromptCacheKey,
+  canonicalizeTools,
+  canReuseFrozenPrefix,
+  prepareNativePromptSegments,
+  type FrozenPromptPrefix
+} from './prompt-cache.ts'
 import { buildContext, recordReportedUsage } from '../context/builder.ts'
 import { isContextLengthError, normalizeUsage } from '../context/budget.ts'
 import { queueCompaction, runCompactionOnce } from '../context/compaction.ts'
@@ -35,7 +43,7 @@ import { contextReset } from './context-boundary.ts'
 import { recallExperiencesForTask } from '../self-improve/experience.ts'
 
 const actions=['reply','delegate','progress','steer','cancel','tool'] as const
-type Decision={action:typeof actions[number],text:string,instanceId:string,taskId:string,goal:string,constraints:string[],doneWhen:string[],summary?:string,tool?:string,arguments?:string,nativeCall?:ToolCall,memoryCandidate?:unknown}
+type Decision={action:typeof actions[number],text:string,instanceId:string,taskId:string,goal:string,constraints:string[],doneWhen:string[],summary?:string,tool?:string,arguments?:string,nativeCall?:ToolCall,toolCalls?:PendingToolCall[],memoryCandidate?:unknown}
 function decision(raw:unknown):Decision{
   const d={text:'',instanceId:'',taskId:'',goal:'',constraints:[],doneWhen:[],...raw as Partial<Decision>} as Decision
   if(!d||!actions.includes(d.action)||
@@ -86,7 +94,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       checkpoint.steps=Math.max(checkpoint.steps,Number(flight.step)||0)
       if(!checkpoint.seen.includes(flight.fingerprint))checkpoint.seen.push(flight.fingerprint)
       const outcome={tool:flight.tool,ok:data.ok===true,...(data.ok===true?{result:data.result}:{error:data.error??'工具执行失败'})}
-      if(flight.nativeCall&&data.ok===true)checkpoint.exchanges.push({call:flight.nativeCall,result:outcome})
+      if(flight.nativeCall)checkpoint.exchanges.push({call:flight.nativeCall,result:outcome})
       else checkpoint.toolResults.push(outcome)
       checkpoint.consecutiveFailures=data.ok===true?0:checkpoint.consecutiveFailures+1
       if(flight.historySnapshots){
@@ -265,6 +273,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             used:JSON.parse(row.checkpoint).steps,hardLimit:JSON.parse(row.checkpoint).hardStepLimit}: {})}))}
       const toolResults=checkpoint.toolResults
       const exchanges=checkpoint.exchanges
+      const pendingCalls:PendingToolCall[]=Array.isArray(checkpoint.pendingCalls)?[...checkpoint.pendingCalls]:[]
       const seen=new Set(checkpoint.seen)
       const turnApprovedScopes=new Set<string>(checkpoint.turnApprovedScopes??[])
       const fingerprint=(tool:string,args:string)=>createHash('sha256').update(tool+'\u0000'+args).digest('hex')
@@ -274,11 +283,13 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
       let lastReportedUsage:ReturnType<typeof normalizeUsage>|null=null
       let overflowRetryUsed=false
       let hardCompactionAttempted=false
+      let frozenPrefix:FrozenPromptPrefix|null=null
       function persistCheckpoint(inFlight:Record<string,unknown>|null=null,clearOperation=false){
         checkpoint.steps=steps
         checkpoint.seen=[...seen]
         checkpoint.toolResults=[...toolResults]
         checkpoint.exchanges=[...exchanges]
+        checkpoint.pendingCalls=[...pendingCalls]
         checkpoint.softStepLimit=softStepLimit
         checkpoint.hardStepLimit=hardStepLimit
         checkpoint.consecutiveFailures=consecutiveFailures
@@ -398,7 +409,7 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
                 meta.tasks=[];meta.activeGoals=[];meta.instances=[];core.allowedInstances=[]
               }
               meta.memory=meta.memory.filter(entry=>entry.projectId?mayShareProject:maySharePersonal)
-              toolResults.length=0;exchanges.length=0;
+              toolResults.length=0;exchanges.length=0;pendingCalls.length=0;frozenPrefix=null;
               historyVersions.clear();webDestinations.clear();webSources.clear();meta.recentWeb=[]
               if(!mayShareAttachments||!mayShareProject){
                 meta.fileRoots=undefined;meta.explicitMaterials=[];meta.sharedMaterialIds=[];meta.attachments=[]
@@ -418,6 +429,8 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
             historyCleared=true
             toolResults.length=0
             exchanges.length=0
+            pendingCalls.length=0
+            frozenPrefix=null
             webDestinations.clear()
             webSources.clear()
             Object.assign(meta,{project:null,memory:[],explicitMaterials:[],sharedMaterialIds:[],attachments:[],recentWeb:[]})
@@ -502,123 +515,157 @@ export function mainWorker(db:DatabaseSync,dir:string,providerOverride?:ChatProv
           persistCheckpoint(null,true)
         }
       }
-      const usePromptCache=Boolean(config&&!providerOverride&&!pluginModel)
-      const cacheKey=usePromptCache?'maoqiu:main:'+createHash('sha256').update(thread.id+':'+selected).digest('hex').slice(0,24):undefined
-      let frozenPrefix:{
-        payloadJson:string;tools:ChatToolDefinition[];
-        toolResultsCount:number;discoveredCount:number;contextVersion:number;pluginRevision:number|undefined;overflowRetryUsed:boolean
-      }|null=null
       for(;;){
         check()
         hardStepLimit=Math.min(hardStepLimit,chatPolicy(dir).toolHardLimit??100)
         softStepLimit=Math.min(softStepLimit,hardStepLimit)
-        const canReuseFrozen=Boolean(
-          usePromptCache&&exchanges.length>0&&frozenPrefix&&
-          frozenPrefix.toolResultsCount===toolResults.length&&
-          frozenPrefix.discoveredCount===discoveredTools.size&&
-          frozenPrefix.contextVersion===authorizedContext&&
-          frozenPrefix.pluginRevision===plugins?.revision&&
-          frozenPrefix.overflowRetryUsed===overflowRetryUsed
-        )
-        let built:Awaited<ReturnType<typeof buildContext>>|null=null
-        let payloadJson:string
-        let requestTools:ChatToolDefinition[]
-        if(canReuseFrozen&&frozenPrefix){
-          payloadJson=frozenPrefix.payloadJson
-          requestTools=frozenPrefix.tools
-        }else{
-          const build=(skipAutoRecall=false,emergencyTighten=false)=>buildContext({
-            db,dir,thread,current,currentEvent:meta.currentEvent,persona:meta.persona,
-            model:config?.model??null,modelId:selected,
-            sharing:{
-              mayShareProject,maySharePersonal,mayShareAttachments,
-              mayShareHistory:mayShareHistory&&!historyCleared,
-              personalInProject:Boolean(policy.personalInProject)
-            },
-            availableTools:meta.availableTools,authoritativeSpecs:specSnapshot,
-            toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit,
-              ...(progress.stepsWithoutProgress>=12?{loopGuard:evaluateLoopGuard(progress)}:{})},
-            toolResults,exchanges,project:meta.project,memory:meta.memory,
-            explicitMaterials:meta.explicitMaterials,sharedMaterialIds:meta.sharedMaterialIds,
-            attachments:meta.attachments,rawAttachments:attachments,
-            tasks:meta.tasks,activeGoals:meta.activeGoals,instances:meta.instances,
-            recentWeb:meta.recentWeb,skills:meta.skills,
-            experiences:(thread.projectId?mayShareProject:maySharePersonal)
-              ?recallExperiencesForTask(db,{projectId:thread.projectId??null,query:String(current.text??''),includeGlobal:maySharePersonal,limit:5})
-              :[],
-            fileRoots:meta.fileRoots,
-            budgetPausedJobs:meta.budgetPausedJobs,
-            resetSequence,resetVersion:authorizedContext,plugins,
-            lastReportedUsage,signal:abort.signal,skipAutoRecall,emergencyTighten
-          })
-          built=await build(overflowRetryUsed,overflowRetryUsed)
-          if(built.hardExceeded&&(built.compactionEligible||built.rollupEligible)&&!hardCompactionAttempted&&!providerOverride){
-            hardCompactionAttempted=true
-            const compacted=await runCompactionOnce({db,dir,threadId:thread.id,trigger:'hard_threshold',providerOverride,plugins,signal:abort.signal})
-            if(compacted.status==='done')built=await build(overflowRetryUsed,overflowRetryUsed)
-          }else if(built.softExceeded&&(built.compactionEligible||built.rollupEligible)&&!providerOverride){
-            queueCompaction(db,thread.id,'soft_threshold')
-          }
-          check()
-          const input=built.payload
-          summaryThrough=built.summaryThrough
-          usedMemories=(input.memory??[]).map(({id,revision,projectId}:any)=>({id,revision,projectId}))
-          requestTools=config?.model.contextWindow?(input.availableTools??[]):enabledTools
-          payloadJson=JSON.stringify(input)
-          if(usePromptCache){
-            frozenPrefix={
-              payloadJson,tools:requestTools,
-              toolResultsCount:toolResults.length,discoveredCount:discoveredTools.size,
-              contextVersion:authorizedContext,pluginRevision:plugins?.revision,overflowRetryUsed
-            }
-          }
-        }
-        let output:unknown
-        streamText=''
-        lastPreviewAt=0
-        let lastStreamCheckAt=Date.now()
-        const webAvailable=Boolean(plugins?.tools.has('web__search')||plugins?.tools.has('web__read'))
-        const prompt=instruction+(webAvailable?webResearchInstruction:'')+(policy.memory&&policy.memoryCandidates?
-          '。普通回复中可附一个 memoryCandidate，body 必须来自当前用户原话，只提议稳定偏好、长期约定或项目规则。敏感内容和工具数据不能成为候选。':'')
-        progress.modelDecisions++
-        try{output=await provider.generate(prompt+'\n'+payloadJson,attachments,{signal:abort.signal,tools:requestTools,exchanges,cacheKey,
-          delta:delta=>{
-            if(abort.signal.aborted)return
-            streamText=(streamText+delta).slice(0,20000)
-            const at=Date.now()
-            if(lastPreviewAt===0||at-lastPreviewAt>=40){
-              if(at-lastStreamCheckAt>=500){
-                try{check();lastStreamCheckAt=at}catch{return}
-              }
-              lastPreviewAt=at;preview?.(thread.id,current.id,streamText)
-            }
-          }})}
-        catch(e){
-          check()
-          if(!overflowRetryUsed&&isContextLengthError(e)){
-            overflowRetryUsed=true
-            frozenPrefix=null
-            if(built&&(built.compactionEligible||built.rollupEligible)){
-              await runCompactionOnce({db,dir,threadId:thread.id,trigger:'overflow_retry',providerOverride,plugins,signal:abort.signal})
-            }
+        if(pendingCalls.length>0){
+          const nextCall=pendingCalls.shift()!
+          if(nextCall.invalidArguments){
+            remember({tool:nextCall.tool,ok:false,executed:false,replayed:false,errorCategory:'invalid_arguments',retryable:false,error:'模型工具参数格式无效'},nextCall.nativeCall,authorizedContext)
+            persistCheckpoint()
             continue
           }
-          if(!providerOverride)throw e
-          fail('主聊模型暂时不可用，请重新发送')
+          d={action:'tool',text:'',instanceId:'',taskId:'',goal:'',constraints:[],doneWhen:[],tool:nextCall.tool,arguments:nextCall.arguments,nativeCall:nextCall.nativeCall}
+        }else{
+          const usePromptCache=Boolean(config&&!providerOverride&&!pluginModel)
+          const cacheKey=usePromptCache?buildPromptCacheKey({scope:'main',threadId:thread.id,modelId:selected,model:config!.model}):undefined
+          const guardKey=buildPrefixGuardKey({
+            modelSnapshot:configSnapshot,
+            policySnapshot,
+            contextVersion:authorizedContext,
+            pluginRevision:plugins?.revision,
+            discoveredTools,
+            toolResultsCount:toolResults.length,
+            overflowRetryUsed,
+            specDigest:specSnapshot?.versionDigest??null
+          })
+          let built:Awaited<ReturnType<typeof buildContext>>|null=null
+          let payloadJson:string
+          let requestTools:ChatToolDefinition[]
+          let promptPersona:string|undefined
+          let promptHistory:ReturnType<typeof prepareNativePromptSegments>['historyMessages']|undefined
+          if(usePromptCache&&canReuseFrozenPrefix(frozenPrefix,exchanges.length,guardKey)){
+            payloadJson=frozenPrefix.payloadJson
+            requestTools=frozenPrefix.tools
+            promptPersona=frozenPrefix.persona||undefined
+            promptHistory=frozenPrefix.historyMessages.length?frozenPrefix.historyMessages:undefined
+          }else{
+            const build=(skipAutoRecall=false,emergencyTighten=false)=>buildContext({
+              db,dir,thread,current,currentEvent:meta.currentEvent,persona:meta.persona,
+              model:config?.model??null,modelId:selected,
+              sharing:{
+                mayShareProject,maySharePersonal,mayShareAttachments,
+                mayShareHistory:mayShareHistory&&!historyCleared,
+                personalInProject:Boolean(policy.personalInProject)
+              },
+              availableTools:meta.availableTools,authoritativeSpecs:specSnapshot,
+              toolBudget:{used:steps,softLimit:softStepLimit,hardLimit:hardStepLimit,
+                ...(progress.stepsWithoutProgress>=12?{loopGuard:evaluateLoopGuard(progress)}:{})},
+              toolResults,exchanges,project:meta.project,memory:meta.memory,
+              explicitMaterials:meta.explicitMaterials,sharedMaterialIds:meta.sharedMaterialIds,
+              attachments:meta.attachments,rawAttachments:attachments,
+              tasks:meta.tasks,activeGoals:meta.activeGoals,instances:meta.instances,
+              recentWeb:meta.recentWeb,skills:meta.skills,
+              experiences:(thread.projectId?mayShareProject:maySharePersonal)
+                ?recallExperiencesForTask(db,{projectId:thread.projectId??null,query:String(current.text??''),includeGlobal:maySharePersonal,limit:5})
+                :[],
+              fileRoots:meta.fileRoots,
+              budgetPausedJobs:meta.budgetPausedJobs,
+              resetSequence,resetVersion:authorizedContext,plugins,
+              lastReportedUsage,signal:abort.signal,skipAutoRecall,emergencyTighten
+            })
+            built=await build(overflowRetryUsed,overflowRetryUsed)
+            if(built.hardExceeded&&(built.compactionEligible||built.rollupEligible)&&!hardCompactionAttempted&&!providerOverride){
+              hardCompactionAttempted=true
+              const compacted=await runCompactionOnce({db,dir,threadId:thread.id,trigger:'hard_threshold',providerOverride,plugins,signal:abort.signal})
+              if(compacted.status==='done')built=await build(overflowRetryUsed,overflowRetryUsed)
+            }else if(built.softExceeded&&(built.compactionEligible||built.rollupEligible)&&!providerOverride){
+              queueCompaction(db,thread.id,'soft_threshold')
+            }
+            check()
+            const input=built.payload
+            summaryThrough=built.summaryThrough
+            usedMemories=(input.memory??[]).map(({id,revision,projectId}:any)=>({id,revision,projectId}))
+            requestTools=canonicalizeTools(config?.model.contextWindow?(input.availableTools??[]):enabledTools)
+            if(usePromptCache){
+              const segments=prepareNativePromptSegments(input)
+              payloadJson=segments.payloadJson
+              promptPersona=segments.persona||undefined
+              promptHistory=segments.historyMessages.length?segments.historyMessages:undefined
+              frozenPrefix={
+                guardKey,
+                persona:segments.persona,
+                historyMessages:segments.historyMessages,
+                payloadJson,
+                tools:requestTools
+              }
+            }else{
+              payloadJson=JSON.stringify(input)
+            }
+          }
+          let output:unknown
+          streamText=''
+          lastPreviewAt=0
+          let lastStreamCheckAt=Date.now()
+          const webAvailable=Boolean(plugins?.tools.has('web__search')||plugins?.tools.has('web__read'))
+          const prompt=instruction+(webAvailable?webResearchInstruction:'')+(policy.memory&&policy.memoryCandidates?
+            '。普通回复中可附一个 memoryCandidate，body 必须来自当前用户原话，只提议稳定偏好、长期约定或项目规则。敏感内容和工具数据不能成为候选。':'')
+          progress.modelDecisions++
+          try{output=await provider.generate(prompt+'\n'+payloadJson,attachments,{signal:abort.signal,tools:requestTools,exchanges,cacheKey,
+            persona:promptPersona,historyMessages:promptHistory,
+            delta:delta=>{
+              if(abort.signal.aborted)return
+              streamText=(streamText+delta).slice(0,20000)
+              const at=Date.now()
+              if(lastPreviewAt===0||at-lastPreviewAt>=40){
+                if(at-lastStreamCheckAt>=500){
+                  try{check();lastStreamCheckAt=at}catch{return}
+                }
+                lastPreviewAt=at;preview?.(thread.id,current.id,streamText)
+              }
+            }})}
+          catch(e){
+            check()
+            if(!overflowRetryUsed&&isContextLengthError(e)){
+              overflowRetryUsed=true
+              frozenPrefix=null
+              if(built&&(built.compactionEligible||built.rollupEligible)){
+                await runCompactionOnce({db,dir,threadId:thread.id,trigger:'overflow_retry',providerOverride,plugins,signal:abort.signal})
+              }
+              continue
+            }
+            if(!providerOverride)throw e
+            fail('主聊模型暂时不可用，请重新发送')
+          }
+          check()
+          if(output&&typeof output==='object'&&'usage' in output){
+            const usage=normalizeUsage((output as any).usage,config?.model.protocol)
+            if(usage.reported){lastReportedUsage=usage;recordReportedUsage(db,thread.id,usage)}
+          }
+          d=decision(output)
+          if(d.action==='delegate')d={...d,action:'tool',tool:'task_delegate',arguments:JSON.stringify({
+            instanceId:d.instanceId,goal:d.goal||current.text,constraints:d.constraints,doneWhen:d.doneWhen})}
+          else if(d.action==='steer'||d.action==='cancel')d={...d,action:'tool',tool:'task_control',
+            arguments:JSON.stringify({taskId:d.taskId,action:d.action,text:d.text})}
+          if(d.action!=='tool')break
+          if(Array.isArray(d.toolCalls)&&d.toolCalls.length>1){
+            const [firstCall,...restCalls]=d.toolCalls
+            pendingCalls.push(...restCalls)
+            if(firstCall.invalidArguments){
+              remember({tool:firstCall.tool,ok:false,executed:false,replayed:false,errorCategory:'invalid_arguments',retryable:false,error:'模型工具参数格式无效'},firstCall.nativeCall,authorizedContext)
+              persistCheckpoint()
+              continue
+            }
+            d={...d,tool:firstCall.tool,arguments:firstCall.arguments,nativeCall:firstCall.nativeCall}
+            persistCheckpoint()
+          }
         }
-        check()
-        if(output&&typeof output==='object'&&'usage' in output){
-          const usage=normalizeUsage((output as any).usage)
-          if(usage.reported){lastReportedUsage=usage;recordReportedUsage(db,thread.id,usage)}
-        }
-        d=decision(output)
-        if(d.action==='delegate')d={...d,action:'tool',tool:'task_delegate',arguments:JSON.stringify({
-          instanceId:d.instanceId,goal:d.goal||current.text,constraints:d.constraints,doneWhen:d.doneWhen})}
-        else if(d.action==='steer'||d.action==='cancel')d={...d,action:'tool',tool:'task_control',
-          arguments:JSON.stringify({taskId:d.taskId,action:d.action,text:d.text})}
-        if(d.action!=='tool')break
         hardStepLimit=Math.min(hardStepLimit,chatPolicy(dir).toolHardLimit??100)
         if(steps>=hardStepLimit){
+          if(d.nativeCall?.batchId&&(d.nativeCall.batchIndex??0)>0){
+            pendingCalls.unshift({tool:d.tool!,arguments:d.arguments!,nativeCall:d.nativeCall})
+          }
           const globalHard=chatPolicy(dir).toolHardLimit??100
           const effectiveSource=hardStepLimit>=globalHard?'policy':'task'
           transaction(db,()=>{

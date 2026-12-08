@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required } from '../db/primitives.ts'
 import { protectLocalSecret, secretProtectionMode, unprotectLocalSecret, type StoredSecret } from '../db/secret-protection.ts'
+import { validatePlainHeaders } from '../chat/model-compat.ts'
 
 export type AgentAdapterKey = 'codex' | 'dsh' | 'hermes'
 export type AgentProviderAuthMode = 'official' | 'api_key' | 'env_key' | 'native'
@@ -156,15 +157,6 @@ const KEY_FILE = 'agent-model-keys.json'
 const ALLOWED_ADAPTERS = new Set<AgentAdapterKey>(['codex', 'dsh', 'hermes'])
 const ALLOWED_AUTH_MODES = new Set<AgentProviderAuthMode>(['official', 'api_key', 'env_key', 'native'])
 const BUILTIN_PROVIDER_IDS = new Set(['codex-official', 'codex-native', 'dsh-native', 'hermes-native'])
-const SAFE_HEADER_NAMES = new Set([
-  'http-referer',
-  'x-title',
-  'openai-organization',
-  'openai-project',
-  'anthropic-version',
-  'anthropic-beta',
-  'x-api-version'
-])
 const FORBIDDEN_ENV_EXACT = new Set([
   'OWNER_TOKEN',
   'NODE_TOKEN',
@@ -441,14 +433,7 @@ export function normalizeEffortList(raw: unknown): string[] {
 
 export function sanitizeHeaders(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    const key = k.trim().toLowerCase()
-    if (!SAFE_HEADER_NAMES.has(key)) continue
-    if (typeof v !== 'string' || v.length > 256 || !/^[\x20-\x7e]+$/.test(v)) continue
-    out[key] = v
-  }
-  return out
+  return validatePlainHeaders(raw, { strict: false })
 }
 
 function hydrateProvider(dir: string, row: any): AgentProviderRecord {

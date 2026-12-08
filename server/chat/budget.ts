@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { fail,must,transaction } from '../db/primitives.ts'
 import { readLocal } from './model-settings.ts'
 import { message } from '../tasks/index.ts'
-import type { ToolExchange } from './provider.ts'
+import type { ToolCall, ToolExchange } from './provider.ts'
 import { assertSubbotScopeAllowed } from '../subbots/index.ts'
 import { DEFAULT_TOOL_HARD_LIMIT, describeBudgetSource, MAX_TOOL_HARD_LIMIT, resolveEffectiveBudget } from './subbot-execution.ts'
 
@@ -10,8 +10,10 @@ import type { ExecutionProgressState, RejectedOperationRecord } from './executio
 import { emptyExecutionProgress } from './execution-guard.ts'
 
 export type HistorySource={contextRevision:number;resetVersion:number;state:string;read?:boolean}
+export type PendingToolCall={tool:string;arguments:string;nativeCall?:ToolCall;invalidArguments?:boolean}
 export type ChatCheckpoint={
   steps:number;seen:string[];toolResults:unknown[];exchanges:ToolExchange[];
+  pendingCalls?:PendingToolCall[];
   softStepLimit:number;hardStepLimit:number;consecutiveFailures:number;authStamp?:string;
   historySources?:Record<string,HistorySource>;
   turnApprovedScopes?:string[];
