@@ -15,6 +15,7 @@ import {
   unprotectLocalSecret
 } from '../server/db/secret-protection.ts'
 import { startServer } from '../server/index.ts'
+import { buildWindowsIconSyso, buildWindowsIconSysoFromFile } from '../scripts/win-icon-syso.mjs'
 
 const require = createRequire(import.meta.url)
 const { installedReleases, productionPackages, releasePath, validRelease, verifyDependencies } =
@@ -365,4 +366,14 @@ test('installed-backup creates manual and daily snapshots, reuses same-day copy,
   assert.equal(daily2.alreadySaved, true)
   // Manual backup untouched
   assert.equal(readdirSync(join(install, 'backups', 'manual')).length, 1)
+})
+
+test('win-icon-syso generates valid x86_64 COFF .rsrc object from desktop/icon.ico', () => {
+  const syso = buildWindowsIconSysoFromFile('desktop/icon.ico')
+  assert.equal(syso.readUInt16LE(0), 0x8664, 'COFF machine must be AMD64')
+  assert.equal(syso.readUInt16LE(2), 1, 'COFF must have 1 section (.rsrc)')
+  assert.equal(syso.subarray(20, 25).toString('ascii'), '.rsrc')
+  const relocCount = syso.readUInt16LE(20 + 32)
+  assert.equal(relocCount, 10, '9 icon images + 1 RT_GROUP_ICON = 10 relocations')
+  assert.throws(() => buildWindowsIconSyso(Buffer.alloc(10)), /无效的 ICO 文件/)
 })

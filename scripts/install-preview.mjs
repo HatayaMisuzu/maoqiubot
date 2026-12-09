@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, r
 import { createRequire } from 'node:module'
 import { isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { buildWindowsIconSysoFromFile } from './win-icon-syso.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const { dependencyRoots, releasePath, productionPackages, verifyDependencies, validRelease } =
@@ -154,8 +155,17 @@ if (staging) {
   const data = join(installation, 'data')
   mkdirSync(data)
   writeFileSync(join(data, 'desktop-connector.json'), JSON.stringify({ instances: [], nodeId: 'local', stateDir: join(data, 'node-local') }))
-  execFileSync(buildArg, ['build', '-trimpath', '-ldflags=-s -w -H=windowsgui', '-o', join(installation, 'MaoQiu.exe'),
-    join(root, 'desktop', 'launcher', 'main_windows.go')], { cwd: root, env: { ...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: 'amd64' }, stdio: 'inherit' })
+  const launcherBuild = mkdtempSync(join(installation, '.launcher-build-'))
+  try {
+    writeFileSync(join(launcherBuild, 'go.mod'), 'module maoqiu-launcher\n\ngo 1.22\n', { flag: 'wx' })
+    cpSync(join(root, 'desktop', 'launcher', 'main_windows.go'), join(launcherBuild, 'main_windows.go'))
+    writeFileSync(join(launcherBuild, 'icon_windows_amd64.syso'), buildWindowsIconSysoFromFile(join(root, 'desktop', 'icon.ico')), { flag: 'wx' })
+    execFileSync(buildArg, ['build', '-trimpath', '-ldflags=-s -w -H=windowsgui', '-o', join(installation, 'MaoQiu.exe'), '.'], {
+      cwd: launcherBuild, env: { ...process.env, CGO_ENABLED: '0', GOOS: 'windows', GOARCH: 'amd64' }, stdio: 'inherit'
+    })
+  } finally {
+    rmSync(launcherBuild, { recursive: true, force: true })
+  }
   writeFileSync(join(installation, 'current'), release + '\n', { flag: 'wx' })
   console.log(join(installation, 'MaoQiu.exe'))
 }
