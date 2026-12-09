@@ -1498,6 +1498,7 @@ export function subbotWorker(
 
   return {
     tick,
+    busy: () => active.size > 0,
     wakeSubbotByMessage,
     abort(jobId?: number) {
       let stopping = false

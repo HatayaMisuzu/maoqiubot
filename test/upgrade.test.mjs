@@ -404,13 +404,16 @@ test('网页读取限制公开地址与重定向，声明式业务 API 和 SearX
     {address:'8.8.8.8',family:4},{address:'10.0.0.2',family:4}]),/不可访问/)
   await assert.rejects(checkedAddresses(new URL('https://searx.example/'),'lan',async()=>[
     {address:'8.8.8.8',family:4}]),/私网地址|关闭局域网选项/)
-  const article=extractHtml('<html><head><title>验收文章</title></head><body><nav>菜单内容</nav><article><p>'+
-    '独立正文内容 '.repeat(100)+'</p><p><a href="/more">后续资料</a><a href="javascript:alert(1)">坏链接</a></p>'+
-    '<script>SHOULD_NOT_APPEAR</script></article></body></html>','https://example.org/article')
+  const headings=Array.from({length:18},(_,i)=>`<a href="#heading-${i}">本页标题</a>`).join(' ')
+  const article=extractHtml('<html><head><title>验收文章</title></head><body><main><nav>菜单内容 '+headings+
+    '<a href="/menu">菜单链接</a></nav><article><p>'+'独立正文内容 '.repeat(100)+'</p><p>'+headings+
+    '<a href="/more">后续资料</a><a href="/more#details">同一份资料</a><a href="javascript:alert(1)">坏链接</a></p>'+
+    '<script>SHOULD_NOT_APPEAR</script></article><aside class="related"><a href="/reference">规范原文</a></aside>'+
+    '</main></body></html>','https://example.org/article')
   assert.equal(article.title,'验收文章')
   assert.match(article.body,/独立正文内容/)
   assert.doesNotMatch(article.body,/菜单内容|SHOULD_NOT_APPEAR/)
-  assert.deepEqual(article.links.map(link=>link.url),['https://example.org/more'])
+  assert.deepEqual(article.links.map(link=>link.url),['https://example.org/more','https://example.org/reference'])
 
   const local=Object.values(networkInterfaces()).flat().find(n=>n?.family==='IPv4'&&!n.internal&&addressAllowed(n.address,'lan'))
   if(!local){
@@ -425,7 +428,9 @@ test('网页读取限制公开地址与重定向，声明式业务 API 和 SearX
     requests.push({url,method:req.method,auth:req.headers.authorization,body:Buffer.concat(parts).toString()})
     if(url.pathname==='/oversized'){res.writeHead(200,{'Content-Length':4096}).end('x'.repeat(4096));return}
     if(url.pathname==='/bad-redirect'){res.writeHead(302,{Location:'http://127.0.0.1/secret'}).end();return}
-    const data=url.pathname==='/search'?{results:[{url:'https://example.org/fact',title:'公开资料',content:'等待核对'}]}:{result:{value:'LAN_OK'}}
+    const data=url.pathname==='/search'?{results:[{url:'https://example.org/fact',title:'公开资料',content:'等待核对'},
+      {url:'https://example.org.unrelated.org/unrelated',title:'无关资料'},
+      {url:'https://docs.example.org/related',title:'授权子域'}]}:{result:{value:'LAN_OK'}}
     res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(data))
   })
   networkServer.listen(0,'0.0.0.0')
@@ -441,6 +446,8 @@ test('网页读取限制公开地址与重定向，声明式业务 API 和 SearX
 
   const provider={async generate(prompt){
     const ctx=JSON.parse(prompt.slice(prompt.indexOf('\n{')+1))
+    if(ctx.currentUserRequest==='限定域名搜索'&&!ctx.toolResults?.length)
+      return {action:'tool',tool:'web__search',arguments:'{"query":"限定域名搜索","domains":["example.org"],"limit":2}'}
     if(ctx.currentUserRequest.includes('RFC')){
       const last=ctx.toolResults?.[0]?.result?.query
       if(!last)return {action:'tool',tool:'web__search',arguments:'{"query":"RFC 9110 HTTP Semantics site:rfc-editor.org"}'}
@@ -481,6 +488,11 @@ test('网页读取限制公开地址与重定向，声明式业务 API 和 SearX
   assert.equal(result.results[0].url,'https://example.org/fact')
   assert.equal(requests.at(-1).auth,undefined)
   assert.equal(requests.at(-1).url.searchParams.get('q'),'公开主题')
+  const scoped=await ask('限定域名搜索')
+  const scopedReply=await replyTo(api,thread.id,scoped.messageId)
+  const scopedOutcome=JSON.parse(scopedReply.text)
+  assert.deepEqual(scopedOutcome.result.results.map(item=>item.url),['https://example.org/fact','https://docs.example.org/related'])
+  assert.equal(requests.at(-1).url.searchParams.get('q'),'限定域名搜索')
   const rewritten=await ask('帮我查查 HTTP 的 RFC 原始规范')
   assert.match((await replyTo(api,thread.id,rewritten.messageId)).text,/公开资料/)
   assert.deepEqual(requests.slice(-2).map(r=>r.url.searchParams.get('q')),
@@ -1655,6 +1667,28 @@ test('Codex 原生绑定保留来源范围，切换及迟到回执不会混用�
   assert.deepEqual(bindings.map(row=>[row.id,row.state,row.nativeRuntimeScopeId,row.nativeReleased]),[
     [originalId,'purged',scopeA,1],[other.thread.id,'active',scopeB,0]
   ])
+})
+
+test('恢复桌面备份时沿用已登记实例的绝对工作区',t=>{
+  const root=mkdtempSync(join(tmpdir(),'maoqiu-legacy-workspace-'))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const source=join(root,'source'),backup=join(root,'backup'),restored=join(root,'restored')
+  const workspace=join(root,'original-workspace')
+  const db=openDatabase(source)
+  const insert=db.prepare("INSERT INTO instances(id,nodeId,adapterKey,workspaceRef,profileId) VALUES(?,'local','codex',?,?)")
+  insert.run('registered',workspace,'default')
+  insert.run('different-profile',workspace,'previous')
+  db.close()
+  const config={nodeId:'local',stateDir:join(source,'node-local'),instances:['registered','different-profile','new-instance'].map(id=>({
+    id,adapterKey:'codex',workspaceRef:'.',command:'codex',args:['app-server']
+  }))}
+  const workspaces=path=>JSON.parse(readFileSync(join(path,'desktop-connector.json'),'utf8')).instances.map(i=>i.workspaceRef)
+  writeFileSync(join(source,'desktop-connector.json'),JSON.stringify(config))
+  transfer(source,backup,false,{includeAccess:false})
+  transfer(backup,restored,true,{includeAccess:false})
+  assert.deepEqual(workspaces(restored),[workspace,'.','.'])
+  assert.deepEqual(workspaces(source),['.','.','.'])
+  assert.deepEqual(workspaces(backup),['.','.','.'])
 })
 
 test('旧版主库及连接器库迁移可重复打开，备份恢复前检查附件与绑定',t=>{

@@ -1,11 +1,13 @@
 const { appendFileSync, mkdirSync, renameSync, rmSync, statSync } = require('node:fs')
-const { join } = require('node:path')
+const { dirname, join } = require('node:path')
 const { redactSensitiveText } = require('../server/runtime-diagnostics.ts')
 
 /** @param {string} dataDir */
-function createConnectorLog(dataDir, { maxBytes = 1024 * 1024, nodeToken = '' } = {}) {
-  const dir = join(dataDir, 'diagnostics')
-  const file = join(dir, 'connector.log')
+function createConnectorLog(
+  dataDir,
+  { file = join(dataDir, 'diagnostics', 'connector.log'), maxBytes = 1024 * 1024, nodeToken = '' } = {}
+) {
+  const dir = dirname(file)
   const maxLine = 16 * 1024
   let pending = ''
   let inPrivateKey = false

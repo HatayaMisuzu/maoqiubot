@@ -28,7 +28,7 @@ const requiredAppFiles = [
   ...runtimeFiles, 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs',
   'desktop/agent-manager.cjs', 'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs',
   'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs',
-  'desktop/connector-log.cjs',
+  'desktop/connector-log.cjs', 'desktop/installed-client.cjs', 'desktop/windows-notifications.cjs',
   'server/index.ts', 'server/chat/model-compat.ts', 'server/chat/prompt-cache.ts',
   'server/db/index.ts', 'server/db/maintenance.ts', 'server/db/secret-protection.ts',
   'server/agent-models/index.ts', 'server/agent-models/store.ts', 'server/agent-models/native-config.ts',
@@ -60,7 +60,7 @@ function overlaps(first, second) {
   return containsPath(first, second) || containsPath(second, first)
 }
 
-function checkedDirectory(path) {
+export function checkedDirectory(path) {
   const directory = resolve(path)
   const volume = parse(directory).root
   if (process.platform === 'win32' && (volume.startsWith('\\\\?\\') || volume.startsWith('\\\\.\\') ||
@@ -339,7 +339,7 @@ export function publishDesktopPackage({ stagedRelease, out, archiveDir, archiveA
   return { target, archived }
 }
 
-function createExclude(runtimePackages, privateLocations) {
+export function createExclude(runtimePackages, privateLocations) {
   const packages = new Set(runtimePackages)
   return function exclude(path) {
     const file = path.replace(/^\//, '')

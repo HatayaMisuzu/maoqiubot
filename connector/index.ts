@@ -37,6 +37,8 @@ const credentials=grantFiles()
 try{credentials.sweep()}catch{console.warn('连接器无法检查过期的临时凭据')}
 let ws:WebSocket|undefined
 let stopping=false
+let atHandoff=false
+let pendingFrames=0
 function send(frame:object) {
   if(ws?.readyState===WebSocket.OPEN) ws.send(JSON.stringify(frame))
 }
@@ -97,7 +99,7 @@ function grant(c:Command,i:Input) {
     }
     if(communication)files.write('communication.json',{...credentials,token:communication.token})
     if(c.taskId)i.text+='\n向小毛球报告：node "'+helper+'" "'+(communication?report:path)+'" POST /runs/'+encodeURIComponent(c.runId)+
-      '/communication <JSON> ，提交 kind（question、progress、blocked、handoff、delivery 或 request）、text 和唯一 requestId。报告保留 Bot 身份，不代表用户已验收。需要等待答复时先结束或挂起当前推理，之后续接原生会话。'
+      '/communication <JSON> ，提交 kind（question、progress、blocked、handoff、delivery 或 request）、text 和唯一 requestId。报告保留 Bot 身份，不代表用户已验收。工作台也会保留原生会话的最终回复。接口不可用或沙箱拒绝访问时，直接在最终回复写明交付结果和待核对事项，勿为提交报告申请扩大权限。需要等待答复时先结束或挂起当前推理，之后续接原生会话。'
   } catch(e){cleanup();throw e}
   return cleanup
 }
@@ -274,14 +276,14 @@ async function recover(inst:Entry) {
 }
 const offline=():Capabilities=>({availableActions:[],history:false,resume:false})
 function retry(entry:Entry) {
-  if(stopping||entry.restart)return
+  if(stopping||atHandoff||entry.restart)return
   entry.restart=setTimeout(()=>{
     entry.restart=undefined
     void startAdapter(entry,true)
   },2000)
 }
 async function startAdapter(entry:Entry,restarting=false) {
-  if(stopping)return
+  if(stopping||atHandoff)return
   if(entry.starting)return entry.starting
   const generation=entry.generation+1
   entry.generation=generation
@@ -399,6 +401,7 @@ function connect(){
     for(const row of store.db.prepare('SELECT c.id,c.status,c.detail FROM commands c LEFT JOIN receipt_acks a ON c.id=a.id WHERE c.status IS NOT a.status ORDER BY c.rowid').iterate()) send({type:'receipt',commandId:row.id,status:row.status,detail:row.detail})
   })
   ws.on('message',async bytes=>{
+    pendingFrames++
     try{
       const frame=JSON.parse(bytes.toString())
       if(frame.type==='command') await handle(frame.command)
@@ -468,6 +471,7 @@ function connect(){
       else if(frame.type==='receipt_ack' && typeof frame.commandId==='string' && typeof frame.status==='string')
         store.db.prepare('INSERT OR REPLACE INTO receipt_acks SELECT id,status FROM commands WHERE id=? AND status=?').run(frame.commandId,frame.status)
     }catch(e){console.error('节点帧处理失败',String(e))}
+    finally{pendingFrames--}
   })
   ws.on('error',e=>console.error('节点连接错误',e.message))
   ws.once('close',()=>{if(!stopping)setTimeout(connect,2000)})
@@ -488,16 +492,35 @@ const desktopPort=(process as NodeJS.Process & {parentPort?:{
   on(event:'message',listener:(message:{data:unknown})=>void):void
   postMessage(message:unknown):void
 }}).parentPort
-desktopPort?.on('message',({data})=>{
+function stopFromHost(data: unknown, sendBlocked: () => void) {
   if(data!=='stop'&&data!=='quit')return
   if(data==='stop'&&(running.size||preparing.size||handling.size)){
-    desktopPort.postMessage('stop-blocked')
+    sendBlocked()
     return
   }
   stop()
-  // Electron keeps the utility IPC channel open after the connector closes its own handles.
   store.db.close()
   process.exit(0)
+}
+desktopPort?.on('message',({data})=>stopFromHost(data,()=>desktopPort.postMessage('stop-blocked')))
+if(process.send)process.on('message',data=>{
+  if(data==='handoff-resume'){
+    atHandoff=false
+    for(const entry of instances.values())if(!entry.adapter)retry(entry)
+    return
+  }
+  if(typeof data==='string'&&data.startsWith('handoff-check:')){
+    const busy=running.size||preparing.size||handling.size||pendingFrames||
+      [...instances.values()].some(entry=>entry.starting)||
+      store.db.prepare('SELECT 1 FROM outbox LIMIT 1').get()||
+      store.db.prepare(`SELECT 1 FROM commands c LEFT JOIN receipt_acks a ON c.id=a.id
+        WHERE c.status IS NOT a.status LIMIT 1`).get()
+    // The host has paused dispatch. An offline socket does not block a drained local store.
+    atHandoff=!busy
+    process.send?.({handoff:data,ready:atHandoff})
+    return
+  }
+  stopFromHost(data,()=>process.send?.('stop-blocked'))
 })
 await Promise.all([...instances.values()].map(entry=>startAdapter(entry)))
 connect()

@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises'
-import { isIP } from 'node:net'
+import { once as waitForEvent } from 'node:events'
+import { connect, isIP } from 'node:net'
 import type { LookupFunction, Socket } from 'node:net'
 import { request as http } from 'node:http'
 import { request as https } from 'node:https'
@@ -9,11 +10,10 @@ import { fail } from '../db/primitives.ts'
 
 type Address={address:string;family:number}
 type Network='public'|'api'|'lan'
-type Options={
+export type NetworkProxy={proxy?:'direct'|'environment';proxyUrl?:string}
+type Options=NetworkProxy&{
   network:Network; signal:AbortSignal; timeoutMs?:number; maxBytes?:number; redirects?:number;
   method?:string; headers?:Record<string,string>; body?:string;
-  proxy?:'direct'|'environment';
-  proxyUrl?:string;
   beforeRedirect?:(url:URL,signal:AbortSignal)=>Promise<void>
 }
 export const networkAgent='MaoqiuBot/1.0'
@@ -72,7 +72,8 @@ function configuredProxy(url:URL,explicit?:string){
     fail('网页代理须使用 HTTP 或 HTTPS CONNECT 地址',502)
   return proxy
 }
-function tunnel(url:URL,address:Address,proxy:URL,signal:AbortSignal){
+function proxyTunnel(url:URL,address:Address,proxy:URL,signal:AbortSignal){
+  signal.throwIfAborted()
   return new Promise<Socket>((resolve,reject)=>{
     const target=(address.family===6?'['+address.address+']':address.address)+':'+port(url)
     const headers:Record<string,string>={host:target}
@@ -81,20 +82,27 @@ function tunnel(url:URL,address:Address,proxy:URL,signal:AbortSignal){
       headers['proxy-authorization']='Basic '+Buffer.from(credentials).toString('base64')
     }
     const request=(proxy.protocol==='https:'?https:http)({hostname:proxy.hostname.replace(/^\[|\]$/g,''),
-      port:port(proxy),method:'CONNECT',path:target,agent:false,headers,signal})
-    request.once('error',reject)
+      port:port(proxy),method:'CONNECT',path:target,agent:false,headers})
+    const abort=()=>request.destroy(signal.reason)
+    signal.addEventListener('abort',abort,{once:true})
+    request.once('error',error=>{signal.removeEventListener('abort',abort);reject(error)})
     request.once('connect',(response,socket,head)=>{
+      signal.removeEventListener('abort',abort)
       if(response.statusCode!==200||signal.aborted){
         socket.destroy()
         reject(Object.assign(Error('网页代理未建立 CONNECT 隧道（HTTP '+response.statusCode+'）'),{status:502}))
         return
       }
       if(head.length)socket.unshift(head)
-      const host=url.hostname.replace(/^\[|\]$/g,'')
-      resolve(url.protocol==='https:'?tls({socket,host,servername:isIP(host)?undefined:host}):socket)
+      resolve(socket)
     })
     request.end()
   })
+}
+
+function attachTls(socket:Socket,url:URL){
+  const host=url.hostname.replace(/^\[|\]$/g,'')
+  return tls({socket,host,servername:isIP(host)?undefined:host})
 }
 function pinnedLookup(addresses:Address[]):LookupFunction{
   return (_host,options,callback)=>{
@@ -107,7 +115,8 @@ function pinnedLookup(addresses:Address[]):LookupFunction{
   }
 }
 async function once(url:URL,addresses:Address[],options:Options,signal:AbortSignal,proxy?:URL){
-  const socket=proxy?await tunnel(url,addresses.find(a=>a.family===4)??addresses[0],proxy,signal):undefined
+  const raw=proxy?await proxyTunnel(url,addresses.find(a=>a.family===4)??addresses[0],proxy,signal):undefined
+  const socket=raw&&url.protocol==='https:'?attachTls(raw,url):raw
   try{return await new Promise<{status:number;location?:string;type:string;etag?:string;bytes:Buffer}>((resolve,reject)=>{
     const transport=url.protocol==='https:'?https:http
     const req=transport(url,{method:options.method??'GET',signal,
@@ -140,16 +149,16 @@ async function once(url:URL,addresses:Address[],options:Options,signal:AbortSign
     req.end(options.body)
   })}finally{socket?.destroy()}
 }
-async function proxyAddresses(url:URL,options:Options,signal:AbortSignal,proxy?:URL){
+async function proxyAddresses(url:URL,network:Network,signal:AbortSignal,proxy?:URL){
   const addresses=await abortable(resolveAddresses(url),signal)
   const fakeIp=({address}:Address)=>{
     const bytes=ipaddr.process(address).toByteArray()
     return bytes.length===4&&bytes[0]===198&&(bytes[1]===18||bytes[1]===19)
   }
-  if(!proxy||!addresses.some(fakeIp)||!addresses.every(a=>fakeIp(a)||addressAllowed(a.address,options.network)))
-    return validateAddresses(addresses,options.network)
   const host=url.hostname.replace(/\.$/,'')
-  if(!host.includes('.')||isIP(host))return validateAddresses(addresses,options.network)
+  if(network==='lan'||!host.includes('.')||isIP(host)||!addresses.some(fakeIp)||
+    !addresses.every(a=>fakeIp(a)||addressAllowed(a.address,network)))return validateAddresses(addresses,network)
+  if(!proxy)fail('当前公网读取不可用。系统 DNS 返回代理占位地址，需要有效的公网 DNS 或已授权的 HTTP(S) 代理。',503)
   // Fake-IP DNS answers are not routable destinations. Resolve them over the tunnel, then pin a public IP.
   const dns=new URL('https://1.1.1.1/dns-query')
   dns.searchParams.set('name',host)
@@ -164,7 +173,7 @@ async function proxyAddresses(url:URL,options:Options,signal:AbortSignal,proxy?:
     return (Array.isArray(body.Answer)?body.Answer:[]).filter(a=>a.type===type)
       .map(a=>({address:String(a.data),family:Number(family)}))
   }))
-  return validateAddresses(answers.flat(),options.network)
+  return validateAddresses(answers.flat(),network)
 }
 function abortable<T>(promise:Promise<T>,signal:AbortSignal){
   return new Promise<T>((resolve,reject)=>{
@@ -173,6 +182,25 @@ function abortable<T>(promise:Promise<T>,signal:AbortSignal){
     signal.addEventListener('abort',abort,{once:true})
     promise.then(resolve,reject).finally(()=>signal.removeEventListener('abort',abort))
   })
+}
+
+export async function connectPublicHttps(value:URL,settings:NetworkProxy,signal:AbortSignal){
+  const url=networkUrl(value.href,'api')
+  const proxy=settings.proxy==='direct'?undefined:configuredProxy(url,settings.proxyUrl)
+  const addresses=await proxyAddresses(url,'api',signal,proxy)
+  const address=addresses.find(a=>a.family===4)??addresses[0]
+  if(proxy){
+    const tunnel=await proxyTunnel(url,address,proxy,signal)
+    tunnel.on('error',()=>tunnel.destroy())
+    return tunnel
+  }
+  signal.throwIfAborted()
+  const socket=connect({host:address.address,family:address.family,port:Number(port(url))})
+  try{
+    await waitForEvent(socket,'connect',{signal})
+    socket.on('error',()=>socket.destroy())
+    return socket
+  }catch(error){socket.destroy();throw error}
 }
 let inFlight=0
 export async function readHttp(value:string,options:Options){
@@ -185,7 +213,7 @@ export async function readHttp(value:string,options:Options){
     for(let hop=0;;hop++){
       signal.throwIfAborted()
       const proxy=options.network!=='lan'&&options.proxy==='environment'?configuredProxy(url,options.proxyUrl):undefined
-      const addresses=await proxyAddresses(url,options,signal,proxy)
+      const addresses=await proxyAddresses(url,options.network,signal,proxy)
       const result=await once(url,addresses,options,signal,proxy)
       if(![301,302,303,307,308].includes(result.status)||!result.location)return {...result,url:url.href}
       if(hop>=(options.redirects??0)||options.method&&options.method!=='GET'||options.headers?.authorization)

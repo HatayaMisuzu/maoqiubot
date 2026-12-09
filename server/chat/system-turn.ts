@@ -243,6 +243,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
   services?: ToolServices
   clock?: () => number
   notify?: (body: string) => void
+  canDispatch?: () => boolean
   onGoalOutcome?: (goalId: string, iterationId: string, expectedRevision: number, outcome: GoalTurnOutcome) => void
   onWakeSubbot?: (subbotId: string, msg: any) => void
   maxConcurrent?: number
@@ -1697,7 +1698,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
   }
 
   function tick() {
-    if (closing || !db.isOpen) return
+    if (closing || !db.isOpen || opts.canDispatch?.() === false) return
     revalidate()
     const started: Promise<void>[] = []
     while (activeTurns.size < maxConcurrent) {
@@ -1772,6 +1773,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
 
   return {
     tick, revalidate,
+    busy: () => activeTurns.size > 0,
     abort(jobId: number) {
       const entry = activeTurns.get(jobId)
       if (!entry) return false

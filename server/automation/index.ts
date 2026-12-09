@@ -960,6 +960,7 @@ export type AutomationWorkerOptions = {
   notify?: (body: string) => void
   plugins?: PluginHost
   providerOverride?: ChatProvider
+  canDispatch?: () => boolean
   onGoalWake?: (goalId: string, triggerKey: string, payload: Record<string, unknown>) => boolean
   onSystemJobQueued?: () => void
 }
@@ -1180,6 +1181,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
   }
 
   function processDreamingOccurrence(schedule: any, occId: string) {
+    if (opts.canDispatch?.() === false) return
     const work = executeDreamingOccurrence(schedule, occId).finally(() => dreamingSettlements.delete(work))
     dreamingSettlements.add(work)
     return work
@@ -1283,8 +1285,6 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
         ORDER BY nextRunAt ASC LIMIT 20
       `).all(nowIso).map(hydrateSchedule)
 
-      const dreamingQueue: { schedule: any; occId: string }[] = []
-
       for (const schedule of dueRows) {
         if (!db.isOpen || abortController.signal.aborted) break
         if (!canTriggerAfterAcceptance(schedule, nowIso)) continue
@@ -1339,12 +1339,9 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
               .run(nextRunAt, JSON.stringify(nextCondState), nowIso, live.id)
             if (shouldFire) {
               const triggerKey = `cond:${nowIso}:${checkRes.digest}`
-              const queued = enqueueOccurrence(live, triggerKey, nowIso, {
+              enqueueOccurrence(live, triggerKey, nowIso, {
                 condition: { checkerId: live.triggerConfig.checkerId, summary: checkRes.summary, evidence: checkRes.evidence }
               })
-              if (queued && live.actionKind === 'dreaming' && queued.status === 'queued') {
-                dreamingQueue.push({ schedule: live, occId: queued.occurrenceId })
-              }
             }
           })
           continue
@@ -1368,9 +1365,6 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
             .run(nextRunAt, nextState, nowIso, live.id)
           for (const plannedAt of plannedTimes) {
             const queued = enqueueOccurrence(live, `time:${plannedAt}`, plannedAt, null)
-            if (queued && live.actionKind === 'dreaming' && queued.status === 'queued') {
-              dreamingQueue.push({ schedule: live, occId: queued.occurrenceId })
-            }
             if (live.triggerKind === 'interval' && live.triggerConfig.intervalMode === 'after_complete' && queued?.status !== 'queued') {
               const next = computeInitialNextRun('interval', { ...live.triggerConfig, startAt: undefined }, live.timezone, nowMs)
               db.prepare("UPDATE automation_schedules SET nextRunAt=? WHERE id=? AND state='active'").run(next, live.id)
@@ -1379,9 +1373,13 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
         })
       }
 
-      for (const item of dreamingQueue) {
-        if (!db.isOpen || abortController.signal.aborted) break
-        await processDreamingOccurrence(item.schedule, item.occId)
+      for (const row of db.prepare(`
+        SELECT s.*, o.id AS occurrenceId FROM automation_occurrences o JOIN automation_schedules s ON s.id=o.scheduleId
+        WHERE s.actionKind='dreaming' AND s.state<>'cancelled' AND o.status='queued'
+        ORDER BY o.rowid ASC LIMIT 20
+      `).all()) {
+        if (!db.isOpen || abortController.signal.aborted || opts.canDispatch?.() === false) break
+        await processDreamingOccurrence(hydrateSchedule(row), String(row.occurrenceId))
       }
     } finally {
       ticking = false
@@ -1464,6 +1462,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
 
   return {
     tick,
+    busy: () => ticking || dreamingSettlements.size > 0,
     onHostEvent,
     runNow,
     revalidatePluginDependencies,

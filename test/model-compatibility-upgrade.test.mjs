@@ -543,6 +543,10 @@ test('多工具调用串行闭环与工具安全：多调用完整关联、未�
   const m1 = await f.api(`/threads/${thread.id}/messages`, { text: '同时算 10+5 和 20*3' })
   const r1 = await f.waitReply(thread.id, m1.messageId)
   assert.equal(r1.text, '批次结果：15 和 60')
+  const instructions = requests[0].messages[0].content
+  assert.match(instructions, /亲自完成轻量任务/)
+  assert.match(instructions, /确实需要专门执行者时/)
+  assert.doesNotMatch(instructions, /仅返回决策 JSON/)
 
   // 2. Batch containing an unknown tool -> rejected BEFORE any tool runs (zero side effects)
   scenario = 'unknown_tool'

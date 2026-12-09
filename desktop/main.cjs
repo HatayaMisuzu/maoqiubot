@@ -1,24 +1,29 @@
 const { app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, globalShortcut, ipcMain, nativeImage, safeStorage, screen, session, shell, utilityProcess } = require('electron')
 const { once } = require('node:events')
 const { randomUUID } = require('node:crypto')
-const { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } = require('node:fs')
-const { delimiter, dirname, join, resolve } = require('node:path')
-const { DatabaseSync } = require('node:sqlite')
+const { execFile } = require('node:child_process')
+const { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs')
+const { dirname, join, resolve } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createAgentManager } = require('./agent-manager.cjs')
 const { recoverCodexSwitch } = require('./codex-switch-recovery.cjs')
-const { maintainConnector } = require('./connector-maintenance.cjs')
+const { codexProviderSettings, localConnectorBusy, maintainConnector } = require('./connector-maintenance.cjs')
 const { createConnectorLog } = require('./connector-log.cjs')
+const { installedHostLock, installedHostRequest } = require('./installed-client.cjs')
+const { notificationApp } = require('./windows-notifications.cjs')
 const { discoverHermes, probeHermes } = require('./hermes-discovery.cjs')
 const { validateIpcPayload } = require('./ipc-schemas.cjs')
 const { agentHome } = require('../contracts/agent-runtime.ts')
 const {
-  connectorSettings, settingsView, saveInstance, createWorktree, validateWorktreeRequest, worktreeSource, normalizeStablePath,
-  previewCodexProviderSwitch, switchCodexProviderMode, probeCodexScope, localConnectorStatePath
+  addInstalledCodexToPath, connectorSettings, settingsView, saveInstance, createWorktree, validateWorktreeRequest, worktreeSource, normalizeStablePath
 } = require('./connector-settings.cjs')
 
+const managedInstallRoot = process.env.MAOQIU_MANAGED_ATTACH === '1'
+  ? (process.env.MAOQIU_INSTALL_ROOT ? resolve(process.env.MAOQIU_INSTALL_ROOT)
+    : process.env.MAOQIU_DATA ? resolve(process.env.MAOQIU_DATA, '..') : null)
+  : null
 app.setName('小毛球 Bot 工作台')
-app.setAppUserModelId('local.xiaomaoqiu.workbench')
+app.setAppUserModelId(managedInstallRoot ? notificationApp(managedInstallRoot).id : 'local.xiaomaoqiu.workbench')
 if (process.env.MAOQIU_DESKTOP_PROFILE) {
   const profile = resolve(process.env.MAOQIU_DESKTOP_PROFILE)
   mkdirSync(profile, { recursive: true })
@@ -122,19 +127,6 @@ function appPaths() {
   return { root, workspace, dataDir }
 }
 
-function addInstalledCodexToPath() {
-  if (process.platform !== 'win32' || !process.env.LOCALAPPDATA) return
-  const bin = join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin')
-  if (!existsSync(bin)) return
-  const installed = readdirSync(bin, { withFileTypes: true }).flatMap(entry => {
-    if (!entry.isDirectory()) return []
-    const path = join(bin, entry.name, 'codex.exe')
-    const metadata = statSync(path, { throwIfNoEntry: false })
-    return metadata?.isFile() ? [{ path, updated: metadata.mtimeMs }] : []
-  }).sort((a, b) => b.updated - a.updated)[0]
-  if (installed) process.env.Path = [dirname(installed.path), process.env.Path].filter(Boolean).join(delimiter)
-}
-
 function show() {
   if (!window || window.isDestroyed()) return
   if (window.isMinimized()) window.restore()
@@ -146,8 +138,9 @@ function show() {
  * @param {string} root
  * @param {string} login
  * @param {() => Promise<{ lastError?: string }>} restartConnector
+ * @param {(() => Promise<void>)=} stopInstalledHost
  */
-function createWindow(root, login, restartConnector) {
+function createWindow(root, login, restartConnector, stopInstalledHost) {
   const iconFile = join(root, 'desktop', 'icon.png')
   const icon = nativeImage.createFromPath(iconFile)
   const privateSession = session.fromPartition('xiaomaoqiu-workbench')
@@ -228,7 +221,11 @@ function createWindow(root, login, restartConnector) {
           if (result.lastError) dialog.showErrorBox('无法重启连接器', result.lastError)
         }).catch(error => dialog.showErrorBox('无法重启连接器', error.message))
       } },
-      { label: '退出工作台', click: () => app.quit() }
+      { label: stopInstalledHost ? '退出界面' : '退出工作台', click: () => app.quit() },
+      ...(stopInstalledHost ? [{ label: '停止毛球服务', click: () => {
+        void stopInstalledHost().then(() => app.quit())
+          .catch(error => dialog.showErrorBox('无法停止毛球服务', error.message))
+      } }] : [])
     ]))
     tray.on('double-click', show)
   }
@@ -247,8 +244,54 @@ function createWindow(root, login, restartConnector) {
   return window.loadURL(login)
 }
 
+function handle(channel, callback) {
+  ipcMain.handle(channel, (event, value) => {
+    if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame ||
+      URL.parse(event.senderFrame.url)?.origin !== origin) throw Error('连接器设置限工作台主窗口')
+    return callback(validateIpcPayload(channel, value))
+  })
+}
+
+function setDesktopTheme(theme) {
+  if (window && !window.isDestroyed()) window.setBackgroundColor(theme === 'dark' ? '#111111' : '#ffffff')
+}
+
 async function start() {
   const paths = appPaths()
+  if (process.env.MAOQIU_MANAGED_ATTACH === '1') {
+    const lock = installedHostLock(paths.dataDir)
+    if (!lock?.port) throw Error('独立宿主还未就绪')
+    const status = await installedHostRequest(paths.dataDir, lock)
+    if (status.pid !== lock.pid || status.release !== process.env.MAOQIU_RELEASE) {
+      throw Error('独立宿主与当前运行版本不一致')
+    }
+    const { ticket } = await installedHostRequest(paths.dataDir, lock, 'login')
+    origin = 'http://127.0.0.1:' + lock.port
+    Menu.setApplicationMenu(null)
+    const request = (channel, value, directory = undefined) =>
+      installedHostRequest(paths.dataDir, lock, 'connector-settings', { channel, value, directory })
+    for (const channel of ['connector:settings', 'connector:save', 'connector:restart', 'connector:codex-provider', 'connector:hermes-discover',
+      'connector:hermes-probe', 'agent-manager:monitor', 'agent-manager:quota']) {
+      handle(channel, value => request(channel, value))
+    }
+    handle('connector:worktree', async value => {
+      await request('connector:worktree', value)
+      const choice = await dialog.showOpenDialog(window, { title: '选择新 Git 工作树的父目录', properties: ['openDirectory'] })
+      if (choice.canceled || closing) return null
+      return request('connector:worktree', value, choice.filePaths[0])
+    })
+    handle('workbench:theme', setDesktopTheme)
+    await createWindow(paths.root, origin + '/login?ticket=' + encodeURIComponent(ticket), () => request('connector:restart', undefined),
+      () => new Promise((resolve, reject) => {
+        const installRoot = managedInstallRoot ?? join(paths.dataDir, '..')
+        execFile(join(installRoot, 'MaoQiu.exe'), ['stop'], { windowsHide: true, timeout: 90_000 },
+          (error, _stdout, stderr) => {
+            if (error) reject(Error(stderr.trim() || '无法停止毛球服务'))
+            else resolve()
+          })
+      }))
+    return
+  }
   const attachUrl = process.env.MAOQIU_ATTACH_URL?.trim()
   if (attachUrl) {
     const target = URL.parse(attachUrl)
@@ -261,7 +304,6 @@ async function start() {
     return
   }
   const managedFile = join(paths.dataDir, 'desktop-connector.json')
-  const codexIdentityChanges = new Set()
   let recoveryError
   const settings = () => connectorSettings(paths)
   mkdirSync(paths.workspace, { recursive: true })
@@ -351,9 +393,8 @@ async function start() {
         try {
           codexManagerProviders = agentManager.codexProviders(resolveInstanceHomes(instance.id, base.instances))
         } catch {}
-        const registration = connectorRegistration.instances.find(item => item.id === instance.id)
-        const codexIdentityChanged = codexIdentityChanges.has(instance.id) || registration?.error?.startsWith('原生账号、供应商或 profile 已变化')
-        return { ...instance, codexManagerProviders, codexIdentityChanged: Boolean(codexIdentityChanged) }
+        return { ...instance, codexManagerProviders,
+          codexIdentityChanged: codexProvider.identityChanged(instance.id, connectorRegistration) }
       })
       return { ...base, instances, connectorGeneration, connectorRegistration, connectorRunning: !!connector, lastError: connectorExit }
     } catch {
@@ -361,25 +402,10 @@ async function start() {
         lastError: recoveryError ?? '无法读取连接器配置，请核对路径和 JSON 内容。' }
     }
   }
-  function localReceiptsPending() {
-    const filename = localConnectorStatePath(settings())
-    if (!existsSync(filename)) return false
-    const nodeDb = new DatabaseSync(filename, { readOnly: true })
-    try {
-      const table = nodeDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='commands'").get()
-      return !!table && !!nodeDb.prepare("SELECT 1 FROM commands WHERE status IN ('received','uncertain') LIMIT 1").get()
-    } finally { nodeDb.close() }
-  }
   function assertConnectorIdle(restart) {
     if (closing) throw Error('工作台正在退出')
     if (restart && !connector) return
-    const busy = workbench.localQueriesPending() || workbench.db.prepare(`SELECT 1 FROM runs r JOIN instances i ON r.instanceId=i.id
-      WHERE i.nodeId='local' AND (
-        r.status IN ('running','waiting_input','cancelling')
-        OR (?=0 AND r.status IN ('queued','uncertain'))
-        OR (r.status='queued' AND EXISTS(SELECT 1 FROM commands c WHERE c.runId=r.id AND c.status IN ('sent','received')))
-        OR (?=0 AND EXISTS(SELECT 1 FROM commands c WHERE c.runId=r.id AND c.status IN ('sent','received','uncertain')))
-      ) LIMIT 1`).get(Number(restart), Number(restart)) || (!restart && localReceiptsPending())
+    const busy = workbench.localQueriesPending() || localConnectorBusy(workbench.db, settings(), restart)
     if (busy) throw Error('本机 Agent 仍有运行或待核对操作。请等待结束、在工作话题停止，或先完成待核对运行核对')
   }
   function resumeConnector() {
@@ -395,9 +421,6 @@ async function start() {
     settingsView(config)
     launchConnector(paths, config.file, port)
     workbench.pauseLocalDispatch(false)
-  }
-  function registeredScope(instanceId) {
-    return workbench.db.prepare("SELECT runtimeScopeId FROM instances WHERE id=? AND nodeId='local' AND adapterKey='codex'").get(instanceId)?.runtimeScopeId
   }
   const lifecycle = {
     pause: workbench.pauseLocalDispatch,
@@ -418,6 +441,8 @@ async function start() {
   agentManager = createAgentManager({
     userData: app.getPath('userData')
   })
+  const codexProvider = codexProviderSettings({ db: workbench.db, settings, lifecycle, view,
+    onStartError: error => { connectorExit = error.message } })
   function assertSettingsAvailable({ recovery = false } = {}) {
     if (closing) throw Error('工作台正在退出')
     if (restarting) throw Error('连接器操作正在进行，请稍后再试')
@@ -446,66 +471,15 @@ async function start() {
       return view()
     }, { recovery: true })
   }
-  function setCodexProvider(value) {
-    return exclusively(async () => {
-      const config = settings()
-      let preview = previewCodexProviderSwitch(config, workbench.db, value)
-      const identityChanged = view().instances.find(instance => instance.id === preview.instanceId)?.codexIdentityChanged
-      const verifyIdentity = preview.noChange && (preview.previousMode === 'native' || identityChanged) && registeredScope(preview.instanceId)
-      const verifyTarget = !preview.noChange && preview.boundThreads > 0
-      function probeTarget() {
-        const identity = probeCodexScope(config, preview.instanceId, preview.codexProviderMode)
-        return verifyIdentity ? identity : identity.catch(() => undefined)
-      }
-      const scope = verifyIdentity || verifyTarget ? await probeTarget() : undefined
-      if (verifyIdentity || verifyTarget) preview = previewCodexProviderSwitch(config, workbench.db, value, scope)
-      if (preview.noChange) {
-        codexIdentityChanges.delete(preview.instanceId)
-        return { ...preview, applied: false, requiresConfirmation: false, view: view() }
-      }
-      if (verifyIdentity) codexIdentityChanges.add(preview.instanceId)
-      if ((preview.boundThreads || value.confirmationToken) && value.confirmationToken !== preview.confirmationToken) {
-        return { ...preview, applied: false, requiresConfirmation: true, view: view() }
-      }
-      const { result, startError } = await maintainConnector(lifecycle, {}, async () => {
-        const confirmedScope = verifyIdentity || verifyTarget ? await probeTarget() : undefined
-        assertConnectorIdle(false)
-        return switchCodexProviderMode(settings(), workbench.db, {
-          ...value, confirmationToken: preview.confirmationToken
-        }, confirmedScope)
-      })
-      if (result.applied) codexIdentityChanges.delete(preview.instanceId)
-      if (startError) connectorExit = startError.message
-      return { ...result, view: view() }
-    })
-  }
-  function handle(channel, callback) {
-    ipcMain.handle(channel, (event, value) => {
-      if (event.sender !== window?.webContents || event.senderFrame !== window.webContents.mainFrame ||
-        URL.parse(event.senderFrame.url)?.origin !== origin) throw Error('连接器设置限工作台主窗口')
-      return callback(validateIpcPayload(channel, value))
-    })
-  }
   handle('connector:settings', view)
   handle('connector:save', saveConnectorInstance)
-  handle('connector:codex-provider', setCodexProvider)
+  handle('connector:codex-provider', value => exclusively(() => codexProvider.apply(value)))
   handle('connector:restart', restartConnector)
   handle('connector:hermes-discover', () => discoverHermes(settings()))
   handle('connector:hermes-probe', value => exclusively(() => probeHermes(settings(), value)))
-  handle('workbench:theme', theme => {
-    if (theme !== 'light' && theme !== 'dark') return
-    if (window && !window.isDestroyed()) {
-      window.setBackgroundColor(theme === 'dark' ? '#111111' : '#ffffff')
-    }
-  })
+  handle('workbench:theme', setDesktopTheme)
   handle('agent-manager:monitor', value => {
-    const groups = Map.groupBy(view().instances.filter(instance => instance.adapterKey === 'dsh' &&
-      instance.configurationHome && instance.dshRuntimeScopeId), instance => instance.configurationHome)
-    const databases = [...groups].flatMap(([home, items]) => agentManager.dshDatabases(home).map(databasePath => ({
-      databasePath,
-      instances: items.map(({id, dshRuntimeScopeId}) => ({id, runtimeScopeId: dshRuntimeScopeId}))
-    })))
-    return workbench.agentMonitor(value, databases)
+    return workbench.agentMonitor(value, agentManager.dshMonitorSources(view().instances))
   })
   handle('agent-manager:quota', instanceId => workbench.agentQuota(instanceId))
   handle('connector:worktree', value => exclusively(async () => {
@@ -600,10 +574,15 @@ async function stop() {
   tray?.destroy()
 }
 
-if (!app.requestSingleInstanceLock()) {
+const closeInstalledUI = process.env.MAOQIU_MANAGED_ATTACH === '1' && process.argv.includes('--maoqiu-close-ui')
+if (!app.requestSingleInstanceLock({ closeInstalledUI }) || closeInstalledUI) {
   app.quit()
 } else {
-  app.on('second-instance', show)
+  app.on('second-instance', (_event, _args, _cwd, instance) => {
+    if (process.env.MAOQIU_MANAGED_ATTACH === '1' && instance && typeof instance === 'object' &&
+        'closeInstalledUI' in instance && instance.closeInstalledUI === true) app.quit()
+    else show()
+  })
   app.on('window-all-closed', () => app.quit())
   app.on('before-quit', event => {
     if (allowExit) return

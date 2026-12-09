@@ -92,9 +92,12 @@ test('workbench connects Hermes, routes approvals and cancellation, and reloads 
     await once(app.server,'listening')
     const address='127.0.0.1:'+app.server.address().port
     writeFileSync(join(temp,'acp'),agent)
+    mkdirSync(home)
+    writeFileSync(join(home,'config.yaml'),'model:\n  provider: custom\n  default: first\n')
     writeFileSync(config,JSON.stringify({url:'ws://'+address+'/api/v1/node',nodeId:'local',stateDir:join(temp,'node'),
       instances:[{id:'hermes',name:'Hermes',adapterKey:'hermes',workspaceRef:temp,command:process.execPath,args:['acp'],
         env:{HERMES_HOME:home,TEST_ACP_CALLS:calls}}]}))
+    writeFileSync(join(temp,'server','desktop-connector.json'),readFileSync(config))
     function startConnector(){
       connectorGeneration=randomUUID()
       child=spawn(process.execPath,['connector/index.ts',config],{
@@ -145,6 +148,9 @@ test('workbench connects Hermes, routes approvals and cancellation, and reloads 
     const control=(runId,command)=>request('/runs/'+runId+'/commands',command)
     const answer=(state)=>control(state.run.id,{kind:'answer',nativeRequestId:state.run.pendingRequest.requestId,choice:'allow_once'})
 
+    const defaults=await ask('use Hermes native default')
+    await snapshot(defaults.runId,'completed')
+
     const prepared=await request(path+'/model',{prepare:true})
     await snapshot(prepared.runId,'completed')
     await request(path+'/model',{modelId:'custom:second'})
@@ -192,7 +198,7 @@ test('workbench connects Hermes, routes approvals and cancellation, and reloads 
     ])
     assert.equal(wire.filter(([op])=>op==='new').length,1)
     assert.deepEqual(wire.filter(([op])=>op==='prompt').map(([,id,text])=>[id,text]),[
-      ['hermes-session','authorize tool'],['hermes-session','continue'],['hermes-session','wait for cancel']
+      ['hermes-session','use Hermes native default'],['hermes-session','authorize tool'],['hermes-session','continue'],['hermes-session','wait for cancel']
     ])
   }finally{
     await stopConnector()

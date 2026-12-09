@@ -54,6 +54,35 @@ test('插件源文件按 digest 读取，baseDigest 多文件修订可审查且�
   assert.equal(impostor.status,400,impostor.data.error)
 })
 
+test('休眠插件可复用自己的工具名更新，候选启动失败时保留现有工具',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'maoqiu-dormant-update-'))
+  const pkg=join(root,'source'),host=pluginHost(join(root,'data'))
+  t.after(async()=>{await host.close();rmSync(root,{recursive:true,force:true})})
+  mkdirSync(pkg)
+  await host.ready
+  const id='dormant-fixture',signal=new AbortController().signal
+  async function stage(version,broken=false){
+    writeFileSync(join(pkg,'plugin.json'),JSON.stringify({id,name:'Dormant fixture',version,hostApi:1,
+      description:'Dormant fixture',capabilities:['tools'],entry:'index.mjs'}))
+    writeFileSync(join(pkg,'index.mjs'),`export function activate(ctx){
+      ${broken?"throw Error('broken candidate')":`ctx.registerTool({name:'stable_tool',description:'Tool ${version}',
+        risk:'read',parameters:{type:'object'},execute:()=>({version:'${version}'})})`}
+    }`)
+    const draft=await host.manage({action:'stage',path:pkg},signal)
+    return {action:'activate',id,digest:draft.digest,trustCode:true}
+  }
+  const name='dormant_fixture__stable_tool'
+  await host.manage(await stage('1.0.0'),signal)
+  assert.equal(await host.hibernatePlugin(id),true)
+  await host.manage(await stage('1.0.1'),signal)
+  assert.equal(host.tools.get(name).description,'Tool 1.0.1')
+  assert.equal(await host.hibernatePlugin(id),true)
+  const bad=await stage('1.0.2',true)
+  await assert.rejects(()=>host.manage(bad,signal),/扩展加载或校验失败/)
+  assert.equal(host.tools.get(name).description,'Tool 1.0.1')
+  assert.ok((await host.ensureLive(id)).tools.has(name))
+})
+
 test('Skill 搜索可以发现第 25 个已启用 Skill',async t=>{
   let found=false
   const provider={name:'skill-catalog fixture',async generate(prompt){

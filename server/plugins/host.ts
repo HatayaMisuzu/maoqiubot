@@ -97,6 +97,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
   }
   catch{state={revision:0,entries:{}};configurationError='插件安装配置无法读取，已跳过加载'}
   const active=new Map<string,Live>(),dormant=new Map<string,Dormant>(),starting=new Map<string,Promise<Live>>(),errors=new Map<string,string>(),restart=new Set<string>()
+  const replacing=new Set<string>()
   const metricsMap=new Map<string,RuntimeMetrics>()
   let closed=false
   const metricFor=(name:string):RuntimeMetrics=>{
@@ -129,7 +130,10 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     const next={...state,mcp,revision:state.revision+1}
     writeLocal(dir,stateFile,next)
     state=next
-  },snapshot,safe,{...options,dataDir:dir,idleTimeoutMs:defaultIdleTimeoutMs})
+  },snapshot,safe,{...options,dataDir:dir,idleTimeoutMs:defaultIdleTimeoutMs,getWebProxy:()=>{
+    const config=entry('web').config
+    return {proxy:config?.proxy==='direct'?'direct':'environment',proxyUrl:typeof config?.proxyUrl==='string'?config.proxyUrl:undefined}
+  }})
   function save(name:string,value:Entry|undefined,changed=false){
     if(configurationError)fail(configurationError,409)
     const entries={...state.entries}
@@ -278,6 +282,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     return {manifest,pkg,tools,skills,projectId:pkg.projectId??null,cache}
   }
   async function ensureLive(name:string):Promise<Live>{
+    if(replacing.has(name))fail('插件正在更新，请稍后重试',409)
     const existing=active.get(name)
     if(existing&&existing.acceptingCalls)return existing
     const inflight=starting.get(name)
@@ -654,6 +659,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     return reqs.some(d=>dependsOn(d,target,seen))
   }
   async function hibernatePlugin(name:string){
+    if(replacing.has(name))return false
     const live=active.get(name)
     if(!live||!live.hasWorker||live.keepResident||live.calls>0)return false
     if([...active.keys()].some(other=>other!==name&&dependsOn(other,name)))return false
@@ -683,8 +689,14 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
   },Math.min(30_000,Math.max(80,Math.floor(defaultIdleTimeoutMs/2))))
   idleSweep.unref()
   async function replace(name:string,item:Entry,prepareNext?:()=>Promise<Live>){
+    replacing.add(name)
+    try{
+      await starting.get(name)?.catch(()=>{})
+      await replaceLive(name,item,prepareNext)
+    }finally{replacing.delete(name)}
+  }
+  async function replaceLive(name:string,item:Entry,prepareNext?:()=>Promise<Live>){
     const old=active.get(name)
-    dormant.delete(name)
     if(old){
       old.acceptingCalls=false
       const deadline=Date.now()+2000
@@ -715,6 +727,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
       try{await lifecycle(()=>live?.stop?.())}catch{}
       throw e
     }
+    dormant.delete(name)
     if(live)active.set(name,live);else active.delete(name)
     snapshot()
     if(old){

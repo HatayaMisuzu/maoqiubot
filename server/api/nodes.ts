@@ -24,6 +24,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
   const online=new Map<string,{ws:WebSocket,sent:Set<string>,lookups:Map<string,number>,missing:Set<string>,receiptLookup:boolean,cancelBeforeStart:boolean,scopedCommands:boolean,alive:boolean,instances:Set<string>}>()
   const catalogs=new Map<string,{ws:WebSocket; type:string; respond:(frame:any)=>void}>()
   let localDispatchPaused=false
+  let newRunsPaused=false
   const pausedInstances=new Set<string>()
   let expectedLocalGeneration:string|null|undefined
   let localRegistration:{generation:string,ws:WebSocket,instances:LocalRegistration[],error?:string}|undefined
@@ -269,6 +270,7 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
       const pending=new Set<string>()
       for(const c of rows){
         if(!link.instances.has(c.instanceId)||pausedInstances.has(String(c.instanceId))||pending.has(c.threadId)&&c.kind!=='cancel')continue
+        if(newRunsPaused&&c.status==='queued'&&['run','prepare'].includes(c.kind))continue
         if(c.status==='queued')pending.add(c.threadId)
         if(link.sent.has(c.id))continue
         const fresh=one(db,'SELECT c.status,r.status AS runStatus FROM commands c JOIN runs r ON r.id=c.runId WHERE c.id=?',c.id)
@@ -456,6 +458,13 @@ export function attachNodes(server:Server,db:DatabaseSync,authenticate:(token:st
     if(!paused)flush()
   }
   return {flush,listSessions,readHistory,readUsage,reloadInstance,pauseInstanceDispatch,
+  pauseNewRuns(paused:boolean){
+    newRunsPaused=paused
+    if(!paused)flush()
+  },
+  localConnectorConnected(){
+    return online.get('local')?.ws.readyState===WebSocket.OPEN
+  },
   expectLocalGeneration(generation:string|null){
     expectedLocalGeneration=generation
     const previous=online.get('local')

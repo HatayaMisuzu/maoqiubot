@@ -784,7 +784,8 @@ export function resolveAndValidateDispatch(
 
   // Handle one-shot baseline restoration: if previous turn used a one-shot override and no new override is requested,
   // explicitly pass the baseline model/effort so native session stickiness does not leak the one-shot model!
-  let finalModel = resolvedModel
+  // Hermes already reads its native default. ACP may expose that model under a provider-qualified ID.
+  let finalModel = plan.sources.model === 'hermes_native_config' ? null : resolvedModel
   let finalEffort = resolvedEffort
   let restoreBaselineUsed = false
   const hasExplicitModelOrEffort = Boolean(

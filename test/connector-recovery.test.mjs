@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import test from 'node:test'
 import {setTimeout as delay} from 'node:timers/promises'
+import {WebSocketServer} from 'ws'
 import {startServer} from '../server/index.ts'
 import {Dsh} from '../connector/adapters/dsh.ts'
 import {grantFiles} from '../connector/grant-files.ts'
@@ -49,6 +50,65 @@ for await (const line of createInterface({input:process.stdin})) {
   }
 }
 `
+
+test('installed connector waits for durable event and command receipt acknowledgements before handoff',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'maoqiu-connector-handoff-'))
+  const config=join(root,'config.json')
+  const store=new Store(join(root,'connector.sqlite'))
+  const command={id:'command',threadId:'thread',runId:'run',instanceId:'fixture',kind:'run',payload:{text:'fixture'}}
+  store.command(command)
+  const event=store.emit(command,'completed',{})
+  const server=new WebSocketServer({host:'127.0.0.1',port:0})
+  let child,exit,socket
+  const frames=[]
+  server.on('connection',connection=>{
+    socket=connection
+    connection.on('message',raw=>frames.push(JSON.parse(raw.toString())))
+  })
+  const settle=async predicate=>{
+    const deadline=performance.now()+4000
+    while(!predicate()){
+      assert.ok(performance.now()<deadline,'connector did not settle its persisted state')
+      await delay(30)
+    }
+  }
+  try{
+    await once(server,'listening')
+    writeFileSync(config,JSON.stringify({
+      nodeId:'local',stateDir:root,instances:[],url:`ws://127.0.0.1:${server.address().port}/api/v1/node`
+    }))
+    child=spawn(process.execPath,['connector/index.ts',config],{
+      env:{...process.env,NODE_TOKEN:'connector-handoff-fixture',MAOQIU_NODE_URL:''},
+      stdio:['ignore','ignore','inherit','ipc'],windowsHide:true
+    })
+    exit=once(child,'exit')
+    let sequence=0
+    async function checkpoint(){
+      const request='handoff-check:'+ ++sequence
+      const reply=once(child,'message',{signal:AbortSignal.timeout(4000)})
+      child.send(request)
+      const [result]=await reply
+      assert.equal(result.handoff,request)
+      return result.ready
+    }
+    await settle(()=>frames.some(frame=>frame.type==='event'&&frame.event.key===event.key)&&
+      frames.some(frame=>frame.type==='receipt'&&frame.commandId===command.id&&frame.status==='done'))
+    assert.equal(await checkpoint(),false)
+    socket.send(JSON.stringify({type:'ack',key:event.key}))
+    await settle(()=>!store.db.prepare('SELECT 1 FROM outbox').get())
+    assert.equal(await checkpoint(),false,'an empty event outbox does not confirm the durable command receipt')
+    socket.send(JSON.stringify({type:'receipt_ack',commandId:command.id,status:'done'}))
+    await settle(()=>Boolean(store.db.prepare("SELECT 1 FROM receipt_acks WHERE id=? AND status='done'").get(command.id)))
+    assert.equal(await checkpoint(),true)
+  }finally{
+    if(child?.connected)child.send('quit',()=>{})
+    if(exit)await exit
+    socket?.terminate()
+    await new Promise(resolve=>server.close(resolve))
+    store.db.close()
+    rmSync(root,{recursive:true,force:true,maxRetries:4,retryDelay:100})
+  }
+})
 
 test('connector filters Node launcher overrides while preserving ordinary environment',async()=>{
   const keys=['NODE_OPTIONS','NODE_PATH','ELECTRON_RUN_AS_NODE']

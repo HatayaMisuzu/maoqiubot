@@ -73,7 +73,8 @@ export async function search(config:Config,a:Record<string,unknown>,ctx:ToolCont
       domains=allowedDomains.slice(0,5)
     }
   }
-  url.searchParams.set('q',query+(domains.length?' ('+domains.map(d=>'site:'+d).join(' OR ')+')':''))
+  const siteQuery=brave&&domains.length?' ('+domains.map(d=>'site:'+d).join(' OR ')+')':''
+  url.searchParams.set('q',query+siteQuery)
   const language=asString(a,'language')??config.language
   const region=asString(a,'region')??config.region
   if(brave){
@@ -101,6 +102,7 @@ export async function search(config:Config,a:Record<string,unknown>,ctx:ToolCont
   const results=values.flatMap(v=>{
     const url=publicLink(v?.url),title=text(v?.title,240)
     if(!url||!title)return []
+    if(domains.length&&!domainMatches(new URL(url).hostname,domains))return []
     const snippet=text(brave?v.description:v.content,480)
     if(key&&[url,title,snippet].some(value=>value.includes(key)))return []
     return [{...reference(url,title,retrievedAt),snippet,provider,publicationDate:text(v.page_age??v.publishedDate,80)||undefined}]
@@ -121,12 +123,21 @@ export function extractHtml(html:string,url:string){
   const {document}=parseHTML(html)
   const title=text(document.title,240)
   const publicationDate=document.querySelector('meta[property="article:published_time"],meta[name="date"]')?.getAttribute('content')
+  const main=document.querySelector('main,[role="main"],article')
+  const mainLinks=[...(main?.querySelectorAll('a[href]')??[])]
+    .filter(node=>!node.closest('nav,header,footer,[role="navigation"]'))
   const article=new Readability(document as unknown as Document).parse()
   if(!article?.textContent?.trim())fail('网页没有可提取正文，可能需要登录或运行 JavaScript',502)
-  const links=[...parseHTML(article.content??'').document.querySelectorAll('a[href]')].flatMap(node=>{
+  const articleLinks=parseHTML(article.content??'').document.querySelectorAll('a[href]')
+  const seen=new Set([networkUrl(url,'public').href])
+  const links=[]
+  for(const node of [...articleLinks,...mainLinks]){
     const href=publicLink(node.getAttribute('href'),url)
-    return href?[{url:href,title:text(node.textContent,160)||href}]:[]
-  }).slice(0,16)
+    if(!href||seen.has(href)||containsCredential(href))continue
+    seen.add(href)
+    links.push({url:href,title:text(node.textContent,160)||href})
+    if(links.length===16)break
+  }
   return {title:text(article.title,240)||title||new URL(url).hostname,
     body:article.textContent.replace(/\s+/g,' ').trim(),author:text(article.byline,160)||undefined,
     publicationDate:text(article.publishedTime??publicationDate,80)||undefined,links}
@@ -171,7 +182,7 @@ export function activate(ctx:PluginContext){
   const schema=(properties:object,required:string[])=>({type:'object',properties,required,additionalProperties:false})
   const url={type:'string',minLength:8,maxLength:3000}
   const maxChars={type:'integer',minimum:400,maximum:10000}
-  ctx.registerTool({name:'search',description:'按用户公开搜索意图组织 query。可改写、译成来源语言并按证据缺口补搜。返回链接和摘要。',
+  ctx.registerTool({name:'search',description:'按用户公开搜索意图组织 query。可改写、译成来源语言并按证据缺口补搜。需要限定网站时用 domains 参数。返回链接和摘要。',
     risk:'read',network:'network.public',parameters:schema({query:{type:'string',minLength:2,maxLength:400},
       limit:{type:'integer',minimum:1,maximum:20},language:{type:'string',pattern:'^[a-zA-Z-]{2,16}$'},
       region:{type:'string',pattern:'^[a-zA-Z]{2}$'},freshness:{enum:['pd','pw','pm','py']},

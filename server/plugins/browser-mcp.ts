@@ -2,14 +2,14 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
 import { createRequire } from 'node:module'
-import { connect, isIP, type Socket } from 'node:net'
+import { isIP, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { InMemoryTransport } from '@modelcontextprotocol/client'
 import { createConnection } from '@playwright/mcp'
 import type { LaunchOptions } from 'playwright'
 import { fail } from '../db/primitives.ts'
-import { addressAllowed, checkedAddresses, networkUrl } from './http.ts'
+import { addressAllowed, connectPublicHttps, networkUrl, type NetworkProxy } from './http.ts'
 
 type BrowserContext=Awaited<ReturnType<NonNullable<Parameters<typeof createConnection>[1]>>>
 type Browser=NonNullable<ReturnType<BrowserContext['browser']>>
@@ -107,7 +107,7 @@ export function checkBrowserArgs(name:string,args:Record<string,unknown>,origins
 }
 
 /** Terminate at this local proxy. Pin the validated address on each tunnel, including redirects. */
-async function browserProxy(origins:ReadonlySet<string>,testOrigin?:string){
+async function browserProxy(origins:ReadonlySet<string>,testOrigin?:string,getProxy?:()=>NetworkProxy){
   const sockets=new Set<Socket>()
   function track(socket:Socket){
     sockets.add(socket)
@@ -137,20 +137,19 @@ async function browserProxy(origins:ReadonlySet<string>,testOrigin?:string){
     if(!target||target.username||target.password||target.pathname!=='/'||target.search||target.hash||!origins.has(target.origin)){
       reject();return
     }
-    void checkedAddresses(networkUrl(target.href,'api'),'api').then(addresses=>{
-      if(client.destroyed)return
-      const destination=addresses.find(a=>a.family===4)??addresses[0]
-      const upstream=track(connect({host:destination.address,family:destination.family,port:Number(target.port||443)}))
+    const connection=new AbortController()
+    client.once('close',()=>connection.abort())
+    const signal=AbortSignal.any([connection.signal,AbortSignal.timeout(10000)])
+    void connectPublicHttps(target,getProxy?.()??{},signal).then(socket=>{
+      if(client.destroyed){socket.destroy();return}
+      const upstream=track(socket)
       client.once('close',()=>upstream.destroy())
       upstream.once('error',()=>client.destroy())
       upstream.once('close',()=>client.destroy())
       upstream.setTimeout(45_000,()=>upstream.destroy())
-      upstream.once('connect',()=>{
-        if(client.destroyed){upstream.destroy();return}
-        client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        if(head.length)upstream.write(head)
-        client.pipe(upstream).pipe(client)
-      })
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if(head.length)upstream.write(head)
+      client.pipe(upstream).pipe(client)
     }).catch(reject)
   })
   await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve)})
@@ -162,7 +161,7 @@ async function browserProxy(origins:ReadonlySet<string>,testOrigin?:string){
   }}
 }
 
-export async function openBrowserMcp(origins:ReadonlySet<string>,writeOrigin?:string,testOrigin?:string,persistent?:PersistentBrowserOptions){
+export async function openBrowserMcp(origins:ReadonlySet<string>,writeOrigin?:string,testOrigin?:string,persistent?:PersistentBrowserOptions,getProxy?:()=>NetworkProxy){
   const launch=browserLaunchOptions(),[transport,peer]=InMemoryTransport.createLinkedPair()
   const isPersistent=Boolean(persistent?.profileDir)
   const releaseLock=isPersistent?acquireProfileLock(persistent!.profileDir):null
@@ -185,7 +184,7 @@ export async function openBrowserMcp(origins:ReadonlySet<string>,writeOrigin?:st
     return opened
   }
   async function startContext(){
-    proxy=await browserProxy(origins,testOrigin)
+    proxy=await browserProxy(origins,testOrigin,getProxy)
     const env=Object.fromEntries(Object.entries(process.env).filter(([key,value])=>value!==undefined&&
       /^(?:PATH|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|TEMP|TMP|USERPROFILE|LOCALAPPDATA|APPDATA|HOME|LANG|DISPLAY|XAUTHORITY)$/i.test(key)))
     const commonArgs=[

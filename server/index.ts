@@ -209,6 +209,16 @@ export function startServer(
     chat?: boolean
     chatProvider?: ChatProvider
     desktop?: DesktopBridge
+    installedHost?: {
+      release: string
+      source: { commit: string; dirty: boolean } | null
+      startPaused?: boolean
+      prepareStop: (updating: boolean) => Promise<() => void>
+      connectorRequest?: (channel: unknown, value: unknown, directory: unknown) => Promise<unknown>
+      worktreeSource?: DesktopBridge['worktreeSource']
+      notify?: DesktopBridge['notify']
+      connectorRecovery?: () => { attempts: number; retryAt?: string; lastError?: string }
+    }
     clock?: () => number
     installProcessMonitor?: boolean
     onFatalError?: (info: { category: RuntimeErrorCategory; worker: string; error: unknown }) => void
@@ -226,9 +236,22 @@ export function startServer(
     hostLock.release()
     throw e
   }
-  const releaseSecretProtector = opts.desktop && registerDesktopSecretProtector(dataDir, opts.desktop)
+  const releaseSecretProtector = opts.desktop && !opts.installedHost ? registerDesktopSecretProtector(dataDir, opts.desktop) : undefined
+  const notify = opts.desktop?.notify ?? opts.installedHost?.notify
   recoverInterruptedHubBackgroundCalls(db)
   let closing = false
+  let waitingForActivation = opts.installedHost?.startPaused === true
+  let handingOff = false
+  const admissionPaused = () => handingOff || waitingForActivation
+  let workInProgress = 0
+  async function trackWork<T>(work: () => Promise<T>): Promise<T> {
+    workInProgress++
+    try {
+      return await work()
+    } finally {
+      workInProgress--
+    }
+  }
   const diagnostics = createRuntimeDiagnostics(dataDir, {
     installProcessMonitor: opts.installProcessMonitor === true,
     onFatal: info => {
@@ -236,6 +259,7 @@ export function startServer(
     }
   })
   const runSync = (worker: string, fn: () => unknown, skipBackoff = false) => {
+    if (admissionPaused() && worker !== 'nodes.flush' && worker !== 'broadcast') return
     diagnostics.runIsolatedSync(
       worker,
       () => {
@@ -246,12 +270,14 @@ export function startServer(
     )
   }
   const runAsync = (worker: string, fn: () => Promise<unknown> | unknown, skipBackoff = false) => {
+    if (admissionPaused()) return
     diagnostics.runIsolatedAsync(
       worker,
-      async () => {
-        if (opts.faultHooks?.[worker]) await opts.faultHooks[worker]!()
-        return await fn()
-      },
+      () =>
+        trackWork(async () => {
+          if (opts.faultHooks?.[worker]) await opts.faultHooks[worker]!()
+          return await fn()
+        }),
       { closing, dbOpen: db.isOpen, skipBackoff }
     )
   }
@@ -267,17 +293,18 @@ export function startServer(
   }
   const goals = goalWorker(db, dataDir, {
     clock,
-    notify: opts.desktop?.notify,
+    notify,
     plugins,
     providerOverride: opts.chatProvider,
     onSystemJobQueued: triggerSystemTurns
   })
   const automation = automationWorker(db, dataDir, {
     clock,
-    notify: opts.desktop?.notify,
+    notify,
     plugins,
     providerOverride: opts.chatProvider,
     onGoalWake: (goalId, triggerKey, payload) => goals.handleScheduleWake(goalId, triggerKey, payload),
+    canDispatch: () => !admissionPaused(),
     onSystemJobQueued: triggerSystemTurns
   })
   const unsubscribeTaskEvents = onTaskLifecycleEvent(db, event => {
@@ -303,7 +330,7 @@ export function startServer(
     if (event.runId && ['completed', 'failed', 'cancelled', 'blocked'].includes(String(event.status))) {
       const runRow = one(db, 'SELECT instanceId FROM runs WHERE id=?', event.runId)
       if (runRow?.instanceId) {
-        void processPendingAppliesForInstance(db, dataDir, String(runRow.instanceId), agentModelHooks)
+        void trackWork(() => processPendingAppliesForInstance(db, dataDir, String(runRow.instanceId), agentModelHooks))
           .then(res => {
             if (res.triggered) broadcast()
           })
@@ -432,7 +459,8 @@ export function startServer(
     plugins,
     services: toolServices,
     clock,
-    notify: opts.desktop?.notify,
+    notify,
+    canDispatch: () => !admissionPaused(),
     onWakeSubbot,
     onGoalOutcome: (goalId, iterationId, expectedRevision, outcome) => {
       goals.applyGoalTurnOutcome(goalId, iterationId, expectedRevision, outcome)
@@ -440,6 +468,7 @@ export function startServer(
     }
   })
   const server = createServer(async (req, res) => {
+    let admitted = false
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('Referrer-Policy', 'no-referrer')
     try {
@@ -558,6 +587,88 @@ export function startServer(
         if (!principal.owner) fail('运行时诊断仅限所有者查看', 403)
         return json(res, 200, diagnostics.snapshot())
       }
+      if (opts.installedHost && path === '/runtime/installed') {
+        requireLocalOwner(principal, req, '独立宿主管理限本机所有者')
+        if (!token) fail('独立宿主管理需要本机访问令牌', 401)
+        if (method === 'GET')
+          return json(res, 200, {
+            pid: process.pid,
+            release: opts.installedHost.release,
+            source: opts.installedHost.source,
+            handingOff: admissionPaused(),
+            awaitingActivation: waitingForActivation && !handingOff,
+            connector: nodes.localConnectorConnected(),
+            connectorRecovery: opts.installedHost.connectorRecovery?.()
+          })
+        if (method === 'POST') {
+          const input = await body(req)
+          if (input.action === 'login') {
+            if (admissionPaused()) fail('独立宿主正在交接，请稍后打开界面', 503)
+            rotateLoginTicket()
+            return json(res, 200, { ticket })
+          }
+          if (input.action === 'connector-settings' && opts.installedHost.connectorRequest) {
+            if (admissionPaused()) fail('独立宿主正在交接，请稍后更改连接器设置', 503)
+            const connectorRequest = opts.installedHost.connectorRequest
+            return json(res, 200, await trackWork(() => connectorRequest(input.channel, input.value, input.directory)))
+          }
+          if (input.action === 'diagnostics') {
+            const status = diagnostics.snapshot()
+            return json(res, 200, {
+              startedAt: status.startedAt,
+              nodeVersion: status.nodeVersion,
+              uptimeMs: status.uptimeMs,
+              workers: status.workers.map(({ name, consecutiveErrors, lastOkAt, lastErrorAt, lastCategory, backoffUntil }) => ({
+                name,
+                consecutiveErrors,
+                lastOkAt,
+                lastErrorAt,
+                lastCategory,
+                backoffUntil
+              })),
+              recentErrors: status.recentErrors.map(({ at, worker, category }) => ({ at, worker, category })),
+              runs: db
+                .prepare(
+                  "SELECT status, count(*) AS count FROM runs WHERE status IN ('queued','waiting_input','failed','uncertain','blocked') GROUP BY status"
+                )
+                .all(),
+              automations: db
+                .prepare(
+                  "SELECT status, count(*) AS count FROM automation_occurrences WHERE status IN ('queued','failed','uncertain','budget_paused','awaiting_approval') GROUP BY status"
+                )
+                .all(),
+              goals: db
+                .prepare(
+                  "SELECT status, count(*) AS count FROM goals WHERE status IN ('waiting_dependency','waiting_schedule','waiting_approval','failed','blocked') GROUP BY status"
+                )
+                .all()
+            })
+          }
+          if (input.action === 'activate' && waitingForActivation && !handingOff) {
+            if (!nodes.localConnectorConnected()) fail('独立宿主的连接器尚未就绪', 409)
+            waitingForActivation = false
+            setHandoff(false)
+            return json(res, 200, { active: true })
+          }
+          if (input.action === 'stop' || input.action === 'update') {
+            const stop = await opts.installedHost.prepareStop(input.action === 'update')
+            if (res.destroyed) return stop()
+            res.once('close', stop)
+            json(res, 202, { stopping: true })
+            return
+          }
+        }
+        fail('独立宿主管理操作无效', 400)
+      }
+      const allowHandoffCommunication =
+        handingOff &&
+        !waitingForActivation &&
+        principal.communicationOnly === true &&
+        method === 'POST' &&
+        /^\/runs\/[^/]+\/communication$/.test(path)
+      if (admissionPaused() && !allowHandoffCommunication) fail('独立宿主正在交接，请稍后重试', 503)
+      admitted = true
+      workInProgress++
       if (path === '/auth/rotate-ticket' && method === 'POST') {
         requireLocalOwner(principal, req, '登录票据管理限本机所有者')
         const bAuth = await body(req)
@@ -771,7 +882,7 @@ export function startServer(
         requireLocalOwner(principal, req, '手动触发自动任务限本机所有者')
         const out = automation.runNow(scheduleRunMatch[1])
         broadcast()
-        if (opts.chat !== false) void systemTurns.tick()
+        triggerSystemTurns()
         return json(res, 200, out)
       }
       if (method === 'POST' && goalWakeMatch) {
@@ -779,7 +890,7 @@ export function startServer(
         const woke = goals.wakeGoal(goalWakeMatch[1], `manual:${Date.now()}:${secret().slice(0, 8)}`, 'manual', { manual: true })
         if (!woke) fail('目标当前状态无法唤醒（可能已完成、已暂停、正在运行或已达预算上限）', 409)
         broadcast()
-        if (opts.chat !== false) void systemTurns.tick()
+        triggerSystemTurns()
         return json(res, 200, woke)
       }
       if (method === 'POST' && goalEventMatch) {
@@ -797,7 +908,7 @@ export function startServer(
         })
         if (!enq) fail('目标不存在或已暂停/结束，未接收事件', 409)
         broadcast()
-        if (opts.chat !== false) void systemTurns.tick()
+        triggerSystemTurns()
         return json(res, 200, enq)
       }
       if (method === 'POST' && threadMsgMatch && typeof b.text === 'string' && /^\/compact(?:\s|$)/i.test(b.text.trim())) {
@@ -1022,10 +1133,17 @@ export function startServer(
       if ((req as IncomingMessage & { bodyTooLarge?: boolean }).bodyTooLarge) res.once('finish', () => req.destroy())
       if (!res.headersSent) json(res, e.status ?? 500, { error: e.status ? e.message : '服务端处理失败', current: e.current })
       else res.end()
+    } finally {
+      if (admitted) workInProgress--
     }
   })
-  const nodes = attachNodes(server, db, auth.node, dataDir, opts.desktop?.worktreeSource, plugins)
-  void recoverInterruptedAgentApply(db, dataDir, agentModelHooks).catch(() => {})
+  const nodes = attachNodes(server, db, auth.node, dataDir, opts.desktop?.worktreeSource ?? opts.installedHost?.worktreeSource, plugins)
+  if (admissionPaused()) nodes.pauseNewRuns(true)
+  function setHandoff(paused: boolean) {
+    handingOff = paused
+    nodes.pauseNewRuns(admissionPaused())
+  }
+  void trackWork(() => recoverInterruptedAgentApply(db, dataDir, agentModelHooks)).catch(() => {})
   try {
     if (lstatSync(join(dataDir, 'agent-model-keys.json'), { throwIfNoEntry: false })) migratePlaintextCredentials(dataDir)
   } catch {}
@@ -1079,8 +1197,8 @@ export function startServer(
     }
   }
   async function tickAutomation() {
-    if (closing || !db.isOpen) return
-    dueReminders(db, opts.desktop?.notify)
+    if (closing || admissionPaused() || !db.isOpen) return
+    dueReminders(db, notify)
     await automation.tick()
     goals.tick()
     if (opts.chat !== false) advanceWorkboard(db, dataDir, plugins, clock())
@@ -1124,7 +1242,7 @@ export function startServer(
       runSync('subbots.revalidate', () => subbots.revalidate())
       runSync('coordination.revalidate', () => coordination.revalidate())
       runSync('expireApprovals', () => expireApprovals(db))
-      runSync('dueReminders', () => dueReminders(db, opts.desktop?.notify))
+      runSync('dueReminders', () => dueReminders(db, notify))
       runAsync('automation.tick', () => automation.tick())
       runSync('goals.tick', () => goals.tick())
       if (opts.chat !== false) {
@@ -1196,6 +1314,17 @@ export function startServer(
     rotateLoginTicket,
     pauseLocalDispatch: nodes.pauseLocalDispatch,
     localQueriesPending: nodes.localQueriesPending,
+    setHandoff,
+    canHandoff() {
+      if (workInProgress || nodes.localQueriesPending() || apiBots.busy() || subbots.busy() || systemTurns.busy() || automation.busy())
+        return false
+      return !one(
+        db,
+        `SELECT 1 FROM runs r WHERE r.status IN ('running','waiting_input','cancelling')
+        OR EXISTS(SELECT 1 FROM commands c WHERE c.runId=r.id AND c.status IN ('sent','received')
+          AND r.status IN ('queued','uncertain')) LIMIT 1`
+      )
+    },
     expectLocalGeneration: nodes.expectLocalGeneration,
     localConnectorStatus: nodes.localConnectorStatus,
     reloadInstance: nodes.reloadInstance,

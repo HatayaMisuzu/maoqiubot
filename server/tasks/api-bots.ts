@@ -183,7 +183,7 @@ export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
       if(!active.has(String(cmd.runId)))void execute(cmd)
     }
   }
-  return {tick,close(){
+  return {tick,busy:()=>active.size>0,close(){
     closed=true
     for(const {controller} of active.values())controller.abort('shutdown')
   }}

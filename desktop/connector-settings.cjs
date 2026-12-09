@@ -1,4 +1,4 @@
-const { existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs')
 const { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } = require('node:path')
 const { createHash, randomUUID } = require('node:crypto')
 const { execFile } = require('node:child_process')
@@ -33,6 +33,18 @@ function normalizeStablePath(targetPath) {
 }
 function detectedCommand(adapterKey, command, configurationHome) {
   return detectedCommands(adapterKey, command, configurationHome)[0] ?? null
+}
+function addInstalledCodexToPath() {
+  if (process.platform !== 'win32' || !process.env.LOCALAPPDATA) return
+  const bin = join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin')
+  if (!existsSync(bin)) return
+  const installed = readdirSync(bin, { withFileTypes: true }).flatMap(entry => {
+    if (!entry.isDirectory()) return []
+    const path = join(bin, entry.name, 'codex.exe')
+    const metadata = statSync(path, { throwIfNoEntry: false })
+    return metadata?.isFile() ? [{ path, updated: metadata.mtimeMs }] : []
+  }).sort((a, b) => b.updated - a.updated)[0]
+  if (installed) process.env.Path = [dirname(installed.path), process.env.Path].filter(Boolean).join(delimiter)
 }
 function detectedCommands(adapterKey, command, configurationHome, environment = process.env) {
   if (typeof command !== 'string' || !officialNames[adapterKey]?.test(basename(command)) ||
@@ -433,6 +445,7 @@ function worktreeSource(settings, instance) {
 }
 
 module.exports = {
+  addInstalledCodexToPath,
   configFrom, detectedCommands,
   connectorSettings, settingsView, saveInstance, createWorktree, validateWorktreeRequest, worktreeSource, normalizeStablePath,
   readCodexLocalSummary, previewCodexProviderSwitch, switchCodexProviderMode, probeCodexScope, localConnectorStatePath

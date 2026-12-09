@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fail } from './primitives.ts'
 
@@ -16,7 +16,12 @@ export type StoredSecret = {
   value?: string
 }
 
+type SavedSecret = StoredSecret & { secretHeaders?: Record<string, StoredSecret> }
+const credentialFiles = ['agent-model-keys.json', 'chat-model-keys.json']
+const credentialEntries = (entry: SavedSecret | null) => [entry, ...Object.values(entry?.secretHeaders ?? {})]
+
 const desktopProtectors = new Map<string, Partial<SecretProtector>>()
+const independentWindowsDirs = new Set<string>()
 const windowsDpapiEnabled = () => process.platform === 'win32' && process.env.MAOQIU_DISABLE_DPAPI !== '1'
 const hashCiphertext = (value: string) => createHash('sha256').update(value).digest('hex')
 const dpapiCache = new Map<string, { value: string; expires: NodeJS.Timeout }>()
@@ -75,12 +80,14 @@ export async function loadLegacyDesktopSecrets(dir: string): Promise<NonNullable
   const values = new Map<string, string>()
   if (windowsDpapiEnabled()) {
     const ciphertexts = new Set<string>()
-    for (const name of ['agent-model-keys.json', 'chat-model-keys.json']) {
+    for (const name of credentialFiles) {
       try {
-        const map = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Record<string, StoredSecret | null>
+        const map = JSON.parse(readFileSync(join(dir, name), 'utf8')) as Record<string, SavedSecret | null>
         for (const entry of Object.values(map ?? {})) {
-          if (entry?.protected === 'win_dpapi' && typeof entry.ciphertext === 'string' && entry.ciphertext) {
-            ciphertexts.add(entry.ciphertext)
+          for (const secret of credentialEntries(entry)) {
+            if (secret?.protected === 'win_dpapi' && typeof secret.ciphertext === 'string' && secret.ciphertext) {
+              ciphertexts.add(secret.ciphertext)
+            }
           }
         }
       } catch {
@@ -114,6 +121,64 @@ export function secretProtectionMode(dir: string): NonNullable<StoredSecret['pro
   return 'local_file_0600'
 }
 
+export function requireIndependentWindowsSecrets(dir: string) {
+  if (secretProtectionMode(dir) !== 'win_dpapi') throw Error('独立宿主需要可用的 Windows DPAPI 凭据保护')
+  for (const name of credentialFiles) {
+    const entries = readCredentialMap(join(dir, name))
+    for (const entry of Object.values(entries)) {
+      if (credentialEntries(entry).some(secret => secret?.protected === 'electron_safe_storage')) {
+        throw Error('独立宿主需要先在原 Electron 配置下迁移已保存的凭据')
+      }
+    }
+  }
+  independentWindowsDirs.add(resolve(dir))
+}
+
+function readCredentialMap(file: string): Record<string, SavedSecret | null> {
+  try {
+    const entries = JSON.parse(readFileSync(file, 'utf8'))
+    if (entries && typeof entries === 'object' && !Array.isArray(entries)) return entries
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+  }
+  throw Error('独立宿主无法读取现有凭据存储')
+}
+
+export function migrateElectronCredentialsForIndependentHost(dir: string, decrypt: (ciphertext: string) => string) {
+  if (secretProtectionMode(dir) !== 'win_dpapi') throw Error('独立宿主需要可用的 Windows DPAPI 凭据保护')
+  const updated = []
+  let converted = 0
+  for (const name of credentialFiles) {
+    const path = join(dir, name)
+    const entries = readCredentialMap(path)
+    const initialCount = converted
+    for (const entry of Object.values(entries)) {
+      for (const secret of credentialEntries(entry)) {
+        if (secret?.protected !== 'electron_safe_storage') continue
+        if (!secret.ciphertext) throw Error('Electron 凭据存储缺少密文')
+        const value = decrypt(secret.ciphertext)
+        const replacement = value && runDpapi('Protect', value)
+        if (!replacement || unprotectDpapi(replacement) !== value) throw Error('无法使用 Windows DPAPI 重新保护 Electron 凭据')
+        secret.protected = 'win_dpapi'
+        secret.ciphertext = replacement
+        delete secret.value
+        converted++
+      }
+    }
+    if (converted > initialCount) updated.push({ path, entries })
+  }
+  for (const { path, entries } of updated) {
+    const temporary = `${path}.${randomUUID()}.tmp`
+    try {
+      writeFileSync(temporary, JSON.stringify(entries, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+      renameSync(temporary, path)
+    } finally {
+      rmSync(temporary, { force: true })
+    }
+  }
+  return converted
+}
+
 export function protectLocalSecret(dir: string, value: string): StoredSecret {
   const mode = secretProtectionMode(dir)
   if (mode === 'electron_safe_storage') {
@@ -128,6 +193,7 @@ export function protectLocalSecret(dir: string, value: string): StoredSecret {
     const ciphertext = runDpapi('Protect', value)
     if (ciphertext && unprotectDpapi(ciphertext) === value) return { protected: mode, ciphertext }
   }
+  if (independentWindowsDirs.has(resolve(dir))) fail('独立宿主无法使用 Windows DPAPI 保存凭据，请重试', 503)
   return { protected: 'local_file_0600', value }
 }
 

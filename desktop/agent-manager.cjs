@@ -59,11 +59,20 @@ function createAgentManager({ userData }) {
     }
   }
 
+  function dshMonitorSources(instances) {
+    const groups = Map.groupBy(instances.filter(instance => instance.adapterKey === 'dsh' &&
+      instance.configurationHome && instance.dshRuntimeScopeId), instance => instance.configurationHome)
+    return [...groups].flatMap(([home, items]) => dshDatabases(home).map(databasePath => ({
+      databasePath,
+      instances: items.map(({ id, dshRuntimeScopeId }) => ({ id, runtimeScopeId: dshRuntimeScopeId }))
+    })))
+  }
+
   function legacyRoots() {
     return [stateDir]
   }
 
-  return { dshDatabases, codexProviders, legacyRoots }
+  return { dshDatabases, dshMonitorSources, codexProviders, legacyRoots }
 }
 
 module.exports = { createAgentManager }

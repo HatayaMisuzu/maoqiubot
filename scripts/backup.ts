@@ -36,9 +36,27 @@ function sanitizeConnectorArgs(adapterKey:unknown,args:unknown){
   if(adapterKey==='codex')return ['app-server']
   if(adapterKey==='hermes')return ['acp']
   if(adapterKey==='dsh'){
-    if(Array.isArray(args)&&args.length&&args.every(a=>typeof a==='string'&&a.length>0&&a.length<=260&&!/[\r\n\0]/.test(a)))
-      return [...args]
-    return ['--profile','acp']
+    const safe:string[]=[]
+    let hasProfile=false
+    const input:unknown[]=Array.isArray(args)?args:[]
+    for(let i=0;i<input.length;i++){
+      const arg=input[i]
+      if(typeof arg!=='string')continue
+      const option=/^(--profile|--patch)(?:=(.*))?$/.exec(arg)
+      if(!option)continue
+      const value=option[2]??input[i+1]
+      if(typeof value!=='string'||value.length>260)continue
+      if(option[1]==='--profile'){
+        if(!/^[\w.-]{1,80}$/.test(value)||value.startsWith('-'))continue
+        hasProfile=true
+      }else if(!/^(?:[a-z]:)?[^\x00-\x1f<>:"|?*]+\.ya?ml$/i.test(value)||value.startsWith('-'))continue
+      safe.push(arg)
+      if(option[2]===undefined){
+        safe.push(value)
+        i++
+      }
+    }
+    return hasProfile?safe:['--profile','acp',...safe]
   }
   return []
 }
@@ -67,7 +85,7 @@ export function sanitizeConnectorConfig(parsed:any){
     stateDir:parsed.stateDir,
     ...(address?{url:address.href}:{}),
     ...(parsed.nodeId!==undefined?{nodeId:parsed.nodeId}:{}),
-    instances:parsed.instances.map((i:any)=>{
+    instances:(parsed.instances as any[]).map(i=>{
       const env=sanitizeConnectorEnv(i.env)
       const worktree=sanitizeWorktree(i.worktree)
       return {
@@ -188,14 +206,24 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
           copied.add(version.folder)
         }
       }
+      // Custom process arguments can contain inline credentials. Restore the
+      // executable and policy, with arguments to be entered on the target host.
+      for(const item of Object.values(state.mcp??{}) as Array<{kind:string;enabled:boolean;args?:string[];cachedCatalog?:unknown; backgroundReadContracts?:unknown}>){
+        if(item.kind==='stdio'){
+          item.args=[]
+          delete item.cachedCatalog
+          delete item.backgroundReadContracts
+          item.enabled=false
+        }
+        if(restore)item.enabled=false
+      }
       if(restore){
         state.revision++
-        // Restored endpoints and executable paths require review on the destination host.
-        for(const item of Object.values(state.mcp??{}) as Array<{enabled:boolean}>)item.enabled=false
       }
       writeFileSync(join(stage,'plugins.json'),JSON.stringify(state,null,2),{mode:0o600})
     }
     const connectorSource=restore?join(src,'connector'):opts.connectorDir
+    let connectorStateDir:string|undefined
     if(connectorSource&&(!restore||existsSync(connectorSource))){
       const connectorTarget=join(stage,restore?'node-local':'connector'),targetFile=join(connectorTarget,'connector.sqlite')
       const sourceFile=join(connectorSource,'connector.sqlite')
@@ -237,6 +265,7 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
       if(config&&(!restore||existsSync(config))){
         const parsed=JSON.parse(readFileSync(config,'utf8').replace(/^\uFEFF/,''))
         const safe=sanitizeConnectorConfig(parsed)
+        connectorStateDir=safe.stateDir
         writeFileSync(restore?join(stage,'connector-config.backed-up.json'):join(connectorTarget,'config.json'),JSON.stringify(safe,null,2),{mode:0o600})
       }
     }
@@ -244,7 +273,23 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
     if(existsSync(desktopConfig)){
       const parsed=JSON.parse(readFileSync(desktopConfig,'utf8').replace(/^\uFEFF/,''))
       const safe=sanitizeConnectorConfig(parsed)
-      if(restore&&manifest.connector&&basename(safe.stateDir)==='node-local')safe.stateDir=join(dest,'node-local')
+      const relativeInstances=restore?safe.instances.filter(i=>typeof i.workspaceRef==='string'&&!isAbsolute(i.workspaceRef)):[]
+      if(relativeInstances.length){
+        const workbench=new DatabaseSync(file,{readOnly:true})
+        try{
+          // Relative paths in legacy configurations were resolved from the old launcher's working directory.
+          const registered=workbench.prepare('SELECT * FROM instances WHERE id=? AND nodeId=? AND adapterKey=?')
+          for(const instance of relativeInstances){
+            const binding=registered.get(instance.id,safe.nodeId??'local',instance.adapterKey)
+            if((binding?.profileId??'default')!==(instance.profileId??'default'))continue
+            const path=binding?.workspaceRef
+            if(typeof path==='string'&&isAbsolute(path))instance.workspaceRef=path
+          }
+        }finally{workbench.close()}
+      }
+      if(restore&&manifest.connector&&(safe.stateDir===connectorStateDir||basename(safe.stateDir)==='node-local')){
+        safe.stateDir=join(dest,'node-local')
+      }
       writeFileSync(join(stage,'desktop-connector.json'),JSON.stringify(safe,null,2)+'\n',{mode:0o600})
     }
     if(fromManifest?.connector&&!manifest.connector)throw Error('备份缺少连接器数据库')

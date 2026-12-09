@@ -114,7 +114,7 @@ test('备份脱敏保留安全连接器配置并随 save/restore 完整往返', 
         workspaceRef: root,
         profileId: 'acp-custom',
         command: 'dsh',
-        args: ['--profile', 'acp', '--patch', 'C:\\patch.yml'],
+        args: ['--profile', 'acp', '--patch', 'C:\\patch.yml', '--token', 'inline-placeholder'],
         env: { DSH_HOME: 'C:\\safe\\dsh', NODE_TOKEN: 'strip' }
       }
     ]
@@ -138,6 +138,10 @@ test('备份脱敏保留安全连接器配置并随 save/restore 完整往返', 
     nodeId: 'local',
     instances: sanitized.instances
   }, null, 2))
+  writeFileSync(join(dataDir, 'plugins.json'), JSON.stringify({ entries: {}, revision: 1, mcp: {
+    'mcp-local': { kind: 'stdio', enabled: true, command: 'local-executable', args: ['--token', 'inline-placeholder'] },
+    'mcp-remote': { kind: 'http', enabled: true, endpoint: 'https://example.com/mcp', keyEnv: 'MAOQIU_MCP_KEY_REMOTE' }
+  } }))
 
   const snapDir = join(root, 'snap')
   const restoredDir = join(root, 'restored')
@@ -145,6 +149,11 @@ test('备份脱敏保留安全连接器配置并随 save/restore 完整往返', 
   const backedUp = JSON.parse(readFileSync(join(snapDir, 'desktop-connector.json'), 'utf8'))
   assert.equal(backedUp.instances[0].codexProviderMode, 'native')
   assert.equal(backedUp.instances[1].args.includes('--patch'), true)
+  const backedUpPlugins = JSON.parse(readFileSync(join(snapDir, 'plugins.json'), 'utf8'))
+  assert.deepEqual(backedUpPlugins.mcp['mcp-local'].args, [])
+  assert.equal(backedUpPlugins.mcp['mcp-local'].command, 'local-executable')
+  assert.equal(backedUpPlugins.mcp['mcp-local'].enabled, false)
+  assert.equal(backedUpPlugins.mcp['mcp-remote'].keyEnv, 'MAOQIU_MCP_KEY_REMOTE')
 
   transfer(snapDir, restoredDir, true)
   const restoredCfg = JSON.parse(readFileSync(join(restoredDir, 'desktop-connector.json'), 'utf8'))

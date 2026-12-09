@@ -10,7 +10,7 @@ import type { Core } from '../chat/tools.ts'
 import { fail, required } from '../db/primitives.ts'
 import { homeApi } from '../home/index.ts'
 import { browserLaunchOptions, browserOrigin, browserTools, browserVersion, browserWrites, checkBrowserArgs, openBrowserMcp, resetPersistentBrowserProfile } from './browser-mcp.ts'
-import { addressAllowed, checkedAddresses, networkUrl } from './http.ts'
+import { addressAllowed, checkedAddresses, networkUrl, type NetworkProxy } from './http.ts'
 import { parseTool, toolEntry, type RegisteredTool } from './registry.ts'
 
 type Kind='browser'|'github'|'context7'|'stdio'|'http'
@@ -22,7 +22,7 @@ type Profile={id:string;kind:Kind;enabled:boolean;tools:string[];projectId?:stri
   backgroundReadContracts?:Record<string,string>;
   cachedCatalog?:CachedMcpCatalog}
 export type McpProfiles=Record<string,Profile>
-type Options={testOrigin?:string;dataDir?:string;idleTimeoutMs?:number}
+type Options={testOrigin?:string;dataDir?:string;idleTimeoutMs?:number;getWebProxy?:()=>NetworkProxy}
 type Session={client:Client;browser?:Awaited<ReturnType<typeof openBrowserMcp>>;
   closed:boolean;lastUse:number;busy:boolean;inFlight:number;ready:Promise<void>;close():Promise<void>}
 type Catalog={tools:Tool[];version?:string;name?:string}
@@ -328,7 +328,8 @@ export function mcpHost(read:()=>McpProfiles,save:(profiles:McpProfiles)=>void,o
         new Set(profile.origins),
         profile.writeOrigin,
         options.testOrigin,
-        profile.persistent?{profileDir:persistentProfileDir(profile),downloadDir:profile.downloadDir}:undefined
+        profile.persistent?{profileDir:persistentProfileDir(profile),downloadDir:profile.downloadDir}:undefined,
+        options.getWebProxy
       ):undefined
     const pipe=browser??(profile.kind==='stdio'?await stdioTransport(profile):await httpTransport(profile,options))
     const client=new Client({name:'maoqiu-workbench',version:'1.0.0'},{listChanged:{tools:{onChanged(error,definitions){
