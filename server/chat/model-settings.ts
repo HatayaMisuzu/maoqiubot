@@ -5,6 +5,7 @@ import { protectLocalSecret, secretProtectionMode, unprotectLocalSecret, type St
 import {
   MODEL_PROVIDER_PRESETS,
   modelConfigFingerprint,
+  VISION_PROBE_VERSION,
   modelProtocols,
   validateAuthConfig,
   validateCacheConfig,
@@ -381,12 +382,26 @@ export function modelSettings(dir: string, plugins: { id: string; name: string }
         .map(([headerName]) => headerName)
       const secretHeaderNames = [...new Set([...storedSecretNames, ...envSecretNames])].sort()
       const configFingerprint = modelConfigFingerprint({ ...m, secretHeaderNames })
-      const probeResults: Record<string, ModelProbeEvidence & { stale?: boolean }> = {}
+      const probeResults: Record<string, ModelProbeEvidence & { stale?: boolean; staleReason?: string }> = {}
       for (const [cap, rawEvidence] of Object.entries(m.probeResults ?? {})) {
         const evidence = rawEvidence as ModelProbeEvidence | undefined
         if (!evidence || typeof evidence !== 'object') continue
-        const stale = evidence.configFingerprint !== configFingerprint || evidence.model !== m.model
-        probeResults[cap] = stale ? { ...evidence, stale: true } : evidence
+        const legacyVision = cap === 'vision' && Number(evidence.probeVersion ?? 1) < VISION_PROBE_VERSION
+        const stale = evidence.configFingerprint !== configFingerprint || evidence.model !== m.model || legacyVision
+        probeResults[cap] = stale
+          ? {
+              ...evidence,
+              stale: true,
+              ...(legacyVision
+                ? {
+                    ok: false,
+                    status: 'unknown' as const,
+                    staleReason: '旧版视觉探针存在假阳性风险，已降级为待重测（需手动重新实测）',
+                    detail: '旧版视觉探针存在假阳性风险，已降级为待重测（不会自动发起网络请求）'
+                  }
+                : {})
+            }
+          : evidence
       }
       const configStatus = m.disabled ? 'disabled' : keyEnvMissing || missingSecretHeaderEnvs.length > 0 ? 'missing_key_env' : 'ready'
       return {

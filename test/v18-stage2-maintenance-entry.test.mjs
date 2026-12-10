@@ -3,12 +3,11 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { networkInterfaces, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { startServer, readHostLock } from '../server/index.ts'
 import { runConditionChecker } from '../server/automation/checkers.ts'
-import { addressAllowed } from '../server/plugins/http.ts'
 import { browserLaunchOptions, openBrowserMcp, resetPersistentBrowserProfile } from '../server/plugins/browser-mcp.ts'
 import { listInboxEvents } from '../server/automation/event-inbox.ts'
 import { spawnSubgoalFromMaintenance } from '../server/goals/index.ts'
@@ -305,39 +304,39 @@ test('Stage 02: 单宿主锁防重复启动、GitHub ETag 304 零配额轮询、
   const snap3 = await runConditionChecker({ db: f.app.db, dir, checkerId: 'workspace_snapshot', args: { root: 0 }, projectId: null, threadId: 'main' })
   assert.notEqual(snap1.digest, snap3.digest)
 
-  // 3. GitHub ETag conditional polling (304 Not Modified -> matched: false)
-  const local = Object.values(networkInterfaces()).flat().find(n => n?.family === 'IPv4' && !n.internal && addressAllowed(n.address, 'lan'))
-  if (local) {
-    let ghHits = 0
-    const ghServer = createServer((req, res) => {
-      ghHits++
-      if (req.headers['if-none-match'] === '"etag-v1"') {
-        res.writeHead(304, { ETag: '"etag-v1"' }).end()
-        return
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"etag-v1"' })
-        .end(JSON.stringify([{ id: 101, title: 'Fix save crash', state: 'open', updated_at: '2026-12-03T01:00:00Z' }]))
-    })
-    ghServer.listen(0, '0.0.0.0')
-    await once(ghServer, 'listening')
-    t.after(() => new Promise(resolve => { ghServer.closeAllConnections(); ghServer.close(resolve) }))
-    const apiBase = `http://${local.address}:${ghServer.address().port}`
-    const gh1 = await runConditionChecker({
-      db: f.app.db, dir, checkerId: 'github_events',
-      args: { repo: 'demo/mod', kind: 'issues', apiBase, allowLanFixture: true },
-      projectId: null, threadId: 'main'
-    })
-    assert.equal(gh1.matched, true)
-    assert.equal(gh1.evidence.items[0].id, '101')
-    const gh2 = await runConditionChecker({
-      db: f.app.db, dir, checkerId: 'github_events',
-      args: { repo: 'demo/mod', kind: 'issues', apiBase, allowLanFixture: true },
-      projectId: null, threadId: 'main'
-    })
-    assert.equal(gh2.matched, false)
-    assert.match(gh2.summary, /304 ETag/)
-    assert.equal(ghHits, 2)
+  // 3. GitHub ETag conditional polling (304 Not Modified -> matched: false) via isolated fake transport
+  let ghHits = 0
+  const ghTransport = async (url, options) => {
+    ghHits++
+    assert.equal(url, 'https://api.github.com/repos/demo/mod/issues?state=open&sort=updated&per_page=5')
+    assert.equal(options.network, 'api')
+    assert.equal(options.redirects, 0)
+    if (options.headers['if-none-match'] === '"etag-v1"') {
+      return { status: 304, etag: '"etag-v1"', bytes: Buffer.alloc(0) }
+    }
+    return {
+      status: 200,
+      etag: '"etag-v1"',
+      bytes: Buffer.from(JSON.stringify([{ id: 101, title: 'Fix save crash', state: 'open', updated_at: '2026-12-03T01:00:00Z' }]))
+    }
   }
+  const gh1 = await runConditionChecker({
+    db: f.app.db, dir, checkerId: 'github_events',
+    args: { repo: 'demo/mod', kind: 'issues' },
+    projectId: null, threadId: 'main',
+    httpTransport: ghTransport
+  })
+  assert.equal(gh1.matched, true)
+  assert.equal(gh1.evidence.items[0].id, '101')
+  const gh2 = await runConditionChecker({
+    db: f.app.db, dir, checkerId: 'github_events',
+    args: { repo: 'demo/mod', kind: 'issues' },
+    projectId: null, threadId: 'main',
+    httpTransport: ghTransport
+  })
+  assert.equal(gh2.matched, false)
+  assert.match(gh2.summary, /304 ETag/)
+  assert.equal(ghHits, 2)
 
   // 4. Personal entry: project_work_context returns exact project state & original workThreadId without duplicating threads
   const proj = await api('/projects', { name: 'MC Mod 维护' })

@@ -53,6 +53,8 @@ export type ModelCacheConfig = {
   pricing?: ModelPricingConfig
 }
 
+export const VISION_PROBE_VERSION = 2
+
 export type ModelProbeStatus = 'pass' | 'fail' | 'partial' | 'unknown'
 export type ModelProbeEvidence = {
   capability: string
@@ -61,6 +63,7 @@ export type ModelProbeEvidence = {
   testedAt: string
   model: string
   configFingerprint: string
+  probeVersion?: number
   reportedModel?: string | null
   detail?: string
   errorCode?: string

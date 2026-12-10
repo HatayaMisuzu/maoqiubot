@@ -11,7 +11,7 @@ import type { PluginEmittedEvent } from '../../contracts/plugin.ts'
 import { runDreamingPass } from '../context/dreaming.ts'
 import type { NormalizedUsage } from '../context/budget.ts'
 import { advanceScheduleTimes, assertValidTimeZone, computeInitialNextRun } from './schedule-time.ts'
-import { runConditionChecker } from './checkers.ts'
+import { runConditionChecker, validateConditionCheckerArgs } from './checkers.ts'
 import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
 import { BUDGET_PRESETS } from '../chat/subbot-execution.ts'
 import type { BudgetPresetId, SpaceDeliveryAuth, WebSearchAuth } from '../chat/principal.ts'
@@ -218,7 +218,9 @@ function validateTriggerConfig(triggerKind: TriggerKind, raw: unknown, projectId
   }
   if (triggerKind === 'condition') {
     required(cfg.checkerId, '条件检查器 checkerId')
-    configObject(cfg.args, '条件参数')
+    const checkerArgs = configObject(cfg.args, '条件参数')
+    const validated = validateConditionCheckerArgs(String(cfg.checkerId), checkerArgs)
+    if (!validated.ok) fail(validated.error)
     if (cfg.edgeTriggered !== undefined && typeof cfg.edgeTriggered !== 'boolean') fail('条件边沿触发选项须为布尔值')
   }
   if (triggerKind === 'event') {
@@ -965,6 +967,182 @@ export type AutomationWorkerOptions = {
   onSystemJobQueued?: () => void
 }
 
+export function reconcileAutomationState(
+  db: DatabaseSync,
+  opts: { mode: 'restore' | 'startup'; nowMs?: number }
+): { releasedQueued: number; markedUncertain: number; cancelledApprovals: number; rearmedAfterComplete: number } {
+  const hasOcc = Boolean(one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='automation_occurrences'"))
+  const hasSched = Boolean(one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='automation_schedules'"))
+  if (!hasOcc || !hasSched) {
+    return { releasedQueued: 0, markedUncertain: 0, cancelledApprovals: 0, rearmedAfterComplete: 0 }
+  }
+  const hasChatJobs = Boolean(one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='chat_jobs'"))
+  const hasOperationCol = hasChatJobs && Boolean(one(db, "SELECT 1 FROM pragma_table_info('chat_jobs') WHERE name='operation'"))
+  const nowMs = opts.nowMs ?? Date.now()
+  const at = new Date(nowMs).toISOString()
+  const isRestore = opts.mode === 'restore'
+
+  let releasedQueued = 0
+  let markedUncertain = 0
+  let cancelledApprovals = 0
+  let rearmedAfterComplete = 0
+  const schedulesWithReleasedQueued = new Set<string>()
+  const schedulesMarkedUncertain = new Set<string>()
+
+  const markJobCancelled = (jobId: unknown) => {
+    if (!hasChatJobs || jobId == null) return
+    const jid = Number(jobId)
+    if (!Number.isSafeInteger(jid)) return
+    if (hasOperationCol) {
+      db.prepare("UPDATE chat_jobs SET status='cancelled', operation=NULL WHERE id=? AND status IN ('queued','working','awaiting_approval','budget_paused')").run(jid)
+    } else {
+      db.prepare("UPDATE chat_jobs SET status='cancelled' WHERE id=? AND status IN ('queued','working','awaiting_approval','budget_paused')").run(jid)
+    }
+  }
+  const markJobFailed = (jobId: unknown) => {
+    if (!hasChatJobs || jobId == null) return
+    const jid = Number(jobId)
+    if (!Number.isSafeInteger(jid)) return
+    if (hasOperationCol) {
+      db.prepare("UPDATE chat_jobs SET status='failed', operation=NULL WHERE id=? AND status IN ('queued','working')").run(jid)
+    } else {
+      db.prepare("UPDATE chat_jobs SET status='failed' WHERE id=? AND status IN ('queued','working')").run(jid)
+    }
+  }
+
+  return inTransaction(db, () => {
+    const openOccs = db.prepare(
+      "SELECT * FROM automation_occurrences WHERE status IN ('queued','running','awaiting_approval') ORDER BY rowid ASC"
+    ).all() as any[]
+
+    for (const occ of openOccs) {
+      const job = hasChatJobs && occ.chatJobId != null
+        ? one(db, 'SELECT id, status FROM chat_jobs WHERE id=?', occ.chatJobId)
+        : undefined
+      const jobStatus = job ? String(job.status) : null
+      const scheduleId = String(occ.scheduleId)
+
+      if (occ.status === 'queued') {
+        if (isRestore) {
+          const provenUnstarted = occ.startedAt == null && (jobStatus == null || jobStatus !== 'working')
+          if (provenUnstarted) {
+            db.prepare(`
+              UPDATE automation_occurrences
+              SET status='cancelled', finishedAt=COALESCE(finishedAt, ?), error='从备份恢复，未开始的排队轮次已安全取消并释放占位'
+              WHERE id=? AND status='queued'
+            `).run(at, occ.id)
+            markJobCancelled(occ.chatJobId)
+            releasedQueued++
+            schedulesWithReleasedQueued.add(scheduleId)
+          } else {
+            const reason = '从备份恢复时原自动轮次执行状态不明，请核对后恢复'
+            db.prepare(`
+              UPDATE automation_occurrences
+              SET status='uncertain', finishedAt=COALESCE(finishedAt, ?), error=?
+              WHERE id=? AND status='queued'
+            `).run(at, reason, occ.id)
+            markJobFailed(occ.chatJobId)
+            db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active'")
+              .run(reason, at, scheduleId)
+            markedUncertain++
+            schedulesMarkedUncertain.add(scheduleId)
+          }
+        } else {
+          // Startup reconciliation: keep healthy queued jobs/dreaming intact, only clean orphaned queued slots
+          if (occ.chatJobId != null && (!job || ['failed', 'cancelled', 'done', 'budget_paused'].includes(jobStatus!))) {
+            if (occ.startedAt == null) {
+              db.prepare(`
+                UPDATE automation_occurrences
+                SET status='cancelled', finishedAt=COALESCE(finishedAt, ?), error='工作台启动核对：关联排队作业已结束，已释放孤立占位'
+                WHERE id=? AND status='queued'
+              `).run(at, occ.id)
+              releasedQueued++
+              schedulesWithReleasedQueued.add(scheduleId)
+            } else {
+              const reason = '工作台启动核对：原自动轮次状态待核对，请核对后恢复'
+              db.prepare(`
+                UPDATE automation_occurrences
+                SET status='uncertain', finishedAt=COALESCE(finishedAt, ?), error=?
+                WHERE id=? AND status='queued'
+              `).run(at, reason, occ.id)
+              db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active'")
+                .run(reason, at, scheduleId)
+              markedUncertain++
+              schedulesMarkedUncertain.add(scheduleId)
+            }
+          }
+        }
+        continue
+      }
+
+      if (occ.status === 'running') {
+        const shouldSettle = isRestore || !occ.chatJobId || !job || ['failed', 'cancelled', 'done'].includes(jobStatus!)
+        if (shouldSettle) {
+          const reason = isRestore
+            ? '从备份恢复时原自动轮次处于执行中，状态待核对，未自动重放'
+            : (occ.chatJobId ? '工作台重启时原自动运行状态待核对' : '工作台重启时原触发状态待核对')
+          db.prepare(`
+            UPDATE automation_occurrences
+            SET status='uncertain', finishedAt=COALESCE(finishedAt, ?), error=?
+            WHERE id=? AND status='running'
+          `).run(at, reason, occ.id)
+          if (isRestore) markJobFailed(occ.chatJobId)
+          db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active'")
+            .run(reason, at, scheduleId)
+          markedUncertain++
+          schedulesMarkedUncertain.add(scheduleId)
+        }
+        continue
+      }
+
+      if (occ.status === 'awaiting_approval') {
+        // Never auto-approve on restore; cancel pending approval and pause schedule for explicit review.
+        // On startup, only reconcile if the backing chat_job is no longer awaiting_approval.
+        const orphanedApproval = isRestore || !occ.chatJobId || !job || jobStatus !== 'awaiting_approval'
+        if (orphanedApproval) {
+          const occReason = isRestore
+            ? '从备份恢复，原待审批自动轮次已取消（未自动批准），请核对后重新发起或恢复计划'
+            : '工作台启动核对：原待审批作业已结束（未自动批准），已释放占位'
+          const schedReason = isRestore
+            ? '从备份恢复，原待审批轮次已取消且未自动批准，请核对后恢复计划'
+            : '工作台启动核对：原待审批轮次已失效且未自动批准，请核对后恢复计划'
+          db.prepare(`
+            UPDATE automation_occurrences
+            SET status='cancelled', finishedAt=COALESCE(finishedAt, ?), error=?
+            WHERE id=? AND status='awaiting_approval'
+          `).run(at, occReason, occ.id)
+          if (isRestore) markJobCancelled(occ.chatJobId)
+          db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active'")
+            .run(schedReason, at, scheduleId)
+          cancelledApprovals++
+          schedulesMarkedUncertain.add(scheduleId)
+        }
+      }
+    }
+
+    // Re-arm after_complete interval schedules ONLY when a proven-unstarted queued slot was released,
+    // the schedule is still active with nextRunAt IS NULL, and no active/uncertain occurrence remains.
+    for (const scheduleId of schedulesWithReleasedQueued) {
+      if (schedulesMarkedUncertain.has(scheduleId)) continue
+      const sched = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+      if (!sched || sched.state !== 'active' || sched.nextRunAt != null) continue
+      if (sched.triggerKind !== 'interval' || sched.triggerConfig?.intervalMode !== 'after_complete') continue
+      const stillOpen = Number(one(db, "SELECT count(*) AS n FROM automation_occurrences WHERE scheduleId=? AND status IN ('queued','running','awaiting_approval')", scheduleId)?.n ?? 0)
+      if (stillOpen > 0) continue
+      try {
+        const next = computeInitialNextRun('interval', { ...sched.triggerConfig, startAt: undefined }, sched.timezone, nowMs)
+        db.prepare("UPDATE automation_schedules SET nextRunAt=?, updatedAt=? WHERE id=? AND state='active' AND nextRunAt IS NULL")
+          .run(next, at, scheduleId)
+        rearmedAfterComplete++
+      } catch {
+        // Leave paused/unmodified if triggerConfig cannot be computed
+      }
+    }
+
+    return { releasedQueued, markedUncertain, cancelledApprovals, rearmedAfterComplete }
+  })
+}
+
 export function automationWorker(db: DatabaseSync, dir: string, opts: AutomationWorkerOptions = {}) {
   const clock = opts.clock ?? (() => Date.now())
   let ticking = false
@@ -987,20 +1165,8 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     }
   }
 
-  // Recover any stale 'running' occurrences on startup if their job/run is no longer active
-  const stale = db.prepare("SELECT * FROM automation_occurrences WHERE status='running'").all() as any[]
-  for (const occ of stale) {
-    if (occ.chatJobId) {
-      const job = one(db, 'SELECT status FROM chat_jobs WHERE id=?', occ.chatJobId)
-      if (!job || ['failed', 'cancelled', 'done'].includes(String(job.status))) {
-        db.prepare("UPDATE automation_occurrences SET status='uncertain', finishedAt=?, error='工作台重启时原自动运行状态待核对' WHERE id=?")
-          .run(now(), occ.id)
-      }
-    } else {
-      db.prepare("UPDATE automation_occurrences SET status='uncertain', finishedAt=?, error='工作台重启时原触发状态待核对' WHERE id=?")
-        .run(now(), occ.id)
-    }
-  }
+  // Reconcile any stale running/orphaned queued/orphaned awaiting_approval occurrences on startup
+  reconcileAutomationState(db, { mode: 'startup', nowMs: clock() })
 
   function enqueueOccurrence(
     schedule: any,
@@ -1008,8 +1174,9 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     plannedAt: string,
     eventPayload: Record<string, unknown> | null = null
   ): { occurrenceId: string; status: string; schedule: any } | null {
-    const nowIso = new Date(clock()).toISOString()
-    if (!canTriggerAfterAcceptance(schedule, nowIso)) return null
+    const curMs = clock()
+    const nowIso = new Date(curMs).toISOString()
+    if (!verifyScheduleAuthorization(schedule, curMs, nowIso)) return null
     const executorBotId = String(schedule.executorBotId || 'main')
     if (executorBotId !== 'main') {
       try {
@@ -1020,18 +1187,11 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
         }
       } catch (e) {
         const reason = (e as Error).message || '绑定的小毛球不可用，计划已暂停'
-        db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active'")
-          .run(reason, nowIso, schedule.id)
+        db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active' AND revision=?")
+          .run(reason, nowIso, schedule.id, schedule.revision)
         changed(db, 'automation', { scheduleId: schedule.id, action: 'paused', reason })
         return null
       }
-    }
-    if (schedule.authScope?.expiresAt && Date.parse(String(schedule.authScope.expiresAt)) <= clock()) {
-      const reason = '计划授权已到期，已自动暂停。请核对范围后延长有效期或恢复。'
-      db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active'")
-        .run(reason, nowIso, schedule.id)
-      changed(db, 'automation', { scheduleId: schedule.id, action: 'paused', reason })
-      return null
     }
     const budgetExceeded = isScheduleBudgetExceeded(schedule.budgetConfig, schedule.budgetUsed)
     if (budgetExceeded) {
@@ -1271,6 +1431,22 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     }
   }
 
+  function verifyScheduleAuthorization(schedule: any, nowMs: number, nowIso: string) {
+    if (!canTriggerAfterAcceptance(schedule, nowIso)) return false
+    const expiresAt = schedule.authScope?.expiresAt
+    if (expiresAt) {
+      const expMs = Date.parse(String(expiresAt))
+      if (!Number.isFinite(expMs) || expMs <= nowMs) {
+        const reason = '计划授权已到期，已自动暂停。请核对范围后延长有效期或恢复。'
+        const paused = db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=? AND state='active' AND revision=?")
+          .run(reason, nowIso, schedule.id, schedule.revision)
+        if (paused.changes) changed(db, 'automation', { scheduleId: schedule.id, action: 'paused', reason })
+        return false
+      }
+    }
+    return true
+  }
+
   async function tick() {
     if (!db.isOpen || abortController.signal.aborted) return
     revalidateDreaming()
@@ -1287,27 +1463,34 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
 
       for (const schedule of dueRows) {
         if (!db.isOpen || abortController.signal.aborted) break
-        if (!canTriggerAfterAcceptance(schedule, nowIso)) continue
+        const preNowMs = clock()
+        const preNowIso = new Date(preNowMs).toISOString()
+        const preLive = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', schedule.id))
+        if (!preLive || preLive.state !== 'active' || preLive.revision !== schedule.revision) continue
+        if (!verifyScheduleAuthorization(preLive, preNowMs, preNowIso)) continue
 
         // Condition trigger: run read-only checker outside write lock first
-        if (schedule.triggerKind === 'condition') {
+        if (preLive.triggerKind === 'condition') {
           const checkRes = await runConditionChecker({
             db,
             dir,
-            checkerId: String(schedule.triggerConfig.checkerId),
-            args: (schedule.triggerConfig.args ?? {}) as Record<string, unknown>,
-            projectId: schedule.projectId ?? null,
-            threadId: schedule.originThreadId,
+            checkerId: String(preLive.triggerConfig.checkerId),
+            args: (preLive.triggerConfig.args ?? {}) as Record<string, unknown>,
+            projectId: preLive.projectId ?? null,
+            threadId: preLive.originThreadId,
             plugins: opts.plugins,
             signal: abortController.signal
           })
           if (!db.isOpen || abortController.signal.aborted) break
           transaction(db, () => {
-            const live = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', schedule.id))
-            if (!live || live.state !== 'active' || live.revision !== schedule.revision) return
+            const postNowMs = clock()
+            const postNowIso = new Date(postNowMs).toISOString()
+            const live = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', preLive.id))
+            if (!live || live.state !== 'active' || live.revision !== preLive.revision) return
+            if (!verifyScheduleAuthorization(live, postNowMs, postNowIso)) return
             if (checkRes.unavailable) {
               db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, updatedAt=? WHERE id=?")
-                .run(checkRes.error ?? '条件检查器不可用，计划已暂停', nowIso, live.id)
+                .run(checkRes.error ?? '条件检查器不可用，计划已暂停', postNowIso, live.id)
               changed(db, 'automation', { scheduleId: live.id, action: 'paused', reason: checkRes.error })
               return
             }
@@ -1319,27 +1502,27 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
             if (consecutiveErrors >= 5) {
               const reason = `条件检查连续失败 ${consecutiveErrors} 次（${checkRes.error}），计划已自动暂停`
               db.prepare("UPDATE automation_schedules SET state='paused', lastError=?, conditionState=?, updatedAt=? WHERE id=?")
-                .run(reason, JSON.stringify({ ...prevState, consecutiveErrors, lastCheckedAt: nowIso, lastError: checkRes.error }), nowIso, live.id)
+                .run(reason, JSON.stringify({ ...prevState, consecutiveErrors, lastCheckedAt: postNowIso, lastError: checkRes.error }), postNowIso, live.id)
               changed(db, 'automation', { scheduleId: live.id, action: 'paused', reason })
               return
             }
             const shouldFire = !hasCheckError && checkRes.matched && (!edgeTriggered || !wasMatched || prevState.lastDigest !== checkRes.digest)
             const baseIntervalMs = Math.max(10_000, Number(live.triggerConfig.intervalMs) || 60_000)
             const backoffFactor = hasCheckError ? Math.min(8, 2 ** consecutiveErrors) : 1
-            const nextRunAt = new Date(nowMs + baseIntervalMs * backoffFactor).toISOString()
+            const nextRunAt = new Date(postNowMs + baseIntervalMs * backoffFactor).toISOString()
             const nextCondState = {
               lastMatched: hasCheckError ? prevState.lastMatched === true : checkRes.matched,
               lastDigest: hasCheckError ? (prevState.lastDigest ?? null) : checkRes.digest,
-              lastCheckedAt: nowIso,
+              lastCheckedAt: postNowIso,
               lastEvidence: checkRes.evidence ?? null,
               lastSummary: checkRes.summary,
               consecutiveErrors
             }
             db.prepare('UPDATE automation_schedules SET nextRunAt=?, conditionState=?, updatedAt=? WHERE id=?')
-              .run(nextRunAt, JSON.stringify(nextCondState), nowIso, live.id)
+              .run(nextRunAt, JSON.stringify(nextCondState), postNowIso, live.id)
             if (shouldFire) {
-              const triggerKey = `cond:${nowIso}:${checkRes.digest}`
-              enqueueOccurrence(live, triggerKey, nowIso, {
+              const triggerKey = `cond:${postNowIso}:${checkRes.digest}`
+              enqueueOccurrence(live, triggerKey, postNowIso, {
                 condition: { checkerId: live.triggerConfig.checkerId, summary: checkRes.summary, evidence: checkRes.evidence }
               })
             }
@@ -1349,24 +1532,27 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
 
         // Time triggers: once / cron / interval
         transaction(db, () => {
-          const live = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', schedule.id))
-          if (!live || live.state !== 'active' || live.revision !== schedule.revision || !live.nextRunAt || Date.parse(live.nextRunAt) > nowMs) return
+          const txNowMs = clock()
+          const txNowIso = new Date(txNowMs).toISOString()
+          const live = hydrateSchedule(one(db, 'SELECT * FROM automation_schedules WHERE id=?', preLive.id))
+          if (!live || live.state !== 'active' || live.revision !== preLive.revision || !live.nextRunAt || Date.parse(live.nextRunAt) > txNowMs) return
+          if (!verifyScheduleAuthorization(live, txNowMs, txNowIso)) return
           const { plannedTimes, nextRunAt } = advanceScheduleTimes({
             triggerKind: live.triggerKind,
             triggerConfig: live.triggerConfig,
             timezone: live.timezone,
             currentNextRunAt: live.nextRunAt,
-            nowMs,
+            nowMs: txNowMs,
             misfirePolicy: live.misfirePolicy,
             maxCatchUp: live.maxCatchUp
           })
           const nextState = live.triggerKind === 'once' && nextRunAt === null ? 'completed' : live.state
           db.prepare('UPDATE automation_schedules SET nextRunAt=?, state=?, updatedAt=? WHERE id=?')
-            .run(nextRunAt, nextState, nowIso, live.id)
+            .run(nextRunAt, nextState, txNowIso, live.id)
           for (const plannedAt of plannedTimes) {
             const queued = enqueueOccurrence(live, `time:${plannedAt}`, plannedAt, null)
             if (live.triggerKind === 'interval' && live.triggerConfig.intervalMode === 'after_complete' && queued?.status !== 'queued') {
-              const next = computeInitialNextRun('interval', { ...live.triggerConfig, startAt: undefined }, live.timezone, nowMs)
+              const next = computeInitialNextRun('interval', { ...live.triggerConfig, startAt: undefined }, live.timezone, txNowMs)
               db.prepare("UPDATE automation_schedules SET nextRunAt=? WHERE id=? AND state='active'").run(next, live.id)
             }
           }

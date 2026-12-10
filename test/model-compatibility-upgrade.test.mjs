@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { inflateSync } from 'node:zlib'
 import { createServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -735,13 +736,47 @@ test('Token 用量与缓存核算统一口径、费用估算边界及旧数据�
 
 test('能力探测：真实校验 vision 识别、reasoning 信号与 cache 冷热命中（不把 HTTP 200 伪造为缓存命中）', async t => {
   let cacheMode = 'hit'
-  let visionReply = 'RED'
+  let visionMode = 'blind'
   let cacheRound = 0
+  const decodeSplitPng = dataUrl => {
+    const b64 = String(dataUrl).replace(/^data:image\/png;base64,/, '')
+    const buf = Buffer.from(b64, 'base64')
+    let off = 8
+    let width = 0
+    const idats = []
+    while (off + 8 <= buf.length) {
+      const len = buf.readUInt32BE(off)
+      const type = buf.subarray(off + 4, off + 8).toString('ascii')
+      const chunk = buf.subarray(off + 8, off + 8 + len)
+      if (type === 'IHDR') width = chunk.readUInt32BE(0)
+      if (type === 'IDAT') idats.push(chunk)
+      off += 12 + len
+    }
+    const raw = inflateSync(Buffer.concat(idats))
+    const classify = (r, g, b) => {
+      if (r > 180 && g > 180 && b < 80) return 'YELLOW'
+      if (r > 180 && g < 80 && b < 80) return 'RED'
+      if (g > 140 && r < 80 && b < 100) return 'GREEN'
+      return 'BLUE'
+    }
+    const leftIdx = 1 + 2 * 3
+    const rightIdx = 1 + (width - 2) * 3
+    return {
+      left: classify(raw[leftIdx], raw[leftIdx + 1], raw[leftIdx + 2]),
+      right: classify(raw[rightIdx], raw[rightIdx + 1], raw[rightIdx + 2])
+    }
+  }
   const f = await startFixture(t, (_req, res, body) => {
     const userMsg = body.messages.at(-1)
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    if (Array.isArray(userMsg?.content) && userMsg.content.some(p => p.type === 'image_url')) {
-      return res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: visionReply } }] }))
+    const imgPart = Array.isArray(userMsg?.content) ? userMsg.content.find(p => p.type === 'image_url') : null
+    if (imgPart) {
+      const reply = visionMode === 'inspect'
+        ? JSON.stringify(decodeSplitPng(imgPart.image_url.url))
+        : visionMode === 'fixed_red'
+          ? 'RED'
+          : 'OK'
+      return res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: reply } }] }))
     }
     if (typeof body.messages[0]?.content === 'string' && body.messages[0].content.includes('prompt cache probe')) {
       cacheRound++
@@ -765,13 +800,17 @@ test('能力探测：真实校验 vision 识别、reasoning 信号与 cache 冷�
   })
   const modelId = saved.models.find(m => m.name === '能力探测模型').id
 
-  // 1. Vision probe verifies actual color recognition, rejecting blind "OK"
-  visionReply = 'OK'
+  // 1. Vision probe verifies actual image pixel inspection, rejecting blind "OK" or "RED"
+  visionMode = 'blind'
   const badVision = await f.api('/chat/models/capability', { id: modelId, capability: 'vision' })
   assert.equal(badVision.ok, false)
-  visionReply = 'RED'
+  visionMode = 'fixed_red'
+  const redVision = await f.api('/chat/models/capability', { id: modelId, capability: 'vision' })
+  assert.equal(redVision.ok, false)
+  visionMode = 'inspect'
   const goodVision = await f.api('/chat/models/capability', { id: modelId, capability: 'vision' })
   assert.equal(goodVision.ok, true)
+  assert.equal(goodVision.evidence.probeVersion, 2)
 
   // 2. Reasoning probe detects reasoning_content / reasoning_tokens
   const reasonRes = await f.api('/chat/models/capability', { id: modelId, capability: 'reasoning' })

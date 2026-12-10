@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite'
-import { existsSync, mkdirSync, copyFileSync, renameSync, mkdtempSync, rmSync, statSync, realpathSync, readFileSync, chmodSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, copyFileSync, renameSync, mkdtempSync, rmSync, statSync, realpathSync, readFileSync, chmodSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import {resolve,join,basename,dirname,relative,isAbsolute,sep} from 'node:path'
 import {pathToFileURL} from 'node:url'
 import { tree,writeTree } from '../server/plugins/files.ts'
 import { scrubCachedGrantTokens } from '../server/db/index.ts'
+import { reconcileAutomationState } from '../server/automation/index.ts'
 
 type Options={connectorDir?:string,connectorConfig?:string,offline?:boolean,includeAccess?:boolean}
 const fileDigest=(path:string)=>createHash('sha256').update(readFileSync(path)).digest('hex')
@@ -112,6 +113,7 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
   const fromManifest=restore&&existsSync(manifestFile)?JSON.parse(readFileSync(manifestFile,'utf8')):null
   const stage=mkdtempSync(join(dirname(dest),'.maoqiu-copy-'))
   const manifest={version:1,createdAt:new Date().toISOString(),mode:opts.offline?'offline':'online',
+    includesAttachmentBlobs:true,disasterRecoveryCapable:true,
     schema:0,dbSha256:'',connectorDbSha256:null as string|null,
     activeRunIds:[] as string[],attachmentHashes:{} as Record<string,string>,connector:false,includedAccess:false,excludedConnectorCommands:0,
     excludedSecretFiles:[] as string[]}
@@ -138,50 +140,103 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
       if(table(snap,'communication_grants'))snap.exec('DELETE FROM communication_grants')
       if(table(snap,'requests')) scrubCachedGrantTokens(snap)
       if(restore){
-        // An online or older snapshot may predate a durable receipt on the connector.
-        snap.exec(`UPDATE commands SET status='uncertain',detail='从备份恢复，原生送达需核对'
-          WHERE status IN ('queued','sent','received') AND runId IN (${activeRuns});
-          UPDATE commands SET status='held' WHERE status='waiting' AND runId IN (${activeRuns});
-          UPDATE tasks SET status='uncertain' WHERE id IN (SELECT taskId FROM runs WHERE id IN (${activeRuns}));
-          UPDATE runs SET status='uncertain',pendingRequest=NULL WHERE id IN (${activeRuns});
-          UPDATE chat_jobs SET status='failed' WHERE status IN ('queued','working');`)
-        if(snap.prepare("SELECT 1 FROM pragma_table_info('chat_jobs') WHERE name='operation'").get())
-          snap.exec("UPDATE chat_jobs SET status=CASE WHEN status='awaiting_approval' THEN 'cancelled' ELSE status END,operation=NULL")
-        if(snap.prepare("SELECT 1 FROM pragma_table_info('chat_jobs') WHERE name='checkpoint'").get())
-          snap.exec("UPDATE chat_jobs SET status=CASE WHEN status='budget_paused' THEN 'cancelled' ELSE status END,checkpoint=NULL,inFlight=NULL")
-        if(table(snap,'goals'))
-          snap.exec("UPDATE goals SET status='paused',pauseReason='从备份恢复，原运行中目标已安全暂停',nextWakeAt=NULL WHERE status='running'")
-        if(table(snap,'goal_iterations'))
-          snap.exec("UPDATE goal_iterations SET status='failed',error='从备份恢复，未完成迭代已终止' WHERE status='running'")
-        if(table(snap,'automation_occurrences'))
-          snap.exec("UPDATE automation_occurrences SET status='failed',error='从备份恢复，未完成调度轮次已终止' WHERE status='running'")
-        if(table(snap,'automation_event_inbox'))
-          snap.exec("UPDATE automation_event_inbox SET status='pending',claimedBy=NULL,claimedAt=NULL WHERE status='claimed'")
-        if(table(snap,'context_compaction_jobs'))
-          snap.exec("UPDATE context_compaction_jobs SET status='stale' WHERE status='working'")
+        snap.exec('BEGIN IMMEDIATE')
+        try{
+          // Reconcile automation occurrences, schedules, and linked chat jobs first while original job states are intact.
+          reconcileAutomationState(snap, { mode: 'restore' })
+          // An online or older snapshot may predate a durable receipt on the connector.
+          snap.exec(`UPDATE commands SET status='uncertain',detail='从备份恢复，原生送达需核对'
+            WHERE status IN ('queued','sent','received') AND runId IN (${activeRuns});
+            UPDATE commands SET status='held' WHERE status='waiting' AND runId IN (${activeRuns});
+            UPDATE tasks SET status='uncertain' WHERE id IN (SELECT taskId FROM runs WHERE id IN (${activeRuns}));
+            UPDATE runs SET status='uncertain',pendingRequest=NULL WHERE id IN (${activeRuns});
+            UPDATE chat_jobs SET status='failed' WHERE status IN ('queued','working');`)
+          if(snap.prepare("SELECT 1 FROM pragma_table_info('chat_jobs') WHERE name='operation'").get())
+            snap.exec("UPDATE chat_jobs SET status=CASE WHEN status='awaiting_approval' THEN 'cancelled' ELSE status END,operation=NULL")
+          if(snap.prepare("SELECT 1 FROM pragma_table_info('chat_jobs') WHERE name='checkpoint'").get())
+            snap.exec("UPDATE chat_jobs SET status=CASE WHEN status='budget_paused' THEN 'cancelled' ELSE status END,checkpoint=NULL,inFlight=NULL")
+          if(table(snap,'goals'))
+            snap.exec("UPDATE goals SET status='paused',pauseReason='从备份恢复，原运行中目标已安全暂停',nextWakeAt=NULL WHERE status='running'")
+          if(table(snap,'goal_iterations'))
+            snap.exec("UPDATE goal_iterations SET status='failed',error='从备份恢复，未完成迭代已终止' WHERE status='running'")
+          if(table(snap,'automation_event_inbox'))
+            snap.exec("UPDATE automation_event_inbox SET status='pending',claimedBy=NULL,claimedAt=NULL WHERE status='claimed'")
+          if(table(snap,'context_compaction_jobs'))
+            snap.exec("UPDATE context_compaction_jobs SET status='stale' WHERE status='working'")
+          snap.exec('COMMIT')
+        }catch(e){
+          snap.exec('ROLLBACK')
+          throw e
+        }
       }
       // Rebuild the already-sanitized database.  This is needed in addition
       // to secure_delete: UPDATE/VACUUM INTO can otherwise leave old values
       // in free pages or overflow pages of the copied database.
       snap.exec('VACUUM')
       const files=snap.prepare('SELECT id,bytes FROM attachments').all()
+      const srcAttachmentsDir=join(src,'attachments')
+      let srcAttachmentsReal:string|null=null
+      if(files.length){
+        const dirStat=lstatSync(srcAttachmentsDir,{throwIfNoEntry:false})
+        if(!dirStat||dirStat.isSymbolicLink()||!dirStat.isDirectory())throw Error('备份缺少有效的 attachments 目录')
+        srcAttachmentsReal=realpathSync(srcAttachmentsDir)
+        if(outside(src,srcAttachmentsReal))throw Error('附件目录路径越界')
+      }
       mkdirSync(join(stage,'attachments'),{mode:0o700})
+      const seenAttachmentIds=new Set<string>()
       for(const file of files){
         const key=String(file.id)
-        if(basename(key)!==key || !/^[a-zA-Z0-9_-]+$/.test(key))throw Error('附件 ID 无效')
+        if(basename(key)!==key || !/^[a-zA-Z0-9_-]+$/.test(key))throw Error('附件 ID 无效或存在路径越界: '+key)
+        const sourceAttachment=join(srcAttachmentsDir,key)
+        const attStat=lstatSync(sourceAttachment,{throwIfNoEntry:false})
+        if(!attStat)throw Error('备份缺少附件本体文件: '+key)
+        if(attStat.isSymbolicLink()||!attStat.isFile())throw Error('附件路径无效（禁止符号链接或非普通文件）: '+key)
+        if(srcAttachmentsReal&&outside(srcAttachmentsReal,realpathSync(sourceAttachment)))throw Error('附件路径越界: '+key)
         const target=join(stage,'attachments',key)
-        privateCopy(join(src,'attachments',key),target)
+        privateCopy(sourceAttachment,target)
         if(statSync(target).size!==file.bytes)throw Error('附件长度不符 '+key)
         const digest=fileDigest(target)
         if(fromManifest && fromManifest.attachmentHashes?.[key]!==digest)throw Error('附件内容不符 '+key)
         manifest.attachmentHashes[key]=digest
+        seenAttachmentIds.add(key)
+      }
+      if(restore&&fromManifest?.attachmentHashes&&typeof fromManifest.attachmentHashes==='object'){
+        for(const manifestKey of Object.keys(fromManifest.attachmentHashes)){
+          if(!seenAttachmentIds.has(manifestKey))throw Error('备份清单中的附件记录与数据库不一致: '+manifestKey)
+        }
+      }
+      if(restore&&table(snap,'sources')){
+        for(const row of snap.prepare('SELECT id,attachment_ids FROM sources').all() as Array<{id:unknown;attachment_ids:unknown}>){
+          let refs:unknown
+          try{refs=JSON.parse(String(row.attachment_ids||'[]'))}catch{throw Error('恢复校验失败：来源附件引用 JSON 无效: '+String(row.id))}
+          if(!Array.isArray(refs))throw Error('恢复校验失败：来源附件引用格式无效: '+String(row.id))
+          for(const ref of refs){
+            const refId=String(ref)
+            if(!seenAttachmentIds.has(refId))throw Error('恢复校验失败：来源记录引用了缺失的附件: '+refId)
+          }
+        }
+      }
+      if(restore&&table(snap,'deliverables')){
+        for(const row of snap.prepare('SELECT id,attachmentId FROM deliverables WHERE attachmentId IS NOT NULL').all() as Array<{id:unknown;attachmentId:unknown}>){
+          const refId=String(row.attachmentId)
+          if(!seenAttachmentIds.has(refId))throw Error('恢复校验失败：交付物引用了缺失的附件: '+refId)
+        }
+      }
+      if(restore&&table(snap,'deliverable_versions')){
+        for(const row of snap.prepare('SELECT deliverableId,attachmentId FROM deliverable_versions WHERE attachmentId IS NOT NULL').all() as Array<{deliverableId:unknown;attachmentId:unknown}>){
+          const refId=String(row.attachmentId)
+          if(!seenAttachmentIds.has(refId))throw Error('恢复校验失败：交付物历史版本引用了缺失的附件: '+refId)
+        }
       }
     }finally{snap.close()}
     manifest.dbSha256=fileDigest(file)
-    for(const secretName of ['chat-model-keys.json','agent-model-keys.json']){
+    for(const secretName of ['chat-model-keys.json','agent-model-keys.json','login-ticket.local.json','.env']){
       if(existsSync(join(src,secretName)))manifest.excludedSecretFiles.push(secretName)
     }
     const access=join(src,'access.local.json')
+    if(opts.includeAccess===false&&existsSync(access)){
+      manifest.excludedSecretFiles.push('access.local.json')
+    }
     if(opts.includeAccess!==false&&existsSync(access)){
       const config=JSON.parse(readFileSync(access,'utf8'))
       const nodes=config?.nodes

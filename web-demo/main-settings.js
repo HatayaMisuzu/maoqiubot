@@ -51,7 +51,9 @@ function renderProbeBadges(model) {
   const items = results.map(([cap, ev]) => {
     const label = capabilityLabels[cap] || cap;
     if (ev.stale) {
-      return el('span', 'badge', `${label} · 需重测`);
+      const b = el('span', 'badge', `${label} · 需重测`);
+      if (ev.staleReason || ev.detail) b.title = ev.staleReason || ev.detail;
+      return b;
     }
     if (ev.status === 'pass') {
       const b = el('span', 'badge online', `${label} · 已验证`);
@@ -98,7 +100,7 @@ export async function mainModels(refresh, load, back, opts = {}) {
           { id: 'stream', name: '流式 SSE 响应' },
           { id: 'tools', name: '原生工具两轮闭环' },
           { id: 'structured', name: '结构化 JSON Schema' },
-          { id: 'vision', name: '图片识别（红色测试图）' },
+          { id: 'vision', name: '图片识别（双色盲测图）' },
           { id: 'reasoning', name: '推理参数与思考输出' },
           { id: 'cache', name: 'Prompt Cache 命中证据（两次请求）' }
         ]

@@ -287,6 +287,98 @@ export function computeInitialNextRun(
   fail('不支持的触发类型')
 }
 
+function prevCalendarDay(year: number, month: number, day: number): { year: number; month: number; day: number } {
+  if (day > 1) return { year, month, day: day - 1 }
+  if (month > 1) return { year, month: month - 1, day: daysInMonth(year, month - 1) }
+  return { year: year - 1, month: 12, day: 31 }
+}
+
+function compareDateOnly(
+  a: { year: number; month: number; day: number },
+  b: { year: number; month: number; day: number }
+): number {
+  return (a.year - b.year) || (a.month - b.month) || (a.day - b.day)
+}
+
+const MAX_CRON_SEARCH_DAYS = 366 * 5
+
+function recentCronTimes(
+  expr: string,
+  tz: string,
+  firstDueMs: number,
+  nowMs: number,
+  limit: number
+): number[] {
+  const validTz = assertValidTimeZone(tz)
+  const spec = parseCron(expr)
+  const sortedHours = [...spec.hours].sort((a, b) => a - b)
+  const sortedMinutes = [...spec.minutes].sort((a, b) => a - b)
+  const endWall = zonedParts(nowMs, validTz)
+  const startWall = zonedParts(firstDueMs, validTz)
+  const startDay = { year: startWall.year, month: startWall.month, day: startWall.day }
+
+  // Walk backward from endWall's local day (plus 1 day buffer for any extreme offset edge)
+  // down to startDay, stopping as soon as `limit` distinct firing times in [firstDueMs, nowMs] are found.
+  const collected: number[] = []
+  const seenUtc = new Set<number>()
+  let cur = { year: endWall.year, month: endWall.month, day: endWall.day }
+  const maxDays = MAX_CRON_SEARCH_DAYS * Math.max(1, limit)
+  let searchedDays = 0
+  let reachedStart = false
+
+  while (searchedDays < maxDays) {
+    if (compareDateOnly(cur, startDay) < 0) {
+      reachedStart = true
+      break
+    }
+    searchedDays++
+    const noonGuess = Date.UTC(cur.year, cur.month - 1, cur.day, 12, 0, 0, 0)
+    const dow = new Date(noonGuess).getUTCDay()
+    if (matchesDay(spec, cur.month, cur.day, dow)) {
+      for (let hi = sortedHours.length - 1; hi >= 0; hi--) {
+        const hour = sortedHours[hi]
+        // Prune whole hour if even its earliest minute is strictly after nowMs
+        if (compareDateOnly(cur, endWall) === 0) {
+          const earliestInHour = resolveLocalWallTime(
+            { year: cur.year, month: cur.month, day: cur.day, hour, minute: sortedMinutes[0] },
+            validTz
+          ).utcMs
+          if (earliestInHour > nowMs) continue
+        }
+        for (let mi = sortedMinutes.length - 1; mi >= 0; mi--) {
+          const minute = sortedMinutes[mi]
+          const resolvedMs = resolveLocalWallTime(
+            { year: cur.year, month: cur.month, day: cur.day, hour, minute },
+            validTz
+          ).utcMs
+          if (resolvedMs > nowMs) continue
+          if (resolvedMs < firstDueMs) continue
+          if (seenUtc.has(resolvedMs)) continue
+          seenUtc.add(resolvedMs)
+          collected.push(resolvedMs)
+          if (collected.length >= limit) break
+        }
+        if (collected.length >= limit) break
+      }
+      if (collected.length >= limit) break
+    }
+    if (compareDateOnly(cur, startDay) === 0) {
+      reachedStart = true
+      break
+    }
+    cur = prevCalendarDay(cur.year, cur.month, cur.day)
+  }
+
+  if (collected.length < limit && !reachedStart) {
+    fail('Cron 补跑窗口超出安全计算边界，无法确认最近应补跑时间')
+  }
+  if (reachedStart && collected.length < limit && !seenUtc.has(firstDueMs) && firstDueMs <= nowMs) {
+    collected.push(firstDueMs)
+  }
+  collected.sort((a, b) => a - b)
+  return collected.slice(-limit)
+}
+
 export function advanceScheduleTimes(params: {
   triggerKind: 'once' | 'cron' | 'interval' | 'condition' | 'event'
   triggerConfig: Record<string, any>
@@ -310,56 +402,60 @@ export function advanceScheduleTimes(params: {
     return { plannedTimes: [new Date(firstDueMs).toISOString()], nextRunAt: null }
   }
 
-  const dueList: number[] = [firstDueMs]
-  let cursor = firstDueMs
-  const stepNext = (after: number): number => {
-    if (triggerKind === 'cron') {
-      return nextCronTime(String(triggerConfig.cron), timezone, after).utcMs
-    }
-    const intervalMs = Math.max(10_000, Number(triggerConfig.intervalMs) || 60_000)
-    return after + intervalMs
-  }
-
   // For interval with intervalMode='after_complete', only fire once and wait until completion to set nextRunAt
   if (triggerKind === 'interval' && triggerConfig.intervalMode === 'after_complete') {
     return { plannedTimes: [new Date(firstDueMs).toISOString()], nextRunAt: null }
   }
 
-  let guard = 0
-  while (guard++ < 500) {
-    const following = stepNext(cursor)
-    if (following <= nowMs) {
-      dueList.push(following)
-      cursor = following
-    } else {
-      cursor = following
-      break
+  if (triggerKind === 'cron') {
+    const expr = typeof triggerConfig.cron === 'string' ? triggerConfig.cron : ''
+    if (!expr.trim()) fail('周期任务缺少 Cron 表达式')
+    const nextRunMs = nextCronTime(expr, timezone, nowMs).utcMs
+    const nextRunIso = new Date(nextRunMs).toISOString()
+
+    if (misfirePolicy === 'skip') {
+      if (nowMs - firstDueMs > 60_000) return { plannedTimes: [], nextRunAt: nextRunIso }
+      const secondDueMs = nextCronTime(expr, timezone, firstDueMs).utcMs
+      if (secondDueMs <= nowMs) return { plannedTimes: [], nextRunAt: nextRunIso }
+      return { plannedTimes: [new Date(firstDueMs).toISOString()], nextRunAt: nextRunIso }
     }
-  }
-  // If guard exhausted on huge outage, jump directly past nowMs
-  if (cursor <= nowMs) {
-    if (triggerKind === 'cron') cursor = nextCronTime(String(triggerConfig.cron), timezone, nowMs).utcMs
-    else {
-      const intervalMs = Math.max(10_000, Number(triggerConfig.intervalMs) || 60_000)
-      cursor = nowMs + intervalMs
+
+    const need = misfirePolicy === 'coalesce' ? 1 : cap
+    const recent = recentCronTimes(expr, timezone, firstDueMs, nowMs, need)
+    return {
+      plannedTimes: recent.map(ms => new Date(ms).toISOString()),
+      nextRunAt: nextRunIso
     }
   }
 
-  const nextRunIso = new Date(cursor).toISOString()
-  if (dueList.length === 1) {
-    const late = nowMs - dueList[0] > 60_000
+  // Fixed interval / condition: O(1) calculation preserving the original anchor phase
+  const rawInterval = Number(triggerConfig.intervalMs)
+  const intervalMs = Number.isFinite(rawInterval) && rawInterval > 0 ? Math.max(10_000, rawInterval) : 60_000
+  const lastStep = Math.floor((nowMs - firstDueMs) / intervalMs)
+  const nextRunMs = firstDueMs + (lastStep + 1) * intervalMs
+  const nextRunIso = new Date(nextRunMs).toISOString()
+
+  if (lastStep === 0) {
+    const late = nowMs - firstDueMs > 60_000
     if (late && misfirePolicy === 'skip') return { plannedTimes: [], nextRunAt: nextRunIso }
-    return { plannedTimes: [new Date(dueList[0]).toISOString()], nextRunAt: nextRunIso }
+    return { plannedTimes: [new Date(firstDueMs).toISOString()], nextRunAt: nextRunIso }
   }
+
   if (misfirePolicy === 'skip') {
     return { plannedTimes: [], nextRunAt: nextRunIso }
   }
   if (misfirePolicy === 'coalesce') {
-    return { plannedTimes: [new Date(dueList.at(-1)!).toISOString()], nextRunAt: nextRunIso }
+    return { plannedTimes: [new Date(firstDueMs + lastStep * intervalMs).toISOString()], nextRunAt: nextRunIso }
   }
-  // Limited catch_up: at most `cap` most recent due instances, never unbounded burst
+  // Limited catch_up: at most `cap` most recent due instances in chronological order
+  const count = Math.min(cap, lastStep + 1)
+  const startStep = lastStep - count + 1
+  const plannedTimes: string[] = []
+  for (let k = startStep; k <= lastStep; k++) {
+    plannedTimes.push(new Date(firstDueMs + k * intervalMs).toISOString())
+  }
   return {
-    plannedTimes: dueList.slice(-cap).map(ms => new Date(ms).toISOString()),
+    plannedTimes,
     nextRunAt: nextRunIso
   }
 }

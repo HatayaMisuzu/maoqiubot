@@ -29,6 +29,61 @@ export const builtinCheckers = [
   { id: 'bot_online', name: '工作 Bot 在线状态检查', description: '检查指定工作 Bot 是否处于在线可用状态' }
 ] as const
 
+export const GITHUB_OFFICIAL_API_ORIGIN = 'https://api.github.com'
+export const GITHUB_CREDENTIAL_ENV = 'MAOQIU_MCP_KEY_GITHUB'
+const GITHUB_ALLOWED_KINDS = new Set(['issues', 'releases', 'runs'])
+const GITHUB_ALLOWED_ARG_KEYS = new Set(['repo', 'kind'])
+
+export type GithubHttpResponse = {
+  status: number
+  location?: string
+  type?: string
+  etag?: string
+  bytes: Buffer
+  url?: string
+}
+
+export type GithubHttpTransport = (
+  url: string,
+  options: {
+    network: 'api'
+    signal: AbortSignal
+    timeoutMs: number
+    maxBytes: number
+    redirects: 0
+    headers: Record<string, string>
+  }
+) => Promise<GithubHttpResponse>
+
+export function validateConditionCheckerArgs(
+  checkerId: string,
+  args: Record<string, unknown>
+): { ok: true; repo?: string; kind?: 'issues' | 'releases' | 'runs' } | { ok: false; error: string } {
+  if (checkerId !== 'github_events') return { ok: true }
+  const disallowedKeys = Object.keys(args).filter(k => !GITHUB_ALLOWED_ARG_KEYS.has(k))
+  if (disallowedKeys.length) {
+    return {
+      ok: false,
+      error: `GitHub 条件检查仅允许官方 API（${GITHUB_OFFICIAL_API_ORIGIN}）与专用凭据（${GITHUB_CREDENTIAL_ENV}），拒绝未获准参数：${disallowedKeys.join(', ')}`
+    }
+  }
+  const repo = typeof args.repo === 'string' ? args.repo.trim() : ''
+  const parts = repo.split('/')
+  if (
+    repo.length > 200 ||
+    parts.length !== 2 ||
+    !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(repo) ||
+    parts[0] === '.' || parts[0] === '..' || parts[1] === '.' || parts[1] === '..'
+  ) {
+    return { ok: false, error: '无效 GitHub 仓库名，须为合法 owner/repo' }
+  }
+  const rawKind = args.kind === undefined ? 'issues' : args.kind
+  if (typeof rawKind !== 'string' || !GITHUB_ALLOWED_KINDS.has(rawKind)) {
+    return { ok: false, error: '无效 GitHub 事件类型，仅支持 issues、releases、runs' }
+  }
+  return { ok: true, repo, kind: rawKind as 'issues' | 'releases' | 'runs' }
+}
+
 const githubEtagCache = new Map<string, { etag: string; digest: string; summary: string; evidence: unknown }>()
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.cache', '.next', 'target', '__pycache__'])
 
@@ -80,8 +135,9 @@ export async function runConditionChecker(params: {
   threadId: string
   plugins?: PluginHost
   signal?: AbortSignal
+  httpTransport?: GithubHttpTransport
 }): Promise<ConditionCheckResult> {
-  const { db, dir, checkerId, args, projectId, threadId, plugins, signal } = params
+  const { db, dir, checkerId, args, projectId, threadId, plugins, signal, httpTransport } = params
 
   if (checkerId.startsWith('plugin:')) {
     const checker = plugins?.conditionChecker?.(checkerId)
@@ -166,41 +222,74 @@ export async function runConditionChecker(params: {
   }
 
   if (checkerId === 'github_events') {
-    const repo = typeof args.repo === 'string' ? args.repo.trim() : ''
-    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(repo)) {
-      return { matched: false, summary: '请提供有效的 GitHub 仓库 owner/repo', digest: 'invalid', error: '无效 GitHub 仓库名' }
+    const validated = validateConditionCheckerArgs('github_events', args)
+    if (!validated.ok) {
+      return {
+        matched: false,
+        summary: 'GitHub 条件检查配置无效或包含未获准参数',
+        digest: 'invalid',
+        unavailable: true,
+        error: validated.error
+      }
     }
-    const kind = ['issues', 'releases', 'runs'].includes(String(args.kind ?? 'issues')) ? String(args.kind ?? 'issues') : 'issues'
-    const apiBase = typeof args.apiBase === 'string' && args.apiBase.trim() ? args.apiBase.trim().replace(/\/+$/, '') : 'https://api.github.com'
-    const endpoint = kind === 'releases'
-      ? `${apiBase}/repos/${repo}/releases?per_page=5`
+    const repo = validated.repo!
+    const kind = validated.kind!
+    const endpointPath = kind === 'releases'
+      ? `/repos/${repo}/releases?per_page=5`
       : kind === 'runs'
-        ? `${apiBase}/repos/${repo}/actions/runs?per_page=5`
-        : `${apiBase}/repos/${repo}/issues?state=open&sort=updated&per_page=5`
+        ? `/repos/${repo}/actions/runs?per_page=5`
+        : `/repos/${repo}/issues?state=open&sort=updated&per_page=5`
+    const parsedEndpoint = new URL(endpointPath, GITHUB_OFFICIAL_API_ORIGIN)
+    if (
+      parsedEndpoint.origin !== GITHUB_OFFICIAL_API_ORIGIN ||
+      parsedEndpoint.protocol !== 'https:' ||
+      parsedEndpoint.hostname !== 'api.github.com' ||
+      parsedEndpoint.port !== '' ||
+      parsedEndpoint.username !== '' ||
+      parsedEndpoint.password !== '' ||
+      !parsedEndpoint.pathname.startsWith(`/repos/${repo}/`)
+    ) {
+      return {
+        matched: false,
+        summary: 'GitHub 目标地址未通过官方端点边界校验',
+        digest: 'invalid',
+        unavailable: true,
+        error: `仅允许请求官方 GitHub API 端点（${GITHUB_OFFICIAL_API_ORIGIN}）`
+      }
+    }
+    const endpoint = parsedEndpoint.href
     const cacheKey = `${repo}:${kind}:${endpoint}`
     const cached = githubEtagCache.get(cacheKey)
-    const tokenEnv = typeof args.keyEnv === 'string' && args.keyEnv.trim() ? args.keyEnv.trim() : 'MAOQIU_MCP_KEY_GITHUB'
-    const token = process.env[tokenEnv]?.trim()
+    const token = process.env[GITHUB_CREDENTIAL_ENV]?.trim()
     const headers: Record<string, string> = {
       accept: 'application/vnd.github+json',
       'user-agent': 'xiaomaoqiu-workbench'
     }
     if (token) headers.authorization = `Bearer ${token}`
     if (cached?.etag) headers['if-none-match'] = cached.etag
-    const networkMode = args.allowLanFixture === true ? 'lan' : 'api'
+    const transport: GithubHttpTransport = httpTransport ?? ((url, options) => readHttp(url, options))
     try {
-      const res = await readHttp(endpoint, {
-        network: networkMode,
+      const res = await transport(endpoint, {
+        network: 'api',
         signal: signal ?? AbortSignal.timeout(10_000),
         timeoutMs: 10_000,
         maxBytes: 512 * 1024,
+        redirects: 0,
         headers
       })
       if (res.status === 304 && cached) {
         return { matched: false, summary: `GitHub ${repo} (${kind}) 无新变化 (304 ETag)`, evidence: cached.evidence, digest: cached.digest }
       }
+      if (res.status >= 300 && res.status < 400) {
+        return {
+          matched: false,
+          summary: `GitHub ${repo} 返回重定向（HTTP ${res.status}），已拒绝跟随`,
+          digest: 'redirect_blocked',
+          error: `GitHub API 尝试重定向（HTTP ${res.status}），已拒绝以保护凭据`
+        }
+      }
       if (res.status === 401 || res.status === 403) {
-        return { matched: false, summary: `GitHub ${repo} 需要配置只读访问令牌（${tokenEnv}）`, digest: 'auth_required', error: `GitHub 返回 HTTP ${res.status}` }
+        return { matched: false, summary: `GitHub ${repo} 需要配置只读访问令牌（${GITHUB_CREDENTIAL_ENV}）`, digest: 'auth_required', error: `GitHub 返回 HTTP ${res.status}` }
       }
       if (res.status !== 200) {
         return { matched: false, summary: `GitHub 查询返回 HTTP ${res.status}`, digest: 'http_error', error: `HTTP ${res.status}` }
@@ -224,7 +313,9 @@ export async function runConditionChecker(params: {
       }
       return { matched: items.length > 0, summary, evidence, digest }
     } catch (e) {
-      return { matched: false, summary: `GitHub ${repo} 轮询失败`, digest: 'error', error: (e as Error).message || '网络请求失败' }
+      const rawMsg = (e as Error).message || '网络请求失败'
+      const safeError = token ? rawMsg.split(token).join('[REDACTED]') : rawMsg
+      return { matched: false, summary: `GitHub ${repo} 轮询失败`, digest: 'error', error: safeError }
     }
   }
 

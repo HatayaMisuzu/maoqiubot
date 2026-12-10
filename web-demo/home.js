@@ -1058,7 +1058,7 @@ export const home = actions => {
       link.download = `maoqiu-home-${personal ? 'personal' : pid.slice(0, 8)}.json`;
       link.click();
       setTimeout(() => URL.revokeObjectURL(href), 3000);
-      notice('已导出可读资料包（不含任何凭据或令牌）。');
+      notice('已导出空间分享索引（JSON，不含附件本体与凭据；完整灾难恢复请使用独立备份）。');
     };
 
     const manage = () => display('空间设置', el('div', 'settings-list',
@@ -1067,7 +1067,7 @@ export const home = actions => {
       btn('新建页面', () => editor.page(space, null, manage), 'settings-row', 'plus'),
       btn('管理集合', () => editor.collections(space, manage), 'settings-row', 'folder'),
       btn('管理模块', () => editor.modules(space, manage), 'settings-row', 'layers'),
-      btn('导出空间资料（JSON）', exportArchive, 'settings-row', 'file'),
+      btn('导出空间分享索引（JSON，不含附件本体）', exportArchive, 'settings-row', 'file'),
       space.revision > 1 ? btn('恢复布局', () => editor.restore(space, manage), 'settings-row', 'task') : null
     ));
 

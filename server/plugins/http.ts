@@ -216,7 +216,8 @@ export async function readHttp(value:string,options:Options){
       const addresses=await proxyAddresses(url,options.network,signal,proxy)
       const result=await once(url,addresses,options,signal,proxy)
       if(![301,302,303,307,308].includes(result.status)||!result.location)return {...result,url:url.href}
-      if(hop>=(options.redirects??0)||options.method&&options.method!=='GET'||options.headers?.authorization)
+      if(hop>=(options.redirects??0)||options.method&&options.method!=='GET'||
+        Object.keys(options.headers??{}).some(k=>k.toLowerCase()==='authorization'))
         fail('网络目标尝试重定向，请核对地址',502)
       url=networkUrl(new URL(result.location,url).href,options.network)
       await options.beforeRedirect?.(url,signal)

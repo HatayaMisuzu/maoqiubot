@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { basename, isAbsolute, join, relative, sep } from 'node:path'
 import type { DB, Principal } from './common.ts'
 import { fail, now, one, parse, projectAccess, rows } from './common.ts'
 import { sharedRecordSql } from './visibility.ts'
@@ -12,8 +12,10 @@ export type HomeExportOptions = {
 }
 
 /**
- * Produce a portable, human- and machine-readable JSON export of authorized MaoQiu Home assets.
+ * Produce a portable, human- and machine-readable JSON sharing/handoff index of authorized MaoQiu Home assets.
  * Strictly enforces ACL boundaries and NEVER exports credentials, tokens, grants, private bot sessions, or *.local.json files.
+ * NOTE: Contains attachment metadata and SHA-256 hashes only (NOT attachment binary blobs); it is NOT a standalone
+ * disaster-recovery backup. Use the independent backup command (`npm run backup` / `MaoQiu.exe backup`) for full backup/restore.
  */
 export function exportHomeArchive(db: DB, dataDir: string, p: Principal, opts: HomeExportOptions = {}) {
   const projectId = opts.projectId?.trim() || null
@@ -104,21 +106,36 @@ export function exportHomeArchive(db: DB, dataDir: string, p: Principal, opts: H
       }
     })
 
+  const attachmentsRoot = join(dataDir, 'attachments')
+  const attachmentsRootReal = existsSync(attachmentsRoot) ? realpathSync(attachmentsRoot) : null
   const attachments = rows(db, 'SELECT * FROM attachments ORDER BY created_at ASC, id ASC')
     .filter(a => canExportAcl(parse(a.acl)))
     .map(a => {
       const aclObj = parse(a.acl) as { projects: string[]; endpoints: string[] }
-      const filePath = join(dataDir, 'attachments', String(a.id))
-      const presentOnDisk = existsSync(filePath)
-      const sha256 = presentOnDisk ? createHash('sha256').update(readFileSync(filePath)).digest('hex') : null
+      const attId = String(a.id)
+      const safeId = basename(attId) === attId && /^[a-zA-Z0-9_-]+$/.test(attId)
+      const filePath = safeId ? join(attachmentsRoot, attId) : ''
+      let presentOnDisk = false
+      let sha256: string | null = null
+      if (safeId && attachmentsRootReal && existsSync(filePath)) {
+        const lst = lstatSync(filePath)
+        if (!lst.isSymbolicLink() && lst.isFile()) {
+          const rel = relative(attachmentsRootReal, realpathSync(filePath))
+          if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+            presentOnDisk = true
+            sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex')
+          }
+        }
+      }
       return {
-        id: String(a.id),
+        id: attId,
         name: String(a.name),
         contentType: String(a.mime),
         size: Number(a.bytes),
         createdAt: String(a.created_at),
         presentOnDisk,
         sha256,
+        blobIncluded: false,
         projectIds: aclObj.projects.filter(pid => p.owner || allowedSet.has(pid))
       }
     })
@@ -209,10 +226,14 @@ export function exportHomeArchive(db: DB, dataDir: string, p: Principal, opts: H
 
   return {
     format: 'maoqiu-home-export',
+    exportKind: 'space_share_index',
     version: 1,
     exportedAt: now(),
     scope: projectId ? `project:${projectId}` : scope,
     excludedSecrets: true,
+    includesAttachmentBlobs: false,
+    disasterRecoveryCapable: false,
+    notice: '此导出为空间分享与移交索引（JSON），仅含附件元数据与 SHA-256 摘要，不含附件本体文件，不能单独用于完整灾难恢复；完整灾难恢复请使用独立备份命令（npm run backup / MaoQiu.exe backup）。',
     counts: {
       projects: projects.length,
       spaces: spaces.length,

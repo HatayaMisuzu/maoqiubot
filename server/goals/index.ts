@@ -2124,20 +2124,36 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       })
     }
     // Auto-pause goals stuck waiting on an unresponsive dependency or approval beyond maxWaitMs.
-    const waiting = db.prepare(`
-      SELECT * FROM goals WHERE status IN ('waiting_dependency','waiting_approval') LIMIT 20
-    `).all().map(hydrateGoal)
+    // Filter by actual expiration deadline and order deterministically by earliest expiry so
+    // unexpired waiting goals can never starve expired ones behind the batch limit.
     const nowMs = clock()
+    const waiting = db.prepare(`
+      SELECT * FROM goals
+      WHERE status IN ('waiting_dependency','waiting_approval')
+        AND COALESCE(CAST(json_extract(budgetConfig, '$.maxWaitMs') AS REAL), 86400000.0) > 0
+        AND unixepoch(COALESCE(NULLIF(json_extract(waitingDependency, '$.since'), ''), updatedAt), 'subsec') IS NOT NULL
+        AND (
+          unixepoch(COALESCE(NULLIF(json_extract(waitingDependency, '$.since'), ''), updatedAt), 'subsec') * 1000.0
+          + COALESCE(CAST(json_extract(budgetConfig, '$.maxWaitMs') AS REAL), 86400000.0)
+        ) <= ?
+      ORDER BY (
+          unixepoch(COALESCE(NULLIF(json_extract(waitingDependency, '$.since'), ''), updatedAt), 'subsec') * 1000.0
+          + COALESCE(CAST(json_extract(budgetConfig, '$.maxWaitMs') AS REAL), 86400000.0)
+        ) ASC, rowid ASC
+      LIMIT 20
+    `).all(nowMs).map(hydrateGoal)
     for (const goal of waiting) {
       const maxWaitMs = Number(goal.budgetConfig?.maxWaitMs ?? 24 * 60 * 60_000)
       if (!Number.isFinite(maxWaitMs) || maxWaitMs <= 0) continue
-      const sinceIso = goal.waitingDependency?.since ?? goal.updatedAt
+      const sinceIso = goal.waitingDependency?.since || goal.updatedAt
       const sinceMs = Date.parse(String(sinceIso || ''))
       if (!Number.isFinite(sinceMs) || nowMs - sinceMs < maxWaitMs) continue
       const reason = `等待依赖或审批超过 ${Math.round(maxWaitMs / 60_000)} 分钟，已自动暂停并保留当前检查点，可随时恢复。`
       inTransaction(db, () => {
-        db.prepare("UPDATE goals SET status='paused', pauseReason=?, updatedAt=? WHERE id=? AND status IN ('waiting_dependency','waiting_approval')")
-          .run(reason, nowIso, goal.id)
+        const updated = db.prepare(
+          "UPDATE goals SET status='paused', pauseReason=?, updatedAt=? WHERE id=? AND revision=? AND status IN ('waiting_dependency','waiting_approval')"
+        ).run(reason, nowIso, goal.id, goal.revision)
+        if (!updated.changes) return
         if (goal.originThreadId && goal.notifyPolicy !== 'silent') {
           message(db, goal.originThreadId, 'assistant', 'goal_update', `持续目标「${goal.title}」已自动暂停：${reason}`, {
             goalId: goal.id, status: 'paused', autoPaused: true

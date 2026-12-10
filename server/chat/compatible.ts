@@ -1,7 +1,9 @@
+import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { deflateSync } from 'node:zlib'
 import { fail } from '../db/primitives.ts'
 import { normalizeUsage } from '../context/budget.ts'
-import { modelConfigFingerprint, type ModelProbeEvidence } from './model-compat.ts'
+import { modelConfigFingerprint, VISION_PROBE_VERSION, type ModelProbeEvidence } from './model-compat.ts'
 import type { ModelConfig } from './model-settings.ts'
 import type { ChatProvider, Generation } from './provider.ts'
 import { webResearchInstruction } from './provider.ts'
@@ -12,9 +14,105 @@ const goalSchema = JSON.parse(readFileSync(new URL('./goal-decision.json', impor
 const maxOutputBytes = 2 * 1024 * 1024
 type Settings = { model: ModelConfig; apiKey?: string; secretHeaders?: Record<string, string> }
 
-// 2x2 solid red PNG (RGB 255,0,0) for verifiable vision capability probes.
-const PROBE_RED_PNG_BASE64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP8z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=='
+export const VISION_PROBE_COLORS = {
+  RED: [220, 30, 30],
+  GREEN: [30, 180, 50],
+  BLUE: [30, 80, 220],
+  YELLOW: [235, 210, 30]
+} as const
+export type VisionProbeColor = keyof typeof VISION_PROBE_COLORS
+const VISION_COLOR_NAMES: readonly VisionProbeColor[] = ['BLUE', 'GREEN', 'RED', 'YELLOW']
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256)
+  for (let i = 0; i < 256; i++) {
+    let c = i
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+    table[i] = c >>> 0
+  }
+  return table
+})()
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff
+  for (let i = 0; i < buf.length; i++) c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
+  return (c ^ 0xffffffff) >>> 0
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, 'ascii')
+  const lenBuf = Buffer.alloc(4)
+  lenBuf.writeUInt32BE(data.length, 0)
+  const crcBuf = Buffer.alloc(4)
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0)
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf])
+}
+
+export function renderSplitColorPngBase64(left: VisionProbeColor, right: VisionProbeColor, size = 32): string {
+  const half = Math.floor(size / 2)
+  const [lr, lg, lb] = VISION_PROBE_COLORS[left]
+  const [rr, rg, rb] = VISION_PROBE_COLORS[right]
+  const rowBytes = 1 + size * 3
+  const raw = Buffer.alloc(size * rowBytes)
+  for (let y = 0; y < size; y++) {
+    const rowOff = y * rowBytes
+    raw[rowOff] = 0 // PNG filter type 0 (None)
+    for (let x = 0; x < size; x++) {
+      const p = rowOff + 1 + x * 3
+      if (x < half) {
+        raw[p] = lr; raw[p + 1] = lg; raw[p + 2] = lb
+      } else {
+        raw[p] = rr; raw[p + 1] = rg; raw[p + 2] = rb
+      }
+    }
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(size, 0)
+  ihdr.writeUInt32BE(size, 4)
+  ihdr[8] = 8 // bit depth
+  ihdr[9] = 2 // color type: Truecolor RGB
+  ihdr[10] = 0
+  ihdr[11] = 0
+  ihdr[12] = 0
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]).toString('base64')
+}
+
+export function selectVisionProbeCases(seed: string): [{ left: VisionProbeColor; right: VisionProbeColor }, { left: VisionProbeColor; right: VisionProbeColor }] {
+  const h = createHash('sha256').update(String(seed)).digest()
+  const idxA = h[0] % VISION_COLOR_NAMES.length
+  const left1 = VISION_COLOR_NAMES[idxA]
+  const right1 = VISION_COLOR_NAMES[(idxA + 1 + (h[1] % 3)) % VISION_COLOR_NAMES.length]
+  const left2 = VISION_COLOR_NAMES[(idxA + 1 + (h[2] % 3)) % VISION_COLOR_NAMES.length]
+  const right2Candidates = VISION_COLOR_NAMES.filter(c => c !== left2 && c !== right1)
+  const right2 = right2Candidates[h[3] % right2Candidates.length]
+  return [
+    { left: left1, right: right1 },
+    { left: left2, right: right2 }
+  ]
+}
+
+export function parseVisionProbeReply(text: string): { left: VisionProbeColor; right: VisionProbeColor } | null {
+  const trimmed = String(text ?? '').trim()
+  if (!trimmed) return null
+  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed)
+  const candidate = (fenceMatch ? fenceMatch[1] : trimmed).trim()
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(candidate)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const record = parsed as Record<string, unknown>
+  const keys = Object.keys(record)
+  if (keys.length !== 2 || !keys.includes('left') || !keys.includes('right')) return null
+  if (typeof record.left !== 'string' || typeof record.right !== 'string') return null
+  const left = record.left.trim().toUpperCase() as VisionProbeColor
+  const right = record.right.trim().toUpperCase() as VisionProbeColor
+  if (!VISION_COLOR_NAMES.includes(left) || !VISION_COLOR_NAMES.includes(right)) return null
+  return { left, right }
+}
 
 function parseJson(text: string) {
   try {
@@ -668,7 +766,8 @@ export async function probeCapability(
   meter?: {
     begin: () => unknown
     finish: (receipt: unknown, usage: unknown, error?: unknown) => void
-  }
+  },
+  probeOptions?: { seed?: string }
 ) {
   const model = config.model
   const cap = String(capability)
@@ -816,26 +915,75 @@ export async function probeCapability(
     return { ok, capability: cap, status, detail, reasoningObserved, model: model.model, reportedModel, usage: probeUsage, testedAt, evidence }
   }
 
+  if (cap === 'vision') {
+    const seed = probeOptions?.seed ?? randomBytes(12).toString('hex')
+    const cases = selectVisionProbeCases(seed)
+    const visionSystem =
+      'You are answering a vision capability verification check. Inspect the attached image, which is split vertically into a left half and a right half, each filled with a solid primary color chosen from {BLUE, GREEN, RED, YELLOW}. Reply ONLY with a JSON object of the exact shape {"left":"<COLOR>","right":"<COLOR>"} using uppercase color names from that set, with no extra keys or text.'
+    const visionUser =
+      'Identify the solid color of the left half and the right half of the attached image. Output strictly JSON: {"left":"...","right":"..."}.'
+
+    let passedRounds = 0
+    let lastRes: Awaited<ReturnType<typeof send>> | null = null
+    let failureReason = ''
+    for (let i = 0; i < cases.length; i++) {
+      const target = cases[i]
+      const data = renderSplitColorPngBase64(target.left, target.right)
+      const roundRes = await send({
+        system: visionSystem,
+        user: visionUser,
+        images: [{ id: `probe-${i + 1}`, name: `sample-${i + 1}.png`, contentType: 'image/png', data }],
+        tools: [],
+        exchanges: [],
+        stream: false
+      })
+      lastRes = roundRes
+      const parsed = parseVisionProbeReply(roundRes.text ?? '')
+      if (!parsed) {
+        failureReason = `第 ${i + 1} 轮响应不符合严格 JSON 格式 {"left":"<COLOR>","right":"<COLOR>"}`
+        break
+      }
+      if (parsed.left !== target.left || parsed.right !== target.right) {
+        failureReason = `第 ${i + 1} 轮图像识别结果与实际合成图样不符（未通过双色盲测）`
+        break
+      }
+      passedRounds++
+    }
+    const ok = passedRounds === cases.length
+    const status: ModelProbeEvidence['status'] = ok ? 'pass' : 'fail'
+    const detail = ok
+      ? `已验证图片识别（通过 ${cases.length}/${cases.length} 轮双色盲测）`
+      : failureReason || '模型未通过双色视觉盲测'
+    const reportedModel = typeof lastRes?.reportedModel === 'string' ? lastRes.reportedModel.slice(0, 160) : null
+    const probeUsage = summarizeProbeUsage(lastRes?.usage, model.protocol)
+    const evidence: ModelProbeEvidence = {
+      capability: cap,
+      status,
+      ok,
+      testedAt,
+      model: model.model,
+      configFingerprint: fingerprint,
+      probeVersion: VISION_PROBE_VERSION,
+      reportedModel,
+      detail,
+      ...(probeUsage ? { usage: probeUsage } : {})
+    }
+    return { ok, capability: cap, status, detail, model: model.model, reportedModel, usage: probeUsage, testedAt, evidence }
+  }
+
   const tool = {
     name: 'probe_echo',
     description: 'Echo a fixed value',
     parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] }
   }
-  const images =
-    cap === 'vision'
-      ? [{ id: 'probe', name: 'red-square.png', contentType: 'image/png', data: PROBE_RED_PNG_BASE64 }]
-      : []
   const structured =
     cap === 'structured'
       ? { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false }
       : undefined
   const input = {
-    system:
-      cap === 'vision'
-        ? 'This is a vision capability probe. Identify the dominant solid color of the attached image and reply with the single English word RED.'
-        : 'This is a capability probe. Reply with OK. If given a function, first call it with value OK. If given a schema, use value OK.',
-    user: cap === 'vision' ? 'What color is this image? Reply with RED.' : 'Reply with OK.',
-    images,
+    system: 'This is a capability probe. Reply with OK. If given a function, first call it with value OK. If given a schema, use value OK.',
+    user: 'Reply with OK.',
+    images: [],
     tools: cap === 'tools' ? [tool] : [],
     exchanges: [],
     stream: cap === 'stream',
@@ -863,10 +1011,6 @@ export async function probeCapability(
     ok = parsedOk
     status = ok ? 'pass' : 'fail'
     detail = ok ? '已验证 JSON Schema 结构化输出' : '响应不符合预期 JSON Schema {"value":"OK"}'
-  } else if (cap === 'vision') {
-    ok = Boolean(first.text && /\b(?:red|crimson|scarlet)\b|红/i.test(first.text))
-    status = ok ? 'pass' : 'fail'
-    detail = ok ? '已验证图片识别（正确识别红色测试图）' : '模型未正确识别测试图片颜色（红色）'
   } else if (cap === 'tools') {
     const call = first.call
     let parsedVal: unknown
