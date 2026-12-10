@@ -95,7 +95,27 @@ const toolLabels = {
   deliverable_update: '更新交付物版本',
   deliverable_verify: '核验交付物完整性',
   deliverable_list: '查看项目交付物',
-  agent_model_manage: '管理外接 Agent 模型与供应商'
+  agent_model_manage: '管理外接 Agent 模型与供应商',
+  web__search: '联网搜索',
+  web__read: '阅读网页正文',
+  web_archive: '归档网页资料',
+  home_search: '检索毛球之家资料',
+  home_get: '读取毛球之家条目',
+  utility_calculate: '精确计算',
+  utility_clock: '获取当前时间',
+  skill_list: '查看可用 Skill',
+  skill_read: '读取 Skill 指南',
+  document_convert: '转换文档格式',
+  workboard_manage: '管理任务板',
+  model_hub_manage: '管理工作模型资源池',
+  subbot_role_manage: '管理长期岗位',
+  subbot_role_improve: '评估岗位改进',
+  chat_budget_continue: '续行已暂停任务',
+  shared_material_read: '读取分享资料',
+  thread_share: '分享历史上下文',
+  history_search: '检索历史对话',
+  plugin_list: '查看扩展插件列表',
+  plugin_review: '核对插件变更'
 };
 export const humanToolName = name => toolLabels[name] || name;
 

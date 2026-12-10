@@ -23,7 +23,7 @@ import { modelEvidenceTools } from './tools/model-evidence.ts'
 export { chatPolicy, saveChatPolicy, type Core, type DesktopBridge, type ToolServices }
 
 const TOOL_SYNONYM_GROUPS: ReadonlyArray<readonly string[]> = [
-  ['web', 'search', 'internet', 'online', 'url', 'page', 'fetch', 'research', '联网', '搜索', '检索', '网页', '调研', '研究', '查询'],
+  ['web', 'search', 'internet', 'online', 'url', 'page', 'fetch', 'research', 'http', 'https', '联网', '搜索', '检索', '网页', '调研', '研究', '查询', '查一下', '搜一下', '最新', '官网', '新闻', '链接'],
   ['home', 'project', 'space', 'collection', 'record', 'brief', 'note', '项目', '空间', '集合', '记录', '简报', '笔记', '资料', '页面', '条目'],
   ['subbot', 'bot', 'team', 'agent', 'delegate', 'task', 'supervision', '小毛球', '子bot', '团队', '小组', '委派', '派发', '任务', '监督', '协作'],
   ['goal', 'automation', 'schedule', 'cron', 'timer', 'reminder', 'todo', 'daily', 'calculate', '目标', '计划', '定时', '周期', '提醒', '待办', '每日', '每周', '计算'],
@@ -85,7 +85,7 @@ function scoreToolMatch(entry: RegisteredTool<Core>, rawQuery: string, expandedT
 const discoveryTools: Tool[] = [
   define(
     'tool_catalog_search',
-    '按关键词、分类或插件 ID 分页搜索当前主体已获授权且可用的轻量工具目录（支持中英文与同义词，不会暴露未授权工具或插件；找到后请用 tool_schema_read 读取完整参数再调用）。',
+    '按关键词、分类或插件 ID 分页搜索当前主体已获授权且可用的轻量工具目录（支持中英文与同义词，不会暴露未授权工具或插件；命中前几项会自动加入下一轮可直接调用的工具列表，仅当参数缺失或过长时才需再用 tool_schema_read）。',
     { query: 'string', category: 'string', pluginId: 'string', limit: 'integer', offset: 'integer' },
     [],
     {
@@ -125,6 +125,25 @@ const discoveryTools: Tool[] = [
           }
         })
 
+        const autoExposeCount = rawQ ? Math.min(4, page.length) : (page.length <= 3 ? page.length : 0)
+        const discovered = c.discoveredTools
+        const autoExposed: string[] = []
+        const enrichedPage = page.map((item, idx) => {
+          if (idx >= autoExposeCount) return item
+          const entry = filtered[offset + idx]?.entry
+          if (!entry) return item
+          if (discovered) {
+            discovered.delete(entry.name)
+            discovered.add(entry.name)
+            if (discovered.size > 24) discovered.delete(discovered.values().next().value!)
+            autoExposed.push(entry.name)
+          }
+          return {
+            ...item,
+            readyToCall: true
+          }
+        })
+
         const hints: string[] = []
         if (rawQ && /(web|search|internet|research|联网|搜索|检索|网页)/.test(rawQ)) {
           const wd = c.plugins?.webDiagnostics?.()
@@ -132,16 +151,19 @@ const discoveryTools: Tool[] = [
             hints.push(`Web 能力诊断：${wd.searchBlockedReason}${wd.nextAction ? `；建议：${wd.nextAction}` : ''}`)
           }
         }
-        if (page.length === 0) {
-          hints.push('当前查询未匹配到已授权工具；可缩短关键词、去掉过滤条件或留空 query 分页浏览完整已授权目录。')
+        if (autoExposed.length) {
+          hints.push(`已自动将匹配工具（${autoExposed.join(', ')}）加入下一轮可直接调用列表，无需重复搜索目录。`)
+        }
+        if (enrichedPage.length === 0) {
+          hints.push('当前查询未匹配到已授权工具；请勿反复换词搜索，可留空 query 浏览一次目录，或直接用现有已授权工具推进。')
         }
         return {
           totalAuthorized: allEntries.length,
           totalMatched: filtered.length,
           offset,
           limit,
-          hasMore: offset + page.length < filtered.length,
-          items: page,
+          hasMore: offset + enrichedPage.length < filtered.length,
+          items: enrichedPage,
           ...(hints.length ? { hints } : {})
         }
       }

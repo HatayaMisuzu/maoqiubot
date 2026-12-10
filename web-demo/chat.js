@@ -1661,6 +1661,29 @@ export const chat = actions => {
         article.append(tools);
       }
 
+      if (m.kind === 'error' && !m.data?.uncertain && m.data?.replyTo && ctx.isInternalBot && t?.state === 'active' && !(snap.mainChat?.pending || []).length) {
+        const originalUserMsg = visibleMsgs.find(item => item.id === m.data.replyTo && item.role === 'user' && item.kind === 'message');
+        if (originalUserMsg?.text) {
+          article.append(el('div', 'actions',
+            btn('重试发送', async () => {
+              const hasExtra = Boolean(originalUserMsg.refs?.length || originalUserMsg.data?.attachmentIds?.length);
+              if (hasExtra) {
+                const d = currentDraft();
+                d.text = originalUserMsg.text;
+                $('compose').dataset.key = '';
+                drawComposer();
+                $('input')?.focus();
+                notice('已将原消息放回输入框，确认附件或引用后按 Enter 重发。');
+                return;
+              }
+              await api('/threads/' + url(t.id) + '/messages', { text: originalUserMsg.text });
+              forceScrollBottom = true;
+              await actions.refresh();
+            }, 'secondary btn-xs')
+          ));
+        }
+      }
+
       if (comm?.visibility === 'bot_internal' || m.kind === 'tool') {
         const toolSummary = m.kind === 'tool' && m.data?.tool
           ? humanToolName(m.data.tool) + (m.data.ok === false ? ' · 未完成' : m.data.started && m.data.ok === undefined ? ' · 进行中' : ' · 已完成')
@@ -1812,11 +1835,18 @@ export const chat = actions => {
       const startedAt = jobStartedAt.get(job.messageId);
       const elapsedNode = el('small', 'muted activity-elapsed', '已耗时 ' + formatElapsed(Date.now() - startedAt));
       elapsedNode.dataset.startedAt = String(startedAt);
+      const jobToolMsgs = visibleMsgs.filter(item => item.kind === 'tool' && item.data?.replyTo === job.messageId);
+      const latestToolMsg = jobToolMsgs.at(-1);
+      const runningTool = latestToolMsg && latestToolMsg.data?.started && latestToolMsg.data?.ok === undefined ? latestToolMsg : null;
       const stageLabel = job.status === 'queued'
         ? '已入队，等待处理…'
         : previewEvent?.messageId === job.messageId && previewEvent?.text
           ? speakerName + ' 正在输出回复…'
-          : speakerName + ' 正在思考与执行工具…';
+          : runningTool?.data?.tool
+            ? `${speakerName} 正在执行：${humanToolName(runningTool.data.tool)}（第 ${jobToolMsgs.length} 步）…`
+            : jobToolMsgs.length > 0
+              ? `${speakerName} 正在整理结果（已完成 ${jobToolMsgs.length} 步工具）…`
+              : speakerName + ' 正在思考与执行工具…';
       stream.append(el('div', 'pending-card tone-working',
         el('div', 'status-card-head',
           el('div', 'activity-head-main',

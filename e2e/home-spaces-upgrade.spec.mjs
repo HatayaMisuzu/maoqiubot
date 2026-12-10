@@ -105,9 +105,9 @@ test('毛球之家升级 UI：个人空间真实模块、项目知识/来源/Bot
   await expect(page.locator('dialog').getByText('集合条目').first()).toBeVisible();
   await page.locator('dialog').getByRole('button', { name: '关闭' }).last().click();
 
-  // 4. Verify Space Settings menu includes 编辑空间信息 and 导出空间资料（JSON）
+  // 4. Verify Space Settings menu includes 编辑空间信息 and 导出空间分享索引（JSON，不含附件本体）
   await page.getByRole('button', { name: '空间设置' }).click();
   await expect(page.locator('dialog').getByRole('button', { name: '编辑空间信息' })).toBeVisible();
-  await expect(page.locator('dialog').getByRole('button', { name: '导出空间资料（JSON）' })).toBeVisible();
+  await expect(page.locator('dialog').getByRole('button', { name: '导出空间分享索引（JSON，不含附件本体）' })).toBeVisible();
   await page.locator('dialog').getByRole('button', { name: '关闭' }).last().click();
 });

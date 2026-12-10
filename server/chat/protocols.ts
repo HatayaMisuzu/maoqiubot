@@ -9,6 +9,7 @@ export type GenerationRuntimeOptions = {
   omitFields?: readonly string[]
   overrideOutputLimitField?: 'max_completion_tokens' | 'max_tokens'
   disableCacheControl?: boolean
+  cleanToolSchema?: boolean
 }
 type Input = {
   system: string
@@ -285,7 +286,7 @@ function geminiThinkingConfig(model: ModelConfig): Record<string, unknown> | und
 export function generationRequest(model: ModelConfig, i: Input): { path: string; body: Body } {
   const { system, user, images, tools, exchanges, stream, structured, history, cacheKey, runtime } = i
   const cleanHistory = normalizeHistory(history)
-  const cleanSchema = model.compat?.toolSchemaMode === 'clean'
+  const cleanSchema = model.compat?.toolSchemaMode === 'clean' || runtime?.cleanToolSchema === true
   const preparedTools = nativeTools(tools, cleanSchema)
   const exchangeGroups = groupExchanges(exchanges)
   const cacheDisabled = model.cache?.mode === 'disabled' || runtime?.disableCacheControl === true
@@ -639,6 +640,25 @@ export function protocolAnswer(
     }
   }
 
+  function extractCompatText(content: unknown): string {
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return ''
+    let out = ''
+    for (const part of content) {
+      if (typeof part === 'string') out += part
+      else if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+        const t = (part as { type?: unknown }).type
+        if (!t || t === 'text' || t === 'output_text') out += (part as { text: string }).text
+      }
+    }
+    return out
+  }
+
+  function normalizeCompatArguments(raw: unknown): string {
+    if (typeof raw === 'string') return raw.trim() ? raw : '{}'
+    return json(raw ?? {})
+  }
+
   function frame(raw: any) {
     if (raw.error || ['error', 'response.failed', 'response.incomplete'].includes(raw.type)) incomplete()
     if (!stream) {
@@ -654,7 +674,7 @@ export function protocolAnswer(
       const d = choice?.delta
       if (d && typeof d === 'object') {
         captureCompatReasoning(d)
-        if (typeof d.content === 'string') chunk = d.content
+        chunk = extractCompatText(d.content)
         if (Array.isArray(d.tool_calls)) {
           for (const tool of d.tool_calls) {
             const idx = typeof tool?.index === 'number' && Number.isSafeInteger(tool.index) && tool.index >= 0 ? tool.index : 0
@@ -740,17 +760,17 @@ export function protocolAnswer(
         usage = response?.usage
         reportedModel = response?.model
         const msg = choice?.message
-        text = typeof msg?.content === 'string' ? msg.content : ''
+        text = extractCompatText(msg?.content)
         if (msg && typeof msg === 'object') {
           captureCompatReasoning(msg)
           if (Array.isArray(msg.tool_calls)) {
             rawCalls = msg.tool_calls
               .filter((t: any) => t?.function?.name)
-              .map((t: any) => ({
-                id: typeof t.id === 'string' ? t.id : '',
+              .map((t: any, idx: number) => ({
+                id: typeof t.id === 'string' && t.id ? t.id : `call_${idx}_${randomUUID().slice(0, 8)}`,
                 type: typeof t.type === 'string' ? t.type : 'function',
                 name: String(t.function.name),
-                arguments: typeof t.function.arguments === 'string' ? t.function.arguments : json(t.function.arguments ?? {})
+                arguments: normalizeCompatArguments(t.function.arguments)
               }))
           }
           if (rawCalls.length) {
@@ -770,7 +790,11 @@ export function protocolAnswer(
       } else {
         rawCalls = [...compatCalls.entries()]
           .sort(([a], [b]) => a - b)
-          .map(([, entry]) => entry)
+          .map(([, entry], idx) => ({
+            ...entry,
+            id: entry.id || `call_${idx}_${randomUUID().slice(0, 8)}`,
+            arguments: normalizeCompatArguments(entry.arguments)
+          }))
           .filter(entry => entry.name)
         if (rawCalls.length) {
           rawAssistantMessage = {

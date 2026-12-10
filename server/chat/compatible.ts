@@ -114,9 +114,15 @@ export function parseVisionProbeReply(text: string): { left: VisionProbeColor; r
   return { left, right }
 }
 
+function stripJsonFence(text: string): string {
+  const trimmed = String(text ?? '').trim()
+  const match = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed)
+  return match ? match[1].trim() : trimmed
+}
+
 function parseJson(text: string) {
   try {
-    return JSON.parse(text)
+    return JSON.parse(stripJsonFence(text))
   } catch {
     fail('模型响应格式无效', 502)
   }
@@ -184,7 +190,7 @@ function upstreamErrorSummary(detail: string) {
 function classifyUpstreamRejection(
   status: number,
   detail: string
-): { code: string; hint: string; incompatibleField?: 'stream_options' | 'parallel_tool_calls' | 'prompt_cache_key' | 'cache_control' | 'max_completion_tokens' } {
+): { code: string; hint: string; incompatibleField?: 'stream_options' | 'parallel_tool_calls' | 'prompt_cache_key' | 'cache_control' | 'max_completion_tokens' | 'temperature' | 'tool_schema' } {
   const summary = upstreamErrorSummary(detail)
   const hay = (summary || detail).slice(0, 1200)
   if (/stream_options/i.test(hay) && /unknown|unrecognized|unsupported|invalid|extra|not allowed|unexpected|forbidden/i.test(hay)) {
@@ -220,6 +226,20 @@ function classifyUpstreamRejection(
       code: 'unsupported_max_completion_tokens',
       hint: '上游不支持 max_completion_tokens，请将输出预算字段切换为 max_tokens',
       incompatibleField: 'max_completion_tokens'
+    }
+  }
+  if (/\btemperature\b/i.test(hay) && /unknown|unrecognized|unsupported|not supported|not allowed|invalid|only.*default|must be 1|cannot be set/i.test(hay)) {
+    return {
+      code: 'unsupported_temperature',
+      hint: '上游当前模型不支持自定义 temperature 参数，已尝试自动省略',
+      incompatibleField: 'temperature'
+    }
+  }
+  if (/additionalProperties|\$schema|input_schema|parametersJsonSchema/i.test(hay) && /unknown|unrecognized|unsupported|not supported|invalid|not allowed|unexpected|rejected/i.test(hay)) {
+    return {
+      code: 'unsupported_tool_schema',
+      hint: '上游拒绝部分 JSON Schema 扩展字段，可尝试将 toolSchemaMode 设为 clean',
+      incompatibleField: 'tool_schema'
     }
   }
   if (/\bstore\b/i.test(hay) && /unknown|unrecognized|unsupported|invalid|extra|not allowed|unexpected/i.test(hay)) {
@@ -482,7 +502,7 @@ async function requestWithSafeCompatFallback(
         emittedDelta ||
         !field ||
         appliedFallbacks.has(field) ||
-        appliedFallbacks.size >= 2 ||
+        appliedFallbacks.size >= 5 ||
         (err.upstreamStatus !== 400 && err.upstreamStatus !== 422)
       ) {
         throw e
@@ -519,6 +539,22 @@ async function requestWithSafeCompatFallback(
         !runtime.overrideOutputLimitField
       ) {
         runtime.overrideOutputLimitField = 'max_tokens'
+        appliedFallbacks.add(field)
+        continue
+      }
+      if (field === 'temperature') {
+        const tempPath = model.protocol === 'gemini' ? 'generationConfig.temperature' : 'temperature'
+        const hasTemp = model.protocol === 'gemini'
+          ? Boolean(body.generationConfig && typeof body.generationConfig === 'object' && 'temperature' in (body.generationConfig as Record<string, unknown>))
+          : 'temperature' in body
+        if (hasTemp) {
+          runtime.omitFields = [...(runtime.omitFields ?? []), tempPath]
+          appliedFallbacks.add(field)
+          continue
+        }
+      }
+      if (field === 'tool_schema' && model.compat?.toolSchemaMode !== 'standard' && buildInput.tools.length > 0 && !runtime.cleanToolSchema) {
+        runtime.cleanToolSchema = true
         appliedFallbacks.add(field)
         continue
       }
@@ -582,9 +618,10 @@ async function generate(config: Settings, prompt: string, attachments: Parameter
       if (!tools.some(tool => tool.name === c.name)) fail('模型请求了当前不可用的工具', 502)
     }
     const prepared = returnedCalls.map((c: (typeof returnedCalls)[number]) => {
+      const cleanedArgs = stripJsonFence(c.arguments) || '{}'
       let valid = false
       try {
-        const args = JSON.parse(c.arguments)
+        const args = JSON.parse(cleanedArgs)
         valid = Boolean(args && typeof args === 'object' && !Array.isArray(args))
       } catch {}
       if (!valid) {
@@ -593,14 +630,25 @@ async function generate(config: Settings, prompt: string, attachments: Parameter
           tool: c.name,
           arguments: c.arguments,
           invalidArguments: true,
-          nativeCall: returnedCalls.length > 1 && (c.id || model.protocol === 'gemini') ? c : undefined
+          nativeCall: (c.id || model.protocol === 'gemini') ? c : undefined
         }
       }
-      const nativeCall = c.id || model.protocol === 'gemini' ? c : undefined
-      return { tool: c.name, arguments: c.arguments, invalidArguments: false, nativeCall }
+      const normalizedCall = cleanedArgs === c.arguments ? c : { ...c, arguments: cleanedArgs }
+      const nativeCall = normalizedCall.id || model.protocol === 'gemini' ? normalizedCall : undefined
+      return { tool: normalizedCall.name, arguments: normalizedCall.arguments, invalidArguments: false, nativeCall }
     })
     const first = prepared[0]
     if (prepared.length === 1) {
+      if (first.invalidArguments) {
+        return {
+          action: 'tool',
+          tool: first.tool,
+          arguments: first.arguments,
+          ...(first.nativeCall ? { nativeCall: first.nativeCall } : {}),
+          toolCalls: prepared,
+          usage: result.usage
+        }
+      }
       return {
         action: 'tool',
         tool: first.tool,

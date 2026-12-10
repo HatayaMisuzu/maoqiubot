@@ -200,6 +200,92 @@ export function isEmptyToolResult(tool: string, result: unknown): boolean {
   return false
 }
 
+const LIVE_POLLING_READ_TOOLS = new Set([
+  'task_progress',
+  'task_list',
+  'task_communications',
+  'task_coordination_status',
+  'supervision_overview',
+  'bot_messages_list',
+  'utility_clock',
+  'desktop_windows_list'
+])
+
+const SAME_TURN_STATIC_READ_TOOLS = new Set([
+  'tool_catalog_search',
+  'tool_schema_read',
+  'skill_list',
+  'skill_read',
+  'web__search',
+  'web__read',
+  'home_search',
+  'home_get',
+  'memory_search',
+  'local_files_read',
+  'local_files_search',
+  'workbench_config_get'
+])
+
+export const SEARCH_TOOLS = new Set([
+  'tool_catalog_search',
+  'home_search',
+  'memory_search',
+  'web__search',
+  'local_files_search',
+  'skill_list'
+])
+
+export function readReceiptRefreshMs(tool: string): number {
+  if (LIVE_POLLING_READ_TOOLS.has(tool)) return 5_000
+  if (SAME_TURN_STATIC_READ_TOOLS.has(tool)) return 120_000
+  return 30_000
+}
+
+function canonicalizeArgsValue(value: unknown, normalizeSearchStrings: boolean, key?: string): unknown {
+  if (typeof value === 'string') {
+    if (normalizeSearchStrings && (key === 'query' || key === 'q' || key === 'keyword' || key === 'category')) {
+      return value.trim().replace(/\s+/g, ' ').toLowerCase()
+    }
+    return value
+  }
+  if (Array.isArray(value)) return value.map(item => canonicalizeArgsValue(item, normalizeSearchStrings))
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[k]
+      if (v !== undefined) out[k] = canonicalizeArgsValue(v, normalizeSearchStrings, k)
+    }
+    return out
+  }
+  return value
+}
+
+export function canonicalToolFingerprint(tool: string, rawArgs: string): string {
+  let normalized = rawArgs
+  try {
+    const parsed = JSON.parse(rawArgs)
+    if (parsed && typeof parsed === 'object') {
+      normalized = JSON.stringify(canonicalizeArgsValue(parsed, SEARCH_TOOLS.has(tool)))
+    }
+  } catch {}
+  return createHash('sha256').update(tool + '\u0000' + normalized).digest('hex')
+}
+
+export function findBlockedDependencyForTool(
+  progress: ExecutionProgressState,
+  tool: string,
+  currentStateRevision: string
+): BlockedDependencyRecord | null {
+  const cap = tool.startsWith('web__') ? 'web_search' : tool
+  for (let i = progress.blockedDependencies.length - 1; i >= 0; i--) {
+    const dep = progress.blockedDependencies[i]
+    if (dep.category !== 'unavailable_or_unconfigured') continue
+    if (dep.stateRevision && dep.stateRevision !== currentStateRevision) continue
+    if (dep.tool === tool || (tool === 'web__search' && dep.capability === cap)) return dep
+  }
+  return null
+}
+
 export function canRefreshReadReceipt(receipt: Record<string, unknown>, options: {
   retrySafe: boolean; stateRevision: string; now: number; refreshAfterMs?: number
 }): boolean {
@@ -390,9 +476,9 @@ export function evaluateLoopGuard(
       nextAction: dependency?.nextAction
     }
   }
-  if (progress.stepsWithoutProgress >= 12) {
+  if (progress.stepsWithoutProgress >= 6) {
     return { stop: false, guidance: {
-      reason: '近期操作尚未产生可核对的新内容。请检查现有回执并调整策略，独立工作仍可继续。',
+      reason: '近期操作尚未产生可核对的新内容。请直接利用已有回执推进下一步或向用户交付结果，避免重复搜索或重复读取。',
       strategies: ['使用已有结果并推进处理或交付', '修正查询或参数，读取尚未取得的新内容',
         '核对缺少的依赖并改用已授权替代能力', '仅将无法推进的部分标记为阻塞；不要重复不确定写入或绕过用户拒绝'],
       stepsWithoutProgress: progress.stepsWithoutProgress

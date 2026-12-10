@@ -410,15 +410,19 @@ async function main() {
     let dbBackupPath = null
     let hadExistingDb = false
     let keepRecoveryState = false
+    let existingDbVersion = null
+    let candidateDbVersion = null
+    let preMigrationBackup = null
     const candidateSource = sourceRevision(candidateRoot)
     try {
-      // Phase 1: Empty-DB preflight probe (never selects or activates candidate)
+      // Phase 1: Empty-DB preflight probe + isolated cross-version migration dry-run (never touches real dataDir)
       const script = join(candidateRoot, 'scripts', 'installed-host.ts')
       const probe = mkdtempSync(join(root, 'update-probe-'))
       const probeData = join(probe, 'data')
       mkdirSync(probeData)
       writeFileSync(join(probeData, 'desktop-connector.json'), JSON.stringify({ instances: [], nodeId: 'local', stateDir: join(probeData, 'node-local') }))
       let trial
+      let activeProbeData = probeData
       try {
         trial = await startDetached(process.execPath, [script], {
           ...baseEnv, MAOQIU_DATA: probeData, MAOQIU_WORKSPACE: join(probe, 'workspace'),
@@ -427,14 +431,39 @@ async function main() {
         const probeLock = await checkHost(probeData, candidate, trial)
         if (!(await runtime(probeData, probeLock)).awaitingActivation) throw Error('候选宿主未进入待激活状态')
         await stopHost(probeData, probeLock)
+        trial = null
+        candidateDbVersion = databaseVersion(join(probeData, 'workbench.sqlite'), true)
         const existingDB = join(dataDir, 'workbench.sqlite')
-        if (existsSync(existingDB) && databaseVersion(existingDB) !== databaseVersion(join(probeData, 'workbench.sqlite'))) {
-          throw Error('数据库版本不同，预览更新需要独立迁移方案')
+        if (existsSync(existingDB)) {
+          existingDbVersion = databaseVersion(existingDB, true)
+          if (candidateDbVersion < existingDbVersion) {
+            throw Error(`候选版本数据库结构（v${candidateDbVersion}）低于当前数据（v${existingDbVersion}），不支持直接降级，请先恢复旧版备份`)
+          }
+          if (candidateDbVersion > existingDbVersion) {
+            // Isolated forward-migration dry-run on a snapshot of the target DB before stopping live host
+            const dryRunData = join(probe, 'migration-data')
+            activeProbeData = dryRunData
+            mkdirSync(dryRunData)
+            writeFileSync(join(dryRunData, 'desktop-connector.json'), JSON.stringify({ instances: [], nodeId: 'local', stateDir: join(dryRunData, 'node-local') }))
+            snapshotSqlite(existingDB, join(dryRunData, 'workbench.sqlite'))
+            trial = await startDetached(process.execPath, [script], {
+              ...baseEnv, MAOQIU_DATA: dryRunData, MAOQIU_WORKSPACE: join(probe, 'migration-workspace'),
+              MAOQIU_RELEASE: candidate, MAOQIU_START_PAUSED: '1'
+            }, candidateRoot, join(probe, 'migration-startup.log'))
+            const dryLock = await checkHost(dryRunData, candidate, trial)
+            if (!(await runtime(dryRunData, dryLock)).awaitingActivation) throw Error('候选宿主在试迁移阶段未进入待激活状态')
+            await stopHost(dryRunData, dryLock)
+            trial = null
+            const migratedDryVersion = databaseVersion(join(dryRunData, 'workbench.sqlite'), true)
+            if (migratedDryVersion !== candidateDbVersion) {
+              throw Error(`跨版本试迁移结果不一致（预期 v${candidateDbVersion}，实际 v${migratedDryVersion}）`)
+            }
+          }
         }
       } catch (error) {
         if (trial && safeProcessAlive(trial.pid)) {
-          const probeLock = installedHostLock(probeData)
-          if (probeLock?.port && probeLock.pid === trial.pid) await stopHost(probeData, probeLock).catch(() => {})
+          const probeLock = installedHostLock(activeProbeData)
+          if (probeLock?.port && probeLock.pid === trial.pid) await stopHost(activeProbeData, probeLock).catch(() => {})
           if (safeProcessAlive(trial.pid)) trial.kill()
           if (!await waitForExit(trial.pid)) throw Error(`${error.message}。候选进程仍在退出，检查目录：${probe}`)
         }
@@ -463,12 +492,36 @@ async function main() {
       const existingDB = join(dataDir, 'workbench.sqlite')
       hadExistingDb = existsSync(existingDB)
       if (hadExistingDb) {
+        existingDbVersion = databaseVersion(existingDB, true)
+        if (candidateDbVersion !== null && candidateDbVersion < existingDbVersion) {
+          throw Error(`候选版本数据库结构（v${candidateDbVersion}）低于当前数据（v${existingDbVersion}），不支持直接降级，请先恢复旧版备份`)
+        }
         dbBackupDir = mkdtempSync(join(root, 'update-rollback-'))
         dbBackupPath = join(dbBackupDir, 'workbench.sqlite')
         snapshotSqlite(existingDB, dbBackupPath)
         databaseVersion(dbBackupPath, true)
+        if (candidateDbVersion !== null && candidateDbVersion > existingDbVersion) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8)
+          const archiveDir = join(root, 'backups', 'pre-migration', `v${existingDbVersion}-to-v${candidateDbVersion}-${stamp}`)
+          mkdirSync(archiveDir, { recursive: true })
+          const archiveDb = join(archiveDir, 'workbench.sqlite')
+          copyFileSync(dbBackupPath, archiveDb)
+          writeFileSync(join(archiveDir, 'migration.json'), JSON.stringify({
+            fromRelease: release, toRelease: candidate, fromDbVersion: existingDbVersion, toDbVersion: candidateDbVersion, createdAt: new Date().toISOString()
+          }, null, 2) + '\n')
+          preMigrationBackup = archiveDir
+        }
       }
-      updateState = { ...updateState, wasRunning, phase: 'validating', hadExistingDb, dbBackupDir, dbBackupPath }
+      updateState = {
+        ...updateState,
+        wasRunning,
+        phase: 'validating',
+        hadExistingDb,
+        fromDbVersion: existingDbVersion,
+        toDbVersion: candidateDbVersion,
+        dbBackupDir,
+        dbBackupPath
+      }
       writeUpdatingState(updateState)
 
       // Phase 3: Real target-data-dir health validation with tasks paused (unified for online AND offline updates)
@@ -480,6 +533,12 @@ async function main() {
         writeUpdatingState(updateState)
         const candidateLock = await checkHost(dataDir, candidate, newHost)
         if (!(await runtime(dataDir, candidateLock)).awaitingActivation) throw Error('候选宿主未进入待激活状态')
+        if (existsSync(existingDB) && candidateDbVersion !== null) {
+          const liveVersion = databaseVersion(existingDB, true)
+          if (liveVersion !== candidateDbVersion) {
+            throw Error(`候选版本迁移后的数据库版本不符（预期 v${candidateDbVersion}，实际 v${liveVersion}）`)
+          }
+        }
 
         if (wasRunning) {
           updateState = { ...updateState, phase: 'committing' }
@@ -490,7 +549,12 @@ async function main() {
         } else {
           // Offline update: candidate passed real dataDir health check while paused; shut it down cleanly before committing selection
           await stopHost(dataDir, candidateLock)
-          if (existsSync(existingDB)) databaseVersion(existingDB, true)
+          if (existsSync(existingDB)) {
+            const finalVersion = databaseVersion(existingDB, true)
+            if (candidateDbVersion !== null && finalVersion !== candidateDbVersion) {
+              throw Error(`候选版本关闭后数据库版本不符（预期 v${candidateDbVersion}，实际 v${finalVersion}）`)
+            }
+          }
           updateState = { ...updateState, phase: 'committing' }
           writeUpdatingState(updateState)
           select(candidate)
@@ -506,6 +570,9 @@ async function main() {
           throw error
         }
         await rollbackDatabase(hadExistingDb, dbBackupPath)
+        if (hadExistingDb && existingDbVersion !== null && databaseVersion(existingDB, true) !== existingDbVersion) {
+          throw Error(`回退后的数据库版本异常，请手动从备份恢复`)
+        }
         if (selectedNext || readSelectedRelease() !== release) select(release)
         if (wasRunning) {
           const previousHost = await startHost(release)
@@ -521,6 +588,9 @@ async function main() {
     }
     console.log(JSON.stringify({
       selectedRelease: candidate, previousRelease: release, source: candidateSource,
+      ...(existingDbVersion !== null && candidateDbVersion !== null && candidateDbVersion > existingDbVersion
+        ? { migratedDatabase: { from: existingDbVersion, to: candidateDbVersion, preMigrationBackup } }
+        : {}),
       ...(candidateSource?.dirty ? { warning: '候选版本包含未提交的工作区改动，请注意核对来源提交' } : {})
     }))
     return
@@ -565,7 +635,10 @@ function databaseVersion(file, check = false) {
   const { DatabaseSync } = require('node:sqlite')
   const db = new DatabaseSync(file, { readOnly: true })
   try {
-    if (check && db.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') throw Error('SQLite 快速检查失败')
+    if (check) {
+      if (db.prepare('PRAGMA quick_check(1)').get().quick_check !== 'ok') throw Error('SQLite 快速检查失败')
+      if (db.prepare('PRAGMA foreign_key_check').get()) throw Error('SQLite 外键一致性检查失败')
+    }
     return db.prepare('PRAGMA user_version').get().user_version
   } finally {
     db.close()
