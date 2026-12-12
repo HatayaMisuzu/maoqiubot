@@ -78,7 +78,12 @@ async function modelEndpoint(t,handler){
       for await(const chunk of req)chunks.push(chunk)
       const input=chunks.length?JSON.parse(Buffer.concat(chunks)):null
       await handler(req,res,input,data=>res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(data)))
-    }catch{if(!res.headersSent)res.writeHead(500).end();else res.end()}
+    }catch(error){
+      const location=error.stack?.match(/upgrade\.test\.mjs:\d+:\d+/)?.[0]??'handler'
+      const reason=error instanceof SyntaxError?'JSON 解析失败':error instanceof assert.AssertionError?'断言失败':'处理失败'
+      t.diagnostic('模型夹具'+reason+' · '+location)
+      if(!res.headersSent)res.writeHead(500).end(reason);else res.end()
+    }
   })
   model.listen(0,'127.0.0.1')
   await once(model,'listening')
@@ -92,7 +97,47 @@ async function configure(api,baseUrl,fields={}){
   await api('/chat/models',{action:'select',id:configured.id})
   return configured
 }
-const inputContext=request=>JSON.parse(request.messages.at(-1).content)
+test('模拟端按本轮用户及调用 ID 匹配乱序工具回执，兼容缺 ID 与结构化正文',()=>{
+  const user={role:'user',content:[{type:'text',text:'{"currentUserRequest":"本轮","toolResults":[]}'},{type:'image_url'}]}
+  const call={role:'assistant',tool_calls:[{id:'a'},{id:'b'},{}]}
+  const receipt=(tool_call_id,n)=>({role:'tool',tool_call_id,content:JSON.stringify({n})})
+  const messages=[{role:'user',content:'旧轮'},user,call,receipt('b',2),receipt(undefined,3),receipt('a',1)]
+  assert.deepEqual(inputContext({messages}),{currentUserRequest:'本轮',toolResults:[{n:1},{n:2},{n:3}]})
+  assert.throws(()=>inputContext({messages:[user,call,receipt('c',1)]}),/回执/)
+})
+test('等待正常回复遇到对应错误立即失败，明确等待错误时返回原错误',async()=>{
+  const error={kind:'error',text:'HTTP 500',data:{replyTo:'fixture'}}
+  let reads=0
+  const api=async()=>{reads++;return {messages:[error]}}
+  await assert.rejects(replyTo(api,'t','fixture'),/HTTP 500/)
+  assert.equal(reads,1)
+  assert.equal(await replyTo(api,'t','fixture','error'),error)
+})
+function inputContext({messages}){
+  const start=messages.findLastIndex(m=>m.role==='user')
+  assert.ok(start>=0,'缺少本轮用户消息')
+  const {content}=messages[start]
+  const context=JSON.parse(Array.isArray(content)?content.find(p=>p.type==='text')?.text:content)
+  const results=[...(context.toolResults??[])]
+  for(let i=start+1;i<messages.length;i++){
+    const calls=messages[i].tool_calls
+    if(messages[i].role!=='assistant'||!calls?.length)continue
+    const receipts=[]
+    while(messages[i+1]?.role==='tool')receipts.push(messages[++i])
+    // 先匹配所有已知 ID，避免缺 ID 的调用抢先取走其他调用的回执。
+    const matched=calls.map(call=>{
+      const j=call.id?receipts.findIndex(r=>r.tool_call_id===call.id):-1
+      return j<0?null:receipts.splice(j,1)[0]
+    })
+    for(const [j,call] of calls.entries()){
+      const receipt=matched[j]??receipts.shift()
+      assert.ok(receipt&&(!call.id||!receipt.tool_call_id||receipt.tool_call_id===call.id),'工具回执缺失或不匹配')
+      results.push(JSON.parse(receipt.content))
+    }
+    assert.equal(receipts.length,0,'存在多余工具回执')
+  }
+  return results.length?{...context,toolResults:results}:context
+}
 test('桌面工作 Bot 监控按供应商回执记录用量，缺失数据保持未知',async t=>{
   const {app,api}=await server(t)
   let calls=0
@@ -161,8 +206,13 @@ test('桌面监控仅关联已验证本机 DSH 范围中的原生会话用量',a
   assert.equal(app.agentMonitor(undefined,[{databasePath,instances}]).usage.length,0)
 })
 async function replyTo(api,threadId,messageId,kind='message'){
-  return eventually(async()=>(await api('/threads/'+threadId)).messages.find(m=>
-    m.data.replyTo===messageId&&m.kind===kind&&(kind!=='message'||m.role==='assistant')))
+  return eventually(async()=>{
+    const related=(await api('/threads/'+threadId)).messages.filter(m=>m.data.replyTo===messageId)
+    const reply=related.find(m=>m.kind===kind&&(kind!=='message'||m.role==='assistant'))
+    const failure=related.find(m=>m.kind==='error')
+    if(!reply&&kind==='message'&&failure)throw Error('主聊失败 · '+failure.text)
+    return reply
+  })
 }
 async function approveTool(api,threadId,messageId,approved=true){
   return eventually(async()=>{
@@ -965,6 +1015,9 @@ test('主聊使用宿主工具保存长期记忆，权限可撤销，遗忘使�
   const memory=(await api('/search?q=黑胶&scope=personal')).items[0]
   rememberedId=memory.id
   const saved=await api('/records/'+memory.id)
+  const copy=mkdtempSync(join(tmpdir(),'maoqiu-memory-restore-'))
+  t.after(()=>rmSync(copy,{recursive:true,force:true}))
+  transfer(f.dir,join(copy,'snapshot'),false,{includeAccess:false})
   assert.equal(saved.confirmation,'user')
   assert.equal(saved.confirmationBy,'owner')
   assert.equal(saved.extra.messageId,(await api('/threads/'+thread.id)).messages[0].id)
@@ -1008,6 +1061,13 @@ test('主聊使用宿主工具保存长期记忆，权限可撤销，遗忘使�
   const forgotten=await ask('黑胶 Vinyl 仍有记忆吗？')
   assert.deepEqual(forgotten.data.usedMemories,[])
   await api('/records/'+saved.id,null,{status:404})
+  transfer(join(copy,'snapshot'),join(copy,'restored'),true)
+  const recovered=openDatabase(join(copy,'restored'))
+  try{
+    assert.deepEqual(recallMemory(recovered,null,'黑胶 Vinyl'),[])
+    assert.equal(recovered.prepare('SELECT count(*) AS n FROM messages WHERE id=?').get(saved.extra.messageId).n,1)
+    assert.equal(recovered.prepare('SELECT forgotten FROM records WHERE id=?').get(saved.id).forgotten,0)
+  }finally{recovered.close()}
   const after=contexts.at(-1)
   assert.equal(after.previousSummary,'')
   assert.ok((after.recent??[]).every(m=>!m.text.includes('偏好使用黑胶')))
@@ -1721,7 +1781,8 @@ test('旧版主库及连接器库迁移可重复打开，备份恢复前检查�
   legacyConnector.close()
   for(let i=0;i<2;i++){
     const migrated=openDatabase(old)
-    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,24)
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,25)
+    assert.ok(migrated.prepare('PRAGMA table_info(workboard_scans)').all().some(row => row.name === 'lastEventCursor'))
     const oldBinding=migrated.prepare('SELECT sessionId,nativeRuntimeScopeId FROM threads WHERE id=?').get('old-thread')
     assert.equal(oldBinding.sessionId,'old-session')
     assert.equal(oldBinding.nativeRuntimeScopeId,null)

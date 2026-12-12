@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -81,6 +82,106 @@ test('release-layout validates tags, discovers releases across dependency roots,
   )
 })
 
+test('已安装启动脚本与候选分离，旧入口须先维护且版本异常和候选损坏需在停机前拒绝', t => {
+  const root = mkdtempSync(join(tmpdir(), 'maoqiu-runtime-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const { runtimeStatus, inspectRuntime, releaseFiles, verifyCandidate, runtimeRequirements } =
+    require('../desktop/launcher/release-layout.cjs')
+  const runtime = join(root, 'runtime')
+  const candidate = join(root, 'app', 'new')
+  const scripts = join(candidate, 'desktop', 'launcher')
+  mkdirSync(scripts, { recursive: true })
+  mkdirSync(join(runtime, 'electron'), { recursive: true })
+  writeFileSync(join(runtime, 'electron', 'electron.exe'), 'synthetic')
+  writeFileSync(join(runtime, 'electron', 'version'), '45.5.0')
+  copyFileSync(process.execPath, join(runtime, 'node.exe'))
+  for (const file of ['launcher.cjs', 'supervisor.cjs', 'release-layout.cjs']) {
+    const source = join(import.meta.dirname, '../desktop/launcher', file)
+    copyFileSync(source, join(scripts, file))
+    copyFileSync(source, join(runtime, file))
+  }
+  const required = runtimeRequirements(require('../package.json'))
+  const metadata = join(runtime, 'components.json')
+  writeFileSync(metadata, JSON.stringify(inspectRuntime(runtime)))
+  const manager = join(runtime, 'launcher.cjs')
+  const old = execFileSync('git', ['show', '989f905:desktop/launcher/launcher.cjs'], { windowsHide: true })
+  writeFileSync(manager, old)
+  assert.deepEqual(runtimeStatus(root, required).mismatches, ['launcher.cjs'])
+  const revision = { commit: 'a'.repeat(40), dirty: false, required, files: releaseFiles(candidate) }
+  writeFileSync(join(candidate, 'source-revision.json'), JSON.stringify(revision))
+  assert.throws(() => verifyCandidate(root, candidate), /启动组件/)
+  copyFileSync(join(scripts, 'launcher.cjs'), manager)
+  assert.doesNotThrow(() => verifyCandidate(root, candidate))
+  assert.deepEqual(runtimeStatus(root, { ...required, node: '999.0.0' }).mismatches, ['node.exe'])
+  writeFileSync(join(scripts, 'launcher.cjs'), 'broken')
+  assert.throws(() => verifyCandidate(root, candidate), /候选文件/)
+  rmSync(metadata)
+  assert.equal(runtimeStatus(root, required).compatible, false)
+})
+
+test('离线差异包仅包含前端变化，可信模拟源验签、损坏拒绝及中断续传保留旧选择', async t => {
+  const { prepareDelta, stageDelta, cachePreview } = await import('../scripts/release-delta.mjs')
+  const { managers, runtimeRequirements, inspectRuntime, releaseFiles } = require('../desktop/launcher/release-layout.cjs')
+  const root = mkdtempSync(join(tmpdir(), 'maoqiu-delta-'))
+  const runtime = join(root, 'runtime')
+  const bundle = join(root, 'bundle')
+  const base = join(root, 'app', 'v1')
+  const next = join(root, 'app', 'reviewed')
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(runtime, 'electron'), { recursive: true })
+  for (const file of managers) copyFileSync(join(import.meta.dirname, '../desktop/launcher', file), join(runtime, file))
+  copyFileSync(process.execPath, join(runtime, 'node.exe'))
+  writeFileSync(join(runtime, 'electron', 'version'), '45.5.0')
+  writeFileSync(join(runtime, 'electron', 'electron.exe'), 'synthetic')
+  writeFileSync(join(runtime, 'components.json'), JSON.stringify(inspectRuntime(runtime)))
+  writeFileSync(join(root, 'current'), 'v1\n')
+  for (const dir of [base, next]) {
+    mkdirSync(join(dir, 'scripts'), { recursive: true })
+    mkdirSync(join(dir, 'web-demo'))
+    writeFileSync(join(dir, 'scripts', 'installed-host.ts'), 'synthetic fixture')
+    writeFileSync(join(dir, 'web-demo', 'index.html'), dir === base ? 'original' : 'updated!')
+    const required = runtimeRequirements(require('../package.json'))
+    writeFileSync(join(dir, 'source-revision.json'), JSON.stringify({ commit: 'a'.repeat(40), dirty: false, required, files: releaseFiles(dir) }))
+  }
+  writeFileSync(join(root, 'app', 'package-lock.json'), JSON.stringify({ packages: {} }))
+  const delta = prepareDelta(root, 'reviewed', bundle, 'v2')
+  assert.equal(delta.changedBytes, 8)
+  assert.equal(readdirSync(join(bundle, 'files')).length, 1)
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const manifest = readFileSync(join(bundle, 'delta.json'))
+  let badSignature = true
+  let badBody = true
+  const requests = []
+  const server = createServer((req, res) => {
+    if (req.url === '/delta.json') return res.end(manifest)
+    if (req.url === '/delta.sig') return res.end(sign(null, badSignature ? Buffer.from('bad') : manifest, privateKey))
+    requests.push(req.headers.range)
+    if (badBody) return res.end('corrupt!')
+    if (!req.headers.range) return res.end('upda')
+    res.writeHead(206, { 'Content-Range': 'bytes 4-7/8' })
+    res.end('ted!')
+  })
+  t.after(() => server.close())
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const url = 'http://127.0.0.1:' + server.address().port + '/'
+  await assert.rejects(stageDelta(root, url), /公钥/)
+  await assert.rejects(stageDelta(root, url, publicKey), /签名/)
+  assert.equal(requests.length, 0)
+  badSignature = false
+  await assert.rejects(stageDelta(root, url, publicKey), /摘要/)
+  badBody = false
+  await assert.rejects(stageDelta(root, url, publicKey), /中断/)
+  assert.equal(cachePreview(root).reclaimableBytes, 0)
+  const staged = await stageDelta(root, url, publicKey)
+  assert.equal(staged.downloadedBytes, 4)
+  assert.deepEqual(requests, [undefined, undefined, 'bytes=4-'])
+  assert.equal(cachePreview(root).reclaimableBytes, 8)
+  assert.equal(readFileSync(join(root, 'current'), 'utf8').trim(), 'v1')
+  assert.equal(readFileSync(join(base, 'web-demo', 'index.html'), 'utf8'), 'original')
+  assert.equal(readFileSync(join(root, 'app', 'v2', 'web-demo', 'index.html'), 'utf8'), 'updated!')
+})
+
 test('supervisor handles pause/disable states, EPERM PID reuse, and updating marker coordination', t => {
   const root = mkdtempSync(join(tmpdir(), 'maoqiu-sup-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
@@ -116,6 +217,10 @@ test('supervisor handles pause/disable states, EPERM PID reuse, and updating mar
   assert.equal(isUpdating(root, () => true), true)
   assert.equal(isUpdating(root, () => false), false)
   assert.equal(isUpdating(root, epermAlive), false)
+  writeFileSync(join(root, 'updating.json'), JSON.stringify({ pid: 99999999, phase: 'restoring' }))
+  assert.equal(isUpdating(root, () => false), true, 'supervisor must leave interrupted recovery to the launcher')
+  writeFileSync(join(root, 'updating.json'), '{')
+  assert.equal(isUpdating(root, () => false), true)
 })
 
 test('installed-client validates sourceRevision, host lock, and per-install notification AUMID', t => {

@@ -119,7 +119,15 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
     if(!uuid.test(pkg.folder))fail('插件安装目录无效')
     return packagePath(root,pkg.folder)
   }
+  // Only live, approved host modules contribute routes, chat tools and workers.
+  // Rebuild with the tool catalogue on activation, replacement, sleep and close.
+  const features = new Set<import('../../contracts/plugin.ts').WorkbenchFeature>()
   function snapshot(){
+    features.clear()
+    for (const [name, live] of active) {
+      const item=entry(name), feature=item.current?.manifest.hostFeature
+      if(feature && name===feature && live.acceptingCalls && item.enabled && item.current?.projectId==null) features.add(feature)
+    }
     registeredTools.clear()
     for(const item of dormant.values())for(const [name,tool] of item.tools)registeredTools.set(name,tool)
     for(const item of active.values())for(const [name,tool] of item.tools)registeredTools.set(name,tool)
@@ -1183,8 +1191,7 @@ export function pluginHost(dir:string,options?:{testOrigin?:string;idleTimeoutMs
   }
   return {ready,manage,list,tools:registeredTools,closeMcp:mcp.close,close,webDiagnostics,hibernatePlugin,ensureLive,
     hasFeature(name: import('../../contracts/plugin.ts').WorkbenchFeature) {
-      const item=entry(name)
-      return !closed&&!safe&&item.enabled&&item.current?.manifest.hostFeature===name&&item.current.projectId==null&&active.has(name)
+      return !closed&&!safe&&features.has(name)&&active.get(name)?.acceptingCalls===true
     },
     stageDraft(files:Map<string,Buffer>,signal:AbortSignal,projectId?:string){
       return exclusive(()=>{signal.throwIfAborted();return stage(files,'creator',projectId)})

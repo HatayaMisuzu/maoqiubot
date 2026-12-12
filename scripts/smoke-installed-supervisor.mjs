@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -58,27 +58,35 @@ async function killTestHost(pid) {
   process.kill(pid, 'SIGKILL')
 }
 
+const mode = process.argv[3] ?? '--direct'
+if (process.argv.length > 4 || !['--direct', '--scheduled'].includes(mode)) throw Error('请使用 --direct 或 --scheduled')
+const direct = mode === '--direct'
 const initial = await status()
 assert.equal(initial.running, false)
 assert.deepEqual(initial.supervision, { state: 'inactive', paused: false }, '测试须使用未启动的全新隔离安装')
 try {
-  const installed = await scheduled('install')
-  assert.equal(installed.scheduled, true)
-  const config = JSON.parse(await ps(String.raw`
-    $task = Get-ScheduledTask -TaskName $env:MAOQIU_TEST_TASK -TaskPath '\'
-    [pscustomobject]@{
-      trigger = $task.Triggers[0].CimClass.CimClassName
-      account = $task.Triggers[0].UserId
-      interactive = $task.Principal.LogonType.ToString()
-      runLevel = $task.Principal.RunLevel.ToString()
-    } | ConvertTo-Json -Compress
-  `))
-  assert.equal(config.trigger, 'MSFT_TaskLogonTrigger')
-  assert.ok(config.account, '登录触发器须限定当前用户')
-  assert.equal(config.interactive, 'Interactive')
-  assert.equal(config.runLevel, 'Limited')
-  await ps('Start-ScheduledTask -TaskName $env:MAOQIU_TEST_TASK -TaskPath "\\" -ErrorAction Stop')
-  const before = await waitFor('计划任务从冷态启动宿主', async () => {
+  if (direct) {
+    const supervisor = spawn(entry, ['supervise'], { windowsHide: true, stdio: 'ignore' })
+    supervisor.on('error', error => { throw error })
+  } else {
+    const installed = await scheduled('install')
+    assert.equal(installed.scheduled, true)
+    const config = JSON.parse(await ps(String.raw`
+      $task = Get-ScheduledTask -TaskName $env:MAOQIU_TEST_TASK -TaskPath '\'
+      [pscustomobject]@{
+        trigger = $task.Triggers[0].CimClass.CimClassName
+        account = $task.Triggers[0].UserId
+        interactive = $task.Principal.LogonType.ToString()
+        runLevel = $task.Principal.RunLevel.ToString()
+      } | ConvertTo-Json -Compress
+    `))
+    assert.equal(config.trigger, 'MSFT_TaskLogonTrigger')
+    assert.ok(config.account, '登录触发器须限定当前用户')
+    assert.equal(config.interactive, 'Interactive')
+    assert.equal(config.runLevel, 'Limited')
+    await ps('Start-ScheduledTask -TaskName $env:MAOQIU_TEST_TASK -TaskPath "\\" -ErrorAction Stop')
+  }
+  const before = await waitFor('监督进程从冷态启动宿主', async () => {
     const now = await status()
     if (now.connector && now.supervision.state === 'watching') return now
   })
@@ -120,7 +128,7 @@ try {
   assert.ok(diagnostics.workers.length > 0)
   assert.ok(Array.isArray(diagnostics.runs) && Array.isArray(diagnostics.automations) && Array.isArray(diagnostics.goals))
   assert.ok(!JSON.stringify(diagnostics).includes('记录一次隔离验收回执'))
-  console.log('计划任务从冷态启动，结束隔离宿主后自动获得新 PID，待执行提醒最终只完成一次。')
+  console.log((direct ? '直接监督进程' : '计划任务') + '从冷态启动，结束隔离宿主后自动获得新 PID，待执行提醒最终只完成一次。')
 
   const label = 'supervised-' + randomUUID().slice(0, 8)
   await call(process.execPath, [join(import.meta.dirname, 'install-preview.mjs'), '--stage', preview, label])
@@ -133,13 +141,14 @@ try {
   assert.equal((await status()).pid, updated.pid)
   assert.equal((await completed()).length, 1)
 
-  const stopped = await scheduled('stop')
-  assert.equal(stopped.scheduled, true)
+  const stopped = direct ? (await run('stop'), {host: await status()}) : await scheduled('stop')
+  if (!direct) assert.equal(stopped.scheduled, true)
   assert.equal(stopped.host.running, false)
   assert.equal(stopped.host.supervision.state, 'paused')
   await delay(3500)
   assert.equal((await status()).running, false)
-  await scheduled('start')
+  if (direct) await run('background')
+  else await scheduled('start')
   await waitFor('明确启动解除暂停', async () => {
     const now = await status()
     return now.connector && now.supervision.state === 'watching'
@@ -155,10 +164,12 @@ try {
   console.log('已取消的提醒和监控目标经过宿主崩溃、更新与重新启动，仍保持取消且未执行。')
   console.log('在线更新交接、用户主动停止保持暂停、显式启动以及回执去重通过。')
 } finally {
-  await scheduled('uninstall')
+  if (direct) {
+    try { await run('stop') } finally { await run('disable-supervision') }
+  } else await scheduled('uninstall')
 }
-const removed = await scheduled('status')
+const removed = direct ? { host: await status() } : await scheduled('status')
 assert.equal(removed.host.running, false)
-assert.equal(removed.scheduled, false)
+if (!direct) assert.equal(removed.scheduled, false)
 await waitFor('卸载计划任务后监督进程退出', async () => (await status()).supervision.state === 'inactive')
-console.log('计划任务与监督进程均已退出，隔离宿主已停止。')
+console.log(direct ? '监督进程已退出，未注册系统任务。' : '计划任务与监督进程均已退出，隔离宿主已停止。')

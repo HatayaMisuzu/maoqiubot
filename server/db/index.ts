@@ -10,7 +10,7 @@ import { initBotUsage, migrateBotUsageBreakdownColumns } from './bot-usage.ts'
 import { initAgentModelsCloseoutSchema, initAgentModelsSchema, initGoalAcceptanceSchema, initNextGenSchema, initSelfImproveSchema, initV18AutonomousSchema } from './nextgen.ts'
 import { initMultiBotSchema } from './multibot.ts'
 import { initDeliverableVersions } from './deliverable-versions.ts'
-import { initModelHubBackgroundCalls, initWorkboardAndModelHub } from '../workbench/schema.ts'
+import { initModelHubBackgroundCalls, initWorkboardAndModelHub, initWorkboardScans } from '../workbench/schema.ts'
 import { migrate, normalizeFactKey } from './primitives.ts'
 
 export {
@@ -106,7 +106,7 @@ export function openDatabase(dir: string) {
       }
       db.exec(`UPDATE requests SET createdAt=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE createdAt IS NULL;
         CREATE INDEX IF NOT EXISTS requests_created ON requests(createdAt);`)
-    }, migrateBotUsageBreakdownColumns])
+    }, migrateBotUsageBreakdownColumns, initWorkboardScans])
     db.exec('UPDATE instances SET online=0')
     db.function('maoqiu_fact_key',{deterministic:true},value=>typeof value==='string'?normalizeFactKey(value):null)
     return db

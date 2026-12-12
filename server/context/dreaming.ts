@@ -166,13 +166,15 @@ export async function runDreamingPass(params: {
       scope: projectId ? { projectId } : { personal: true },
       messages: safeMessages.map(m => ({ id: String(m.id), threadId: String(m.threadId), createdAt: String(m.createdAt), text: String(m.text).slice(0, 1200) }))
     })
-    const call = resolved.hub ? beginHubBackgroundWork(db, dir, params.plugins, { projectId, modelId: resolved.hub.modelRef,
-      taskType: 'dreaming', sourceId: 'dreaming:' + scopeKey + ':' + id(), threadId: params.threadId ?? null, signature: resolved.hub.signature }) : null
+    const sourceId = 'dreaming:' + scopeKey + ':' + id()
+    const reserve = () => resolved.hub ? beginHubBackgroundWork(db, dir, params.plugins, { projectId, modelId: resolved.hub.modelRef,
+      taskType: 'dreaming', sourceId: sourceId, threadId: params.threadId ?? null, signature: resolved.hub.signature }) : null
+    let call = reserve()
     let output: unknown
     try {
       params.onModelCall?.()
       output = await resolved.provider.generate(dreamingPrompt + '\n' + payload, [], {
-        plain: true, systemOverride: dreamingPrompt, tools: [], signal, maxRetries: 0
+        plain: true, systemOverride: dreamingPrompt, tools: [], signal, maxRetries: 0, beforeRetry(error) { finishHubBackgroundCall(db, call, null, error); call = reserve() }
       })
       finishHubBackgroundCall(db, call, normalizeUsage((output as { usage?: unknown })?.usage, resolved.hub?.config.protocol)?.totalTokens ?? null)
     } catch (error) { finishHubBackgroundCall(db, call, null, error); throw error }

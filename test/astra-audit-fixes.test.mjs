@@ -639,6 +639,15 @@ setTimeout(() => { try { db.close() } catch {} process.exit(0) }, 20_000).unref(
   const eventsAfterOnline = readFileSync(activeLogFile, 'utf8').trim().split('\n').map(l => JSON.parse(l))
   assert.equal(eventsAfterOnline.filter(e => e.release === 'rel-good' && e.event === 'activated').length, 1, 'online update must activate candidate exactly once')
 
+  // A crash after activation must not replace the database from a stale snapshot.
+  writeFileSync(join(root, 'updating.json'), JSON.stringify({
+    pid: 99999999, previousRelease: 'rel-old', candidate: 'rel-good',
+    wasRunning: true, phase: 'activating', hadExistingDb: true, fromDbVersion: 0, toDbVersion: 0
+  }))
+  await runLauncher('repair-update')
+  assert.equal(JSON.parse(await runLauncher('status')).pid, stAfterOnline.pid)
+  assert.equal(existsSync(join(root, 'updating.json')), false)
+
   // 5) Offline update back to rel-old (healthy candidate): validates paused without activating, then commits
   await runLauncher('stop')
   const countBeforeOffline = readFileSync(activeLogFile, 'utf8').trim().split('\n').length
@@ -657,6 +666,9 @@ setTimeout(() => { try { db.close() } catch {} process.exit(0) }, 20_000).unref(
   mutDb.prepare("INSERT INTO notes(id, body) VALUES('bad', 'uncommitted')").run()
   mutDb.close()
   writeFileSync(join(root, 'current'), 'rel-bad\n')
+  writeFileSync(join(root, 'updating.json'), '{')
+  await assert.rejects(runLauncher('background'), /更新记录/)
+  assert.equal(existsSync(join(root, 'updating.json')), true)
   writeFileSync(join(root, 'updating.json'), JSON.stringify({
     pid: 99999999, release: 'rel-old', previousRelease: 'rel-old', candidate: 'rel-bad',
     wasRunning: false, phase: 'committing', hadExistingDb: true, dbBackupDir: backupDir, dbBackupPath: backupDbPath

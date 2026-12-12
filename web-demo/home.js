@@ -1147,5 +1147,5 @@ export const home = actions => {
     $('content').replaceChildren(holder);
   }
 
-  return { draw, createProject };
+  return { draw, createProject, openRecord, sourceById };
 };

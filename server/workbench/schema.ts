@@ -1,5 +1,16 @@
 import type { DatabaseSync } from 'node:sqlite'
 
+export function initWorkboardScans(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS workboard_scans (
+      queue TEXT PRIMARY KEY, throughRow INTEGER NOT NULL DEFAULT 0,
+      generation INTEGER NOT NULL DEFAULT 0, lastEventCursor INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS runs_task ON runs(taskId);
+    CREATE INDEX IF NOT EXISTS workboard_scope_order ON workboard_items(projectId,priority DESC,updatedAt DESC,id);
+  `)
+}
+
 export function initWorkboardAndModelHub(db: DatabaseSync) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS workboard_items (

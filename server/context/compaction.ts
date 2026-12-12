@@ -112,14 +112,15 @@ async function generateCompaction(resolved: ReturnType<typeof resolveCompactionP
   db: DatabaseSync; dir: string; thread: any; plugins?: PluginHost; signal: AbortSignal;
   taskType: 'compaction' | 'compaction_rollup'; sourceId: string; prompt: string
 }) {
-  const call = resolved.hub ? beginHubBackgroundWork(input.db, input.dir, input.plugins, {
+  const reserve = () => resolved.hub ? beginHubBackgroundWork(input.db, input.dir, input.plugins, {
     projectId: input.thread.projectId ?? null, modelId: resolved.hub.modelRef,
     taskType: input.taskType, sourceId: input.sourceId, threadId: String(input.thread.id), signature: resolved.hub.signature
   }) : null
+  let call = reserve()
   try {
     const output = await resolved.provider.generate(input.prompt, [], {
       plain: true, systemOverride: input.prompt.startsWith(rollupPrompt) ? rollupPrompt : compactionPrompt,
-      tools: [], signal: input.signal, maxRetries: 0
+      tools: [], signal: input.signal, maxRetries: 0, beforeRetry(error) { finishHubBackgroundCall(input.db, call, null, error); call = reserve() }
     })
     finishHubBackgroundCall(input.db, call, normalizeUsage((output as { usage?: unknown })?.usage)?.totalTokens ?? null)
     return output

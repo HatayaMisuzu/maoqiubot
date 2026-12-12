@@ -206,6 +206,7 @@ export function isVisibleMessage(m, t) {
     !m.data?.webReferences?.length &&
     !m.data?.webResult &&
     !m.data?.usedMemories?.length &&
+    !m.data?.recalledMaterials?.length &&
     !m.data?.deliveryCheck &&
     !m.data?.attachmentIds?.length &&
     !m.refs?.length &&

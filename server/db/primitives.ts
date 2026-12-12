@@ -45,8 +45,14 @@ export function normalizeFactKey(value: string) {
   return value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase()
 }
 
+// Wake hint only. A rolled-back insertion can cause a harmless empty read.
+// Consumers must still read committed event rows and recover from their cursor.
+const eventWrites = new WeakMap<DatabaseSync, number>()
+export const eventWriteCount = (db: DatabaseSync) => eventWrites.get(db) ?? 0
+
 export function changed(db: DatabaseSync, kind: string, body: Record<string, unknown>) {
   db.prepare('INSERT INTO events(kind,body) VALUES(?,?)').run(kind, JSON.stringify(body))
+  eventWrites.set(db, eventWriteCount(db) + 1)
 }
 
 export const unpack = (row: any, fields: string[]) => {

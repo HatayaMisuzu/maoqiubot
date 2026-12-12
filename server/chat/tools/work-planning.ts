@@ -9,7 +9,7 @@ import { define, directOwner, scopeId, type Tool } from './shared.ts'
 export const workPlanningTools: Tool[] = [
   define(
     'workboard_manage',
-    '跨会话维护计划、任务/目标关联及备忘。list/get 查看实际运行、文件、工具和交付证据；create/update 调整 details {title, objective, kind, complexity, steps, criteria, acceptanceChecks, requiredTools, dependsOn, constraints, next}。自动验收可复用 Goals 的 file/test/metric 规则，并用 deliverable、sources、tool 规则核验实际产物；tool 用 matches:[{path:JSON Pointer,equals:确定值}] 核验最新实际结果，可选 subject 同结构字段仅区分同工具的独立对象，不能用预期成功值筛选旧结果。没有客观规则的语义条件仍由用户或已授权工作资源核对。授权参数 autoVerify、autoArchive、autoRecover 分别控制自动验收、通过后归档及保留原任务现场自动修复。dispatch 手动派发。简单问题无需计划。',
+    '跨会话维护计划、任务/目标关联及备忘。问进展先查 list，按 nextOffset 和 snapshot 翻页，同名事项变更前请用户澄清。仅续接剩余工作用 continue，须提供事项 id、expectedRevision、原 runId 和补做内容 reason。list/get 查看实际运行、文件、工具和交付证据；create/update 调整 details {title, objective, kind, complexity, steps, criteria, acceptanceChecks, requiredTools, dependsOn, constraints, next}。自动验收可复用 Goals 的 file/test/metric 规则，并用 deliverable、sources、tool 规则核验实际产物；tool 用 matches:[{path:JSON Pointer,equals:确定值}] 核验最新实际结果，可选 subject 同结构字段仅区分同工具的独立对象，不能用预期成功值筛选旧结果。没有客观规则的语义条件仍由用户或已授权工作资源核对。授权参数 autoVerify、autoArchive、autoRecover 分别控制自动验收、通过后归档及保留原任务现场自动修复。dispatch 手动派发。简单问题无需计划。',
     {
       action: 'string',
       id: 'string',
@@ -25,20 +25,34 @@ export const workPlanningTools: Tool[] = [
       autoRecover: 'boolean',
       autoHandoff: 'boolean',
       instanceId: 'string',
+      runId: 'string',
+      offset: 'integer',
+      limit: 'integer',
+      snapshot: 'string',
+      group: 'string',
       includeArchived: 'boolean'
     },
     ['action'],
     {
       group: 'task',
       allowed: c => directOwner(c) && c.plugins?.hasFeature('workboard') === true,
-      confirm: a => ['authorize', 'pause', 'resume', 'cancel', 'archive', 'dispatch'].includes(String(a.action)),
+      confirm: a => ['authorize', 'pause', 'resume', 'cancel', 'archive', 'dispatch', 'continue', 'revoke'].includes(String(a.action)),
       execute: (c, a) => workboardAction(c.db, c.dir, c.plugins, c.thread.id, a, 'main', new Set(c.allowedInstances.map(i => i.id)))
     }
   ),
   define(
     'model_hub_manage',
-    '查看独立工作资源 list，host_models 查已保存的工作模型和实例。channel 管理渠道权益、到期、并发、额度及 reset (rolling/daily/monthly)；quotaOwner 明确关联共享账户或权益，同归属渠道合并计量和额度规则，不按品牌推测共享。provision 引用已保存工作 API 模型，实际探测后绑定组合。discover_native 在空闲本地原生 instanceId 建立真实预读会话读取当前供应商模型目录，不发推理。provision_native 用 channelId 和 details {instanceId,name,modelRef?,effort?,taskTypes,restrictions} 从真实目录登记原生组合，不改原生配置。configure_native 用相同参数及可选已保存 providerId，复用 Agent 管理器应用配置后发现并登记；忙实例返回 pending_apply 且不登记组合，空闲后重试；应用失败查看 configuration 的 rolledBack/recoveryRequired，不能将待生效或回滚失败视为可用。probe 实测 API text/structured/tools 并计量；tools 要求已配置工具调用的小毛球。登记 route/provision/configure_native 时可在 details.research {enabled,capabilities,maxCalls} 同次授权研究；宿主在新登记、版本变化、证据过期或实测失败后自动创建并去重工作项，无研究授权时不自行花费。research 用组合 id/expectedRevision 和 details {enabled,capabilities,maxCalls} 更新研究授权，沿用任务板执行和等待；查看 research.itemId 对应工作项获取状态与等待原因，停止新增研究不等于取消在途任务。route 管理组合；evidence 登记来源及原始发布日期；choose 预览路由。区分 API 请求、原生运行和上游 Token 回执，原生逐次请求数及无回执用量保持未知，本地观测不代表上游账户余额。凭据通过宿主安全入口输入。',
-    { action: 'string', id: 'string', expectedRevision: 'integer', channelId: 'string', details: 'object' },
+    '查看独立工作资源 list，按 nextOffset 和 snapshot 翻页，host_models 查已保存的工作模型和实例。channel 管理渠道权益、到期、并发、额度及 reset (rolling/daily/monthly)；quotaOwner 明确关联共享账户或权益，同归属渠道合并计量和额度规则，不按品牌推测共享。provision 引用已保存工作 API 模型，实际探测后绑定组合。discover_native 在空闲本地原生 instanceId 建立真实预读会话读取当前供应商模型目录，不发推理。provision_native 用 channelId 和 details {instanceId,name,modelRef?,effort?,taskTypes,restrictions} 从真实目录登记原生组合，不改原生配置。configure_native 用相同参数及可选已保存 providerId，复用 Agent 管理器应用配置后发现并登记；忙实例返回 pending_apply 且不登记组合，空闲后重试；应用失败查看 configuration 的 rolledBack/recoveryRequired，不能将待生效或回滚失败视为可用。probe 实测 API text/structured/tools 并计量；tools 要求已配置工具调用的小毛球。登记 route/provision/configure_native 时可在 details.research {enabled,capabilities,maxCalls} 同次授权研究；宿主在新登记、版本变化、证据过期或实测失败后自动创建并去重工作项，无研究授权时不自行花费。research 用组合 id/expectedRevision 和 details {enabled,capabilities,maxCalls} 更新研究授权，沿用任务板执行和等待；查看 research.itemId 对应工作项获取状态与等待原因，停止新增研究不等于取消在途任务。route 管理组合；evidence 登记来源及原始发布日期；choose 预览路由，details.compareHistory 为 true 时按相同 taskType、版本和执行方式对比本机首次验收率，仅用于此次预览。区分 API 请求、原生运行和上游 Token 回执，原生逐次请求数及无回执用量保持未知，本地观测不代表上游账户余额。凭据通过宿主安全入口输入。',
+    {
+      action: 'string',
+      id: 'string',
+      expectedRevision: 'integer',
+      channelId: 'string',
+      details: 'object',
+      offset: 'integer',
+      limit: 'integer',
+      snapshot: 'string'
+    },
     ['action'],
     {
       group: 'task',

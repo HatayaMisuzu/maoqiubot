@@ -47,8 +47,8 @@ function safeAlive(pid, processAlive) {
 function isUpdating(root, processAlive) {
   let info
   try { info = JSON.parse(readFileSync(join(root, 'updating.json'), 'utf8')) }
-  catch { return false }
-  return safeAlive(info?.pid, processAlive)
+  catch (error) { return error.code !== 'ENOENT' }
+  return Boolean(info?.phase) || safeAlive(info?.pid, processAlive)
 }
 
 function supervisorStatus(root, processAlive) {

@@ -1,11 +1,10 @@
-import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, inTransaction, must, one, required } from '../db/primitives.ts'
 import { message } from '../tasks/index.ts'
 import type { ToolCall, ToolExchange } from './provider.ts'
 import { readLocal } from './model-settings.ts'
 import type { ChatCheckpoint } from './budget.ts'
-import { ensureExecutionProgress } from './execution-guard.ts'
+import { canonicalToolFingerprint, ensureExecutionProgress } from './execution-guard.ts'
 
 export const DEFAULT_APPROVAL_TTL_MS = 24 * 60 * 60_000
 export const HIGH_RISK_APPROVAL_TTL_MS = 10 * 60_000
@@ -213,7 +212,7 @@ export function resolveOperation(db: DatabaseSync, b: any, dir?: string) {
   const reasonText = typeof b.reason === 'string' && b.reason.trim()
     ? b.reason.trim().slice(0, 400)
     : '用户已拒绝本项操作'
-  const signature = createHash('sha256').update(operation.tool + '\u0000' + operation.args).digest('hex')
+  const signature = canonicalToolFingerprint(operation.tool, operation.args)
 
   if (cancelTurn) {
     db.prepare("UPDATE chat_jobs SET operation=NULL,inFlight=NULL,status='cancelled' WHERE id=?").run(job.id)

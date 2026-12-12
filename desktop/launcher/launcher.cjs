@@ -2,9 +2,9 @@ const { execFileSync, spawn, spawnSync } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const { once } = require('node:events')
 const { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } = require('node:fs')
-const { dirname, isAbsolute, join } = require('node:path')
+const { basename, dirname, isAbsolute, join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
-const { installedReleases, releasePath, verifyDependencies, validRelease } = require('./release-layout.cjs')
+const { fileDigest, runtimeStatus, verifyCandidate, installedReleases, releasePath, verifyDependencies, validRelease } = require('./release-layout.cjs')
 const { disableSupervisor, isPaused, setPaused, supervise, supervisorStatus } = require('./supervisor.cjs')
 
 async function startDetached(file, args, env, cwd, logFile, windowsHide = true) {
@@ -25,9 +25,11 @@ async function main() {
   if (action === 'migrate-credentials' ? rest.length !== 1 || !isAbsolute(rest[0]) :
       action === 'update' ? rest.length !== 1 || !validRelease(rest[0]) :
       action === 'notifications' ? rest.length !== 1 || !['enable', 'disable', 'status', 'test'].includes(rest[0]) :
-      rest.length || !['open', 'background', 'supervise', 'disable-supervision', 'recover', 'status', 'diagnostics', 'candidates', 'stop', 'close-ui', 'backup', 'backup-daily'].includes(action)) {
-    throw Error('用法：MaoQiu.exe [open|background|supervise|status|diagnostics|candidates|stop|close-ui|backup|backup-daily|update <候选版本>|migrate-credentials <旧 Electron 配置绝对路径>|notifications <enable|disable|status|test>]')
+      rest.length || !['open', 'background', 'supervise', 'disable-supervision', 'recover', 'repair-update', 'status', 'diagnostics', 'candidates', 'stop', 'close-ui', 'backup', 'backup-daily'].includes(action)) {
+    throw Error('用法：MaoQiu.exe [open|background|supervise|status|diagnostics|candidates|stop|close-ui|backup|backup-daily|repair-update|update <候选版本>|migrate-credentials <旧 Electron 配置绝对路径>|notifications <enable|disable|status|test>]')
   }
+  if (existsSync(join(root, 'runtime-maintenance.json')) && !['status', 'disable-supervision', 'stop'].includes(action))
+    throw Error('运行时正在维护或需要恢复，请先用独立维护脚本执行 repair')
   const selection = join(root, 'current')
   const updatingFile = join(root, 'updating.json')
   const dataDir = join(root, 'data')
@@ -51,12 +53,17 @@ async function main() {
 
   function writeUpdatingState(state) {
     const tmp = join(root, `updating-${randomUUID()}.tmp`)
-    writeFileSync(tmp, JSON.stringify(state) + '\n', { flag: 'wx' })
+    writeFileSync(tmp, JSON.stringify(state) + '\n', { flag: 'wx', flush: true })
     try {
       renameSync(tmp, updatingFile)
     } finally {
       rmSync(tmp, { force: true })
     }
+  }
+
+  function isRollbackDirectory(dir) {
+    return typeof dir === 'string' && /^update-rollback-[a-zA-Z0-9]+$/.test(basename(dir)) &&
+      dirname(dir) === root && existsSync(dir) && realpathSync(dir) === join(realpathSync(root), basename(dir))
   }
 
   function cleanupDirInsideRoot(dirPath) {
@@ -98,6 +105,7 @@ async function main() {
     'MAOQIU_CONNECTOR_CONFIG', 'MAOQIU_NODE_URL', 'MAOQIU_START_PAUSED', 'ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'NODE_PATH']) delete baseEnv[key]
   const currentEnv = () => ({ ...baseEnv, MAOQIU_RELEASE: release })
 
+  if (readUpdatingState() && ['backup', 'backup-daily', 'notifications'].includes(action)) throw Error('须先完成更新恢复')
   if (action === 'backup' || action === 'backup-daily') {
     const script = join(appRoot, 'scripts', 'installed-backup.ts')
     if (!existsSync(script)) throw Error('当前业务版本未包含独立安装的备份入口')
@@ -111,7 +119,7 @@ async function main() {
     disableSupervisor(root)
     return
   }
-  if (action === 'recover' && isPaused(root)) {
+  if (action === 'recover' && (isPaused(root) || readUpdatingState())) {
     console.log(JSON.stringify({ started: false }))
     return
   }
@@ -156,33 +164,34 @@ async function main() {
     if (!await waitForExit(lock.pid)) throw Error('独立宿主仍在关闭，请稍后查看状态')
   }
 
-  async function stopCandidateProcess(dir, hostChild, expectedCandidate) {
-    const active = installedHostLock(dir)
-    if (active?.port && (!hostChild || active.pid === hostChild.pid)) {
-      const state = await runtime(dir, active).catch(() => null)
-      if (state && (!expectedCandidate || state.release === expectedCandidate) && !state.awaitingActivation) {
-        return { alreadyActivated: true }
-      }
-      await stopHost(dir, active).catch(() => {})
-    }
-    const targetPid = hostChild?.pid ?? (active?.pid && (!expectedCandidate || active.pid !== process.pid) ? active.pid : null)
-    if (targetPid && safeProcessAlive(targetPid)) {
-      try { process.kill(targetPid) } catch {}
-      if (!await waitForExit(targetPid)) return { stopped: false }
-    }
-    return { stopped: !installedHostLock(dir), alreadyActivated: false }
+  function checkDatabase(file, expected) {
+    const actual = databaseVersion(file, true)
+    if (expected != null && actual !== expected) throw Error('数据库版本与更新记录不一致')
+    return actual
   }
 
-  async function rollbackDatabase(hadExistingDb, dbBackupPath) {
-    const targetDb = join(dataDir, 'workbench.sqlite')
-    if (hadExistingDb && dbBackupPath && existsSync(dbBackupPath)) {
-      await restoreSqlite(dbBackupPath, targetDb)
-      databaseVersion(targetDb, true)
-    } else if (hadExistingDb === false) {
-      rmSync(targetDb, { force: true })
-      rmSync(`${targetDb}-wal`, { force: true })
-      rmSync(`${targetDb}-shm`, { force: true })
+  function rollbackDatabase(state) {
+    const target = join(dataDir, 'workbench.sqlite')
+    if (installedHostLock(dataDir)) throw Error('恢复前须停止所有写入宿主')
+    if (state.hadExistingDb === false && state.dbBackupPath == null && state.dbBackupDir == null &&
+        state.fromDbVersion == null && state.dbBackupHash == null) {
+      for (const suffix of ['-wal', '-shm', '-journal', '']) rmSync(target + suffix, { force: true })
+      return
     }
+    const { dbBackupDir, dbBackupPath, fromDbVersion, dbBackupHash } = state
+    if (state.hadExistingDb !== true || !isRollbackDirectory(dbBackupDir) ||
+        dbBackupPath !== join(dbBackupDir, 'workbench.sqlite') || !existsSync(dbBackupPath) ||
+        realpathSync(dbBackupPath) !== join(realpathSync(dbBackupDir), 'workbench.sqlite')) {
+      throw Error('缺少或无法确认原库备份，请保留更新目录并检查 updating.json')
+    }
+    let version
+    try {
+      if (dbBackupHash && fileDigest(dbBackupPath) !== dbBackupHash) throw Error()
+      version = checkDatabase(dbBackupPath, fromDbVersion)
+    } catch {
+      throw Error('备份校验失败，请检查原库备份、版本与完整性')
+    }
+    return restoreSqlite(dbBackupPath, target, version, dbBackupHash)
   }
 
   function refreshSelectedRelease() {
@@ -192,52 +201,91 @@ async function main() {
     ;({ installedHostLock, installedHostRequest, sourceRevision } = require(join(appRoot, 'desktop', 'installed-client.cjs')))
   }
 
-  async function recoverInterruptedUpdate() {
-    const state = readUpdatingState()
-    if (!state) return
-    if (!state.corrupt && safeProcessAlive(state.pid)) {
-      throw Error('另一个更新操作正在进行中，请稍后重试')
-    }
-    if (!state.corrupt && state.phase === 'committed') {
-      cleanupDirInsideRoot(state.dbBackupDir)
-      rmSync(updatingFile, { force: true })
-      refreshSelectedRelease()
-      return
-    }
-    const fallbackRelease = !state.corrupt
-      ? (validRelease(state.previousRelease) ? state.previousRelease : (validRelease(state.release) ? state.release : release))
-      : release
-    const candidateRelease = !state.corrupt && validRelease(state.candidate) ? state.candidate : null
-    const activeLock = installedHostLock(dataDir)
-    if (activeLock) {
-      const live = activeLock.port ? await runtime(dataDir, activeLock).catch(() => null) : null
-      if (live && candidateRelease && live.release === candidateRelease && !live.awaitingActivation) {
-        if (readSelectedRelease() !== candidateRelease) select(candidateRelease)
-        cleanupDirInsideRoot(state.dbBackupDir)
-        rmSync(updatingFile, { force: true })
-        refreshSelectedRelease()
-        return
-      }
-      if (!live || live.awaitingActivation || (candidateRelease && live.release === candidateRelease)) {
-        const res = await stopCandidateProcess(dataDir, null, candidateRelease)
-        if (!res.stopped) throw Error('中断更新遗留的候选进程仍在退出，请稍后重试')
-      }
-    }
-    if (!state.corrupt && Number.isSafeInteger(state.candidatePid) && safeProcessAlive(state.candidatePid)) {
-      try { process.kill(state.candidatePid) } catch {}
-      if (!await waitForExit(state.candidatePid)) throw Error('中断更新遗留的候选进程仍在退出，请稍后重试')
-    }
-    if (!installedHostLock(dataDir)) {
-      if (!state.corrupt && (state.phase === 'validating' || state.phase === 'committing')) {
-        await rollbackDatabase(state.hadExistingDb, state.dbBackupPath)
-      }
-      if (validRelease(fallbackRelease) && releasePath(root, fallbackRelease) && readSelectedRelease() !== fallbackRelease) {
-        select(fallbackRelease)
-      }
-    }
-    cleanupDirInsideRoot(state.dbBackupDir)
+  function finishUpdate(state) {
     rmSync(updatingFile, { force: true })
-    refreshSelectedRelease()
+    if (isRollbackDirectory(state.dbBackupDir)) cleanupDirInsideRoot(state.dbBackupDir)
+  }
+
+  async function recoverInterruptedUpdate(ownState = null, child = null) {
+    const state = ownState ?? readUpdatingState()
+    if (!state) return
+    if (!ownState && safeProcessAlive(state.pid)) throw Error('另一个更新操作正在进行中，请稍后重试')
+    const previous = state.previousRelease ?? state.release
+    const { candidate, wasRunning } = state
+    if (!validRelease(previous) || !validRelease(candidate) || candidate === previous ||
+        typeof wasRunning !== 'boolean' || ![previous, candidate].includes(readSelectedRelease()) ||
+        !['preparing', 'stopping', 'validating', 'committing', 'activating', 'committed', 'restoring', 'restored'].includes(state.phase)) {
+      throw Error('更新记录无法核对，请保留 updating.json、现有库与备份，停止更新并检查')
+    }
+    function record(phase) {
+      Object.assign(state, { phase, pid: process.pid, error: null })
+      writeUpdatingState(state)
+    }
+    const db = join(dataDir, 'workbench.sqlite')
+    try {
+      record(state.phase)
+      if (state.phase === 'preparing') {
+        finishUpdate(state)
+        return previous
+      }
+      // Never terminate an unrelated process based on a stale PID. Give a newly
+      // spawned candidate time to publish its authenticated lock.
+      let active = installedHostLock(dataDir)
+      const candidatePid = child?.pid ?? state.candidatePid
+      if (!active?.port && safeProcessAlive(candidatePid)) {
+        if (child && child.exitCode === null && state.phase === 'validating' && !active?.port) {
+          child.kill()
+          if (!await waitForExit(child.pid)) throw Error('候选宿主仍在退出')
+        } else {
+          active = await readyLock(dataDir, null)
+        }
+      }
+      const live = active ? await runtime(dataDir, active) : null
+      if (live && live.release !== candidate && live.release !== previous) throw Error('数据目录由其他版本占用')
+      const activated = live?.release === candidate && live.awaitingActivation === false
+      // After the activation request, a missing reply and dead process do not
+      // prove that the candidate never accepted new writes. Keep the verified
+      // candidate and its database together even after a process crash.
+      const committed = state.phase === 'committed' || (state.phase === 'activating' && !live) || activated
+      const selected = committed ? candidate : previous
+      if (!releasePath(root, selected)) throw Error('缺少恢复所需业务版本')
+      if (committed) {
+        if (live && (!activated || !wasRunning)) throw Error('激活状态与更新记录不一致')
+        checkDatabase(db, state.toDbVersion)
+        if (readSelectedRelease() !== candidate) select(candidate)
+        record('committed')
+      } else if (!['stopping', 'restored'].includes(state.phase)) {
+        if (live) {
+          if (live.release !== candidate || live.awaitingActivation !== true ||
+              (candidatePid && candidatePid !== active.pid)) throw Error('有未核对的宿主，请检查运行状态')
+          await stopHost(dataDir, active)
+          active = null
+        }
+        if (safeProcessAlive(candidatePid) || installedHostLock(dataDir)) throw Error('候选宿主仍在退出')
+        record('restoring')
+        await rollbackDatabase(state)
+        if (readSelectedRelease() !== previous) select(previous)
+        // Persist before restarting. Once an old host can accept new writes,
+        // retrying must not replay the restore over them.
+        record('restored')
+      }
+      if (readSelectedRelease() !== selected) throw Error('版本指针核对失败')
+      refreshSelectedRelease()
+      if (state.hadExistingDb || committed) checkDatabase(db, committed ? state.toDbVersion : state.fromDbVersion)
+      if (wasRunning) {
+        const restarted = !active && await startHost(selected)
+        const ready = await checkHost(dataDir, selected, restarted)
+        if ((await runtime(dataDir, ready)).awaitingActivation !== false) throw Error('恢复后的宿主尚未激活')
+      } else if (installedHostLock(dataDir)) {
+        throw Error('原安装已停机，仍有宿主占用数据目录')
+      }
+      finishUpdate(state)
+      return selected
+    } catch (error) {
+      state.error = /^[A-Z0-9_]{2,40}$/.test(error.code) ? error.code : 'RECOVERY_FAILED'
+      try { writeUpdatingState(state) } catch {}
+      throw Error(`更新恢复未完成（${state.error}）：${error.message}。请保留 updating.json 和备份，排除故障后运行 MaoQiu.exe repair-update`)
+    }
   }
 
   async function checkHost(dir, expectedRelease, child) {
@@ -307,18 +355,31 @@ async function main() {
     console.log(JSON.stringify({ setting, ...(mode === 'test' ? { submitted: setting === 'Enabled' } : {}) }))
     return
   }
-  if (action === 'status') {
+  function componentStatus() {
+    let required = null
+    try { required = JSON.parse(readFileSync(join(appRoot, 'source-revision.json'), 'utf8')).required ?? null } catch {}
+    const components = runtimeStatus(root, required)
+    const file = join(dataDir, 'workbench.sqlite')
+    let database = null
+    try { if (existsSync(file)) database = databaseVersion(file) }
+    catch { components.mismatches.push('database') }
+    if (database !== null && required?.database != null && required.database !== database) components.mismatches.push('database')
+    return { ...components, database, compatible: !components.mismatches.length }
+  }
+  if (action === 'status' || (action === 'diagnostics' && (readUpdatingState() || !installedHostLock(dataDir)?.port))) {
     const lock = installedHostLock(dataDir)
     const upd = readUpdatingState()
     const updating = upd
       ? {
           active: !upd.corrupt && safeProcessAlive(upd.pid),
           interrupted: upd.corrupt || !safeProcessAlive(upd.pid),
-          ...(upd.corrupt ? {} : { candidate: upd.candidate, previousRelease: upd.previousRelease ?? upd.release, phase: upd.phase })
+          ...(upd.corrupt ? {} : { candidate: upd.candidate, previousRelease: upd.previousRelease ?? upd.release, phase: upd.phase, error: upd.error, wasRunning: upd.wasRunning,
+            fromDbVersion: upd.fromDbVersion, toDbVersion: upd.toDbVersion, dbBackupPath: upd.dbBackupPath,
+            backupExists: typeof upd.dbBackupPath === 'string' && existsSync(upd.dbBackupPath), preMigrationBackup: upd.preMigrationBackup })
         }
       : null
     console.log(JSON.stringify({
-      selectedRelease: release, selectedSource: sourceRevision(appRoot), running: Boolean(lock?.port),
+      selectedRelease: release, selectedSource: sourceRevision(appRoot), components: componentStatus(), running: Boolean(lock?.port),
       ...(lock?.port ? { startedAt: lock.startedAt, ...await runtime(dataDir, lock) } : {}),
       ...(updating ? { updating } : {}),
       supervision: supervisorStatus(root, safeProcessAlive)
@@ -338,13 +399,17 @@ async function main() {
 
   // Recover any previously crashed/interrupted update before running mutating commands
   await recoverInterruptedUpdate()
+  if (action === 'repair-update') {
+    console.log(JSON.stringify({ selectedRelease: readSelectedRelease(), running: Boolean(installedHostLock(dataDir)?.port) }))
+    return
+  }
 
   let lock = installedHostLock(dataDir)
   if (action === 'diagnostics') {
     if (!lock?.port) throw Error('独立宿主尚未就绪，请先查看状态')
     const active = await runtime(dataDir, lock)
     const diagnostics = await installedHostRequest(dataDir, lock, 'diagnostics')
-    console.log(JSON.stringify({ ...active, supervision: supervisorStatus(root, safeProcessAlive), ...diagnostics }))
+    console.log(JSON.stringify({ ...active, components: componentStatus(), supervision: supervisorStatus(root, safeProcessAlive), ...diagnostics }))
     return
   }
   if (action === 'stop') {
@@ -384,6 +449,7 @@ async function main() {
     const candidateRoot = releasePath(root, candidate)
     if (!candidateRoot) throw Error('候选版本尚未准备')
     verifyDependencies(dirname(candidateRoot))
+    const requirements = verifyCandidate(root, candidateRoot)
 
     // Acquire exclusive update lock (prevents concurrent updates even without native mutex)
     const startedAt = new Date().toISOString()
@@ -409,7 +475,7 @@ async function main() {
     let dbBackupDir = null
     let dbBackupPath = null
     let hadExistingDb = false
-    let keepRecoveryState = false
+    let newHost
     let existingDbVersion = null
     let candidateDbVersion = null
     let preMigrationBackup = null
@@ -433,6 +499,7 @@ async function main() {
         await stopHost(probeData, probeLock)
         trial = null
         candidateDbVersion = databaseVersion(join(probeData, 'workbench.sqlite'), true)
+        if (requirements?.database != null && requirements.database !== candidateDbVersion) throw Error('候选数据库版本与兼容清单不一致')
         const existingDB = join(dataDir, 'workbench.sqlite')
         if (existsSync(existingDB)) {
           existingDbVersion = databaseVersion(existingDB, true)
@@ -480,8 +547,11 @@ async function main() {
         }
       }
 
+      verifyCandidate(root, candidateRoot)
       // Phase 2: Stop active host (if running) and snapshot target DB before touching real dataDir
       const wasRunning = Boolean(lock)
+      updateState = { ...updateState, phase: 'stopping' }
+      writeUpdatingState(updateState)
       if (wasRunning) {
         if ((await runtime(dataDir, lock)).release !== release) throw Error('已运行独立宿主与当前安装版本不一致')
         await stopHost(dataDir, lock, 'update')
@@ -520,71 +590,59 @@ async function main() {
         fromDbVersion: existingDbVersion,
         toDbVersion: candidateDbVersion,
         dbBackupDir,
+        preMigrationBackup,
+        dbBackupHash: hadExistingDb ? fileDigest(dbBackupPath) : null,
         dbBackupPath
       }
       writeUpdatingState(updateState)
 
       // Phase 3: Real target-data-dir health validation with tasks paused (unified for online AND offline updates)
-      let newHost
-      let selectedNext = false
-      try {
-        newHost = await startHost(candidate, true)
-        updateState = { ...updateState, candidatePid: newHost.pid ?? null }
-        writeUpdatingState(updateState)
-        const candidateLock = await checkHost(dataDir, candidate, newHost)
-        if (!(await runtime(dataDir, candidateLock)).awaitingActivation) throw Error('候选宿主未进入待激活状态')
-        if (existsSync(existingDB) && candidateDbVersion !== null) {
-          const liveVersion = databaseVersion(existingDB, true)
-          if (liveVersion !== candidateDbVersion) {
-            throw Error(`候选版本迁移后的数据库版本不符（预期 v${candidateDbVersion}，实际 v${liveVersion}）`)
-          }
+      newHost = await startHost(candidate, true)
+      updateState = { ...updateState, candidatePid: newHost.pid ?? null }
+      writeUpdatingState(updateState)
+      const candidateLock = await checkHost(dataDir, candidate, newHost)
+      if (!(await runtime(dataDir, candidateLock)).awaitingActivation) throw Error('候选宿主未进入待激活状态')
+      if (existsSync(existingDB) && candidateDbVersion !== null) {
+        const liveVersion = databaseVersion(existingDB, true)
+        if (liveVersion !== candidateDbVersion) {
+          throw Error(`候选版本迁移后的数据库版本不符（预期 v${candidateDbVersion}，实际 v${liveVersion}）`)
         }
+      }
 
-        if (wasRunning) {
-          updateState = { ...updateState, phase: 'committing' }
-          writeUpdatingState(updateState)
-          select(candidate)
-          selectedNext = true
-          await activate(dataDir, candidateLock)
-        } else {
-          // Offline update: candidate passed real dataDir health check while paused; shut it down cleanly before committing selection
-          await stopHost(dataDir, candidateLock)
-          if (existsSync(existingDB)) {
-            const finalVersion = databaseVersion(existingDB, true)
-            if (candidateDbVersion !== null && finalVersion !== candidateDbVersion) {
-              throw Error(`候选版本关闭后数据库版本不符（预期 v${candidateDbVersion}，实际 v${finalVersion}）`)
-            }
-          }
-          updateState = { ...updateState, phase: 'committing' }
-          writeUpdatingState(updateState)
-          select(candidate)
-          selectedNext = true
-        }
-        updateState = { ...updateState, phase: 'committed' }
+      if (wasRunning) {
+        updateState = { ...updateState, phase: 'committing' }
         writeUpdatingState(updateState)
-      } catch (error) {
-        const stopRes = await stopCandidateProcess(dataDir, newHost, candidate)
-        if (stopRes.alreadyActivated) throw error
-        if (!stopRes.stopped || installedHostLock(dataDir)) {
-          keepRecoveryState = true
-          throw error
+        select(candidate)
+        updateState = { ...updateState, phase: 'activating' }
+        writeUpdatingState(updateState)
+        await activate(dataDir, candidateLock)
+        if ((await runtime(dataDir, candidateLock)).awaitingActivation !== false) throw Error('候选激活未确认')
+      } else {
+        // Offline update: candidate passed real dataDir health check while paused; shut it down cleanly before committing selection
+        await stopHost(dataDir, candidateLock)
+        if (existsSync(existingDB)) {
+          const finalVersion = databaseVersion(existingDB, true)
+          if (candidateDbVersion !== null && finalVersion !== candidateDbVersion) {
+            throw Error(`候选版本关闭后数据库版本不符（预期 v${candidateDbVersion}，实际 v${finalVersion}）`)
+          }
         }
-        await rollbackDatabase(hadExistingDb, dbBackupPath)
-        if (hadExistingDb && existingDbVersion !== null && databaseVersion(existingDB, true) !== existingDbVersion) {
-          throw Error(`回退后的数据库版本异常，请手动从备份恢复`)
-        }
-        if (selectedNext || readSelectedRelease() !== release) select(release)
-        if (wasRunning) {
-          const previousHost = await startHost(release)
-          await checkHost(dataDir, release, previousHost)
-        }
-        throw Error(`${error.message}。已恢复版本 ${release}`)
+        updateState = { ...updateState, phase: 'committing' }
+        writeUpdatingState(updateState)
+        select(candidate)
       }
-    } finally {
-      if (!keepRecoveryState) {
-        cleanupDirInsideRoot(dbBackupDir)
-        rmSync(updatingFile, { force: true })
+      if (readSelectedRelease() !== candidate) throw Error('版本指针核对失败')
+      checkDatabase(existingDB, candidateDbVersion)
+      updateState = { ...updateState, phase: 'committed' }
+      writeUpdatingState(updateState)
+      finishUpdate(updateState)
+    } catch (error) {
+      const untouched = ['preparing', 'stopping'].includes(updateState.phase)
+      const recovered = await recoverInterruptedUpdate(updateState, newHost)
+      if (untouched) {
+        if (isRollbackDirectory(dbBackupDir)) cleanupDirInsideRoot(dbBackupDir)
+        throw error
       }
+      if (recovered !== candidate) throw Error(`${error.message}。已恢复版本 ${release}`)
     }
     console.log(JSON.stringify({
       selectedRelease: candidate, previousRelease: release, source: candidateSource,
@@ -656,15 +714,16 @@ function snapshotSqlite(sourceFile, destFile) {
   }
 }
 
-async function restoreSqlite(backupFile, targetFile) {
-  databaseVersion(backupFile, true)
+async function restoreSqlite(backupFile, targetFile, version, digest) {
   const tmp = `${targetFile}.restore-${randomUUID()}.tmp`
-  copyFileSync(backupFile, tmp)
   try {
+    copyFileSync(backupFile, tmp)
+    if ((digest && fileDigest(tmp) !== digest) || databaseVersion(tmp, true) !== version) throw Error('备份复制校验失败')
     for (let attempt = 0; ; attempt++) {
       try {
         rmSync(`${targetFile}-wal`, { force: true })
         rmSync(`${targetFile}-shm`, { force: true })
+        rmSync(`${targetFile}-journal`, { force: true })
         renameSync(tmp, targetFile)
         return
       } catch (error) {

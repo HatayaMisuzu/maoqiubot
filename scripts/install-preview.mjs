@@ -1,3 +1,5 @@
+import { DatabaseSync } from 'node:sqlite'
+import { openDatabase } from '../server/db/index.ts'
 import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -6,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { buildWindowsIconSysoFromFile } from './win-icon-syso.mjs'
 
 const root = resolve(import.meta.dirname, '..')
-const { dependencyRoots, releasePath, productionPackages, verifyDependencies, validRelease } =
+const { managers, runtimeRequirements, inspectRuntime, assertRuntime, releaseFiles: listReleaseFiles, dependencyRoots, releasePath, productionPackages, verifyDependencies, validRelease } =
   createRequire(import.meta.url)('../desktop/launcher/release-layout.cjs')
 const rawArgs = process.argv.slice(2)
 const allowExternal = rawArgs.includes('--allow-external')
@@ -61,12 +63,30 @@ function copyRuntimeFolder(name, into) {
     filter: file => !exclude(relative(root, file).split(sep).join('/')) })
 }
 
+function candidateSchema(stage) {
+  const dir = mkdtempSync(join(stage, '.schema-'))
+  try {
+    const db = openDatabase(dir)
+    try { return db.prepare('PRAGMA user_version').get().user_version }
+    finally { db.close() }
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }) }
+}
+
 function stageRelease(directory, release) {
   const app = join(directory, release)
   if (existsSync(app)) throw Error('候选版本已存在，请指定新标签')
   const stage = mkdtempSync(join(directory, '.prepare-'))
   try {
     const dirty = hasWorkingChanges()
+    const required = { ...runtimeRequirements(manifest), database: candidateSchema(stage) }
+    const target = join(installation, 'data', 'workbench.sqlite')
+    if (staging && existsSync(target)) {
+      const db = new DatabaseSync(target, { readOnly: true })
+      try {
+        if (db.prepare('PRAGMA user_version').get().user_version > required.database)
+          throw Error('不支持直接降级，请先保留当前数据及备份，在隔离副本恢复旧版本')
+      } finally { db.close() }
+    }
     for (const name of releaseFiles) {
       copyRuntimeFolder(name, stage)
     }
@@ -76,12 +96,23 @@ function stageRelease(directory, release) {
     verifyBundledPluginPacks(stage)
     if (git(['rev-parse', 'HEAD']) !== commit) throw Error('准备候选期间仓库提交发生变化，请重试')
     const isDirty = dirty || hasWorkingChanges()
-    writeFileSync(join(stage, 'source-revision.json'), JSON.stringify({ commit, dirty: isDirty }) + '\n', { flag: 'wx' })
+    writeFileSync(join(stage, 'runtime-api.json'), JSON.stringify(required) + '\n', { flag: 'wx' })
+    const files = listReleaseFiles(stage)
+    writeFileSync(join(stage, 'source-revision.json'), JSON.stringify({ commit, dirty: isDirty, required, files }) + '\n', { flag: 'wx' })
     if (isDirty) console.error('提示：当前暂存的候选版本包含未提交的工作区改动（dirty: true）。')
-    renameSync(stage, app)
+    // Windows can briefly hold a handle to a just-written candidate.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(stage, app)
+        break
+      } catch (error) {
+        if (attempt >= 5 || !['EPERM', 'EBUSY'].includes(error.code) || existsSync(app)) throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100 * (attempt + 1))
+      }
+    }
   } finally {
     if (existsSync(stage) && relative(directory, checkedDirectory(stage)) === relative(directory, stage)) {
-      rmSync(stage, { recursive: true })
+      rmSync(stage, { recursive: true, maxRetries: 4, retryDelay: 100 })
     }
   }
   return app
@@ -93,30 +124,25 @@ function prepareDependencies(directory) {
   writeFileSync(join(directory, 'package-lock.json'), lockBytes, { flag: 'wx' })
 }
 
-function matchesDependencies(directory, compareProduction) {
+function matchesDependencies(directory) {
   const file = join(directory, 'package-lock.json')
   if (!existsSync(file)) return false
   const current = readFileSync(file)
-  return current.equals(lockBytes) || compareProduction &&
+  return current.equals(lockBytes) ||
     isDeepStrictEqual(Object.fromEntries(productionPackages(JSON.parse(current.toString('utf8')))), Object.fromEntries(productionPackages(lock)))
 }
 
 if (staging) {
+  if (existsSync(join(installation, 'runtime-maintenance.json'))) throw Error('请先完成运行时维护')
   if (!validRelease(buildArg)) throw Error('候选标签无效')
   if (releasePath(installation, buildArg)) throw Error('候选版本已存在，请指定新标签')
-  const originalLock = JSON.parse(readFileSync(join(appContainer, 'package-lock.json'), 'utf8'))
-  const installed = originalLock.packages['']
-  if (installed.devDependencies.electron !== incoming.devDependencies.electron || installed.engines?.node !== incoming.engines?.node) {
-    throw Error('候选更改了 Electron 版本或 Node 版本要求，请单独制备运行时更新')
-  }
-  const supportsDependencyRoots = existsSync(join(runtime, 'release-layout.cjs'))
-  const roots = supportsDependencyRoots ? dependencyRoots(installation) : [appContainer]
-  const existing = roots.map(checkedDirectory).find(directory => matchesDependencies(directory, supportsDependencyRoots))
+  assertRuntime(installation, runtimeRequirements(manifest))
+  const roots = dependencyRoots(installation)
+  const existing = roots.map(checkedDirectory).find(matchesDependencies)
   if (existing) {
     verifyDependencies(existing, lock)
     console.log(stageRelease(existing, buildArg))
   } else {
-    if (!supportsDependencyRoots) throw Error('此预览入口只支持原锁文件，请先制备支持独立依赖目录的新预览')
     const dependencies = checkedDirectory(join(installation, 'dependencies'))
     const target = checkedDirectory(join(dependencies, buildArg))
     mkdirSync(dependencies, { recursive: true })
@@ -146,9 +172,11 @@ if (staging) {
   trimDesktopLocales(electron)
   rmSync(join(electron, 'electron.d.ts'), { force: true })
   cpSync(process.execPath, join(runtime, 'node.exe'))
-  for (const file of ['launcher.cjs', 'release-layout.cjs', 'supervisor.cjs']) {
+  for (const file of managers) {
     cpSync(join(root, 'desktop', 'launcher', file), join(runtime, file))
   }
+  writeFileSync(join(runtime, 'components.json'), JSON.stringify(inspectRuntime(runtime)) + '\n', { flag: 'wx' })
+  assertRuntime(installation, runtimeRequirements(manifest))
   mkdirSync(appContainer)
   prepareDependencies(appContainer)
   stageRelease(appContainer, release)

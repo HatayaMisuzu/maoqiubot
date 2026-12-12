@@ -32,6 +32,7 @@ export type BlockedDependencyRecord = {
 
 export type ExecutionProgressState = {
   stage: string
+  writeRevision: number
   modelDecisions: number
   toolAttempts: number
   actualExecutions: number
@@ -52,6 +53,7 @@ export type ExecutionProgressState = {
 export function emptyExecutionProgress(): ExecutionProgressState {
   return {
     stage: 'initial',
+    writeRevision: 0,
     modelDecisions: 0,
     toolAttempts: 0,
     actualExecutions: 0,
@@ -74,6 +76,7 @@ export function ensureExecutionProgress(raw: unknown): ExecutionProgressState {
   const r = raw as Partial<ExecutionProgressState>
   return {
     stage: typeof r.stage === 'string' && r.stage ? r.stage : 'initial',
+    writeRevision: Number.isSafeInteger(r.writeRevision) ? Number(r.writeRevision) : 0,
     modelDecisions: Number.isSafeInteger(r.modelDecisions) ? Number(r.modelDecisions) : 0,
     toolAttempts: Number.isSafeInteger(r.toolAttempts) ? Number(r.toolAttempts) : 0,
     actualExecutions: Number.isSafeInteger(r.actualExecutions) ? Number(r.actualExecutions) : 0,
@@ -236,39 +239,26 @@ export const SEARCH_TOOLS = new Set([
 ])
 
 export function readReceiptRefreshMs(tool: string): number {
+  // File trees and external indexes can change independently of the host.
+  if (tool.startsWith('local_files_') || tool === 'data_process' || tool === 'document_read') return 0
   if (LIVE_POLLING_READ_TOOLS.has(tool)) return 5_000
   if (SAME_TURN_STATIC_READ_TOOLS.has(tool)) return 120_000
   return 30_000
 }
 
-function canonicalizeArgsValue(value: unknown, normalizeSearchStrings: boolean, key?: string): unknown {
-  if (typeof value === 'string') {
-    if (normalizeSearchStrings && (key === 'query' || key === 'q' || key === 'keyword' || key === 'category')) {
-      return value.trim().replace(/\s+/g, ' ').toLowerCase()
-    }
-    return value
-  }
-  if (Array.isArray(value)) return value.map(item => canonicalizeArgsValue(item, normalizeSearchStrings))
+function canonicalizeArgsValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeArgsValue)
   if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
-      const v = (value as Record<string, unknown>)[k]
-      if (v !== undefined) out[k] = canonicalizeArgsValue(v, normalizeSearchStrings, k)
-    }
-    return out
+    const obj = value as Record<string, unknown>
+    return Object.fromEntries(Object.keys(obj).sort().map(key => [key, canonicalizeArgsValue(obj[key])]))
   }
   return value
 }
 
 export function canonicalToolFingerprint(tool: string, rawArgs: string): string {
   let normalized = rawArgs
-  try {
-    const parsed = JSON.parse(rawArgs)
-    if (parsed && typeof parsed === 'object') {
-      normalized = JSON.stringify(canonicalizeArgsValue(parsed, SEARCH_TOOLS.has(tool)))
-    }
-  } catch {}
-  return createHash('sha256').update(tool + '\u0000' + normalized).digest('hex')
+  try { normalized = JSON.stringify(canonicalizeArgsValue(JSON.parse(rawArgs))) } catch {}
+  return 'v2:' + createHash('sha256').update(tool + '\u0000' + normalized).digest('hex')
 }
 
 export function findBlockedDependencyForTool(

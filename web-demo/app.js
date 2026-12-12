@@ -74,6 +74,8 @@ const actions = {
   openDraft,
   openWorkDraft,
   openHome,
+  openRecord: id => house.openRecord(id),
+  openSource: id => house.sourceById(id),
   openAutomation: () => go('#automation'),
   createSchedule: () => automations.openCreateScheduleDialog(),
   createGoal: () => automations.openCreateGoalDialog(),

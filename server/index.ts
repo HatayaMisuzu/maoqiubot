@@ -29,6 +29,7 @@ import { stopScopeWork, type StopScopeInput } from './tasks/stop-scope.ts'
 import { isLocal } from './api/local.ts'
 import { pluginHost } from './plugins/host.ts'
 import { advanceSemanticReview, advanceWorkboard } from './workbench/workboard.ts'
+import { workboardWorker } from './workbench/worker.ts'
 import { managePluginCatalog, pluginCatalog } from './plugins/catalog.ts'
 import { documentSetup } from './plugins/document-setup.ts'
 import { coordinationWorker } from './chat/coordination.ts'
@@ -49,7 +50,7 @@ import { goalWorker } from './goals/index.ts'
 import { systemTurnWorker } from './chat/system-turn.ts'
 import { subbotWorker } from './chat/subbot-runtime.ts'
 import { archiveCompletedEphemeralSubbots, isInternalBotInstance } from './subbots/index.ts'
-import { dispatchPendingBotMessages } from './subbots/teams.ts'
+import { dispatchPendingBotMessages } from './subbots/delivery.ts'
 import { readDeliverableBinary } from './deliverables/index.ts'
 import { convertDocument, readDocument } from './deliverables/documents.ts'
 import { applyOptimizationProposal } from './self-improve/index.ts'
@@ -1196,12 +1197,17 @@ export function startServer(
       dreamingRunning = false
     }
   }
+  const checkBoard = workboardWorker(db, at => advanceWorkboard(db, dataDir, plugins, at))
+  function advanceBoard(manual = false) {
+    if (!closing && db.isOpen && !admissionPaused() && opts.chat !== false && plugins.hasFeature('workboard')) checkBoard(clock(), manual)
+  }
   async function tickAutomation() {
     if (closing || admissionPaused() || !db.isOpen) return
     dueReminders(db, notify)
     await automation.tick()
+    if (closing || admissionPaused() || !db.isOpen) return
     goals.tick()
-    if (opts.chat !== false) advanceWorkboard(db, dataDir, plugins, clock())
+    advanceBoard(true)
     dispatchPendingBotMessages(db, dataDir, onWakeSubbot, opts.chat !== false)
     if (opts.chat !== false) {
       await compaction.tick()
@@ -1246,10 +1252,10 @@ export function startServer(
       runAsync('automation.tick', () => automation.tick())
       runSync('goals.tick', () => goals.tick())
       if (opts.chat !== false) {
-        runSync('workboard.tick', () => advanceWorkboard(db, dataDir, plugins, clock()))
         runAsync('compaction.tick', () => compaction.tick())
       }
     }
+    if (opts.chat !== false) runSync('workboard.tick', advanceBoard)
     runSync('dispatchPendingBotMessages', () => dispatchPendingBotMessages(db, dataDir, onWakeSubbot, opts.chat !== false))
     runSync('broadcast', () => broadcast())
     if (opts.chat !== false) {

@@ -450,7 +450,7 @@ async function request(
   body: object | null,
   signal?: AbortSignal,
   delta?: Generation['delta'],
-  opts?: { probe?: boolean; timeoutMs?: number; maxRetries?: number }
+  opts?: { probe?: boolean; timeoutMs?: number; maxRetries?: number; beforeRetry?: Generation['beforeRetry'] }
 ) {
   const maxRetries = opts?.probe ? 0 : (opts?.maxRetries ?? 2)
   let emittedDelta = false
@@ -469,6 +469,8 @@ async function request(
       if (err.retryAfterMs != null && err.retryAfterMs > 10_000) throw e
       const backoffMs = err.retryAfterMs ?? Math.min(4000, 250 * 2 ** attempt)
       await sleepAbortable(backoffMs, signal)
+      signal?.throwIfAborted()
+      opts?.beforeRetry?.(e)
     }
   }
 }
@@ -478,11 +480,12 @@ async function requestWithSafeCompatFallback(
   buildInput: Parameters<typeof generationRequest>[1],
   signal?: AbortSignal,
   delta?: Generation['delta'],
-  opts?: { probe?: boolean; timeoutMs?: number; maxRetries?: number }
+  opts?: { probe?: boolean; timeoutMs?: number; maxRetries?: number; beforeRetry?: Generation['beforeRetry'] }
 ) {
   const { model } = config
   const runtime: GenerationRuntimeOptions = { ...(buildInput.runtime ?? {}), omitFields: [...(buildInput.runtime?.omitFields ?? [])] }
   const appliedFallbacks = new Set<string>()
+  let rejected: unknown
   let emittedDelta = false
   const wrappedDelta = delta
     ? (text: string) => {
@@ -493,10 +496,15 @@ async function requestWithSafeCompatFallback(
 
   for (;;) {
     const { path, body } = generationRequest(model, { ...buildInput, runtime })
+    if (appliedFallbacks.size) {
+      signal?.throwIfAborted()
+      opts?.beforeRetry?.(rejected)
+    }
     try {
-      return await request(config, path, body, signal, wrappedDelta, opts)
+      return await request(config, path, body, signal, wrappedDelta, appliedFallbacks.size ? { ...opts, maxRetries: 0 } : opts)
     } catch (e) {
       const err = e as { upstreamStatus?: number; incompatibleField?: string }
+      rejected = e
       const field = err?.incompatibleField
       if (
         emittedDelta ||
@@ -610,7 +618,7 @@ async function generate(config: Settings, prompt: string, attachments: Parameter
   }
   const result = await requestWithSafeCompatFallback(config, buildInput, options?.signal, structured ? undefined : options?.delta, {
     timeoutMs: options?.timeoutMs,
-    maxRetries: options?.maxRetries
+    maxRetries: options?.maxRetries, beforeRetry: options?.beforeRetry
   })
   const returnedCalls = Array.isArray(result.calls) && result.calls.length ? result.calls : result.call ? [result.call] : []
   if (returnedCalls.length) {
@@ -770,7 +778,7 @@ export async function probeModel(config: Settings, signal?: AbortSignal) {
   return { ok, model: config.model.model, reportedModel, usage, testedAt, evidence }
 }
 
-export async function probeHubModel(config: Settings, capability: 'text' | 'structured', signal?: AbortSignal) {
+export async function probeHubModel(config: Settings, capability: 'text' | 'structured', signal?: AbortSignal, beforeRetry?: Generation['beforeRetry']) {
   const structured = capability === 'structured'
   const user = structured ? 'Return the JSON object {"value":"WORKBENCH_OK"}.' : 'Reply exactly WORKBENCH_OK.'
   const buildInput = {
@@ -784,7 +792,7 @@ export async function probeHubModel(config: Settings, capability: 'text' | 'stru
       ? { structured: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false } }
       : {})
   }
-  const result = await requestWithSafeCompatFallback(config, buildInput, signal, undefined, { probe: true, maxRetries: 0 })
+  const result = await requestWithSafeCompatFallback(config, buildInput, signal, undefined, { probe: true, maxRetries: 0, beforeRetry })
   const answer = String(result.text ?? '').trim()
   let ok = answer === 'WORKBENCH_OK'
   if (structured) {
@@ -826,9 +834,13 @@ export async function probeCapability(
   const testedAt = new Date().toISOString()
 
   const send = async (i: Parameters<typeof generationRequest>[1]) => {
-    const receipt = meter?.begin()
+    let receipt = meter?.begin()
     try {
-      const result = await requestWithSafeCompatFallback(config, i, signal, undefined, { probe: true, maxRetries: 0 })
+      const result = await requestWithSafeCompatFallback(config, i, signal, undefined, { probe: true, maxRetries: 0,
+        beforeRetry(error) {
+          meter?.finish(receipt, null, error)
+          receipt = meter?.begin()
+        } })
       meter?.finish(receipt, result.usage)
       return result
     } catch (error) {

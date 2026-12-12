@@ -48,6 +48,26 @@ function fixture(t, generate) {
 }
 
 for (const kind of ['schedule', 'goal']) {
+  test(`后台 ${kind} 同轮等价计算复用回执，保留原工具调用 ID`, async t => {
+    let calls = 0
+    const exchanges = []
+    const f = fixture(t, async (_prompt, _attachments, options) => {
+      exchanges.push(...(options.exchanges ?? []))
+      if (++calls > 2) return { action: kind === 'goal' ? 'wait' : 'reply', text: '结果已核对' }
+      const args = calls === 1 ? '{"expression":"1+1"}' : '{ "expression": "1+1" }'
+      return { action: 'tool', tool: 'utility_calculate', arguments: args,
+        nativeCall: { id: 'calc-' + calls, name: 'utility_calculate', arguments: args } }
+    })
+    f[kind]('精确计算')
+    await f.worker.tick()
+    const receipts = f.db.prepare("SELECT id FROM messages WHERE kind='tool' AND json_extract(data,'$.ok')=1").all()
+    assert.equal(calls, 3)
+    assert.equal(receipts.length, 1)
+    const replay = exchanges.find(x => x.call.id === 'calc-2')
+    assert.equal(replay?.result.originalReceiptId, receipts[0].id)
+    assert.equal(replay.result.executed, false)
+  })
+
   test(`后台 ${kind} 单轮时限中止实际模型调用，下一任务仍执行`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] })
     const started = Promise.withResolvers()

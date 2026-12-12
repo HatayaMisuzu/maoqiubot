@@ -1,14 +1,19 @@
 import { resolveAndValidateDispatch } from '../agent-models/resolver.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { relative } from 'node:path'
-import { budgetOverride } from '../chat/budget.ts'
-import type { NodeEvent, Actor, Audience, Communication, NativeCommandResult } from '../../contracts/node.ts'
-import { id, now, fail, required, changed, must, one, unpack, owner } from '../db/primitives.ts'
+import { budgetOverride } from '../chat/budget-policy.ts'
+import type { NodeEvent, Actor, Communication, NativeCommandResult } from '../../contracts/node.ts'
+import { id, now, fail, required, changed, must, one, unpack } from '../db/primitives.ts'
 import { recordBotUsage } from '../db/bot-usage.ts'
-import { addTaskRecord, homeApi, prepareProjectContext } from '../home/index.ts'
+import { addTaskRecord, prepareProjectContext } from '../home/index.ts'
 import {assertBotAllowed,assertBotProjectAllowed} from './bots.ts'
-import {markSharesSent,pendingShareRefs,readShareMaterial} from '../sessions.ts'
-import { indexMessage } from '../context/index-store.ts'
+import {markSharesSent,pendingShareRefs,readShareMaterial} from '../share-material.ts'
+import { homeRead } from '../home/read.ts'
+import { queueCoordination } from './coordination.ts'
+import { botAudience, getTask, getThread, latestRun, mainBot, message, system, user, userAudience } from './thread-store.ts'
+export { getTask, getThread, latestRun, message, messages, messagePage, hasRunArtifacts } from './thread-store.ts'
+export { queueStructuredCoordination } from './coordination.ts'
+export { homeRead } from '../home/read.ts'
 import { canPreauthorizeFactCoordination, getSubbot, isInternalBotInstance, isSubbotId, subbotAdapterKey } from '../subbots/index.ts'
 import { assertSpecsFitBudget, authoritativeProjectSpecs, recordAppliedProjectSpecs } from '../subbots/specs.ts'
 import { canBotsCommunicate, onTaskStatusChangedForDependencies, recordUserOverrideNotice, sendBotMessage, setTaskDependencies, structuredNativeTarget } from '../subbots/teams.ts'
@@ -41,7 +46,6 @@ export function emitTaskLifecycleEvent(db: DatabaseSync, event: TaskLifecycleHoo
 }
 
 export const terminal = new Set(['completed','failed','cancelled','blocked'])
-export const getThread = (db: DatabaseSync, key: string) => must(db,'SELECT * FROM threads WHERE id=?',key)
 const instance = (db: DatabaseSync,key:string) => must(db,'SELECT * FROM instances WHERE id=?',key)
 export function projectWorkspace(db:DatabaseSync,projectId:string|null,instanceId:string){
   if(projectId && instanceId!=='main'){
@@ -52,13 +56,6 @@ export function projectWorkspace(db:DatabaseSync,projectId:string|null,instanceI
     }
   }
 }
-export const latestRun = (db: DatabaseSync,key:string) => unpack(one(db,`SELECT r.*,
-  EXISTS(SELECT 1 FROM commands c WHERE c.runId=r.id AND c.kind='prepare') AS modelSetup,
-  (SELECT data FROM messages m WHERE r.status='cancelled' AND m.threadId=r.threadId AND m.kind='recovery'
-    AND json_extract(m.data,'$.runId')=r.id ORDER BY rowid DESC LIMIT 1) AS recovery
-  FROM runs r WHERE threadId=? AND (r.status NOT IN ('completed','failed','cancelled','blocked') OR NOT EXISTS(
-    SELECT 1 FROM commands c WHERE c.runId=r.id AND json_extract(c.payload,'$.nativeOperation.action') IS NOT NULL))
-    ORDER BY r.rowid DESC LIMIT 1`,key),['pendingRequest','recovery'])
 export function modelView(db:DatabaseSync,thread:any,requestedProviderId?:string|null){
   const saved=unpack(one(db,'SELECT selected,current,options,selectedProviderId,selectedEffort,currentEffort,selectionScope,effectiveSource FROM thread_models WHERE threadId=?',thread.id),['options'])
   const caps=thread.instanceId==='main'?null:unpack(instance(db,thread.instanceId),['capabilities']).capabilities
@@ -133,11 +130,6 @@ export function selectModel(
   changed(db,'model',{threadId:thread.id})
   return modelView(db,thread)
 }
-export const getTask = (db: DatabaseSync,key:string) => unpack(must(db,'SELECT * FROM tasks WHERE id=?',key),['brief'])
-export function homeRead(db:DatabaseSync,dir:string,path:string,projectId:string|null=null,query='') {
-  const principal=projectId?{id:'',owner:false,projects:[projectId]}:owner
-  return homeApi(db,{method:'GET',path,body:{},query:new URLSearchParams(query),principal,dataDir:dir}) as any
-}
 export function createThread(db: DatabaseSync,dir:string,b:any) {
   const key=id(), instanceId=required(b.instanceId ?? 'main','instanceId')
   if (instanceId !== 'main') instance(db,instanceId)
@@ -163,41 +155,6 @@ export function createThread(db: DatabaseSync,dir:string,b:any) {
   }
   return thread
 }
-const user:Actor={kind:'user',id:'owner'}
-const mainBot:Actor={kind:'main_bot',id:'main'}
-const system:Actor={kind:'system',id:'workbench'}
-const userAudience:Audience={kind:'user',id:'owner'}
-const botAudience=(id:string):Audience=>({kind:'bot',id})
-type MessageIdentity=Partial<Communication>
-export function message(db:DatabaseSync,threadId:string,role:string,kind:string,text:string,data:any={},refs:any[]=[],taskId:string|null=null,identity:MessageIdentity={}) {
-  const key=id()
-  const thread=getThread(db,threadId)
-  const sender:Actor=identity.sender??(role==='user'?user:role==='assistant'?
-    thread.instanceId==='main'?mainBot:isSubbotId(db,String(thread.instanceId))?{kind:'subbot',id:thread.instanceId}:{kind:'work_bot',id:thread.instanceId}:kind==='tool'?{kind:'tool',id:thread.instanceId}:system)
-  const recipient=identity.recipient??(role==='user'?botAudience(thread.instanceId):userAudience)
-  const communication:Communication={sender,recipient,type:identity.type??kind,visibility:identity.visibility??'user_visible',
-    replyTo:identity.replyTo??data.replyTo,sourceMessageId:identity.sourceMessageId,messageId:key,taskId,
-    threadId,projectId:thread.projectId,runId:identity.runId??data.runId}
-  db.prepare('INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?)').run(key,threadId,role,kind,text,taskId,JSON.stringify(refs),JSON.stringify({...data,communication}),now())
-  if(isInternalBotInstance(db,String(thread.instanceId))&&['message','task_update'].includes(kind))indexMessage(db,key)
-  changed(db,'message',{threadId,messageId:key,taskId})
-  return key
-}
-export const messages = (db:DatabaseSync,key:string) => db.prepare('SELECT * FROM messages WHERE threadId=? ORDER BY rowid').all(key).map(x=>unpack(x,['refs','data']))
-export function messagePage(db:DatabaseSync,key:string,before:string|null,size:string|null){
-  const limit=Number(size??60)
-  if(!Number.isInteger(limit)||limit<1||limit>150)fail('消息分页 limit 须为 1 到 150 的整数')
-  const boundary=before?one(db,'SELECT rowid AS at FROM messages WHERE threadId=? AND id=?',key,before):null
-  if(before&&!boundary)fail('该话题的消息游标不存在',404)
-  const found=boundary
-    ?db.prepare('SELECT * FROM messages WHERE threadId=? AND rowid<? ORDER BY rowid DESC LIMIT ?').all(key,boundary.at,limit+1)
-    :db.prepare('SELECT * FROM messages WHERE threadId=? ORDER BY rowid DESC LIMIT ?').all(key,limit+1)
-  const page=found.slice(0,limit).reverse().map(x=>unpack(x,['refs','data']))
-  return {messages:page,nextBefore:found.length>limit?page[0].id:null}
-}
-export function hasRunArtifacts(db:DatabaseSync,threadId:string,runId:string){
-  return !!one(db,"SELECT 1 FROM messages WHERE threadId=? AND kind='artifact' AND json_extract(data,'$.runId')=? LIMIT 1",threadId,runId)
-}
 export function taskView(db:DatabaseSync,key:string) {
   const task=getTask(db,key),run=unpack(one(db,`SELECT r.*,
     EXISTS(SELECT 1 FROM commands c WHERE c.runId=r.id AND c.kind='prepare') AS modelSetup,
@@ -221,39 +178,6 @@ export function taskCommunications(db:DatabaseSync,taskId:string){
       recordId:entry.data?.recordId,delivery:entry.data?.delivery}
   })}
 }
-function queueCoordination(db:DatabaseSync,task:any,messageId:string,type:string){
-  // When a task is owned by an active Goal, the Goal Engine is the single progression owner
-  // to avoid duplicate/conflicting autonomous actions from coordinationWorker.
-  if(typeof task.brief?.goalId==='string'){
-    const activeGoal=one(db,"SELECT 1 FROM goals WHERE id=? AND status NOT IN ('completed','cancelled','failed')",task.brief.goalId)
-    if(activeGoal)return false
-  }
-  const scope=task.brief.coordination
-  if(!scope||scope.mode==='off'||scope.paused||task.originThreadId===task.workThreadId||type==='progress')return false
-  if(!['question','blocked','request','handoff','delivery','completed','failed','input_required','user_override','supervision'].includes(type))return false
-  const origin=getThread(db,task.originThreadId)
-  if(origin.instanceId!=='main')return false
-  const inserted=db.prepare("INSERT OR IGNORE INTO chat_jobs(threadId,messageId,status,kind) VALUES(?,?,'queued','coordination')")
-    .run(origin.id,messageId)
-  if(inserted.changes)changed(db,'chat',{threadId:origin.id,messageId,status:'coordination_queued',taskId:task.id})
-  return Boolean(inserted.changes)
-}
-
-export function queueStructuredCoordination(db: DatabaseSync, report: StructuredBotMessage) {
-  if (!report.taskId) return false
-  const task = getTask(db, report.taskId)
-  if (!task.brief.coordination || task.brief.coordination.paused || task.brief.coordination.mode === 'off' ||
-      task.originThreadId === task.workThreadId || task.projectId !== report.projectId ||
-      (report.teamId && !one(db, "SELECT 1 FROM bot_teams WHERE id=? AND status='active'", report.teamId))) return false
-  const runId = report.runId ?? latestRun(db, task.workThreadId)?.id
-  if (!runId || !one(db, 'SELECT 1 FROM runs WHERE id=? AND taskId=?', runId, task.id)) return false
-  const sender: Actor = report.senderKind === 'owner' ? user : { kind: report.senderKind, id: report.senderBotId }
-  const sourceId = message(db, task.workThreadId, 'system', 'communication', report.body,
-    { runId, type: report.kind, botMessageId: report.id, teamId: report.teamId }, [], task.id,
-    { sender, recipient: botAudience('main'), type: report.kind, visibility: 'bot_internal' })
-  return queueCoordination(db, task, sourceId, report.kind)
-}
-
 export function reportCommunication(db:DatabaseSync,dir:string,runId:string,homeProjectId:string|undefined,b:any){
   if(!b.requestId)fail('工作 Bot 通信须使用唯一 requestId')
   const run=must(db,'SELECT * FROM runs WHERE id=?',runId),thread=getThread(db,run.threadId)

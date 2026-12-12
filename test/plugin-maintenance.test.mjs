@@ -256,7 +256,13 @@ test('模型不能替用户授予插件代码和网络权限，普通审批不�
 
 test('项目范围插件隔离检索与全局扩展，包装器阻止越界输入',async t=>{
   const {dataDir,app}=fixture()
-  t.after(async()=>{await app.close();rmSync(dataDir,{recursive:true,force:true,maxRetries:5,retryDelay:100})})
+  const hosts=[app]
+  t.after(async()=>{
+    const closed=await Promise.allSettled(hosts.map(host=>host.close()))
+    const errors=closed.filter(result=>result.status==='rejected')
+    if(errors.length)throw new AggregateError(errors.map(result=>result.reason),'插件宿主未正常关闭')
+    rmSync(dataDir,{recursive:true,force:true,maxRetries:5,retryDelay:100})
+  })
   await once(app.server,'listening')
   const base='http://127.0.0.1:'+app.server.address().port+'/api/v1'
   const post=async(path,body)=>{
@@ -271,6 +277,7 @@ test('项目范围插件隔离检索与全局扩展，包装器阻止越界输�
 
   const pluginDir=join(dataDir,'scoped-plugin-store')
   const plugins=pluginHost(pluginDir)
+  hosts.push(plugins)
   await plugins.ready
   const manifest={
     id:'project-scope-retriever',name:'Project scope retriever',version:'1.0.0',hostApi:1,
@@ -311,6 +318,7 @@ test('项目范围插件隔离检索与全局扩展，包装器阻止越界输�
   assert.equal(readFileSync(callsPath,'utf8').trim().split('\n').length,1)
 
   const globalPlugins=pluginHost(join(dataDir,'global-contribution-scope'))
+  hosts.push(globalPlugins)
   await globalPlugins.ready
   const contributions=[
     ['summarizers',"ctx.registerSummarizer({ id: 'scope', async summarize() { return {} } })"],

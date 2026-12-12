@@ -3,31 +3,18 @@ import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required } from '../db/primitives.ts'
 import { assertSubbotScopeAllowed, isSubbotId, subbotAdapterKey } from './index.ts'
 import { authoritativeProjectSpecs } from './specs.ts'
-import { homeRead, queueStructuredCoordination, queueStructuredNativeInput } from '../tasks/index.ts'
+import { homeRead } from '../home/read.ts'
+import { hydrateBotMessage, messageScope, recordBotMessageDirect, scopedDedupEntry, supervisionKinds,
+  type BotMessageKind, type BotSender, type StructuredBotMessage } from './events.ts'
+export { recordBotTaskEvent, type BotMessageKind, type StructuredBotMessage } from './events.ts'
 
 export type TeamStatus = 'active' | 'paused' | 'archived'
-export type BotMessageKind =
-  | 'assign'
-  | 'progress'
-  | 'question'
-  | 'reply'
-  | 'handoff'
-  | 'blocked'
-  | 'delivery'
-  | 'review'
-  | 'completed'
-  | 'user_override'
-  | 'supervision'
-
 const validMessageKinds = new Set<BotMessageKind>([
   'assign', 'progress', 'question', 'reply', 'handoff', 'blocked',
   'delivery', 'review', 'completed', 'user_override', 'supervision'
 ])
 const wakeKinds = new Set<BotMessageKind>(['assign', 'question', 'handoff', 'reply', 'review', 'user_override'])
-const supervisionKinds = new Set<BotMessageKind>(['question', 'blocked', 'handoff', 'delivery', 'completed', 'user_override', 'supervision'])
 const maxMessageDepth = 6
-
-type BotSender = { id: string; kind: 'owner' | 'main_bot' | 'subbot' | 'work_bot' | 'system' }
 
 export type BotTeamMember = {
   teamId: string
@@ -435,105 +422,6 @@ export function onTaskStatusChangedForDependencies(
 
 // ─── Structured Bot-to-Bot / Team Messaging ──────────────────────────────────
 
-type MessageScope = {
-  senderBotId: string; senderKind: BotSender['kind']; recipientBotId: string
-  projectId?: string | null; teamId?: string | null; taskId?: string | null; runId?: string | null
-}
-
-function messageScope(msg: MessageScope) {
-  return JSON.stringify([msg.senderKind,msg.senderBotId,msg.recipientBotId,
-    msg.projectId??null,msg.teamId??null,msg.taskId??null,msg.runId??null])
-}
-
-function scopedDedupEntry(db: DatabaseSync, key: string, scope: MessageScope) {
-  const identity=messageScope(scope)
-  let candidate=key
-  for(let attempt=0;;attempt++){
-    const existing=one(db,'SELECT * FROM bot_messages WHERE dedupKey=?',candidate)
-    if(!existing||messageScope(hydrateBotMessage(existing))===identity)return {key:candidate,existing}
-    candidate='scope:'+createHash('sha256').update(JSON.stringify([key,identity,attempt])).digest('hex')
-  }
-}
-
-function recordBotMessageDirect(
-  db: DatabaseSync,
-  msg: MessageScope & {
-    kind: BotMessageKind
-    body: string
-    refs?: unknown[]
-    replyTo?: string | null
-    dedupKey?: string | null
-    depth?: number
-    notifyMain?: boolean
-  }
-) {
-  const dedup=msg.dedupKey?scopedDedupEntry(db,msg.dedupKey,msg):null
-  if(dedup?.existing)return hydrateBotMessage(dedup.existing)
-  const mid = 'bmsg-' + id().replaceAll('-', '').slice(0, 16)
-  const ts = now()
-  db.prepare(`
-    INSERT INTO bot_messages(
-      id, projectId, teamId, taskId, runId, senderBotId, senderKind, recipientBotId,
-      kind, body, refsJson, replyTo, dedupKey, depth, status, createdAt
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'delivered',?)
-  `).run(
-    mid,
-    msg.projectId ?? null,
-    msg.teamId ?? null,
-    msg.taskId ?? null,
-    msg.runId ?? null,
-    msg.senderBotId,
-    msg.senderKind,
-    msg.recipientBotId,
-    msg.kind,
-    msg.body.slice(0, 6000),
-    JSON.stringify(msg.refs ?? []),
-    msg.replyTo ?? null,
-    dedup?.key ?? null,
-    msg.depth ?? 0,
-    ts
-  )
-  changed(db, 'bot_message', {
-    messageId: mid,
-    projectId: msg.projectId ?? null,
-    teamId: msg.teamId ?? null,
-    taskId: msg.taskId ?? null,
-    senderBotId: msg.senderBotId,
-    recipientBotId: msg.recipientBotId,
-    kind: msg.kind
-  })
-  const recorded = hydrateBotMessage(must(db, 'SELECT * FROM bot_messages WHERE id=?', mid))
-  if (msg.notifyMain !== false && recorded.recipientBotId === 'main' && supervisionKinds.has(recorded.kind)) {
-    queueStructuredCoordination(db, recorded)
-  }
-  return recorded
-}
-
-export type StructuredBotMessage = ReturnType<typeof hydrateBotMessage>
-
-function hydrateBotMessage(row: any) {
-  let refs: unknown[] = []
-  try { refs = JSON.parse(String(row.refsJson || '[]')) } catch {}
-  return {
-    id: String(row.id),
-    projectId: row.projectId == null ? null : String(row.projectId),
-    teamId: row.teamId == null ? null : String(row.teamId),
-    taskId: row.taskId == null ? null : String(row.taskId),
-    runId: row.runId == null ? null : String(row.runId),
-    senderBotId: String(row.senderBotId),
-    senderKind: row.senderKind as BotSender['kind'],
-    recipientBotId: String(row.recipientBotId),
-    kind: row.kind as BotMessageKind,
-    body: String(row.body),
-    refs,
-    replyTo: row.replyTo == null ? null : String(row.replyTo),
-    dedupKey: row.dedupKey == null ? null : String(row.dedupKey),
-    depth: Number(row.depth ?? 0),
-    status: String(row.status),
-    createdAt: String(row.createdAt)
-  }
-}
-
 export function canBotsCommunicate(
   db: DatabaseSync,
   sender: BotSender,
@@ -625,7 +513,7 @@ export function canBotsCommunicate(
   return { allowed: true, resolvedTeamId: String(sharedTeam.id) }
 }
 
-function subbotDeliveryTarget(db: DatabaseSync, msg: StructuredBotMessage) {
+export function subbotDeliveryTarget(db: DatabaseSync, msg: StructuredBotMessage) {
   if (!isSubbotId(db, msg.recipientBotId)) return null
   const task = msg.taskId && one(db, 'SELECT workThreadId FROM tasks WHERE id=? AND instanceId=?', msg.taskId, msg.recipientBotId)
   return { workThreadId: task ? String(task.workThreadId) : null }
@@ -648,59 +536,6 @@ export function structuredNativeTarget(db: DatabaseSync, msg: StructuredBotMessa
       AND t.status IN ('queued','running','waiting_input','awaiting_review','partial') LIMIT 2`)
     .all(msg.recipientBotId, msg.projectId, msg.teamId)
   return candidates.length === 1 ? candidates[0] : null
-}
-
-export function dispatchPendingBotMessages(
-  db: DatabaseSync,
-  dir: string,
-  wakeSubbot: (subbotId: string, msg: StructuredBotMessage) => boolean | void,
-  allowSubbots = true
-) {
-  const pending = db.prepare(`SELECT j.id AS jobId,j.threadId,b.* FROM chat_jobs j JOIN bot_messages b ON b.id=j.messageId
-    WHERE j.kind='bot_delivery' AND j.status='queued' ORDER BY j.id LIMIT 20`).all()
-  for (const row of pending) {
-    const msg = hydrateBotMessage(row)
-    const isSubbot = Boolean(subbotDeliveryTarget(db, msg))
-    if (isSubbot && !allowSubbots) continue
-    try {
-      inTransaction(db, () => {
-        const allowed = canBotsCommunicate(db, { id: msg.senderBotId, kind: msg.senderKind }, msg.recipientBotId, msg.projectId, msg.teamId)
-        if (!allowed.allowed) fail(allowed.reason ?? '通信授权已撤销', 403)
-        if (isSubbot) {
-          if (wakeSubbot(msg.recipientBotId, msg) === false) fail('目标小毛球未接受协作唤醒', 409)
-          db.prepare("UPDATE bot_messages SET status='acknowledged' WHERE id=?").run(msg.id)
-        } else {
-          const target = structuredNativeTarget(db, msg)
-          if (!target || String(target.workThreadId) !== row.threadId) fail('外接 Bot 离线或协作会话已变化', 409)
-          queueStructuredNativeInput(db, dir, msg, String(target.workThreadId))
-        }
-        db.prepare("UPDATE chat_jobs SET status='done' WHERE id=?").run(row.jobId)
-      })
-    } catch (error) {
-      inTransaction(db, () => {
-        db.prepare("UPDATE chat_jobs SET status='failed', payload=? WHERE id=?")
-          .run(JSON.stringify({ error: (error as Error).message }), row.jobId)
-        db.prepare("UPDATE bot_messages SET status='rejected' WHERE id=?").run(msg.id)
-        changed(db, 'bot_message', { messageId: msg.id, projectId: msg.projectId, delivery: 'failed' })
-      })
-    }
-  }
-}
-
-export function recordBotTaskEvent(db: DatabaseSync, event: {
-  taskId: string; runId: string; kind: 'blocked' | 'delivery' | 'supervision'; body: string; source?: 'system' | 'subbot'
-}) {
-  const task = must(db, 'SELECT id,projectId,teamId,instanceId FROM tasks WHERE id=?', event.taskId)
-  must(db, 'SELECT id FROM runs WHERE id=? AND taskId=? AND instanceId=?', event.runId, task.id, task.instanceId)
-  const hasRequest=event.kind==='blocked'&&one(db,`SELECT 1 FROM bot_messages WHERE taskId=? AND runId=? AND senderBotId=?
-    AND recipientBotId='main' AND kind IN ('question','blocked') LIMIT 1`,task.id,event.runId,task.instanceId)
-  return recordBotMessageDirect(db, {
-    projectId: task.projectId, teamId: task.teamId, taskId: task.id, runId: event.runId,
-    senderBotId: event.source === 'subbot' ? task.instanceId : 'system', senderKind: event.source ?? 'system',
-    recipientBotId: 'main', kind: event.kind, body: event.body,
-    notifyMain: !hasRequest,
-    dedupKey: `task-event:${event.kind}:${event.runId}:${createHash('sha256').update(event.body).digest('hex')}`
-  })
 }
 
 export function sendBotMessage(

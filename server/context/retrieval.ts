@@ -556,9 +556,16 @@ export async function runRetrievalPipeline(params: {
       const liveRec = one(db, `
         SELECT r.id, r.project_id, r.forgotten, r.revision
         FROM records r JOIN record_revisions v ON v.record_id=r.id AND v.rev=?
+        JOIN record_revisions latest ON latest.record_id=r.id AND latest.rev=r.revision
         WHERE r.id=? AND r.forgotten=0 AND (r.project_id IS NULL OR ${sharedRecordSql('r', 'v')})
-      `, Number(hit.revision ?? 1), baseRecordId)
-      if (!liveRec) continue
+          AND NOT (coalesce(json_extract(latest.snapshot,'$.extra.memory'),0)=1 AND
+            coalesce(json_extract(latest.snapshot,'$.status'),'active')='archived')
+          AND (? OR (coalesce(json_extract(v.snapshot,'$.status'),'active')='active'
+            AND json_extract(v.snapshot,'$.supersededBy') IS NULL
+            AND coalesce(json_extract(v.snapshot,'$.validUntil'),'9999')>?))
+      `, Number(hit.revision ?? 1), baseRecordId, Number(Boolean(hit.historical)), new Date(params.nowMs ?? Date.now()).toISOString())
+      if (!liveRec || liveRec.project_id !== (hit.projectId ?? null) ||
+          (!hit.historical && Number(liveRec.revision) !== Number(hit.revision ?? 1))) continue
       const body = String(hit.body ?? '')
       const dedupKey = 'mem:' + hit.id
       if (seenText.has(dedupKey)) continue

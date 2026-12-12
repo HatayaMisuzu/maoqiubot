@@ -155,11 +155,12 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
           for(let step=0;step<=3;step++){
             check()
             const stepSignal=AbortSignal.any([signal,AbortSignal.timeout(stepTimeoutMs)])
-            const call=hub?beginHubBackgroundWork(db,dir,plugins,{projectId:task.projectId??null,
+            const reserve = () => hub?beginHubBackgroundWork(db,dir,plugins,{projectId:task.projectId??null,
               modelId:hub.modelRef,taskType:'coordination',sourceId:'coordination:'+job.id,threadId:String(job.threadId),signature:hub.signature}):null
+            let call = reserve()
             try{
               output=await provider.generate(prompt+'\n'+JSON.stringify({...data,toolResults}),[],{
-                plain:!config?.model.tools,systemOverride:prompt,signal:stepSignal,tools:enabledTools,exchanges,timeoutMs:stepTimeoutMs,maxRetries:0})
+                plain:!config?.model.tools,systemOverride:prompt,signal:stepSignal,tools:enabledTools,exchanges,timeoutMs:stepTimeoutMs,maxRetries: 0, beforeRetry(error) { finishHubBackgroundCall(db, call, null, error); call = reserve() }})
               finishHubBackgroundCall(db,call,normalizeUsage(output?.usage)?.totalTokens??null)
             }catch(error){finishHubBackgroundCall(db,call,null,error);throw error}
             signal.throwIfAborted()

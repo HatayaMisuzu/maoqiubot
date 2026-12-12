@@ -32,6 +32,7 @@ async function fixture(t) {
       const request = JSON.parse(Buffer.concat(chunks).toString())
       requests.push(request)
       const answer = await respond(request, requests.length)
+      if (answer.unsupported) return res.writeHead(400).end(JSON.stringify({error:{message:'Unsupported parameter: max_completion_tokens'}}))
       if (answer.retryAfter) return res.writeHead(429, { 'retry-after': answer.retryAfter }).end('{}')
       const message = answer.native ? { content: null, tool_calls: [{ id: 'accounting-' + requests.length,
         type: 'function', function: { name: answer.tool, arguments: answer.arguments } }] }
@@ -114,6 +115,19 @@ async function fixture(t) {
     async reopen() { await close(); await open() }
   }
 }
+
+test('字段拒绝和兼容重发分别预留并结算，用尽额度后禁止再次发送', async t => {
+  const f = await fixture(t)
+  await f.setup({unit:'calls',limit:2,concurrency:1})
+  f.answer(async req => 'max_completion_tokens' in req ? {unsupported:true} : {plain:'WORKBENCH_OK'})
+  assert.equal((await f.probe(0)).ok,true)
+  assert.equal(f.requests.length,2)
+  const rows=f.app.db.prepare('SELECT ordinal,outcome,totalTokens FROM model_hub_background_calls ORDER BY ordinal').all()
+  assert.deepEqual(rows.map(r=>Object.values(r)),[[1,'failed_or_uncertain',null],[2,'responded',100]])
+  await f.reopen()
+  await f.probe(0,409)
+  assert.equal(f.requests.length,2)
+})
 
 test('显式共享权益的多个渠道原子共用并发和调用额度，重启后不清零或重放', async t => {
   const f = await fixture(t)

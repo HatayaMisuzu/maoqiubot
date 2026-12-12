@@ -615,7 +615,7 @@ test('既有 v17 数据库平滑升级至 v18，补齐 agent_providers / agent_i
     rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
   await new Promise(resolve => app.server.once('listening', resolve))
-  assert.equal(app.db.prepare('PRAGMA user_version').get().user_version, 24)
+  assert.equal(app.db.prepare('PRAGMA user_version').get().user_version, 25)
 
   const port = app.server.address().port
   const headers = { Authorization: 'Bearer ' + app.auth.cfg.ownerToken }

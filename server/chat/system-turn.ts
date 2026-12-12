@@ -1,3 +1,4 @@
+import { backgroundReceipts } from './turn-receipts.ts'
 import { createHash } from 'node:crypto'
 import { assertIndependentRoleModel, observeRoleRun, readRole, roleInstructions, roleResourceBinding } from '../workbench/roles.ts'
 import { assertHubBackgroundBinding, assertUnmanagedBackgroundModel, beginHubBackgroundWork, beginHubScheduleCall, finishHubBackgroundCall, hubScheduleBinding } from '../workbench/model-hub.ts'
@@ -13,7 +14,7 @@ import { codexChat, type ChatProvider, type ToolCall, type ToolExchange } from '
 import { chatPolicy, selectActiveTools, toolCall, type Core, type ToolServices } from './tools.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { buildContext } from '../context/builder.ts'
-import { normalizeUsage, specBudgetChars, type NormalizedUsage } from '../context/budget.ts'
+import { specBudgetChars, type NormalizedUsage } from '../context/budget.ts'
 import { contextSettings } from '../context/settings.ts'
 import { assertScheduleAcceptance, defaultScheduleBudget, hydrateSchedule, isScheduleBudgetExceeded, localDateInTimeZone, notifyAutomationOutcome, recordScheduleUsage } from '../automation/index.ts'
 import { computeInitialNextRun } from '../automation/schedule-time.ts'
@@ -32,28 +33,24 @@ import { canonicalizeOfferUrl } from '../home/spaces.ts'
 import { collectGoalRunEvidence, goalFileSnapshot } from '../goals/evidence.ts'
 import { latestValidGoalHandoff } from '../goals/handoff.ts'
 import { contextReset } from './context-boundary.ts'
-import { uncertainTurnError, waitForTurnOperation } from './turn-operation.ts'
+import { executeTurnTool, toolFailure, turnUsage, uncertainTurnError, waitForTurnOperation } from './turn-operation.ts'
 import { assertSubbotScopeAllowed, getSubbot, resolveSubbotModel, subbotManagementPolicy, type SubbotRecord } from '../subbots/index.ts'
 import { assertSpecsFitBudget, authoritativeProjectSpecs } from '../subbots/specs.ts'
 import { recallBotMemories } from '../subbots/memories.ts'
 import { getTeam } from '../subbots/teams.ts'
 import { agedSubbotWork, claimSubbotExecution, describeBudgetSource, resolveEffectiveBudget } from './subbot-execution.ts'
 import { effectiveDataSharing, subbotPrincipal, systemMainPrincipal, type BackgroundAuthorization, type SpaceDeliveryAuth } from './principal.ts'
-import { classifyToolError, emptyExecutionProgress, evaluateLoopGuard, isEmptyToolResult, recordToolProgress, type ExecutionProgressState } from './execution-guard.ts'
+import { canonicalToolFingerprint, emptyExecutionProgress, evaluateLoopGuard, type ExecutionProgressState } from './execution-guard.ts'
 
-function backgroundToolFailure(progress: ExecutionProgressState, tool: string, args: string, error: unknown, clock: number) {
-  const reason = error instanceof Error ? error.message : String(error)
-  const { category, hint, capability } = classifyToolError(tool, error)
-  progress.stepsWithoutProgress++
-  const key = JSON.stringify([tool, category, category === 'invalid_arguments' ? args : reason])
-  progress.repeatedErrorCounts[key] = (progress.repeatedErrorCounts[key] ?? 0) + 1
-  progress.consecutiveSameError = progress.repeatedErrorCounts[key]
-  if (capability || category === 'permission_denied') {
-    progress.blockedDependencies = [...progress.blockedDependencies.filter(item => item.tool !== tool),
-      { tool, capability: capability ?? tool, reason, category, artifactsAtFailure: progress.artifactProgressCount,
-        nextAction: hint, at: new Date(clock).toISOString() }].slice(-20)
-  }
-  return { tool, ok: false, error: reason, category, hint }
+function backgroundToolFailure(progress: ExecutionProgressState, tool: string, cause: unknown, at: number, executed = false) {
+  const error = cause instanceof Error ? cause.message : String(cause)
+  const outcome = toolFailure(progress, tool, cause, error, executed, undefined, at)
+  return { ...outcome, category: outcome.errorCategory }
+}
+
+function rememberBackgroundResult(call: ToolCall | undefined, exchanges: ToolExchange[], toolResults: unknown[], result: unknown) {
+  if (call) exchanges.push({ call, result })
+  else toolResults.push(result)
 }
 
 function backgroundDependencyStatus(progress: ExecutionProgressState) {
@@ -199,17 +196,6 @@ function parseSystemDecision(raw: unknown): any {
   fail('后台模型返回了无效决策')
 }
 
-function mergeUsage(a: NormalizedUsage | null, b: NormalizedUsage): NormalizedUsage {
-  if (!b.reported) return a ?? b
-  if (!a || !a.reported) return b
-  return {
-    inputTokens: (a.inputTokens ?? 0) + (b.inputTokens ?? 0),
-    outputTokens: (a.outputTokens ?? 0) + (b.outputTokens ?? 0),
-    totalTokens: (a.totalTokens ?? 0) + (b.totalTokens ?? 0),
-    reported: true
-  }
-}
-
 type ActiveTurn = {
   jobId: number
   kind: 'automation_turn' | 'goal_turn'
@@ -266,6 +252,23 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         if (!pending.size) pendingOperations.delete(key)
       }
     }, mayHaveSideEffects)
+  }
+  async function backgroundStep(turn: ActiveTurn, progress: ExecutionProgressState, call: ReturnType<typeof toolCall>,
+    tool: string, args: Record<string, unknown>, evidence: Record<string, unknown>, save: (value: any) => string) {
+    let receiptId = ''
+    const { result } = await executeTurnTool({
+      db, signal: turn.abort.signal, progress, tool, args, call, check: () => turn.recheck?.(),
+      begin() {
+        db.prepare("UPDATE chat_jobs SET inFlight=? WHERE id=? AND status='working'")
+          .run(JSON.stringify({ ...evidence, tool, retrySafe: call.retrySafe }), turn.jobId)
+      },
+      wait: invoke => runOperation(turn, `tool:${tool}`, invoke, !call.retrySafe),
+      save(value) {
+        receiptId = save(value)
+        db.prepare('UPDATE chat_jobs SET inFlight=NULL WHERE id=?').run(turn.jobId)
+      }
+    })
+    return { receiptId, res: result as any }
   }
   const providerKey = (turn: ActiveTurn, selectedId: string) => selectedId === 'override'
     ? `provider:override:${turn.ownerId}`
@@ -658,6 +661,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     let turnBudgetLimit: string | null = null
     let toolBlock: string | null = null
     const progress = emptyExecutionProgress()
+    const receipts = backgroundReceipts(db, progress, clock)
     let delegatedTaskId: string | null = null
     let delegatedRunId: string | null = null
     const cumulativeUsage = () => ({
@@ -764,15 +768,26 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       const callsBefore = modelCalls
       try {
         output = await runOperation(turn, providerKey(turn, selectedId), () => {
-          checkRoleModel()
-          if (roleResource) hubCall = beginHubBackgroundWork(db, dir, opts.plugins, {
-            projectId: thread.projectId ?? null, modelId: roleResource.modelRef, taskType: 'schedule',
-            allowedRouteIds: [roleResource.routeId], signature: roleResource.signature, sourceId: String(occ.id), threadId: thread.id }, clock())
-          else if (routeInput && hub) hubCall = beginHubScheduleCall(db, dir, opts.plugins, { ...routeInput, signature: hub.signature }, clock())
-          else assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
+          const reserve = () => {
+            checkRoleModel()
+            if (roleResource) hubCall = beginHubBackgroundWork(db, dir, opts.plugins, {
+              projectId: thread.projectId ?? null, modelId: roleResource.modelRef, taskType: 'schedule',
+              allowedRouteIds: [roleResource.routeId], signature: roleResource.signature, sourceId: String(occ.id), threadId: thread.id }, clock())
+            else if (routeInput && hub) hubCall = beginHubScheduleCall(db, dir, opts.plugins, { ...routeInput, signature: hub.signature }, clock())
+            else assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
+          }
+          reserve()
           modelCalls++
           syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
           return provider.generate(turnInstruction + '\n' + JSON.stringify(built.payload), [], {
+            beforeRetry(error) {
+              finishHubBackgroundCall(db, hubCall, null, error)
+              if (modelCalls >= maxCalls) throw Error('本轮模型调用额度已用尽')
+              reserve()
+              modelCalls++
+              unknownUsageCalls++
+              syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
+            },
             signal: abort.signal,
             tools: config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools,
             exchanges,
@@ -789,12 +804,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
         throw error
       }
-      const reported = output && typeof output === 'object' && 'usage' in output
-        ? normalizeUsage((output as any).usage, config?.model.protocol) : null
-      finishHubBackgroundCall(db, hubCall, reported?.totalTokens ?? null)
-      if (!reported?.reported || reported.inputTokens == null || reported.outputTokens == null || reported.totalTokens == null)
-        unknownUsageCalls++
-      if (reported) totalUsage = mergeUsage(totalUsage, reported)
+      const usage = turnUsage(output, config?.model.protocol, totalUsage)
+      finishHubBackgroundCall(db, hubCall, usage.reported?.totalTokens ?? null)
+      if (usage.unknown) unknownUsageCalls++
+      totalUsage = usage.total
       syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
       recheck()
       const decision = parseSystemDecision(output)
@@ -827,10 +840,14 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       steps++
       syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
       if (!(config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools).some((t: {name: string}) => t.name === toolName)) {
-        toolResults.push(backgroundToolFailure(progress, toolName, argsStr,
+        rememberBackgroundResult(decision.nativeCall, exchanges, toolResults, backgroundToolFailure(progress, toolName,
           Object.assign(new Error('该工具不在自动任务授权范围内'), { status: 403 }), clock()))
         continue
       }
+      const signature = canonicalToolFingerprint(toolName, argsStr)
+      const evidence = { replyTo: current.id, tool: toolName, fingerprint: signature, step: steps,
+        callId: decision.nativeCall?.id, operationId: current.id + ':' + steps }
+      const before = progress.actualExecutions
       try {
         // Execute read/pre-authorized tool under verified system principal (never spoofing actor='user')
         let parsedToolArgs: Record<string, unknown> = {}
@@ -839,8 +856,15 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         if (call.confirm) {
           throw Object.assign(new Error('此操作需要人工确认，不能在后台自动执行'), { status: 403 })
         }
-        const res: any = call.async ? await runOperation(turn, `tool:${toolName}`, call.execute, true) : transaction(db, () => call.execute())
-        if (call.async) recheck()
+        const prior = receipts.find(signature, toolName, call.retrySafe)
+        if (prior) {
+          rememberBackgroundResult(decision.nativeCall, exchanges, toolResults, prior)
+          continue
+        }
+        const { res, receiptId } = await backgroundStep(turn, progress, call, toolName, parsedToolArgs, evidence, res => {
+          return message(db, thread.id, 'system', 'tool', `${toolName} · 自动任务已执行`, { ...evidence, ok: true, executed: true, replayed: false, automation: true,
+            ...(toolName === 'skill_read' && typeof res?.id === 'string' ? { skillId: res.id } : {}) })
+        })
         if (toolName.startsWith('web__')) {
           captureWeb(res)
           if (toolName === 'web__read_many' && Array.isArray(res?.results)) {
@@ -878,19 +902,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           turn.taskId = delegatedTaskId = String(res.taskId)
           turn.runId = delegatedRunId = res.runId ? String(res.runId) : null
         }
-        progress.consecutiveSameError = 0
-        progress.blockedDependencies = progress.blockedDependencies.filter(item => item.tool !== toolName)
-        if (recordToolProgress(progress, toolName, parsedToolArgs, res, { readOnly: call.retrySafe })) {
-          progress.repeatedErrorCounts = {}
-          progress.consecutiveEmptyOrReplay = 0
-        } else {
-          progress.consecutiveEmptyOrReplay = isEmptyToolResult(toolName, res) ? progress.consecutiveEmptyOrReplay + 1 : 0
-        }
-        message(db, thread.id, 'system', 'tool', `${toolName} · 自动任务已执行`, { replyTo: current.id, tool: toolName, ok: true, automation: true,
-          ...(toolName === 'skill_read' && typeof res?.id === 'string' ? { skillId: res.id } : {}) })
-        const outcome = { tool: toolName, ok: true, result: res }
-        if (decision.nativeCall) exchanges.push({ call: decision.nativeCall as ToolCall, result: outcome })
-        else toolResults.push(outcome)
+        const outcome = { tool: toolName, ok: true, executed: true, replayed: false, result: res }
+        receipts.save(signature, toolName, { id: receiptId, ...outcome })
+        rememberBackgroundResult(decision.nativeCall, exchanges, toolResults, outcome)
       } catch (e) {
         if (abort.signal.aborted || uncertainTurnError(e)) throw e
         recheck()
@@ -910,8 +924,13 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             persistSpaceDeliveryProgress(db, occ.id, schedule.id, spaceDelivery, pDate, writtenEntries, sourcesChecked, webSearch?.seedUrls ?? [], new Date(clock()).toISOString())
           }
         }
-        message(db, thread.id, 'system', 'tool', `${toolName} · ${errMsg}`, { replyTo: current.id, tool: toolName, ok: false, error: errMsg, automation: true })
-        toolResults.push(backgroundToolFailure(progress, toolName, argsStr, e, clock()))
+        const outcome = backgroundToolFailure(progress, toolName, e, clock(), progress.actualExecutions > before)
+        const receiptId = transaction(db, () => {
+          db.prepare("UPDATE chat_jobs SET inFlight=NULL WHERE id=?").run(turn.jobId)
+          return message(db, thread.id, 'system', 'tool', `${toolName} · ${errMsg}`, { ...evidence, ...outcome, automation: true })
+        })
+        if (!outcome.retryable) receipts.save(signature, toolName, { id: receiptId, ...outcome })
+        rememberBackgroundResult(decision.nativeCall, exchanges, toolResults, outcome)
       }
     }
 
@@ -1188,6 +1207,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     let delegatedWorkThreadId: string | null = null
     let finalOutcome: GoalTurnOutcome | null = null
     const progress = emptyExecutionProgress()
+    const receipts = backgroundReceipts(db, progress, clock)
     let terminalReply: { text: string; action: string } | undefined
     let contextHitHard = false
     const hostCriteriaDigest = typeof payload.hostCriteriaDigest === 'string' && payload.hostCriteriaDigest.trim()
@@ -1328,6 +1348,13 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
           return provider.generate(turnGoalInstruction + '\n' + JSON.stringify(built.payload), [], {
             decisionMode: 'goal',
+            beforeRetry() {
+              if (modelCalls >= maxCalls) throw Error('本轮模型调用额度已用尽')
+              assertUnmanagedBackgroundModel(db, thread.projectId ?? null, selectedId)
+              modelCalls++
+              unknownUsageCalls++
+              syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
+            },
             signal: abort.signal,
             tools: config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools,
             exchanges,
@@ -1341,11 +1368,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         try { flushIncrementalUsage() } catch {}
         throw error
       }
-      const reported = output && typeof output === 'object' && 'usage' in output
-        ? normalizeUsage((output as any).usage, config?.model.protocol) : null
-      if (!reported?.reported || reported.inputTokens == null || reported.outputTokens == null || reported.totalTokens == null)
-        unknownUsageCalls++
-      if (reported) totalUsage = mergeUsage(totalUsage, reported)
+      const usage = turnUsage(output, config?.model.protocol, totalUsage)
+      if (usage.unknown) unknownUsageCalls++
+      totalUsage = usage.total
       syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
       flushIncrementalUsage()
       recheck()
@@ -1408,10 +1433,14 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
         flushIncrementalUsage()
         if (!(config?.model.contextWindow ? built.payload.availableTools ?? [] : enabledTools).some((t: {name: string}) => t.name === toolName)) {
-          toolResults.push(backgroundToolFailure(progress, toolName, argsStr,
+          rememberBackgroundResult(decision.nativeCall, exchanges, toolResults, backgroundToolFailure(progress, toolName,
             Object.assign(new Error('该工具不在目标授权范围内'), { status: 403 }), clock()))
           continue
         }
+        const signature = canonicalToolFingerprint(toolName, argsStr)
+        const evidence = { replyTo: current.id, tool: toolName, fingerprint: signature, step: steps,
+          callId: decision.nativeCall?.id, operationId: current.id + ':' + steps }
+        const before = progress.actualExecutions
         try {
           const call = toolCall(core, toolName, argsStr)
           if (call.confirm && (!allowedGoalWriteTools.has(toolName) || ['deliverable_create', 'deliverable_update'].includes(toolName))) {
@@ -1430,31 +1459,25 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             break
           }
           if (toolName === 'task_delegate' || toolName === 'task_control') checkGoalTaskScope(goal, JSON.parse(argsStr))
-          const res: any = call.async ? await runOperation(turn, `tool:${toolName}`, call.execute, true) : transaction(db, () => {
-            const result: any = call.execute()
-            if (toolName === 'task_delegate' && result?.taskId) {
-              db.prepare("UPDATE tasks SET brief=json_set(brief,'$.goalId',?) WHERE id=?").run(goal.id, result.taskId)
-            }
-            return result
-          })
-          if (call.async) recheck()
-          progress.consecutiveSameError = 0
-          progress.blockedDependencies = progress.blockedDependencies.filter(item => item.tool !== toolName)
-          if (recordToolProgress(progress, toolName, JSON.parse(argsStr), res, { readOnly: call.retrySafe })) {
-            progress.repeatedErrorCounts = {}
-            progress.consecutiveEmptyOrReplay = 0
-          } else {
-            progress.consecutiveEmptyOrReplay = isEmptyToolResult(toolName, res) ? progress.consecutiveEmptyOrReplay + 1 : 0
+          const prior = receipts.find(signature, toolName, call.retrySafe)
+          if (prior) {
+            rememberBackgroundResult(decision.nativeCall, exchanges, toolResults, prior)
+            continue
           }
+          const { res, receiptId } = await backgroundStep(turn, progress, call, toolName, JSON.parse(argsStr), evidence, res => {
+            if (toolName === 'task_delegate' && res?.taskId) {
+              db.prepare("UPDATE tasks SET brief=json_set(brief,'$.goalId',?) WHERE id=?").run(goal.id, res.taskId)
+            }
+            return message(db, thread.id, 'system', 'tool', `${toolName} · 目标推进已执行`, {
+              ...evidence, ok: true, executed: true, replayed: false, goalId: goal.id, goalRevision: goal.revision, iterationId: iter.id,
+              ...(toolName === 'local_files_read' ? { file: goalFileSnapshot(res) } : {}),
+              ...(toolName === 'home_record_save' ? { recordId: res?.id } : {}),
+              ...(toolName === 'task_progress' ? { taskId: res?.task?.id, runId: res?.run?.id } : {})
+            })
+          })
           if (toolName === 'goal_maintenance_action' && res?.id) {
             spawnedSubgoalIds.push(String(res.id))
           }
-          const receiptId = message(db, thread.id, 'system', 'tool', `${toolName} · 目标推进已执行`, {
-            replyTo: current.id, tool: toolName, ok: true, goalId: goal.id, goalRevision: goal.revision, iterationId: iter.id,
-            ...(toolName === 'local_files_read' ? { file: goalFileSnapshot(res) } : {}),
-            ...(toolName === 'home_record_save' ? { recordId: res?.id } : {}),
-            ...(toolName === 'task_progress' ? { taskId: res?.task?.id, runId: res?.run?.id } : {})
-          })
           if (toolName === 'task_delegate' && res?.taskId) {
             turn.taskId = delegatedTaskId = String(res.taskId)
             turn.runId = delegatedRunId = res.runId ? String(res.runId) : null
@@ -1502,15 +1525,20 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
             collectedEvidence.push({ evidenceKind: 'home_record', refId: res.id })
           }
           const result = toolName === 'local_files_read' && res ? { ...res, digest: undefined } : res
-          const outcome = { tool: toolName, ok: true, result }
-          if (decision.nativeCall) exchanges.push({ call: decision.nativeCall as ToolCall, result: outcome })
-          else toolResults.push(outcome)
+          const outcome = { tool: toolName, ok: true, executed: true, replayed: false, result }
+          receipts.save(signature, toolName, { id: receiptId, ...outcome })
+          rememberBackgroundResult(decision.nativeCall, exchanges, toolResults, outcome)
         } catch (e) {
           if (abort.signal.aborted || uncertainTurnError(e)) throw e
           recheck()
           const errMsg = (e as Error).message || '工具执行失败'
-          message(db, thread.id, 'system', 'tool', `${toolName} · ${errMsg}`, { replyTo: current.id, tool: toolName, ok: false, error: errMsg, goalId: goal.id })
-          toolResults.push(backgroundToolFailure(progress, toolName, argsStr, e, clock()))
+          const outcome = backgroundToolFailure(progress, toolName, e, clock(), progress.actualExecutions > before)
+          const receiptId = transaction(db, () => {
+            db.prepare("UPDATE chat_jobs SET inFlight=NULL WHERE id=?").run(turn.jobId)
+            return message(db, thread.id, 'system', 'tool', `${toolName} · ${errMsg}`, { ...evidence, ...outcome, goalId: goal.id })
+          })
+          if (!outcome.retryable) receipts.save(signature, toolName, { id: receiptId, ...outcome })
+          rememberBackgroundResult(decision.nativeCall, exchanges, toolResults, outcome)
         }
         continue
       }

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +12,159 @@ import { openDatabase } from '../server/db/index.ts'
 import { subbotWorker } from '../server/chat/subbot-runtime.ts'
 import { createSubbot } from '../server/subbots/index.ts'
 import { createThread, message } from '../server/tasks/index.ts'
+import { canonicalToolFingerprint } from '../server/chat/execution-guard.ts'
+import { documentExecutable } from '../server/deliverables/dependencies.ts'
+
+test('工具指纹仅忽略 JSON 排版及对象键序，保留正则、正文、类型和数组顺序', () => {
+  const fp = value => canonicalToolFingerprint('local_files_search', JSON.stringify(value))
+  assert.equal(fp({ query: 'x', options: { b: 2, a: 1 } }), fp({ options: { a: 1, b: 2 }, query: 'x' }))
+  for (const [a, b] of [['^\\d+$', '^\\D+$'], ['a b', 'a  b'], ['A', 'a'], [' a ', 'a'], [1, '1'], [[1, 2], [2, 1]]]) {
+    assert.notEqual(fp({ query: a }), fp({ query: b }))
+  }
+  assert.notEqual(fp(JSON.parse('{"__proto__":{"p":1}}')), fp({}))
+})
+
+for (const role of ['主聊', '小毛球']) {
+  test(role + '同轮复用等价计算回执，区分正则转义与正文空格', async t => {
+    const workDir = mkdtempSync(join(tmpdir(), 'mq-read-equivalence-'))
+    t.after(() => rmSync(workDir, { recursive: true, force: true }))
+    writeFileSync(join(workDir, 'lines.txt'), '123\nabc\na b\na  b\n')
+    const queries = [
+      ...(documentExecutable(workDir, 'ripgrep') ? [['^\\d+$', 1], ['^\\D+$', 2]] : []),
+      ['a b', 3], ['a  b', 4]
+    ]
+    const requests = [
+      ...queries.map(([query, line]) => ({ tool: 'local_files_search', arguments: JSON.stringify({ root: 0, mode: 'content', query, regex: line < 3 }) })),
+      { tool: 'utility_calculate', arguments: '{"expression":"1+1"}' },
+      { tool: 'utility_calculate', arguments: '{ "expression": "1+1" }' }
+    ]
+    const outcomes = []
+    const { api, app } = await createApp(t, { chatProvider: {
+      name: 'fixture-equivalence',
+      async generate(prompt) {
+        const ctx = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1))
+        outcomes.push(...(ctx.toolResults ?? []))
+        return requests.length ? { action: 'tool', ...requests.shift() } : { action: 'reply', text: '本轮结束' }
+      }
+    } })
+    await api('/chat/policy', { readRoots: [workDir] })
+    const bot = role === '小毛球' && await api('/subbots', {
+      displayName: '等价测试', rolePrompt: '检索及计算', personalScope: true,
+      permissions: { allowedTools: ['local_files_search', 'utility_calculate'], readRoots: [workDir] }
+    })
+    const thread = await api('/threads', { title: '检索', ...(bot ? { instanceId: bot.id } : {}) })
+    await api('/threads/' + thread.id + '/messages', { text: '搜索文件并计算' })
+    const messages = await eventually(async () => {
+      const snap = await api('/threads/' + thread.id)
+      const job = app.db.prepare('SELECT status FROM chat_jobs WHERE threadId=?').get(thread.id)
+      if (job && !['working', 'queued', 'done'].includes(job.status)) assert.fail(job.status + ': ' + snap.messages.at(-1).text)
+      return snap.messages.some(m => m.role === 'assistant') && snap.messages
+    })
+    const receipts = messages.filter(m => m.kind === 'tool' && m.data?.ok === true)
+    assert.deepEqual(receipts.filter(m => m.data.tool === 'local_files_search')
+      .map(m => [m.data.result.query, m.data.result.matches[0]?.line]), queries)
+    const calculated = receipts.filter(m => m.data.tool === 'utility_calculate')
+    assert.equal(calculated.length, 1)
+    const replay = outcomes.find(r => r.tool === 'utility_calculate' && r.duplicateReceipt)
+    assert.equal(replay?.originalReceiptId, calculated[0].id)
+    assert.equal(replay.executed, false)
+  })
+}
+
+test('同一轮读写再读必须看到实际文件，独立用户指令可再次追加相同内容', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'mq-reread-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const path = 'journal.txt'
+  writeFileSync(join(root, path), 'A')
+  const { api } = await createApp(t, { chatProvider: {
+    name: 'fixture-reread',
+    async generate(prompt) {
+      const ctx = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1))
+      switch (ctx.toolResults.length) {
+        case 0:
+        case 2: return { action: 'tool', tool: 'local_files_read', arguments: JSON.stringify({ root: 0, path }) }
+        case 1: return { action: 'tool', tool: 'local_files_edit', arguments: JSON.stringify({ root: 0, path, mode: 'append', body: 'B' }) }
+        default: return { action: 'reply', text: '回读完成' }
+      }
+    }
+  } })
+  await api('/chat/policy', { readRoots: [root], writeRoots: [root] })
+  const bot = await api('/subbots', {
+    displayName: '授权读写', rolePrompt: '更新日志', personalScope: true,
+    permissions: { allowedTools: ['local_files_read', 'local_files_edit'], readRoots: [root], writeRoots: [root] }
+  })
+  const thread = await api('/threads', { title: '更新日志', instanceId: bot.id })
+  for (const before of ['A', 'AB']) {
+    const sent = await api('/threads/' + thread.id + '/messages', { text: '独立追加 B 并核对' })
+    const messages = await eventually(async () => {
+      const snap = await api('/threads/' + thread.id)
+      const own = snap.messages.filter(m => m.data?.replyTo === sent.messageId)
+      return own.some(m => m.role === 'assistant') && own
+    })
+    assert.deepEqual(messages.filter(m => m.data?.tool === 'local_files_read').map(m => m.data.result.text), [before, before + 'B'])
+    assert.equal(readFileSync(join(root, path), 'utf8'), before + 'B')
+  }
+})
+
+test('旧版小毛球指纹检查点升级后遇到不同排版的同一写入，保留回执并等待核对', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'mq-old-checkpoint-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  writeFileSync(join(root, 'notes.txt'), 'A')
+  const first = '{"mode":"append","path":"notes.txt","body":"B","root":0}'
+  let calls = 0
+  let last
+  const { api, app } = await createApp(t, { chatProvider: {
+    name: 'old-checkpoint',
+    async generate(prompt) {
+      last = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1)).toolResults
+      if (++calls > 3) return { action: 'reply', text: '请核对' }
+      return { action: 'tool', tool: 'local_files_edit', arguments: calls === 1 ? first : JSON.stringify(JSON.parse(first), null, 2) }
+    }
+  } })
+  await api('/chat/policy', { readRoots: [root], writeRoots: [root] })
+  const bot = await api('/subbots', {
+    displayName: '旧版写入', personalScope: true,
+    permissions: { allowedTools: ['local_files_edit'], readRoots: [root], writeRoots: [root] }
+  })
+  const thread = await api('/threads', { title: '恢复', instanceId: bot.id })
+  const sent = await api('/threads/' + thread.id + '/messages', { text: '追加一次 B', toolBudget: { hardLimit: 1 } })
+  const job = () => app.db.prepare('SELECT status,checkpoint FROM chat_jobs WHERE messageId=?').get(sent.messageId)
+  await eventually(() => job()?.status === 'budget_paused')
+  const checkpoint = JSON.parse(job().checkpoint)
+  const legacy = createHash('sha256').update('local_files_edit\u0000' + first).digest('hex')
+  checkpoint.seen = [legacy]
+  app.db.prepare('UPDATE chat_jobs SET checkpoint=? WHERE messageId=?').run(JSON.stringify(checkpoint), sent.messageId)
+  app.db.prepare("UPDATE messages SET data=json_set(data,'$.fingerprint',?) WHERE kind='tool' AND json_extract(data,'$.replyTo')=?")
+    .run(legacy, sent.messageId)
+  await api('/chat/continue', { messageId: sent.messageId, hardLimit: 3 })
+  await eventually(() => job()?.status === 'done')
+  assert.equal(readFileSync(join(root, 'notes.txt'), 'utf8'), 'AB')
+  assert.ok(last.some(item => item.errorCategory === 'uncertain_write' && !item.executed))
+})
+
+test('小毛球撤权后不等待失联的模型，迟到回复不得覆盖新状态', async t => {
+  const started = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  t.after(() => late.resolve({ action: 'reply', text: '迟到回复' }))
+  const { api, app } = await createApp(t, { chatProvider: {
+    name: 'late-subbot',
+    async generate(_prompt, _files, options) {
+      started.resolve(options.signal)
+      return late.promise
+    }
+  } })
+  const bot = await api('/subbots', { displayName: '撤权测试', personalScope: true })
+  const thread = await api('/threads', { title: '迟到回复', instanceId: bot.id })
+  const sent = await api('/threads/' + thread.id + '/messages', { text: '等待' })
+  const signal = await started.promise
+  await api('/subbots/' + bot.id + '/lifecycle', { action: 'pause' })
+  assert.equal(signal.aborted, true)
+  const job = () => app.db.prepare('SELECT status FROM chat_jobs WHERE messageId=?').get(sent.messageId)
+  await eventually(() => ['failed', 'cancelled'].includes(job().status))
+  late.resolve({ action: 'reply', text: '迟到回复' })
+  await sleep(20)
+  assert.equal(app.db.prepare("SELECT count(*) n FROM messages WHERE threadId=? AND role='assistant'").get(thread.id).n, 0)
+})
 
 async function eventually(fn, timeoutMs = 6000) {
   const deadline = Date.now() + timeoutMs

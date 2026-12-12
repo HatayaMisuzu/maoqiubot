@@ -1,3 +1,5 @@
+import { executeTurnTool, toolFailure, turnUsage, uncertainTurnError, waitForTurnOperation } from './turn-operation.ts'
+import { chatReplay, receiptRevision, recoverInFlight } from './turn-receipts.ts'
 import { createHash } from 'node:crypto'
 import { assertHubRun, assertUnmanagedBackgroundModel, beginHubCall, finishHubCall, managedWorkThread } from '../workbench/model-hub.ts'
 import { readRole, roleInstructions } from '../workbench/roles.ts'
@@ -23,12 +25,12 @@ import {
   prepareNativePromptSegments,
   type FrozenPromptPrefix
 } from './prompt-cache.ts'
-import { canRefreshReadReceipt, classifyToolError, ensureExecutionProgress, evaluateLoopGuard, isEmptyToolResult, recordToolProgress } from './execution-guard.ts'
+import { canonicalToolFingerprint, ensureExecutionProgress, evaluateLoopGuard, isEmptyToolResult } from './execution-guard.ts'
 import { contextReset } from './context-boundary.ts'
 import { effectiveDataSharing, subbotPrincipal, type InitiatorKind, type InstructionOrigin } from './principal.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { buildContext, recordReportedUsage } from '../context/builder.ts'
-import { accumulateUsage, isContextLengthError, normalizeUsage, specBudgetChars, type NormalizedUsage } from '../context/budget.ts'
+import { isContextLengthError, normalizeUsage, specBudgetChars, type NormalizedUsage } from '../context/budget.ts'
 import { contextSettings } from '../context/settings.ts'
 import { agedSubbotWork, claimSubbotExecution, describeBudgetSource, formatBudgetSummary, MAX_TOOL_HARD_LIMIT, resolveEffectiveBudget } from './subbot-execution.ts'
 import { evaluateSubbotTaskAcceptance } from './delivery.ts'
@@ -158,28 +160,12 @@ export function subbotWorker(
       checkpoint = typeof job.checkpoint === 'string' ? JSON.parse(job.checkpoint) : emptyCheckpoint(initialSoft, initialHard)
     } catch { checkpoint = emptyCheckpoint(initialSoft, initialHard) }
     if (typeof job.inFlight === 'string') {
-      const flight = JSON.parse(job.inFlight)
-      const receipt = one(db, `
-        SELECT data FROM messages WHERE threadId=? AND kind='tool'
-          AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.fingerprint')=? AND json_extract(data,'$.step')=?
-          AND json_extract(data,'$.ok') IS NOT NULL
-        ORDER BY rowid DESC LIMIT 1
-      `, job.threadId, job.messageId, flight.fingerprint, flight.step)
-      if (!receipt) {
+      if (!recoverInFlight(db, job, checkpoint)) {
         db.prepare("UPDATE chat_jobs SET status='failed' WHERE id=?").run(job.id)
         message(db, String(job.threadId), 'system', 'error', '小毛球在工具执行中断后无法核对送达状态，未自动重复执行副作用操作。请核对实际结果后再继续。', {
-          replyTo: job.messageId, tool: flight.tool, uncertain: true
+          replyTo: job.messageId, tool: JSON.parse(job.inFlight).tool, uncertain: true
         })
-        continue
       }
-      const data = JSON.parse(receipt.data)
-      checkpoint.steps = Math.max(checkpoint.steps, Number(flight.step) || 0)
-      if (!checkpoint.seen.includes(flight.fingerprint)) checkpoint.seen.push(flight.fingerprint)
-      const outcome = { tool: flight.tool, ok: data.ok === true, ...(data.ok === true ? { result: data.result } : { error: data.error ?? '工具执行失败' }) }
-      if (flight.nativeCall) checkpoint.exchanges.push({ call: flight.nativeCall, result: outcome })
-      else checkpoint.toolResults.push(outcome)
-      checkpoint.consecutiveFailures = data.ok === true ? 0 : checkpoint.consecutiveFailures + 1
-      db.prepare("UPDATE chat_jobs SET status='queued', checkpoint=?, inFlight=NULL WHERE id=?").run(JSON.stringify(checkpoint), job.id)
     } else {
       db.prepare("UPDATE chat_jobs SET status='queued', checkpoint=? WHERE id=?").run(JSON.stringify(checkpoint), job.id)
     }
@@ -514,8 +500,7 @@ export function subbotWorker(
     const exchanges = checkpoint.exchanges
     const pendingCalls: PendingToolCall[] = Array.isArray(checkpoint.pendingCalls) ? [...checkpoint.pendingCalls] : []
     const seen = new Set(checkpoint.seen)
-    const fingerprint = (tool: string, args: string) => createHash('sha256').update(tool + '\u0000' + args).digest('hex')
-    const stateRevisionKey = () => `${opts.plugins?.revision ?? 0}:${progress.effectiveProgressCount}:${discoveredTools.size}`
+    const stateRevisionKey = (tool: string) => receiptRevision(db, tool, authStamp + ':' + discoveredTools.size, progress)
     let lastReportedUsage: NormalizedUsage | null = null
     let cumulativeUsage: NormalizedUsage | null = null
     let overflowRetryUsed = false
@@ -544,10 +529,16 @@ export function subbotWorker(
 
     async function executeToolStep(tool: string, args: string, step: number, approval = false, nativeCall?: ToolCall) {
       check()
-      const sig = fingerprint(tool, args)
-      const evidence = { replyTo: current.id, tool, step, fingerprint: sig, executorId: subbotId, ...(runId ? { runId } : {}) }
+      const sig = canonicalToolFingerprint(tool, args)
+      const evidence = { replyTo: current.id, tool, step, fingerprint: sig, callId: nativeCall?.id,
+        operationId: approval && job?.operation ? JSON.parse(job.operation).id : current.id + ':' + step, executorId: subbotId, ...(runId ? { runId } : {}) }
+      const before = progress.actualExecutions
       try {
         const call = toolCall(core, tool, args)
+        if (!approval) {
+          const prior = chatReplay(db, thread.id, current.id, seen, sig, progress, tool, call.retrySafe, stateRevisionKey(tool))
+          if (prior) return prior
+        }
         // Managed work uses the same effective tool, file and approval permissions
         // as other delegated work. Objective acceptance below decides completion;
         // resource metering must not revoke an otherwise authorized operation.
@@ -575,10 +566,10 @@ export function subbotWorker(
           })
           return null
         }
-        persistCheckpoint({ tool, args, step, fingerprint: sig, nativeCall })
+        seen.add(sig)
         const save = (result: any) => {
           const messageId = message(db, thread.id, 'system', 'tool', `${tool} · 已执行`, {
-            ...evidence, ok: true, executedAt: Date.now(), stateRevision: stateRevisionKey(),
+            ...evidence, ok: true, executed: true, replayed: false, emptyResult: isEmptyToolResult(tool, result), executedAt: Date.now(), stateRevision: stateRevisionKey(tool),
             ...(tool === 'utility_calculate' ? { expression: parsedArgs.expression } : {}),
             resultId: result?.id ?? result?.taskId ?? null, result: smallResult(result)
           }, [], taskId ?? thread.taskId ?? null, {
@@ -590,56 +581,28 @@ export function subbotWorker(
           })
           opts.plugins?.publish({ type: 'tool.finished', threadId: thread.id, projectId: thread.projectId, messageId, name: tool, ok: true })
         }
-        let result: unknown
-        if (call.async) {
-          transaction(db, () => message(db, thread.id, 'system', 'activity', `${tool} · 已开始`, { ...evidence, started: true }, [], taskId ?? thread.taskId ?? null))
-          result = await call.execute()
-          if (db.isOpen) transaction(db, () => save(result))
-        } else {
-          result = transaction(db, () => {
-            const out = call.execute()
+        const { result, emptyResult } = await executeTurnTool({
+          db, signal: abort.signal, progress, tool, args: parsedArgs, call, check,
+          begin() {
             persistCheckpoint({ tool, args, step, fingerprint: sig, nativeCall })
-            save(out)
-            return out
-          })
-        }
-        if (tool === 'web__search' || tool === 'web__read' || tool === 'web__read_many') {
-          captureWeb(result)
-        }
-        progress.actualExecutions++
-        const emptyResult = isEmptyToolResult(tool, result)
-        progress.blockedDependencies = progress.blockedDependencies.filter(dependency => dependency.tool !== tool)
-        if (recordToolProgress(progress, tool, parsedArgs, result, { readOnly: call.retrySafe })) {
-          progress.consecutiveEmptyOrReplay = 0
-          progress.consecutiveSameError = 0
-        } else if (emptyResult) {
-          progress.consecutiveEmptyOrReplay++
-        } else {
-          progress.consecutiveSameError = 0
-        }
+            if (call.async) message(db, thread.id, 'system', 'activity', `${tool} · 已开始`,
+              { ...evidence, started: true }, [], taskId ?? thread.taskId ?? null)
+          },
+          save
+        })
+        if (tool === 'web__search' || tool === 'web__read' || tool === 'web__read_many') captureWeb(result)
         return { tool, ok: true, executed: true, replayed: false, emptyResult, result: smallResult(result) }
       } catch (e) {
         if (!db.isOpen) return { tool, ok: false, executed: false, replayed: false, error: '工作台已关闭' }
         const error = (e as { status?: number }).status ? (e as Error).message : '工具未能执行'
-        const classified = classifyToolError(tool, e)
-        progress.actualExecutions++
-        progress.stepsWithoutProgress++
-        const errKey = `${tool}:${classified.category}:${error.slice(0, 100)}`
-        progress.repeatedErrorCounts[errKey] = (progress.repeatedErrorCounts[errKey] ?? 0) + 1
-        if (progress.lastErrorKey === errKey) progress.consecutiveSameError++
-        else { progress.lastErrorKey = errKey; progress.consecutiveSameError = 1 }
-        if (classified.category === 'unavailable_or_unconfigured' || classified.category === 'permission_denied') {
-          progress.consecutiveEmptyOrReplay++
-          progress.blockedDependencies = [...progress.blockedDependencies.filter(dependency => dependency.tool !== tool),
-            { capability: classified.capability ?? tool, tool, reason: error, nextAction: classified.hint, at: new Date().toISOString() }].slice(-20)
-        }
+        if (abort.signal.aborted || uncertainTurnError(e)) throw e
+        const outcome = toolFailure(progress, tool, e, error, progress.actualExecutions > before, stateRevisionKey(tool))
         transaction(db, () => {
-          const messageId = message(db, thread.id, 'system', 'tool', `${tool} · ${error}`, {
-            ...evidence, ok: false, executed: true, replayed: false, error, errorCategory: classified.category, retryable: classified.retryable
-          }, [], taskId ?? thread.taskId ?? null)
+          const messageId = message(db, thread.id, 'system', 'tool', `${tool} · ${error}`,
+            { ...evidence, ...outcome }, [], taskId ?? thread.taskId ?? null)
           opts.plugins?.publish({ type: 'tool.finished', threadId: thread.id, projectId: thread.projectId, messageId, name: tool, ok: false })
         })
-        return { tool, ok: false, executed: true, replayed: false, error, errorCategory: classified.category, retryable: classified.retryable, hint: classified.hint }
+        return outcome
       }
     }
 
@@ -667,7 +630,7 @@ export function subbotWorker(
           checkpoint.turnApprovedScopes = [...turnApprovedScopes]
         }
         const res = await executeToolStep(approved.tool, approved.args, ++steps, true, approved.call)
-        seen.add(fingerprint(approved.tool, approved.args))
+        seen.add(canonicalToolFingerprint(approved.tool, approved.args))
         if (res) {
           if (approved.call) exchanges.push({ call: approved.call, result: res })
           else toolResults.push(res)
@@ -681,7 +644,7 @@ export function subbotWorker(
     const promptHeader = instruction + (subbot.permissions.allowedPlugins.includes('web') ? webResearchInstruction : '')
     const usePromptCache = Boolean(config && !opts.providerOverride && !resolved.pluginModel)
     const cacheKey = usePromptCache
-      ? buildPromptCacheKey({ scope: 'subbot', subbotId, threadId: thread.id, modelId: effectiveModelId, model: config!.model })
+      ? buildPromptCacheKey({ scope: 'subbot', subbotId, threadId: thread.id, modelId: effectiveModelId, model: config!.model, authorization: authStamp })
       : undefined
     let frozenPrefix: FrozenPromptPrefix | null = null
     let finalDecision: SubbotDecision = { action: 'reply', text: '' }
@@ -698,6 +661,9 @@ export function subbotWorker(
             tool: nextCall.tool, ok: false, executed: false, replayed: false,
             errorCategory: 'invalid_arguments', retryable: false, error: '模型工具参数格式无效'
           }
+          message(db, thread.id, 'system', 'tool', invalidOutcome.error, {
+            ...invalidOutcome, replyTo: current.id, runId, executorId: subbotId, callId: nextCall.nativeCall?.id
+          }, [], taskId ?? thread.taskId ?? null)
           if (nextCall.nativeCall) exchanges.push({ call: nextCall.nativeCall, result: invalidOutcome })
           else toolResults.push(invalidOutcome)
           persistCheckpoint()
@@ -837,11 +803,12 @@ export function subbotWorker(
 
         streamText = ''
         let output: unknown
-        const hubCall = managed && runId ? beginHubCall(db, dir, runId, opts.plugins) : null
+        let hubCall = managed && runId ? beginHubCall(db, dir, runId, opts.plugins) : null
         try {
           modelCalls++
           persistCheckpoint()
-          output = await provider.generate(promptHeader + '\n' + payloadJson, attachments, {
+          progress.modelDecisions++
+          output = await waitForTurnOperation(abort.signal, () => provider.generate(promptHeader + '\n' + payloadJson, attachments, {
             signal: abort.signal,
             timeoutMs: Number.isFinite(deadline) ? Math.max(5_000, Math.round(deadline - performance.now())) : undefined,
             tools: requestTools,
@@ -852,6 +819,14 @@ export function subbotWorker(
             recoverInvalidToolArguments: true,
             plain: plainTextOnly,
             ...(managed ? { maxRetries: 0 } : {}),
+            beforeRetry(error) {
+              finishHubCall(db, hubCall, null, error)
+              check()
+              if (modelCalls >= limits.modelCalls) fail('本轮模型调用额度已用尽', 409)
+              if (managed && runId) hubCall = beginHubCall(db, dir, runId, opts.plugins)
+              modelCalls++
+              persistCheckpoint()
+            },
             systemOverride: plainTextOnly ? promptHeader : (config?.model.tools ? promptHeader : undefined),
             delta: delta => {
               if (abort.signal.aborted) return
@@ -863,7 +838,7 @@ export function subbotWorker(
                 opts.preview?.(thread.id, current.id, streamText)
               }
             }
-          })
+          }))
           finishHubCall(db, hubCall, normalizeUsage((output as { usage?: unknown } | null)?.usage, config?.model.protocol).totalTokens)
         } catch (e) {
           finishHubCall(db, hubCall, null, e)
@@ -881,10 +856,10 @@ export function subbotWorker(
 
         check()
         if (output && typeof output === 'object' && 'usage' in output) {
-          const usage = normalizeUsage((output as any).usage, config?.model.protocol)
-          if (usage.reported) {
+          const { reported: usage, total } = turnUsage(output, config?.model.protocol, cumulativeUsage)
+          if (usage) {
             lastReportedUsage = usage
-            cumulativeUsage = accumulateUsage(cumulativeUsage, usage)
+            cumulativeUsage = total
             recordReportedUsage(db, thread.id, usage)
           }
         }
@@ -905,7 +880,7 @@ export function subbotWorker(
         }
 
         if (finalDecision.action !== 'tool') break
-        if (Array.isArray(finalDecision.toolCalls) && finalDecision.toolCalls.length > 1) {
+        if (Array.isArray(finalDecision.toolCalls) && (finalDecision.toolCalls.length > 1 || finalDecision.toolCalls[0]?.invalidArguments)) {
           const [firstCall, ...restCalls] = finalDecision.toolCalls
           pendingCalls.push(...restCalls)
           if (firstCall.invalidArguments) {
@@ -913,6 +888,9 @@ export function subbotWorker(
               tool: firstCall.tool, ok: false, executed: false, replayed: false,
               errorCategory: 'invalid_arguments', retryable: false, error: '模型工具参数格式无效'
             }
+            message(db, thread.id, 'system', 'tool', invalidOutcome.error, {
+              ...invalidOutcome, replyTo: current.id, runId, executorId: subbotId, callId: firstCall.nativeCall?.id
+            }, [], taskId ?? thread.taskId ?? null)
             if (firstCall.nativeCall) exchanges.push({ call: firstCall.nativeCall, result: invalidOutcome })
             else toolResults.push(invalidOutcome)
             persistCheckpoint()
@@ -960,40 +938,7 @@ export function subbotWorker(
       if (steps >= softStepLimit) softStepLimit = Math.min(hardStepLimit, softStepLimit + 6)
       const toolName = finalDecision.tool!
       const rawArgs = finalDecision.arguments!
-      const sig = fingerprint(toolName, rawArgs)
-      if (seen.has(sig)) {
-        const prior = one(db, `
-          SELECT data FROM messages WHERE threadId=? AND kind='tool'
-            AND json_extract(data,'$.replyTo')=? AND json_extract(data,'$.fingerprint')=?
-            AND json_extract(data,'$.ok') IS NOT NULL ORDER BY rowid DESC LIMIT 1
-        `, thread.id, current.id, sig)
-        const dup = prior ? JSON.parse(String(prior.data)) : { ok: false, error: '重复工具调用未再次执行' }
-        let retrySafe = false
-        try { retrySafe = toolCall(core, toolName, rawArgs).retrySafe === true } catch {}
-        if (canRefreshReadReceipt(dup, { retrySafe, stateRevision: stateRevisionKey(), now: Date.now() })) {
-          seen.delete(sig)
-        } else {
-        progress.receiptReplays++
-        progress.consecutiveEmptyOrReplay++
-        if (dup.ok !== true) progress.consecutiveSameError++
-        const dupOutcome = {
-          tool: toolName, ok: dup.ok === true, executed: false, replayed: true, duplicateReceipt: true,
-          ...(dup.ok === true ? { result: smallResult(dup.result) } : { error: dup.error })
-        }
-        if (finalDecision.nativeCall) exchanges.push({ call: finalDecision.nativeCall, result: dupOutcome })
-        else toolResults.push(dupOutcome)
-        steps++
-        const guard = evaluateLoopGuard(progress)
-        persistCheckpoint()
-        if (guard.stop) {
-          finalDecision = { action: 'reply', text: guard.reason }
-          break
-        }
-        continue
-        }
-      }
-
-      seen.add(sig)
+      progress.toolAttempts++
       const outcome = await executeToolStep(toolName, rawArgs, ++steps, false, finalDecision.nativeCall)
       if (!outcome) return { paused: true, text: '', specSnapshot, usage: null, resolved }
       check()
@@ -1512,7 +1457,7 @@ export function subbotWorker(
     },
     abortSubbot(subbotId: string, reason = '小毛球状态或权限已改变') {
       for (const entry of active.values()) {
-        if (entry.subbotId === subbotId) entry.abort.abort(new Error(reason))
+        if (entry.subbotId === subbotId) entry.abort.abort(Object.assign(new Error(reason), { status: 409 }))
       }
     },
     abortRun(runId: string) {

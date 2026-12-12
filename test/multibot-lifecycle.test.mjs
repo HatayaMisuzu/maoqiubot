@@ -108,7 +108,7 @@ test('v14 老库平滑升级至 v16：保留主会话、历史、原生绑定、
   // Reopen twice to verify idempotent upgrade.
   for (let i = 0; i < 2; i++) {
     const db = openDatabase(dir)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 24)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 25)
     assert.equal(db.prepare("SELECT id FROM threads WHERE instanceId='main' AND kind='main'").get().id, mainThread.id)
     assert.equal(db.prepare("SELECT text FROM messages WHERE id='msg-v14'").get().text, '老版本历史消息')
     assert.equal(db.prepare("SELECT sessionId FROM threads WHERE id='native-old'").get().sessionId, 'sess-old')
@@ -124,7 +124,7 @@ test('v14 老库平滑升级至 v16：保留主会话、历史、原生绑定、
   transfer(dir, backupDir, false)
   transfer(backupDir, restoredDir, true, { withoutAccess: true })
   const restored = openDatabase(restoredDir)
-  assert.equal(restored.prepare('PRAGMA user_version').get().user_version, 24)
+  assert.equal(restored.prepare('PRAGMA user_version').get().user_version, 25)
   assert.equal(restored.prepare("SELECT text FROM messages WHERE id='msg-v14'").get().text, '老版本历史消息')
   assert.equal(restored.prepare("SELECT executorBotId FROM automation_schedules WHERE id='sched-v14'").get().executorBotId, 'main')
   restored.close()

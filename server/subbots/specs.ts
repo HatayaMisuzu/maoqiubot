@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required } from '../db/primitives.ts'
 import { resetChatContext } from '../home/visibility.ts'
-import { recordBotTaskEvent } from './teams.ts'
+import { recordBotTaskEvent } from './events.ts'
 
 export type SpecCategory = 'requirement' | 'constraint' | 'decision' | 'acceptance'
 export type SpecStatus = 'active' | 'superseded' | 'archived'

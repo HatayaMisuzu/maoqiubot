@@ -393,7 +393,7 @@ export function selectActiveTools(c: Core, maxDirectOrOpts: number | ToolSelecti
         if (/(忘掉|遗忘)/i.test(requestText) && entry.name === 'memory_forget') score += 35
         if (/(计算|算)/i.test(requestText) && entry.name === 'utility_calculate') score += 35
         if (/(待办|提醒)/i.test(requestText) && entry.name === 'utility_daily') score += 35
-        if (/(任务板|任务中心|计划中心|任务与计划|工作计划|长期待办|工作现场|workboard)/i.test(requestText) && entry.name === 'workboard_manage') score += 60
+        if (/(任务板|任务中心|计划中心|任务与计划|工作计划|长期待办|工作现场|上次交代|没完成的部分|剩余工作|进展|workboard)/i.test(requestText) && entry.name === 'workboard_manage') score += 60
         if (/(模型资源|工作资源|工作模型|资源池|中转|额度|model hub)/i.test(requestText) && entry.name === 'model_hub_manage') score += 60
         if (/(长期岗位|岗位|羊毛|专职|专业化)/i.test(requestText) && entry.name === 'subbot_role_manage') score += 60
         return { entry, score }
@@ -486,7 +486,8 @@ export function toolCall(c: Core, name: string, raw: string, pluginAuthorization
   if (rawBuiltin?.project && !c.thread.projectId) {
     fail(`工具 ${name} 需要项目作用域；请先在项目话题中调用，或在个人主聊中显式提供已授权的 projectId`, 400)
   }
-  let needsConfirmation = typeof entry.confirm === 'function' ? entry.confirm(args) : entry.confirm === true
+  const requiresConsent = typeof entry.confirm === 'function' ? entry.confirm(args) : entry.confirm === true
+  let needsConfirmation = requiresConsent
   // Pre-authorized Maoqiu subbot/team management skips per-call confirmation within bounds
   if (c.actor === 'user' && needsConfirmation && (name === 'subbot_manage' || name === 'team_manage')) {
     const act = name === 'team_manage' ? 'team' : String(args.action)
@@ -527,7 +528,8 @@ export function toolCall(c: Core, name: string, raw: string, pluginAuthorization
     fail('这项操作须由真实用户发起并确认', 403)
   }
   const risk = (entry as RegisteredTool<Core> & { risk?: string }).risk
-  const retrySafe = risk === 'read' || !needsConfirmation && !routineWrite(c, name, args)
+  // A pre-authorization removes a prompt, it never makes a write safe to repeat.
+  const retrySafe = !requiresConsent && !entry.controlledRoutineWrite && (risk === undefined || risk === 'read') && !routineWrite(c, name, args)
   const authorizedPluginAction = name === 'plugin_activate' || name === 'plugin_switch' && args.action === 'rollback'
   if (pluginAuthorization && (!authorizedPluginAction || pluginAuthorization.digest !== args.digest)) {
     fail('插件授权与待执行版本不匹配', 409)

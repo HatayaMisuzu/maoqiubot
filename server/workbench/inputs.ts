@@ -1,4 +1,15 @@
-import { fail, required } from '../db/primitives.ts'
+import type { DatabaseSync } from 'node:sqlite'
+import { fail, must, required } from '../db/primitives.ts'
+
+// Offset pages are valid only for the current ordering. After a change, replace
+// the displayed page with page one; never append overlapping snapshots.
+export function listPage(db: DatabaseSync, input: Record<string, any>, kind: 'workboard' | 'model_hub', fallback = 150) {
+  const limit = whole(input.limit ?? fallback, '每页数量', 1, 150)
+  const requested = whole(input.offset ?? 0, '列表起点', 0, Number.MAX_SAFE_INTEGER)
+  const snapshot = String(must(db, "SELECT coalesce(max(cursor),0) AS n FROM events WHERE kind=? OR (?='workboard' AND kind IN ('goal','task','run'))", kind, kind).n)
+  const refreshed = requested > 0 && input.snapshot !== undefined && input.snapshot !== snapshot
+  return { limit, offset: refreshed ? 0 : requested, snapshot, refreshed }
+}
 
 export function body(value: unknown, label: string): Record<string, any> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail(label + '须为对象')

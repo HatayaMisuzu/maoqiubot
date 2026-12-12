@@ -1546,10 +1546,23 @@ export const chat = actions => {
         article.append(sources);
       }
 
-      if (m.data?.usedMemories?.length) {
+      if (m.data?.usedMemories?.length || m.data?.recalledMaterials?.length) {
+        const materials = [
+          ...(m.data.usedMemories ?? []).map(item => ({ ...item, kind: 'memory' })),
+          ...(m.data.recalledMaterials ?? [])
+        ];
+        const labels = { memory: '记忆', source: '原件', message: '历史消息', segment: '会话摘要', entry: '集合条目' };
         article.append(trackFold(el('details', 'fold-card',
-          el('summary', '', '引用记忆 · ' + m.data.usedMemories.length),
-          ...m.data.usedMemories.map(memory => el('p', 'muted', (memory.projectId ? '项目' : '个人') + ' · 版本 ' + memory.revision + ' · ' + memory.id))
+          el('summary', '', '本次用了哪些资料 · ' + materials.length),
+          ...materials.map(item => {
+            const open = item.kind === 'memory' ? () => actions.openRecord(item.id.split('@v')[0]) :
+              item.kind === 'source' ? () => actions.openSource(item.id) :
+              item.threadId ? () => actions.openThread(item.threadId) : () => actions.openHome(item.projectId || 'personal');
+            const scope = item.projectId ? '项目' : '个人';
+            const revision = item.revision ? ' · 版本 ' + item.revision : '';
+            return el('p', 'muted', scope + labels[item.kind] + revision + ' · 与本轮请求相关',
+              btn(item.kind === 'memory' ? '查看当前记录或纠正' : '打开来源', open, 'ghost btn-xs'));
+          })
         ), m.id + ':mem'));
       }
 

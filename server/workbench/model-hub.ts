@@ -1,3 +1,4 @@
+import { historyBonus, routeHistory } from './history.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/primitives.ts'
@@ -11,7 +12,7 @@ import { probeCapability, probeHubModel } from '../chat/compatible.ts'
 import { apiResponseUsage } from '../db/bot-usage.ts'
 import { resolveLocalWallTime, zonedParts } from '../automation/schedule-time.ts'
 import type { PluginHost } from '../plugins/host.ts'
-import { body, instant, option, publicLink, str, strings, whole } from './inputs.ts'
+import { body, instant, listPage, option, publicLink, str, strings, whole } from './inputs.ts'
 
 export function recoverInterruptedHubBackgroundCalls(db: DatabaseSync) {
   db.exec("UPDATE model_hub_background_calls SET outcome='failed_or_uncertain' WHERE outcome='submitted'")
@@ -60,13 +61,14 @@ type ChannelRow = RecordRow<Channel> & { retryUntil: number }
 type RouteRow = RecordRow<Route> & { channelId: string, projectId: string | null }
 type Candidate = {
   channel: ChannelRow, route: RouteRow, binding: string, adapter: string,
-  reason: string, maxCalls: number, params: Record<string, unknown>, score: number
+  taskType: string, reason: string, maxCalls: number, params: Record<string, unknown>, score: number
 }
 
 type Need = {
   projectId: string | null, taskType?: string, complexity?: 'routine' | 'complex' | 'critical',
   capabilities?: string[], instanceId?: string, routeId?: string, contextTokens?: number,
   maxCalls?: number, allowPaid?: boolean
+  compareHistory?: boolean
   previousRunId?: string
   allowedInstances?: ReadonlySet<string>
   excludedRoutes?: ReadonlySet<string>
@@ -282,7 +284,9 @@ function routingConfiguration(route: Route) {
 
 export function chooseModelHubRoute(db: DatabaseSync, dir: string, need: Need, at = Date.now(), plugins?: PluginHost) {
   const candidates: Candidate[] = [], excluded: { routeId: string, name: string, reason: string }[] = []
-  const rows = db.prepare('SELECT * FROM model_hub_routes WHERE projectId IS ? ORDER BY id').all(need.projectId)
+  const rows = typeof need.routeId === 'string' && need.routeId
+    ? db.prepare('SELECT * FROM model_hub_routes WHERE projectId IS ? AND id=?').all(need.projectId, need.routeId)
+    : db.prepare('SELECT * FROM model_hub_routes WHERE projectId IS ? ORDER BY id').all(need.projectId)
   for (const raw of rows) {
     const route: RouteRow = unpack(raw, ['details']), d = route.details
     if (need.excludedRoutes instanceof Set && need.excludedRoutes.has(route.id) || need.routeId && need.routeId !== route.id || need.instanceId && need.instanceId !== d.instanceId ||
@@ -335,10 +339,20 @@ export function chooseModelHubRoute(db: DatabaseSync, dir: string, need: Need, a
         (c.expiresAt && Date.parse(c.expiresAt) - at < 7 * 86_400_000 && c.purpose === 'opportunity' && !major ? 8 : 0) -
         (c.paid ? 15 : 0)
       const maxCalls = Math.min(need.maxCalls ?? 8, c.sessionCalls ?? Infinity, adapter === 'model-api' ? 1 : Infinity)
-      candidates.push({ channel, route, binding, adapter, params, maxCalls, score,
+      candidates.push({ channel, route, binding, adapter, params, maxCalls, score, taskType: need.taskType || '',
         reason: [adapter === 'subbot' ? '显式工作模型的小毛球' : config ? '独立工作 API' : '原生专业 Agent',
           verified ? '当前组合有近期实测' : '允许在当前任务试用', { primary: '主力资源', opportunity: '机会资源', reserve: '备用资源' }[c.purpose]].join(' · ') })
     } catch (e) { excluded.push({ routeId: route.id, name: d.name, reason: (e as Error).message }) }
+  }
+  if (need.compareHistory === true && need.taskType) {
+    const history = routeHistory(db, need.projectId, candidates.map(candidate => candidate.route.id))
+    for (const candidate of candidates) {
+      const matches = history.filter(h => h.routeId === candidate.route.id && h.taskType === need.taskType &&
+        h.version === candidate.route.details.modelVersion && h.adapter === candidate.adapter)
+      if (matches.length !== 1 || matches[0].firstAttempts < 5) continue
+      candidate.score += historyBonus(matches[0])
+      candidate.reason += ' · 本机首次验收通过 ' + matches[0].firstPassed + '/' + matches[0].firstAttempts
+    }
   }
   candidates.sort((a, b) => b.score - a.score ||
     (a.channel.details.currency === b.channel.details.currency && a.channel.details.unit === b.channel.details.unit &&
@@ -351,6 +365,8 @@ export function reserveHubRun(db: DatabaseSync, runId: string, candidate: Candid
   db.prepare(`INSERT INTO model_hub_runs(runId,routeId,channelId,routeRevision,channelRevision,binding,reason,reservedAt)
     VALUES(?,?,?,?,?,?,?,?)`).run(runId, candidate.route.id, candidate.channel.id, candidate.route.revision,
       candidate.channel.revision, candidate.binding, JSON.stringify({ text: candidate.reason, maxCalls: candidate.maxCalls,
+        usageBasis: { adapter: candidate.adapter, taskType: candidate.taskType, version: candidate.route.details.modelVersion,
+          currency: candidate.channel.details.currency, unit: candidate.channel.details.unit, unitCost: candidate.channel.details.unitCost },
         configuration: routingConfiguration(candidate.route.details), ...(workboardGrant ? { workboardGrant } : {}) }), at)
 }
 
@@ -409,9 +425,10 @@ const tokenReservation = (config: ModelConfig) => config.contextWindow ?? config
 
 export function finishHubCall(db: DatabaseSync, call: ReturnType<typeof beginHubCall>, usage?: number | null, error?: unknown) {
   if (!call || !db.isOpen) return
-  db.prepare('UPDATE model_hub_calls SET totalTokens=?,outcome=? WHERE runId=? AND ordinal=?')
+  const settled = db.prepare("UPDATE model_hub_calls SET totalTokens=?,outcome=? WHERE runId=? AND ordinal=? AND outcome='submitted'")
     .run(typeof usage === 'number' && Number.isSafeInteger(usage) && usage >= 0 ? usage : null, error ? 'failed_or_uncertain' : 'responded',
       call.runId, call.ordinal)
+  if (!settled.changes) return
   deferChannel(db, call.channelId, error)
   const status = (error as { upstreamStatus?: number } | undefined)?.upstreamStatus
   if (status !== 401 && status !== 403) return
@@ -479,11 +496,11 @@ export function beginHubScheduleCall(db: DatabaseSync, dir: string, plugins: Plu
 export function finishHubBackgroundCall(db: DatabaseSync, call: ReturnType<typeof beginBackgroundCall> | null, usage: number | null, error?: unknown) {
   if (!call || !db.isOpen) return
   inTransaction(db, () => {
-    db.prepare(`UPDATE model_hub_background_calls SET totalTokens=?,outcome=?
+    const settled = db.prepare(`UPDATE model_hub_background_calls SET totalTokens=?,outcome=?
       WHERE sourceId=? AND ordinal=? AND outcome='submitted'`)
       .run(usage !== null && Number.isSafeInteger(usage) && usage >= 0 ? usage : null,
         error ? 'failed_or_uncertain' : 'responded', call.sourceId, call.ordinal)
-    deferChannel(db, call.channelId, error)
+    if (settled.changes) deferChannel(db, call.channelId, error)
   })
 }
 
@@ -600,7 +617,7 @@ export async function probeModelHub(db: DatabaseSync, dir: string, plugins: Plug
   })
   // Reject unavailable capacity before issuing any inference, retaining the
   // public API's actionable 409/429 result rather than a failed probe report.
-  const firstCall = begin()
+  let firstCall = begin()
   let result: Awaited<ReturnType<typeof probeHubModel>> | null = null
   let error: unknown
   try {
@@ -614,7 +631,10 @@ export async function probeModelHub(db: DatabaseSync, dir: string, plugins: Plug
           apiResponseUsage(config.model.protocol, usage).totalTokens, error) })
       result = { ok: tested.ok, reportedModel: null, usage: null }
     } else {
-      try { result = await probeHubModel(config, capability, signal) }
+      try { result = await probeHubModel(config, capability, signal, failure => {
+        finishHubBackgroundCall(db, firstCall, null, failure)
+        firstCall = begin()
+      }) }
       catch (e) { error = e }
       finishHubBackgroundCall(db, firstCall, result ? apiResponseUsage(config.model.protocol, result.usage).totalTokens : null, error)
     }
@@ -680,27 +700,48 @@ export async function refreshHubEvidence(db: DatabaseSync, dir: string, plugins:
 export function modelHubAction(db: DatabaseSync, dir: string, plugins: PluginHost | undefined, projectId: string | null, input: Record<string, any>, allowed?: ReadonlySet<string>, at = Date.now()) {
   if (!plugins?.hasFeature('model-hub')) fail('请在插件管理中启用模型资源中心', 409)
   if (input.action === 'list') {
-    const routes: RouteRow[] = db.prepare('SELECT * FROM model_hub_routes WHERE projectId IS ? ORDER BY updatedAt DESC LIMIT 150')
-      .all(projectId).map(r => unpack(r, ['details'])).filter(r => !allowed || allowed.has(r.details.instanceId))
-    const ids = new Set(routes.map(r => r.channelId))
-    const channels: ChannelRow[] = db.prepare('SELECT * FROM model_hub_channels ORDER BY updatedAt DESC LIMIT 150').all()
-      .filter(r => !allowed || ids.has(String(r.id))).map(r => unpack(r, ['details']))
+    const page = listPage(db, input, 'model_hub', allowed ? 5 : 150)
+    const end = page.offset + page.limit
+    const allowedIds = allowed ? JSON.stringify([...allowed]) : null
+    const visible = db.prepare(`SELECT id,channelId,json_extract(details,'$.enabled') AS enabled FROM model_hub_routes
+      WHERE projectId IS ? AND (? IS NULL OR json_extract(details,'$.instanceId') IN (SELECT value FROM json_each(?)))
+      ORDER BY updatedAt DESC,id`).all(projectId, allowedIds, allowedIds)
+    const channelIds = allowed ? new Set(visible.map(row => row.channelId)) : null
+    const allChannels = db.prepare(`SELECT id,json_extract(details,'$.state') AS state FROM model_hub_channels
+      ORDER BY updatedAt DESC,id`).all().filter(row => !channelIds || channelIds.has(row.id))
+    const routes: RouteRow[] = db.prepare(`SELECT * FROM model_hub_routes WHERE id IN (SELECT value FROM json_each(?))
+      ORDER BY updatedAt DESC,id`).all(JSON.stringify(visible.slice(page.offset, end).map(row => row.id))).map(row => unpack(row, ['details']))
+    const pageChannels = new Set(allChannels.slice(page.offset, end).map(row => row.id))
+    const related = [...pageChannels, ...routes.map(route => route.channelId)]
+    const loaded: ChannelRow[] = db.prepare(`SELECT * FROM model_hub_channels WHERE id IN (SELECT value FROM json_each(?))
+      ORDER BY updatedAt DESC,id`).all(JSON.stringify(related)).map(row => unpack(row, ['details']))
+    const channels = loaded.filter(ch => pageChannels.has(ch.id))
+    const referencedChannels = loaded.filter(ch => !pageChannels.has(ch.id))
     const verification = routes.map(route => {
       let binding: string
       try { binding = resolveBinding(db, dir, route, false, plugins).binding }
-      catch (error) { return { routeId: route.id, pending: ['text'], conflicts: [], reason: (error as Error).message } }
+      catch (error) { return { routeId: route.id, dispatchable: false, pending: ['text'], conflicts: [], reason: (error as Error).message } }
       const fresh = freshEvidence(route.details, binding, at)
       const pending = capabilities.filter(cap => !fresh.some(e => e.capability === cap && e.kind === 'local' && e.result === 'pass'))
       const conflicts = capabilities.filter(cap => fresh.some(e => e.capability === cap && e.result === 'fail'))
-      return { routeId: route.id, pending, conflicts }
+      const choice = chooseModelHubRoute(db, dir, { projectId, allowedInstances: allowed, routeId: route.id }, at, plugins)
+      return { routeId: route.id, pending, conflicts, dispatchable: Boolean(choice.selected), reason: choice.excluded[0]?.reason }
     })
-    return { channels: channels.map(ch => ({ ...ch, observed: observed(db, ch.id, windowStart(ch.details, at)) })), routes, verification,
-      recent: db.prepare(`SELECT m.runId,m.routeId,m.channelId,m.reason,m.reservedAt,r.status,r.taskId,t.status AS taskStatus,
+    const total = Math.max(visible.length, allChannels.length)
+    return { ...page, routeTotal: visible.length, channelTotal: allChannels.length, nextOffset: end < total ? end : null, referencedChannels,
+      counts: { enabled: visible.filter(row => row.enabled).length, disabled: visible.filter(row => !row.enabled).length,
+        channels: Object.fromEntries(['candidate', 'available', 'disabled'].map(state => [state, allChannels.filter(c => c.state === state).length])) },
+      channels: channels.map(ch => ({ ...ch, observed: observed(db, ch.id, windowStart(ch.details, at)) })), routes, verification,
+      history: routeHistory(db, projectId, routes.map(route => route.id)),
+      recent: db.prepare(`SELECT m.runId,m.routeId,m.channelId,m.reason,m.reservedAt,r.status,r.taskId,r.instanceId,t.status AS taskStatus,
+        coalesce(json_extract(m.reason,'$.usageBasis.version'),json_extract(route.details,'$.modelVersion')) AS modelVersion,
         u.model AS reportedModel,u.totalTokens,
         (SELECT count(*) FROM model_hub_calls c WHERE c.runId=m.runId) AS calls
         FROM model_hub_runs m JOIN runs r ON r.id=m.runId JOIN tasks t ON t.id=r.taskId
-        LEFT JOIN bot_usage_receipts u ON u.runId=m.runId WHERE t.projectId IS ? ORDER BY m.reservedAt DESC LIMIT 30`)
-        .all(projectId).filter(row => routes.some(r => r.id === row.routeId)).map(row => unpack(row, ['reason'])) }
+        JOIN model_hub_routes route ON route.id=m.routeId
+        LEFT JOIN bot_usage_receipts u ON u.runId=m.runId WHERE t.projectId IS ? AND m.routeId IN (SELECT value FROM json_each(?))
+        ORDER BY m.reservedAt DESC,m.runId LIMIT 30`)
+        .all(projectId, JSON.stringify(visible.map(row => row.id))).map(row => unpack(row, ['reason'])) }
   }
   if (input.action === 'choose') {
     const need = body(input.details ?? {}, '任务要求')

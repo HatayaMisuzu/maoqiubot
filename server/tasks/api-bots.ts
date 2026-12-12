@@ -111,7 +111,13 @@ export function apiBotWorker(db:DatabaseSync,dir:string,plugins?:PluginHost){
       })
       submitted=true
       const answer=await compatibleProvider({...cfg,model:{...model,structured:false,tools:false,stream:false}})
-        .generate(instruction+'\n'+JSON.stringify(context),images,{systemOverride:instruction,signal:signal.signal,maxRetries:0}) as {text?:string;usage?:unknown}
+        .generate(instruction+'\n'+JSON.stringify(context),images,{systemOverride:instruction,signal:signal.signal,maxRetries:0,
+          beforeRetry(error){
+            finishHubCall(db,hubCall,null,error)
+            revalidate()
+            signal.signal.throwIfAborted()
+            hubCall=beginHubCall(db,dir,runId,plugins)
+          }}) as {text?:string;usage?:unknown}
       finishHubCall(db,hubCall,apiResponseUsage(model.protocol,answer.usage).totalTokens)
       hubCall=null
       if(!answer.text)throw Error('API 模型缺少回复正文')

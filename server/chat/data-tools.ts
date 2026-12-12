@@ -17,7 +17,7 @@ export async function localFilesSearch(root: string, subdir = '', query = '', ma
   const startDir = authorizedFilePath(root, subdir)
   const st = statSync(startDir)
   if (!st.isDirectory()) fail('搜索起点必须是目录', 400)
-  const needle = query.trim().toLowerCase()
+  const needle = query.toLowerCase()
   if (needle.length > 500 || needle.includes('\0') || /[\r\n]/.test(needle)) fail('搜索模式须为不超过 500 字符的单行文本')
   const mode = options.mode ?? 'both'
   if (!['both', 'filename', 'content'].includes(mode) || mode === 'filename' && options.regex) fail('正则搜索只用于文件内容')
@@ -69,7 +69,7 @@ export async function localFilesSearch(root: string, subdir = '', query = '', ma
       const batch = files.slice(i, i + 12)
       const params = ['--json', '--ignore-case', '--max-count', '1', '--max-columns', '500', '--max-columns-preview',
         '--max-filesize', '128K', '--context', String(context), ...(options.regex ? [] : ['--fixed-strings']),
-        '-e', query.trim(), '--', ...batch.map(file => file.path)]
+        '-e', query, '--', ...batch.map(file => file.path)]
       const res = await rg(params)
       if (res.code > 1) fail('ripgrep 搜索失败，请检查正则表达式及授权目录', 422)
       const paths = new Map(batch.map(file => [file.path.replaceAll('\\', '/'), file]))

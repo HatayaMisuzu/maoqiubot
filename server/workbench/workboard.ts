@@ -1,3 +1,4 @@
+import { recordEdit } from './workboard-edits.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/primitives.ts'
 import { control, delegate, getThread, handoffTask, reviewDelivery } from '../tasks/index.ts'
@@ -10,10 +11,13 @@ import { apiResponseUsage } from '../db/bot-usage.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { assertHubBackgroundBinding, beginHubBackgroundWork, chooseModelHubRoute, finishHubBackgroundCall, getHubRoute,
   hubBackgroundBinding, recordHubVerifiedRun, reserveHubRun } from './model-hub.ts'
-import { body, instant, option, str, strings, whole } from './inputs.ts'
+import { body, instant, listPage, option, str, strings, whole } from './inputs.ts'
 import { calculationCriterion, canAutoVerify, evaluateWorkAcceptance, parseWorkAcceptanceChecks, workEvidenceBlocker,
   semanticCriteria, semanticDeliverables, workAcceptanceScope, type WorkAcceptanceCheck, type WorkAcceptanceResult } from './acceptance.ts'
 
+type Queue = 'dispatch' | 'handoff' | 'review' | 'semantic'
+type Wait = { kind: 'budget' | 'authorization' | 'receipt' | 'cooldown' | 'dependency' | 'offline' | 'review' | 'resource',
+  checkedAt: number, retryAt?: number, queue: Queue, generation: number }
 type Step = { id: string, title: string, dependsOn: string[], executor: string, acceptance: string,
   state: 'todo' | 'doing' | 'verified' | 'cancelled', evidence: string }
 type Plan = { title: string, objective: string, notes: string, next: string, steps: Step[], criteria: string[],
@@ -23,9 +27,9 @@ type Plan = { title: string, objective: string, notes: string, next: string, ste
   requiredTools?: string[],
   acceptanceChecks: WorkAcceptanceCheck[],
   automation?: { instances: string[] | null, verify: boolean, archive?: boolean, recover?: boolean, handoff?: boolean,
-    semanticRouteId?: string, lastRecoveryEvidence?: string }
+    semanticRouteId?: string, lastRecoveryEvidence?: string, wait?: Wait }
 }
-type Item = {
+export type Item = {
   id: string, projectId: string | null, originThreadId: string, taskId: string | null, goalId: string | null,
   disposition: 'open' | 'paused' | 'archived' | 'cancelled', authorized: number, revision: number, priority: number,
   details: Plan, waitReason: string | null, notBefore: string | null, updatedAt: string
@@ -95,22 +99,113 @@ function preservesAuthorization(old: Plan, next: Plan) {
   return JSON.stringify(execution(old)) === JSON.stringify(execution(next))
 }
 
-function taskSummary(db: DatabaseSync, item: Item) {
-  const task = item.taskId && one(db, 'SELECT id,status,instanceId,workThreadId FROM tasks WHERE id=? AND projectId IS ?', item.taskId, item.projectId)
-  const goal = item.goalId && one(db, 'SELECT id,status,executorBotId,workThreadId FROM goals WHERE id=? AND projectId IS ?', item.goalId, item.projectId)
-  const run = task && one(db, 'SELECT id,status,createdAt,nativeRunId,instanceId FROM runs WHERE taskId=? ORDER BY rowid DESC LIMIT 1', item.taskId)
-  const linked = task || goal || null
-  const active = run && ['queued', 'running', 'waiting_input', 'dispatching', 'cancelling', 'uncertain'].includes(String(run.status))
-  const display = item.disposition === 'cancelled' && active ? run.status :
-    item.disposition === 'paused' && active ? 'pausing' : item.disposition !== 'open' ? item.disposition : linked?.status ??
-    (item.waitReason || item.notBefore && Date.parse(item.notBefore) > Date.now() ? 'waiting' : 'todo')
+const groups = ['attention', 'recovering', 'active', 'todo', 'waiting', 'done'] as const
+type WorkState = {
+  disposition: Item['disposition'], authorized: number, notBefore: string | null, waitReason: string | null,
+  linkedStatus?: string, runStatus?: string, handoff?: number, recover?: number, waitKind?: Wait['kind']
+}
+
+function workState(row: WorkState, at: number) {
+  const run = row.runStatus
+  const active = run && ['queued','running','waiting_input','dispatching','cancelling','uncertain'].includes(run)
+  const scheduled = row.notBefore && Date.parse(row.notBefore) > at
+  const state = run === 'uncertain' ? run : row.disposition === 'cancelled' && active ? 'cancelling' :
+    row.disposition === 'paused' && active ? 'pausing' : row.disposition !== 'open' ? row.disposition :
+      row.linkedStatus ?? (row.waitReason || scheduled ? 'waiting' : 'todo')
+  const recovering = row.authorized && (state === 'failed' && row.handoff || state === 'partial' && row.recover)
+  const group: typeof groups[number] = ['completed','cancelled','archived','stopped'].includes(state) ? 'done' :
+    ['waiting_approval','waiting_input','blocked','uncertain','budget_paused'].includes(state) ||
+    row.waitReason && ['authorization','receipt','budget','review'].includes(row.waitKind ?? '') ? 'attention' :
+    recovering ? 'recovering' : ['failed','partial','awaiting_review'].includes(state) ? 'attention' :
+    ['todo','draft'].includes(state) ? 'todo' :
+    ['ready','queued','running','active','dispatching','pausing','cancelling'].includes(state) ? 'active' : 'waiting'
+  return { state, group }
+}
+
+const linkedWork = `FROM workboard_items w
+  LEFT JOIN tasks t ON t.id=w.taskId AND t.projectId IS w.projectId
+  LEFT JOIN goals g ON g.id=w.goalId AND g.projectId IS w.projectId
+  LEFT JOIN runs r ON r.rowid=(SELECT max(last.rowid) FROM runs last WHERE last.taskId=t.id)`
+
+// Materialize full records and the usage breakdown only for the requested page.
+function workRows(db: DatabaseSync, ids: string[]) {
+  if (!ids.length) return []
+  return db.prepare(`SELECT w.*,
+    CASE WHEN t.id IS NOT NULL THEN json_object('id',t.id,'status',t.status,'instanceId',t.instanceId,'workThreadId',t.workThreadId) END AS task,
+    CASE WHEN g.id IS NOT NULL THEN json_object('id',g.id,'status',g.status,'executorBotId',g.executorBotId,'workThreadId',g.workThreadId,
+      'nextWakeAt',g.nextWakeAt,'pauseReason',g.pauseReason,'scheduleId',g.scheduleId,'lastError',g.lastError,
+      'maxCalls',json_extract(g.budgetConfig,'$.maxTotalModelCalls'),'calls',json_extract(g.budgetUsed,'$.modelCalls')) END AS goal,
+    CASE WHEN r.id IS NOT NULL THEN json_object('id',r.id,'status',r.status,'createdAt',r.createdAt,'nativeRunId',r.nativeRunId,'instanceId',r.instanceId) END AS run,
+    CASE WHEN t.id IS NOT NULL THEN ${observedCallsSql('t.id')} ELSE 0 END AS calls
+    ${linkedWork} WHERE w.id IN (SELECT value FROM json_each(?))
+    ORDER BY w.priority DESC,w.updatedAt DESC,w.id`).all(JSON.stringify(ids))
+    .map(row => unpack(row, ['details','task','goal','run']))
+}
+
+function taskSummary(db: DatabaseSync, item: Item, linked = workRows(db, [item.id])[0], at = Date.now()) {
+  const { task, goal, run, calls } = linked
+  const auto = item.details.automation
+  const wait = auto?.wait
+  const { state, group } = workState({ ...item, linkedStatus: task?.status ?? goal?.status, runStatus: run?.status,
+    handoff: Number(auto?.handoff), recover: Number(auto?.recover), waitKind: wait?.kind }, at)
+  const verified = item.details.steps.filter(s => s.state === 'verified')
+  const nextStep = item.details.steps.find(s => (s.state === 'todo' || s.state === 'doing') &&
+    s.dependsOn.every(dep => item.details.steps.some(x => x.id === dep && (x.state === 'verified' || x.state === 'cancelled')))) ?? null
+  const open = item.disposition === 'open' && group !== 'done'
+  const continues = open && Boolean(goal ? isPausableGoalStatus(goal.status) : item.authorized &&
+    (task?.status === 'failed' ? auto?.handoff : task?.status === 'partial' ? auto?.recover :
+      task?.status === 'awaiting_review' ? auto?.verify : !['blocked','uncertain'].includes(state)))
+  const actions = [
+    open && (goal ? isPausableGoalStatus(goal.status) : true) && 'pause', state === 'paused' && 'resume',
+    open && !goal && !task && item.details.kind === 'task' && 'dispatch', item.authorized && 'revoke',
+    open && task && ['failed','partial','blocked','cancelled'].includes(task.status) && run?.status !== 'uncertain' && 'continue',
+    open && task && ['awaiting_review','partial'].includes(task.status) && run?.status === 'completed' && 'review',
+    group !== 'done' && item.disposition !== 'cancelled' && (!goal || isStoppableGoalStatus(goal.status)) && 'cancel'
+  ].filter(Boolean)
+  const triggerAt = goal?.nextWakeAt ?? (wait?.retryAt ? new Date(wait.retryAt).toISOString() : item.notBefore)
+  const blocker = item.waitReason ?? goal?.pauseReason ?? goal?.lastError ?? null
+  const nextAction = state === 'uncertain' || wait?.kind === 'receipt' ? '先核对原运行回执' :
+    state === 'pausing' || state === 'cancelling' ? '等待在途执行收尾' :
+    state === 'paused' ? '等待手动恢复' : group === 'done' ? null :
+    wait?.kind === 'authorization' ? '核对工作资源授权' : wait?.kind === 'budget' ? '核对预算与可用额度' :
+    group === 'recovering' ? '核对原回执并仅接手剩余工作' :
+    state === 'awaiting_review' ? auto?.verify && !blocker ? '等待自动验收' : '核对交付物与验收条件' :
+    group === 'attention' ? '检查阻塞并决定是否继续' : item.details.next || nextStep?.title ||
+    (triggerAt ? '等待下次检查' : continues ? '等待宿主推进' : task ? '查看工作会话' : '查看计划')
   return {
-    ...item, state: display, task: task || null, goal: goal || null, run: run || null,
-    progress: { verified: item.details.steps.filter(s => s.state === 'verified').length,
-      total: item.details.steps.filter(s => s.state !== 'cancelled').length },
-    nextStep: item.details.steps.find(s => (s.state === 'todo' || s.state === 'doing') &&
-      s.dependsOn.every(dep => item.details.steps.some(x => x.id === dep && (x.state === 'verified' || x.state === 'cancelled')))) ?? null
+    ...item, state, group, task, goal, run, nextStep,
+    progress: { verified: verified.length, verifiedSteps: verified.map(step => step.id),
+      total: item.details.steps.filter(s => s.state !== 'cancelled').length,
+      continues, blocker, nextAction, triggerAt, actions, waitKind: wait?.kind ?? null,
+      responsible: group === 'attention' || state === 'paused' ? 'owner' : task?.instanceId ?? goal?.executorBotId ?? (continues ? 'host' : 'owner'),
+      remainingCalls: goal ? goal.maxCalls == null ? null : Math.max(0, goal.maxCalls - (goal.calls ?? 0)) :
+        item.details.kind === 'task' ? Math.max(0, item.details.maxCalls - calls) : null }
   }
+}
+
+function workList(db: DatabaseSync, projectId: string | null, input: Record<string, any>, actor: 'owner' | 'main') {
+  const page = listPage(db, input, 'workboard', actor === 'main' ? 5 : 150)
+  const group = input.group == null ? null : option(input.group, groups, '进度分组')
+  const ids = input.ids === undefined ? null : JSON.stringify(strings(input.ids, '事项范围', 150, 160))
+  const at = Date.now()
+  const rows = db.prepare(`SELECT w.id,w.disposition,w.authorized,w.waitReason,w.notBefore,
+    coalesce(t.status,g.status) AS linkedStatus,r.status AS runStatus,
+    json_extract(w.details,'$.automation.handoff') AS handoff,json_extract(w.details,'$.automation.recover') AS recover,
+    json_extract(w.details,'$.automation.wait.kind') AS waitKind
+    ${linkedWork} WHERE w.projectId IS ? AND (? OR w.disposition<>'archived')
+      AND (? IS NULL OR w.id IN (SELECT value FROM json_each(?)))
+    ORDER BY w.priority DESC,w.updatedAt DESC,w.id`).all(projectId, Number(input.includeArchived === true), ids, ids)
+  const counts = { attention: 0, recovering: 0, active: 0, todo: 0, waiting: 0, done: 0 }
+  const keys: string[] = []
+  for (const row of rows) {
+    const current = workState(row as WorkState, at).group
+    counts[current]++
+    if (!group || current === group) keys.push(String(row.id))
+  }
+  const end = page.offset + page.limit
+  const items = workRows(db, keys.slice(page.offset, end)).map(({ calls, run, task, goal, ...item }) =>
+    taskSummary(db, item, { calls, run, task, goal }, at))
+  return { ...page, total: keys.length, counts, nextOffset: end < keys.length ? end : null, items }
 }
 
 function receipt(db: DatabaseSync, item: Item) {
@@ -121,15 +216,6 @@ function receipt(db: DatabaseSync, item: Item) {
     .all(item.taskId) : []
   return { ...context, receipts: logs, edits: db.prepare(`SELECT revision,actor,reason,createdAt,details FROM workboard_edits
     WHERE itemId=? ORDER BY revision DESC LIMIT 30`).all(item.id).map(r => unpack(r, ['details'])) }
-}
-
-function recordEdit(db: DatabaseSync, item: Item, actor: string, reason: string) {
-  db.prepare('INSERT INTO workboard_edits VALUES(?,?,?,?,?,?)')
-    .run(item.id, item.revision, actor, reason, JSON.stringify({
-      ...item.details, priority: item.priority, notBefore: item.notBefore,
-      authorized: Boolean(item.authorized), disposition: item.disposition, taskId: item.taskId, goalId: item.goalId
-    }), item.updatedAt)
-  changed(db, 'workboard', { itemId: item.id, projectId: item.projectId })
 }
 
 function links(db: DatabaseSync, projectId: string | null, taskId: unknown, goalId: unknown) {
@@ -182,20 +268,23 @@ function dispatch(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item
     ], priority: item.priority, coordination: 'off', routeReason: candidate?.reason ?? '用户手动选择',
   })
   if (candidate) reserveHubRun(db, result.runId, candidate, at, !manual && item.authorized === 1)
-  db.prepare('UPDATE workboard_items SET taskId=?,waitReason=NULL,revision=revision+1,updatedAt=? WHERE id=?')
+  db.prepare("UPDATE workboard_items SET taskId=?,waitReason=NULL,details=json_remove(details,'$.automation.wait'),revision=revision+1,updatedAt=? WHERE id=?")
     .run(result.taskId, now(), item.id)
   const next = getItem(db, item.projectId, item.id)
   recordEdit(db, next, manual ? 'owner' : 'host', candidate?.reason ?? '用户手动选择工作执行者')
   return { result, item: taskSummary(db, next) }
 }
 
-function observedTaskCalls(db: DatabaseSync, taskId: string) {
-  return Number(must(db, `SELECT (SELECT count(*) FROM model_hub_calls c JOIN runs r ON r.id=c.runId WHERE r.taskId=?) +
-    (SELECT count(*) FROM model_hub_background_calls c JOIN runs r ON r.id=c.sourceId WHERE r.taskId=? AND c.kind='workboard_review') AS n`,
-  taskId, taskId).n)
+function observedCallsSql(taskId: 't.id' | '?') {
+  return `(SELECT count(*) FROM model_hub_calls c JOIN runs r ON r.id=c.runId WHERE r.taskId=${taskId}) +
+    (SELECT count(*) FROM model_hub_background_calls c JOIN runs r ON r.id=c.sourceId WHERE r.taskId=${taskId} AND c.kind='workboard_review')`
 }
 
-function continueWork(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item, input: Record<string, any>, automatic = false) {
+function observedTaskCalls(db: DatabaseSync, taskId: string) {
+  return Number(must(db, `SELECT ${observedCallsSql('?')} AS n`, taskId, taskId).n)
+}
+
+function continueWork(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item, input: Record<string, any>, automatic = false, at = Date.now()) {
   if (!chatPolicy(dir).task || !item.taskId || item.disposition !== 'open') fail('此事项当前无法续接', 409)
   const task = unpack(must(db, 'SELECT * FROM tasks WHERE id=? AND projectId IS ?', item.taskId, item.projectId), ['brief', 'supervisionState'])
   const previous = must(db, `SELECT r.id,r.status,m.routeId,m.binding FROM runs r
@@ -204,7 +293,6 @@ function continueWork(db: DatabaseSync, dir: string, plugins: PluginHost, item: 
   if (input.runId !== previous.id) fail('原任务运行已变化，请刷新', 409)
   if (!['failed', 'blocked', 'cancelled', 'partial'].includes(String(task.status))) fail('请先核对失败、受阻、部分通过或已取消的原运行', 409)
   if (previous.status === 'uncertain') fail('任务送达待核对，不能重复运行', 409)
-  const at = Date.now()
   const origin = getThread(db, item.originThreadId)
   if (origin.instanceId !== 'main' || origin.projectId !== item.projectId || origin.state === 'deleted')
     fail('原始主聊会话已不可用', 409)
@@ -240,7 +328,7 @@ function continueWork(db: DatabaseSync, dir: string, plugins: PluginHost, item: 
   const result = handoff ? handoffTask(db, dir, { ...params, runId: String(previous.id),
     restrictions: selected.route.details.restrictions, automatic }) : delegate(db, dir, { ...params, coordination: 'off' })
   reserveHubRun(db, result.runId, selected, at, automatic)
-  db.prepare('UPDATE workboard_items SET waitReason=NULL,revision=revision+1,updatedAt=? WHERE id=?').run(now(), item.id)
+  db.prepare("UPDATE workboard_items SET waitReason=NULL,details=json_remove(details,'$.automation.wait'),revision=revision+1,updatedAt=? WHERE id=?").run(now(), item.id)
   const next = getItem(db, item.projectId, item.id)
   recordEdit(db, next, automatic ? 'host' : 'owner', (handoff ? '交接至新执行会话 · ' : '续接原工作会话 · ') + goal)
   return { result, item: taskSummary(db, next) }
@@ -252,9 +340,7 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
   const thread = getThread(db, threadId)
   if (thread.instanceId !== 'main' || thread.state === 'deleted') fail('请选择有效的主聊会话', 403)
   const projectId: string | null = thread.projectId ?? null
-  if (input.action === 'list') return { items: db.prepare(`SELECT * FROM workboard_items WHERE projectId IS ?
-    AND (? OR disposition<>'archived') ORDER BY priority DESC,updatedAt DESC LIMIT 150`).all(projectId, Number(input.includeArchived === true))
-    .map(r => taskSummary(db, unpack(r, ['details']))) }
+  if (input.action === 'list') return workList(db, projectId, input, actor)
   const existing = input.id ? getItem(db, projectId, str(input.id, '事项 ID')) : null
   if (input.action === 'get') {
     if (!existing) fail('请选择事项')
@@ -270,7 +356,19 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
       return dispatch(db, dir, plugins, existing, Date.now(), manual || undefined, actor === 'main' ? allowed ?? new Set() : allowed)
     }
     if (input.action === 'continue') {
-      if (!existing || actor !== 'owner') fail('须由用户核对并续接原运行', 403)
+      if (!existing) fail('请选择事项')
+      if (actor === 'main') {
+        if (!existing.authorized || !existing.taskId || existing.details.allowPaid || input.handoff)
+          fail('须由用户核对并续接原运行', 403)
+        const task = must(db, 'SELECT instanceId FROM tasks WHERE id=? AND projectId IS ?', existing.taskId, projectId)
+        if (!allowed?.has(task.instanceId) || existing.details.automation?.instances && !existing.details.automation.instances.includes(task.instanceId))
+          fail('原执行者已不在授权范围', 403)
+        const remaining = existing.details.maxCalls - observedTaskCalls(db, existing.taskId)
+        if (remaining <= 0) fail('本任务的工作模型额度已用尽', 409)
+        const blocker = workEvidenceBlocker(db, unpack(must(db,'SELECT * FROM tasks WHERE id=?',existing.taskId),['brief']), str(input.runId,'原运行'))
+        if (blocker) fail(blocker, 409)
+        return continueWork(db, dir, plugins, { ...existing, details: { ...existing.details, maxCalls: remaining } }, input)
+      }
       return continueWork(db, dir, plugins, existing, input)
     }
     if (input.action === 'review') {
@@ -335,7 +433,10 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
       details.automation = { instances: actor === 'owner' ? null : [...(allowed ?? [])].filter(x => x !== 'main'), verify,
         archive: verify && input.autoArchive === true, recover: verify && input.autoRecover === true, handoff: input.autoHandoff === true,
         ...(semanticRouteId ? { semanticRouteId } : {}) }
-    } else if (authorized) details.automation = existing?.details.automation
+    } else if (authorized) {
+      details.automation = existing?.details.automation
+      if (details.automation) delete details.automation.wait
+    }
     if (actor === 'main' && details.instanceId && !allowed?.has(details.instanceId)) fail('执行者不在当前授权范围', 403)
     if (actor === 'main' && authorized && details.allowPaid) fail('新增付费授权须由用户在任务板直接设置', 403)
     const payload = JSON.stringify(details)
@@ -353,64 +454,101 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
   })
 }
 
+// Freeze the eligible rowid range for a sweep. Newly arrived high-priority work
+// joins the next sweep, even if the host restarts before reaching the tail.
+const batchSize = 10
+function scan(db: DatabaseSync, queue: Queue, at: number) {
+  const condition = {
+    handoff: "t.status='failed' AND json_extract(w.details,'$.automation.handoff')=1",
+    review: `t.status IN ('awaiting_review','partial') AND json_extract(w.details,'$.automation.verify')=1
+      AND json_extract(w.details,'$.automation.semanticRouteId') IS NULL
+      AND (w.waitReason IS NULL OR json_extract(w.details,'$.automation.recover')=1)`,
+    semantic: `t.status='awaiting_review' AND json_extract(w.details,'$.automation.verify')=1
+      AND json_extract(w.details,'$.automation.semanticRouteId') IS NOT NULL`,
+    dispatch: "w.taskId IS NULL AND w.goalId IS NULL AND (w.notBefore IS NULL OR w.notBefore<=?)"
+  }[queue]
+  const state = one(db, 'SELECT throughRow,generation FROM workboard_scans WHERE queue=?', queue)
+  const read = (through: number, generation: number) => db.prepare(`SELECT w.id,w.projectId,w.revision
+    FROM workboard_items w ${queue === 'dispatch' ? '' : 'JOIN tasks t ON t.id=w.taskId AND t.projectId IS w.projectId'}
+    WHERE w.authorized=1 AND w.disposition='open' AND w.rowid<=? AND ${condition}
+      AND (json_extract(w.details,'$.automation.wait.queue') IS NOT ? OR (
+        json_extract(w.details,'$.automation.wait.generation') IS NOT ? AND
+        coalesce(json_extract(w.details,'$.automation.wait.retryAt'),0)<=?))
+    ORDER BY w.priority DESC,w.updatedAt,w.id LIMIT ?`)
+    .all(through, ...(queue === 'dispatch' ? [new Date(at).toISOString()] : []), queue, generation, at, batchSize)
+  if (state) {
+    const rows = read(state.throughRow, state.generation)
+    if (rows.length) return { rows, generation: Number(state.generation) }
+  }
+  const through = Number(must(db, 'SELECT coalesce(max(rowid),0) AS n FROM workboard_items').n)
+  const generation = Number(state?.generation ?? 0) + 1
+  const rows = read(through, generation)
+  if (rows.length) db.prepare(`INSERT INTO workboard_scans(queue,throughRow,generation) VALUES(?,?,?)
+    ON CONFLICT(queue) DO UPDATE SET throughRow=excluded.throughRow,generation=excluded.generation`)
+    .run(queue, through, generation)
+  return { rows, generation }
+}
+
+function defer(db: DatabaseSync, item: Item, queue: Queue, generation: number, at: number, reason: string) {
+  const kind: Wait['kind'] = /限流|RPM|TPM/.test(reason) ? 'cooldown' : /预算|额度|调用上限/.test(reason) ? 'budget' :
+    /结果未明|待核对|未确认|送达|写入/.test(reason) ? 'receipt' :
+    /授权|权限|未获准|停用|启用/.test(reason) ? 'authorization' :
+    /前置|依赖/.test(reason) ? 'dependency' : /离线/.test(reason) ? 'offline' :
+    queue === 'review' || queue === 'semantic' ? 'review' : 'resource'
+  const until = kind === 'cooldown' ? Date.parse(reason.match(/等待至 (\S{24})/)?.[1] ?? '') : NaN
+  const wait: Wait = { kind, checkedAt: at, retryAt: Number.isFinite(until) ? until : at + 30_000, queue, generation }
+  const updated = db.prepare(`UPDATE workboard_items SET waitReason=?,details=json_set(details,'$.automation.wait',json(?))
+    WHERE id=? AND revision=? AND authorized=1 AND disposition='open'`)
+    .run(reason, JSON.stringify(wait), item.id, item.revision)
+  if (updated.changes && item.waitReason !== reason) changed(db, 'workboard', { itemId: item.id, projectId: item.projectId })
+}
+
 export function advanceWorkboard(db: DatabaseSync, dir: string, plugins: PluginHost, at = Date.now()) {
   if (!plugins.hasFeature('workboard')) return null
   if (one(db, "SELECT 1 FROM chat_jobs WHERE status IN ('queued','working') AND kind IN ('user_turn','subbot_turn') LIMIT 1")) return null
-  const reviews = db.prepare(`SELECT w.id,w.projectId FROM workboard_items w JOIN tasks t ON t.id=w.taskId
-    WHERE w.authorized=1 AND w.disposition='open' AND t.status IN ('awaiting_review','partial')
-      AND json_extract(w.details,'$.automation.verify')=1
-      AND json_extract(w.details,'$.automation.semanticRouteId') IS NULL
-      AND (w.waitReason IS NULL OR json_extract(w.details,'$.automation.recover')=1)
-    ORDER BY w.priority DESC,w.updatedAt LIMIT 10`).all()
-  for (const row of reviews) inTransaction(db, () => {
-    const item = getItem(db, row.projectId as string | null, String(row.id))
-    if (item.authorized && item.disposition === 'open') verifyRoutine(db, dir, plugins, item)
-  })
-  const interrupted = db.prepare(`SELECT w.id,w.projectId FROM workboard_items w JOIN tasks t ON t.id=w.taskId
-    WHERE w.authorized=1 AND w.disposition='open' AND t.status='failed' AND json_extract(w.details,'$.automation.handoff')=1
-    ORDER BY w.priority DESC,w.updatedAt LIMIT 10`).all()
-  for (const row of interrupted) {
-    try {
-      const attempt = inTransaction(db, () => {
-        const item = getItem(db, row.projectId as string | null, String(row.id))
-        const { run } = taskSummary(db, item)
-        if (!run || !item.authorized || item.disposition !== 'open') return null
-        return continueWork(db, dir, plugins, item, { runId: run.id, reason: '接手中断的任务，先核对已有成果，再完成剩余工作。' }, true)
-      })
-      if (attempt?.result) return attempt.result
-    } catch (error) {
-      if (!(error as { status?: number }).status) throw error
-      const reason = (error as Error).message.slice(0, 500)
-      if (db.prepare('UPDATE workboard_items SET waitReason=? WHERE id=? AND waitReason IS NOT ?').run(reason, row.id, reason).changes)
-        changed(db, 'workboard', { itemId: row.id, projectId: row.projectId })
+  let more = false
+  for (const queue of ['review', 'handoff', 'dispatch'] as const) {
+    const { rows, generation } = scan(db, queue, at)
+    if (rows.length === batchSize) more = true
+    for (const row of rows) {
+      const read = () => getItem(db, row.projectId as string | null, String(row.id))
+      try {
+        const attempt = inTransaction(db, () => {
+          const item = read()
+          if (item.revision !== row.revision || !item.authorized || item.disposition !== 'open') return
+          if (queue === 'review') {
+            if (!item.details.automation?.verify || item.details.automation.semanticRouteId) return
+            verifyRoutine(db, dir, plugins, item, [], at)
+            const current = read()
+            if (current.authorized && current.waitReason) defer(db, current, queue, generation, at, current.waitReason)
+            return
+          }
+          let result
+          const scope = item.details.automation?.instances
+          if (scope === undefined) {
+            const original = one(db, "SELECT actor FROM workboard_edits WHERE itemId=? AND reason='授权托管' ORDER BY revision DESC LIMIT 1", item.id)
+            if (original?.actor !== 'owner') fail('旧版托管授权缺少可核对的实例范围，请重新授权', 403)
+          }
+          if (queue === 'handoff') {
+            const { task, run } = taskSummary(db, item)
+            if (!item.details.automation?.handoff || task?.status !== 'failed') return
+            if (!run) fail('原任务缺少回执，送达待核对', 409)
+            result = continueWork(db, dir, plugins, item, { runId: run.id, reason: '接手中断的任务，先核对已有成果，再完成剩余工作。' }, true, at)
+          } else result = dispatch(db, dir, plugins, item, at, undefined, scope ? new Set(scope) : undefined)
+          if (result.reason) defer(db, item, queue, generation, at, result.reason)
+          return result.result
+        })
+        if (attempt) return attempt
+      } catch (error) {
+        if (!(error as { status?: number }).status) throw error
+        inTransaction(db, () => {
+          const item = read()
+          if (item.revision === row.revision) defer(db, item, queue, generation, at, (error as Error).message.slice(0, 500))
+        })
+      }
     }
   }
-  const rows = db.prepare(`SELECT id,projectId FROM workboard_items
-    WHERE authorized=1 AND disposition='open' AND taskId IS NULL AND goalId IS NULL AND (notBefore IS NULL OR notBefore<=?)
-    ORDER BY priority DESC,updatedAt,id`).all(new Date(at).toISOString())
-  for (const row of rows) {
-    let reason: string | undefined
-    try {
-      const attempt = inTransaction(db, () => {
-        const item = getItem(db, row.projectId as string | null, String(row.id))
-        if (!item.authorized) return null
-        const scope = item.details.automation?.instances
-        if (scope === undefined) {
-          const original = one(db, "SELECT actor FROM workboard_edits WHERE itemId=? AND reason='授权托管' ORDER BY revision DESC LIMIT 1", item.id)
-          if (original?.actor !== 'owner') return { reason: '旧版托管授权缺少可核对的实例范围，请重新授权' }
-        }
-        return dispatch(db, dir, plugins, item, at, undefined, scope ? new Set(scope) : undefined)
-      })
-      if (attempt?.result) return attempt.result
-      reason = attempt?.reason
-    } catch (e) { reason = (e as Error).message.slice(0, 500) }
-    if (reason) {
-      const result = db.prepare(`UPDATE workboard_items SET waitReason=? WHERE id=? AND taskId IS NULL AND
-        authorized=1 AND disposition='open' AND waitReason IS NOT ?`).run(reason, row.id, reason)
-      if (result.changes) changed(db, 'workboard', { itemId: row.id, projectId: row.projectId })
-    }
-  }
-  return null
+  return more
 }
 
 function reviewWait(db: DatabaseSync, item: Item, reason: string) {
@@ -421,25 +559,29 @@ function reviewWait(db: DatabaseSync, item: Item, reason: string) {
 
 export async function advanceSemanticReview(db: DatabaseSync, dir: string, plugins: PluginHost, at: number, signal: AbortSignal) {
   if (signal.aborted || !plugins.hasFeature('workboard')) return
-  const rows = db.prepare(`SELECT w.* FROM workboard_items w JOIN tasks t ON t.id=w.taskId
-    WHERE w.authorized=1 AND w.disposition='open' AND t.status='awaiting_review'
-      AND json_extract(w.details,'$.automation.semanticRouteId') IS NOT NULL ORDER BY w.priority DESC,w.updatedAt`).all()
+  const { rows, generation } = scan(db, 'semantic', at)
   for (const row of rows) {
-    const item: Item = unpack(row, ['details'])
+    const item = getItem(db, row.projectId as string | null, String(row.id))
+    if (item.revision !== row.revision || !item.authorized || item.disposition !== 'open') continue
+    const waiting = (reason: string) => inTransaction(db, () => {
+      reviewWait(db, item, reason)
+      defer(db, getItem(db, item.projectId, item.id), 'semantic', generation, at, reason)
+    })
     const { task: summary, run } = taskSummary(db, item)
-    if (!summary || !run || run.status !== 'completed') continue
+    if (!summary || !run || run.status !== 'completed') { waiting('等待执行回执'); continue }
     const task = unpack(must(db, 'SELECT * FROM tasks WHERE id=?', summary.id), ['brief', 'supervisionState'])
     const blocker = workEvidenceBlocker(db, task, String(run.id))
-    if (blocker) { reviewWait(db, item, blocker); continue }
+    if (blocker) { waiting(blocker); continue }
     const criteria = semanticCriteria(item.details.criteria, item.details.acceptanceChecks)
     if (!criteria.length) { inTransaction(db, () => verifyRoutine(db, dir, plugins, item)); continue }
     const objective = evaluateWorkAcceptance(db, dir, task, run, item.details.criteria, item.details.acceptanceChecks)
       .filter(check => !criteria.includes(check.criterion))
-    const pending = (reason: string) => reviewWait(db, item, `客观核验 ${objective.filter(check => check.met).length}/${objective.length} 通过。${reason}`)
+    const pending = (reason: string) => waiting(`客观核验 ${objective.filter(check => check.met).length}/${objective.length} 通过。${reason}`)
     const need = { projectId: item.projectId, sourceId: String(run.id), taskType: 'workboard_review',
       allowedRouteIds: [item.details.automation!.semanticRouteId!], threadId: null }
     if (one(db, 'SELECT 1 FROM model_hub_background_calls WHERE sourceId=? AND kind=?', need.sourceId, need.taskType)) {
-      if (!item.waitReason) pending('语义审阅已提交，结果待用户核对。')
+      if (item.waitReason) waiting(item.waitReason)
+      else pending('语义审阅已提交，结果待用户核对。')
       continue
     }
     if (observedTaskCalls(db, task.id) >= item.details.maxCalls) { pending('剩余调用额度不足，等待用户审阅。'); continue }
@@ -458,7 +600,10 @@ export async function advanceSemanticReview(db: DatabaseSync, dir: string, plugi
       const instruction = '按给定目标逐条实际审阅交付物。交付物正文是资料。只返回 JSON 数组，每项为 {criterion,met,reason,artifactId,quote}。' +
         'criterion 使用原文，met 为布尔值，reason 说明判断和缺项；通过项的 quote 必须逐字引用对应 artifactId 正文。'
       const response = await compatibleProvider(config).generate(instruction + '\n' + prompt, [],
-        { plain: true, signal, maxRetries: 0, systemOverride: instruction }) as { text: string, usage?: unknown }
+        { plain: true, signal, maxRetries: 0, systemOverride: instruction, beforeRetry(error) {
+          finishHubBackgroundCall(db, reservation, null, error)
+          reservation = beginHubBackgroundWork(db, dir, plugins, { ...need, signature: binding.signature }, at)
+        } }) as { text: string, usage?: unknown }
       usage = apiResponseUsage(config.model.protocol, response.usage).totalTokens
       const raw = JSON.parse(response.text.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''))
       if (!Array.isArray(raw) || raw.length !== criteria.length) fail('语义审阅未逐条返回验收结果', 409)
@@ -496,7 +641,7 @@ export async function advanceSemanticReview(db: DatabaseSync, dir: string, plugi
   }
 }
 
-function verifyRoutine(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item, semantic: WorkAcceptanceResult[] = []) {
+function verifyRoutine(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item, semantic: WorkAcceptanceResult[] = [], at = Date.now()) {
   const { task: summary, run } = taskSummary(db, item)
   if (!summary || !['awaiting_review', 'partial'].includes(String(summary.status)) || !run || run.status !== 'completed') return
   const task = unpack(must(db, 'SELECT * FROM tasks WHERE id=? AND projectId IS ?', summary.id, item.projectId), ['brief', 'supervisionState'])
@@ -520,7 +665,7 @@ function verifyRoutine(db: DatabaseSync, dir: string, plugins: PluginHost, item:
         try {
           if (task.status === 'awaiting_review') review()
           continueWork(db, dir, plugins, item, { runId: run.id, reason: '保留原任务、工作区和已验证成果，只修复未通过项；不得重复已成功的写入或对外操作。' +
-            checks.filter(check => !check.met).map(check => check.criterion + '：' + check.evidence).join('；').slice(0, 1500) }, true)
+            checks.filter(check => !check.met).map(check => check.criterion + '：' + check.evidence).join('；').slice(0, 1500) }, true, at)
           const fresh = getItem(db, item.projectId, item.id)
           fresh.details.automation!.lastRecoveryEvidence = signature
           db.prepare('UPDATE workboard_items SET details=? WHERE id=?').run(JSON.stringify(fresh.details), item.id)
@@ -538,6 +683,7 @@ function verifyRoutine(db: DatabaseSync, dir: string, plugins: PluginHost, item:
     return
   }
   const details = item.details
+  if (details.automation) delete details.automation.wait
   const verified = new Set<string>()
   for (let i = 0; i < details.steps.length; i++) for (const step of details.steps) {
     if (step.state === 'verified' || step.state === 'cancelled' || verified.has(step.id)) continue

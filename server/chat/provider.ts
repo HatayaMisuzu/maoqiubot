@@ -29,7 +29,7 @@ export type ToolExchange={call:ToolCall;result:unknown}
 export type HistoryMessage={role:'user'|'assistant';text:string}
 export type Generation={
   signal?:AbortSignal;tools?:ChatToolDefinition[];delta?:(text:string)=>void;plain?:boolean;
-  exchanges?:ToolExchange[];systemOverride?:string;decisionMode?:'goal';timeoutMs?:number;maxRetries?:number;
+  exchanges?:ToolExchange[];systemOverride?:string;decisionMode?:'goal';timeoutMs?:number;maxRetries?:number;beforeRetry?:(error:unknown)=>void;
   recoverInvalidToolArguments?:boolean;
   persona?:string;historyMessages?:HistoryMessage[];cacheKey?:string
 }

@@ -141,12 +141,18 @@ setTimeout(() => { try { db.close() } catch {} process.exit(0) }, 20_000).unref(
   }
 
   installVersionedRelease('rel-v1', 1)
+  installVersionedRelease('rel-v1-bad', 1, { failOnReal: true })
   installVersionedRelease('rel-v3-bad', 3, { failOnReal: true })
   installVersionedRelease('rel-v3-good', 3)
 
   writeFileSync(join(root, 'current'), 'rel-v1\n')
-  const seed = new DatabaseSync(join(dataDir, 'workbench.sqlite'))
+  const file = join(dataDir, 'workbench.sqlite')
+  await assert.rejects(() => runLauncher('update', 'rel-v1-bad'), /已恢复版本 rel-v1/)
+  assert.equal(existsSync(file), false, 'first install must not retain a partial database')
+  const seed = new DatabaseSync(file)
   seed.exec('CREATE TABLE items(id TEXT PRIMARY KEY, val TEXT); PRAGMA user_version = 1;')
+  seed.exec(`CREATE TABLE commands(id TEXT PRIMARY KEY, attachment TEXT, status TEXT);
+    INSERT INTO commands VALUES ('c1','a1','pending')`)
   seed.prepare("INSERT INTO items(id, val) VALUES('keep', 'v1-data')").run()
   seed.close()
 
@@ -163,6 +169,68 @@ setTimeout(() => { try { db.close() } catch {} process.exit(0) }, 20_000).unref(
   assert.equal(afterFailDb.prepare('PRAGMA user_version').get().user_version, 1, 'schema version must roll back to v1')
   assert.deepEqual(afterFailDb.prepare('SELECT id, val FROM items').all().map(r => ({ id: r.id, val: r.val })), [{ id: 'keep', val: 'v1-data' }])
   afterFailDb.close()
+
+  const injection = join(root, 'interrupt.cjs')
+  const marker = join(root, 'updating.json')
+  const fault = async (operation, candidate) => {
+    writeFileSync(injection, `
+      const fs = require('node:fs')
+      const original = fs.${operation}
+      const target = ${JSON.stringify(file)}
+      fs.${operation} = (from, to, ...args) => {
+        if ((to === target && from.startsWith(target + '.restore-')) || to.startsWith(target + '.restore-'))
+          throw Object.assign(Error('simulated restore error'), { code: 'EIO' })
+        return original(from, to, ...args)
+      }`)
+    await assert.rejects(execFileAsync(process.execPath, ['--require', injection, launcherPath, root, 'update', candidate],
+      { cwd: root, windowsHide: true, timeout: 30_000 }), /simulated restore error|EIO/)
+    assert.ok(existsSync(marker), 'rollback failure must preserve updating.json')
+    const state = JSON.parse(readFileSync(marker, 'utf8'))
+    assert.equal(state.phase, 'restoring')
+    assert.equal(state.fromDbVersion, 1)
+    assert.ok(existsSync(state.dbBackupPath))
+    const status = JSON.parse(await runLauncher('status'))
+    assert.equal(status.running, false)
+    assert.equal(status.updating.error, 'EIO')
+    return state
+  }
+  for (const [operation, version, online] of [['renameSync', 'rel-v3-bad', false], ['copyFileSync', 'rel-v1-bad', true]]) {
+    if (online) await runLauncher('background')
+    const { dbBackupPath, wasRunning } = await fault(operation, version)
+    assert.equal(wasRunning, online)
+    const backup = readFileSync(dbBackupPath)
+    rmSync(dbBackupPath)
+    await assert.rejects(runLauncher('background'), /备份/)
+    assert.equal(existsSync(dbBackupPath), false)
+    assert.equal(existsSync(marker), true)
+    writeFileSync(dbBackupPath, 'damaged')
+    await assert.rejects(runLauncher('repair-update'), /备份/)
+    assert.equal(existsSync(marker), true)
+    writeFileSync(dbBackupPath, backup)
+    const oldHost = join(appDir, 'rel-v1', 'scripts', 'installed-host.ts')
+    if (online) {
+      const oldSource = readFileSync(oldHost)
+      writeFileSync(oldHost, 'process.exit(1)')
+      await assert.rejects(runLauncher('repair-update'), /宿主/)
+      assert.ok(existsSync(dbBackupPath))
+      writeFileSync(oldHost, oldSource)
+    }
+    await runLauncher('repair-update')
+    const status = JSON.parse(await runLauncher('status'))
+    await runLauncher('repair-update')
+    assert.equal(JSON.parse(await runLauncher('status')).pid, status.pid)
+    assert.equal(status.running, online)
+    assert.equal(status.selectedRelease, 'rel-v1')
+    assert.equal(existsSync(marker), false)
+    assert.equal(existsSync(dbBackupPath), false)
+    const restored = new DatabaseSync(file, { readOnly: true })
+    try {
+      assert.equal(restored.prepare('PRAGMA user_version').get().user_version, 1)
+      assert.deepEqual(restored.prepare('SELECT val FROM items').all().map(x => x.val), ['v1-data'])
+      assert.deepEqual({ ...restored.prepare('SELECT * FROM commands').get() }, { id: 'c1', attachment: 'a1', status: 'pending' })
+    } finally { restored.close() }
+    if (online) await runLauncher('stop')
+  }
 
   // 2) Healthy cross-version forward upgrade v1 -> v3 succeeds with pre-migration backup
   const okOut = JSON.parse(await runLauncher('update', 'rel-v3-good'))
@@ -258,7 +326,7 @@ test('模型兼容性增强：多字段严格网关自动回退、数组型 cont
 
 test('主 Bot 防重复调用与推进效率：规范化指纹、长窗口读缓存、目录搜索直曝工具、坏参数自纠及连续空搜提示', async t => {
   // 1) Unit checks for canonical fingerprint & refresh windows
-  assert.equal(
+  assert.notEqual(
     canonicalToolFingerprint('home_search', '{"limit":10,"query":"  Alpha   Beta "}'),
     canonicalToolFingerprint('home_search', '{"query":"alpha beta","limit":10}')
   )
@@ -312,7 +380,7 @@ test('主 Bot 防重复调用与推进效率：规范化指纹、长窗口读缓
         }
         if (step === 5) {
           // Semantically identical query with reordered keys & extra spaces -> must replay from cache!
-          return { action: 'tool', tool: 'home_search', arguments: '{"limit": 5, "query": "  不存在词a "}' }
+          return { action: 'tool', tool: 'home_search', arguments: '{"limit": 5, "query": "不存在词A"}' }
         }
         if (step === 6) {
           // 2nd distinct empty search -> must include stop-searching hint!

@@ -69,8 +69,12 @@ test('极简首屏、模型药丸与精简设置、紧致用户气泡及 Codex �
   await expect(bubble).toContainText('小毛球在么');
   await expect(page.locator('#content')).toContainText('小毛球收到啦！');
 
-  const box = await bubble.boundingBox();
+  // Read visibility and dimensions in the same DOM turn. Streaming can replace
+  // the bubble between resolving a remote handle and requesting its box.
+  const box = await bubble.evaluate(node => node.getClientRects().length ? node.getBoundingClientRect().toJSON() : null);
   expect(box).not.toBeNull();
+  expect(box.width).toBeGreaterThan(0);
+  expect(box.height).toBeGreaterThan(0);
   expect(box.width).toBeLessThan(180);
   expect(box.height).toBeLessThan(52);
 

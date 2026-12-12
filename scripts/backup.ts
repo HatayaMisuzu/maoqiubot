@@ -1,3 +1,4 @@
+import { resetChatContext } from '../server/home/visibility.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, lstatSync, mkdirSync, copyFileSync, renameSync, mkdtempSync, rmSync, statSync, realpathSync, readFileSync, chmodSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
@@ -142,6 +143,21 @@ export function transfer(source:string,destination:string,restore=false,opts:Opt
       if(restore){
         snap.exec('BEGIN IMMEDIATE')
         try{
+          // An older backup cannot attest to later revocations. Preserve the
+          // original revisions and chat, but require review before recall.
+          if(table(snap,'records')&&table(snap,'record_revisions')){
+            const memories=snap.prepare(`SELECT r.id,r.revision,v.snapshot FROM records r
+              JOIN record_revisions v ON v.record_id=r.id AND v.rev=r.revision
+              WHERE r.forgotten=0 AND json_extract(v.snapshot,'$.extra.memory')=1
+                AND coalesce(json_extract(v.snapshot,'$.status'),'active')='active'`).all()
+            const at=new Date().toISOString()
+            for(const memory of memories){
+              snap.prepare(`INSERT INTO record_revisions VALUES(?,?,json_set(?,'$.status','archived'),?)`)
+                .run(memory.id,Number(memory.revision)+1,memory.snapshot,at)
+              snap.prepare('UPDATE records SET revision=revision+1,updated_at=? WHERE id=?').run(at,memory.id)
+            }
+            if(memories.length)resetChatContext(snap,null)
+          }
           // Reconcile automation occurrences, schedules, and linked chat jobs first while original job states are intact.
           reconcileAutomationState(snap, { mode: 'restore' })
           // An online or older snapshot may predate a durable receipt on the connector.

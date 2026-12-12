@@ -10,12 +10,14 @@ export function buildPromptCacheKey(opts: {
   threadId: string
   modelId: string
   model: Pick<ModelConfig, 'protocol' | 'baseUrl' | 'model'>
+  authorization?: string
   subbotId?: string
 }): string {
   const digest = createHash('sha256')
     .update(
       JSON.stringify([
         opts.scope,
+        opts.authorization ?? '',
         opts.subbotId ?? '',
         opts.threadId,
         opts.modelId,

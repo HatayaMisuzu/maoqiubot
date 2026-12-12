@@ -1,3 +1,4 @@
+import { stopBoardItems } from '../workbench/workboard-edits.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, inTransaction, now, one } from '../db/primitives.ts'
 import { cancelSchedule, pauseSchedule } from '../automation/index.ts'
@@ -27,6 +28,7 @@ export type StopScopeAbortHooks = {
 export type StopScopeReceipt = {
   mode: 'stop' | 'pause'
   scope: { projectId: string | null; goalId: string | null; taskId: string | null; scheduleId: string | null; runId: string | null }
+  stoppedItems: string[]
   stoppedGoals: string[]
   stoppedSchedules: string[]
   cancelledTasks: string[]
@@ -84,7 +86,7 @@ export function stopScopeWork(
   const reason = (typeof input.reason === 'string' && input.reason.trim().slice(0, 400)) || (mode === 'pause' ? '用户已暂停此范围' : '用户已停止此范围')
   const receipt: StopScopeReceipt = {
     mode, scope: { projectId, goalId, taskId: selectedTask, scheduleId, runId },
-    stoppedGoals: [], stoppedSchedules: [], cancelledTasks: [], cancelledJobs: [],
+    stoppedItems: [], stoppedGoals: [], stoppedSchedules: [], cancelledTasks: [], cancelledJobs: [],
     invalidatedApprovals: [], stillInFlightExternal: [], pending: [], verifiedClear: false,
     preservedData: true, checkedAt: now()
   }
@@ -156,6 +158,7 @@ export function stopScopeWork(
   const scopeJobs = jobsInScope()
 
   inTransaction(db, () => {
+    receipt.stoppedItems = stopBoardItems(db, projectId, projectWide, taskIds, goalIds, mode, reason)
     for (const gid of goalIds) {
       const row = one(db, `SELECT status FROM goals WHERE id=? AND status NOT IN (${finishedGoals})`, gid)
       if (!row || mode === 'pause' && row.status === 'paused') continue

@@ -110,6 +110,21 @@ test('工作台可单独安装任务板和资源中心，实际保存计划和�
     if (process.env.MAOQIU_WORKBENCH_SCREENSHOTS) {
       await page.screenshot({ path: join(process.env.MAOQIU_WORKBENCH_SCREENSHOTS, 'model-hub-mobile.png') })
     }
+    await expect(dialog.getByText('当前不可派发', { exact: true })).toBeVisible()
+    await close()
+    app.db.exec(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<999)
+      INSERT INTO workboard_items(id,originThreadId,disposition,details,updatedAt)
+      SELECT printf('page-%04d',i),originThreadId,'open',json_set(details,'$.title','事项 '||i),updatedAt
+      FROM workboard_items,ids`)
+    await page.getByRole('button', { name: '展开导航' }).click()
+    await board.click()
+    await expect(dialog.getByText('共 1000 项', { exact: true })).toBeVisible()
+    await dialog.getByRole('button', { name: '末页', exact: true }).click()
+    await expect(dialog.getByText('第 20 / 20 页', { exact: true })).toBeVisible()
+    await dialog.locator('article.record').filter({ hasText: '事项 999' }).getByRole('button', { name: '查看计划' }).click()
+    await heading('事项 999')
+    await expect(dialog.getByText('下一步', { exact: true })).toBeVisible()
+    expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBeTruthy()
     expect(errors).toEqual([])
   } finally {
     await page.close()

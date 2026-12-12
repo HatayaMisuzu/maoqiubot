@@ -27,7 +27,20 @@ const run = async (...args) => (await promisify(execFile)(executable, args, {
 })).stdout.trim()
 const selected = () => readFileSync(join(preview, 'current'), 'utf8').trim()
 const initial = selected()
-const { releasePath } = createRequire(import.meta.url)('../desktop/launcher/release-layout.cjs')
+const { releasePath, releaseFiles, fileDigest } = createRequire(import.meta.url)('../desktop/launcher/release-layout.cjs')
+const entryHash = fileDigest(executable)
+// Explicitly package intentional synthetic changes. A further, unrecorded
+// mutation must be rejected before any candidate code can run.
+function packageFixture(directory, migrate = false) {
+  const file = join(directory, 'source-revision.json')
+  const meta = JSON.parse(readFileSync(file, 'utf8'))
+  if (migrate) {
+    meta.required.database++
+    writeFileSync(join(directory, 'runtime-api.json'), JSON.stringify(meta.required) + '\n')
+  }
+  meta.files = releaseFiles(directory)
+  writeFileSync(file, JSON.stringify(meta) + '\n')
+}
 const options = process.argv.slice(3)
 const verifyConnectorCrash = options.includes('--connector-crash')
 const verifyNetworkDrop = options.includes('--network-drop')
@@ -149,26 +162,37 @@ try {
   assert.equal(candidateInfo.source.commit, commit)
   const frontend = join(candidateRoot, 'web-demo', 'index.html')
   appendFileSync(frontend, '\n<!-- handoff-candidate-front-end -->\n')
+  packageFixture(candidateRoot)
   const invalid = stage('preflight-missing-front')
   writeFileSync(join(releasePath(preview, invalid), 'web-demo', 'index.html'), 'service preflight must reject this')
   const failsLive = stage('live-start-failure')
   const failedHost = join(releasePath(preview, failsLive), 'scripts', 'installed-host.ts')
   writeFileSync(failedHost, `if (process.env.MAOQIU_DATA === ${JSON.stringify(dataDir)}) process.exit(1)\n` + readFileSync(failedHost, 'utf8'))
+  packageFixture(releasePath(preview, failsLive))
   const changesSchema = stage('schema-change')
   const migrations = join(releasePath(preview, changesSchema), 'server', 'db', 'index.ts')
   const migrationSource = readFileSync(migrations, 'utf8')
-  const lastMigration = '}, migrateBotUsageBreakdownColumns])'
-  assert.ok(migrationSource.includes(lastMigration), '测试夹具需要更新至当前数据库迁移入口')
-  writeFileSync(migrations, migrationSource.replace(lastMigration,
-    '}, migrateBotUsageBreakdownColumns, db => db.exec("CREATE TABLE installed_schema_fixture (id INTEGER PRIMARY KEY)")])'))
+  const lastMigration = migrationSource.match(/\}, migrateBotUsageBreakdownColumns[^\]]*\]\)/)?.[0]
+  assert.ok(lastMigration, '测试夹具需要更新至当前数据库迁移入口')
+  const migration = `${lastMigration.slice(0, -2)}, db => db.exec("CREATE TABLE installed_schema_fixture (id INTEGER PRIMARY KEY)")])`
+  writeFileSync(migrations, migrationSource.replace(lastMigration, migration))
+  const schemaRoot = releasePath(preview, changesSchema)
+  // First let a migration pass on a new DB but fail on an isolated snapshot.
+  const migrationScript = join(schemaRoot, 'scripts', 'installed-host.ts')
+  const normalScript = readFileSync(migrationScript, 'utf8')
+  writeFileSync(migrationScript, `if (process.env.MAOQIU_DATA?.endsWith("migration-data")) process.exit(2)\n` + normalScript)
+  packageFixture(schemaRoot, true)
 
   await run('background')
   const oldLock = activeLock()
   await waitFor('原生测试 Agent 已登记', async () => (await api('/instances')).some(i => i.id === 'fixture-native' && i.online))
+  await assert.rejects(run('update', invalid), /候选文件完整性/)
+  assert.equal(activeLock().pid, oldLock.pid)
+  packageFixture(releasePath(preview, invalid))
   await assert.rejects(run('update', invalid), /候选版本无法提供前端/)
   assert.equal(activeLock().pid, oldLock.pid)
   assert.equal(selected(), initial)
-  await assert.rejects(run('update', changesSchema), /数据库版本不同/)
+  await assert.rejects(run('update', changesSchema), /独立宿主未能启动/)
   assert.equal(activeLock().pid, oldLock.pid)
   assert.equal(selected(), initial)
   const existingDatabase = new DatabaseSync(join(dataDir, 'workbench.sqlite'), { readOnly: true })
@@ -380,6 +404,25 @@ try {
     assert.ok((await api('/projects')).items.some(project => project.id === savedProject.id))
     console.log('使用同一入口切回原版本及其依赖，交接前创建的项目继续可读。')
   }
+  writeFileSync(migrationScript, normalScript)
+  packageFixture(schemaRoot)
+  await run('background')
+  const upgraded = JSON.parse(await run('update', changesSchema))
+  assert.equal(upgraded.migratedDatabase.to, upgraded.migratedDatabase.from + 1)
+  assert.ok(existsSync(join(upgraded.migratedDatabase.preMigrationBackup, 'workbench.sqlite')))
+  assert.ok((await api('/projects')).items.some(project => project.id === savedProject.id))
+  const migratedHost = activeLock()
+  await assert.rejects(run('update', initial), /不支持直接降级/)
+  assert.equal(activeLock().pid, migratedHost.pid)
+  assert.equal(selected(), changesSchema)
+  assert.equal(fileDigest(executable), entryHash)
+  const verified = new DatabaseSync(join(dataDir, 'workbench.sqlite'), { readOnly: true })
+  try {
+    assert.ok(verified.prepare("SELECT 1 FROM sqlite_schema WHERE name='installed_schema_fixture'").get())
+    assert.equal(verified.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
+    assert.equal(verified.prepare('PRAGMA foreign_key_check').get(), undefined)
+  } finally { verified.close() }
+  console.log('同一入口前向迁移、保留迁移前快照和原项目、拒绝直接降库通过。')
 } finally {
   writeFileSync(releaseNative, '')
   releaseModel()
@@ -391,7 +434,10 @@ try {
   } finally {
     proxy?.close()
     for (const socket of sockets) socket.destroy()
-    if (testHost && originalHost) writeFileSync(testHost, originalHost)
+    if (testHost && originalHost) {
+      writeFileSync(testHost, originalHost)
+      packageFixture(dirname(dirname(testHost)))
+    }
     writeFileSync(configFile, connectorConfig)
   }
 }

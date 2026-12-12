@@ -102,7 +102,58 @@ async function fixture(t, decision) {
   }
 }
 
-test('工作 API 限流后，重启仍在同一任务交接给已授权的备用 API', async t => {
+function exhaustedTasks(db, failed, first, count) {
+  const insert = (sql, key) => db.prepare(sql).run(key, failed.run.id)
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (let i = first; i < first + count; i++) {
+      const key = 'exhausted-' + String(i).padStart(4, '0')
+      insert(`INSERT INTO threads(id,instanceId,taskId,createdAt)
+        SELECT ?1,instanceId,?1,createdAt FROM runs WHERE id=?2`, key)
+      insert(`INSERT INTO tasks(id,originThreadId,workThreadId,instanceId,brief,status,createdAt)
+        SELECT ?1,t.originThreadId,?1,t.instanceId,t.brief,t.status,t.createdAt FROM tasks t JOIN runs r ON r.taskId=t.id WHERE r.id=?2`, key)
+      insert(`INSERT INTO runs(id,threadId,taskId,instanceId,status,createdAt)
+        SELECT ?1,?1,?1,instanceId,status,createdAt FROM runs WHERE id=?2`, key)
+      insert(`INSERT INTO model_hub_runs(runId,routeId,channelId,routeRevision,channelRevision,binding,reason,reservedAt)
+        SELECT ?1,routeId,channelId,routeRevision,channelRevision,binding,reason,reservedAt FROM model_hub_runs WHERE runId=?2`, key)
+      insert(`INSERT INTO model_hub_calls(runId,ordinal,startedAt,outcome)
+        SELECT ?1,ordinal,startedAt,outcome FROM model_hub_calls WHERE runId=?2`, key)
+      insert(`INSERT INTO workboard_items(id,originThreadId,taskId,disposition,authorized,priority,details,updatedAt)
+        SELECT ?1,w.originThreadId,?1,w.disposition,1,10,json_set(w.details,'$.maxCalls',1),w.updatedAt
+        FROM workboard_items w JOIN runs r ON r.taskId=w.taskId WHERE r.id=?2`, key)
+    }
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
+}
+
+test('官方功能独立启停与重启保持禁用，项目暂停同时阻止未派发的托管事项', async t => {
+  const f = await fixture(t)
+  assert.deepEqual(await f.api('/workbench-features'), {workboard:false, modelHub:false})
+  await f.install(['model-hub'])
+  assert.deepEqual(await f.api('/workbench-features'), {workboard:false, modelHub:true})
+  await f.work({action:'list'},409)
+  await f.install(['workboard'])
+  assert.deepEqual(await f.api('/workbench-features'), {workboard:true, modelHub:true})
+  const project = await f.api('/projects',{name:'独立项目'})
+  const thread = await f.api('/threads',{projectId:project.id})
+  const work = args => f.api('/workboard',{...args,threadId:thread.id})
+  const item = await work({action:'create',details:{title:'暂停前',objective:'不派发',criteria:['完成']}})
+  await work({action:'authorize',id:item.id,expectedRevision:item.revision})
+  const {stopScopeWork} = await import('../server/tasks/stop-scope.ts')
+  const result = stopScopeWork(f.app.db,f.app.dataDir,{projectId:project.id,mode:'pause'})
+  assert.deepEqual(result.stoppedItems,[item.id])
+  await f.api('/chat/plugins',{action:'disable',id:'model-hub'})
+  await f.reopen()
+  await f.tick()
+  assert.equal((await work({action:'get',id:item.id})).state,'paused')
+  assert.equal(f.calls.length,0)
+  assert.deepEqual(await f.api('/workbench-features'), {workboard:true, modelHub:false})
+})
+
+for (const size of [1, 11, 51, 201]) test('工作 API 限流后，重启仍在同一任务交接给已授权的备用 API · ' + size + ' 项', async t => {
   const f = await fixture(t, request => request.model === 'worker-fixture'
     ? { retryAfter: '40' } : { plain: '备用资源完成本轮检查' })
   await f.install(['workboard', 'model-hub'])
@@ -132,7 +183,18 @@ test('工作 API 限流后，重启仍在同一任务交接给已授权的备用
   await f.reopen()
   const currentChannel = (await f.hub({ action: 'list' })).channels.find(c => c.id === backup.channelId)
   await f.hub({ action: 'channel', id: backup.channelId, expectedRevision: currentChannel.revision, details: { state: 'available' } })
-  await f.tick()
+  if (size > 1) exhaustedTasks(f.app.db, failed, 0, size - 1)
+  let ticks = 0
+  while (ticks < Math.ceil(size / 10) + 1) {
+    await f.tick()
+    ticks++
+    if ((await read()).run.id !== failed.run.id) break
+    if (size > 11 && ticks === 1) await f.reopen()
+    if (size > 11) exhaustedTasks(f.app.db, failed, size + ticks * 10, 10)
+  }
+  t.diagnostic('队列 ' + size + ' 项，' + ticks + ' 轮')
+  if (size > 1) assert.equal(f.app.db.prepare("SELECT count(*) AS n FROM workboard_items WHERE waitReason LIKE '%已用尽授权调用预算%'").get().n >= 10, true)
+  assert.notEqual((await read()).run.id, failed.run.id, '超过交接扫描上限，后续任务仍未推进')
   const result = await eventually(read, state => state.task?.status === 'awaiting_review', '备用资源未接手')
   assert.equal(result.taskId, failed.taskId)
   assert.equal(result.task.instanceId, backup.details.instanceId)
@@ -143,6 +205,100 @@ test('工作 API 限流后，重启仍在同一任务交接给已授权的备用
   const requests = f.calls.map(call => call.model)
   assert.deepEqual(requests, ['worker-fixture', 'backup-fixture'])
   assert.match(JSON.stringify(f.calls.at(-1).messages), /勿重放已成功或结果待确认/)
+})
+
+test('固定优先级与更新时间下，任务板、工作组合和渠道分页不遗漏，并按范围统计', async t => {
+  const f = await fixture(t)
+  await f.install(['workboard', 'model-hub'])
+  const { db } = f.app
+  const empty = await f.work({ action: 'list' })
+  assert.equal(empty.total, 0)
+  assert.equal(empty.nextOffset, null)
+  const project = await f.api('/projects', { name: '项目内计划' })
+  const thread = await f.api('/threads', { projectId: project.id })
+  const projectItem = await f.api('/workboard', { action: 'create', threadId: thread.id, details: { title: '仅项目可见' } })
+  await f.work({ action: 'get', id: projectItem.id }, 404)
+  const base = await f.work({ action: 'create', details: { title: '事项模板', kind: 'memo' } })
+  const instance = await f.api('/instances/api', { modelId: f.workerModel })
+  await f.api(`/instances/${instance.id}/settings`, { allowDelegate: true })
+  const channel = await f.hub({ action: 'channel', details: { name: '模板渠道', state: 'available' } })
+  const route = await f.hub({ action: 'route', channelId: channel.id, details: { name: '工作组合',
+    instanceId: instance.id, modelRef: f.workerModel, modelVersion: 'worker-fixture', enabled: true } })
+  const seed = count => {
+    db.prepare(`WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
+      INSERT OR IGNORE INTO workboard_items(id,originThreadId,disposition,details,updatedAt)
+      SELECT printf('item-%04d',i),originThreadId,'open',details,updatedAt FROM ids,workboard_items WHERE id=?`).run(count, base.id)
+  }
+  db.prepare("UPDATE workboard_items SET disposition='archived' WHERE id=?").run(base.id)
+  for (const count of [1, 150, 151, 1000]) {
+    seed(count)
+    const page = await f.work({ action: 'list' })
+    assert.equal(page.total, count)
+    assert.equal(page.nextOffset, count <= 150 ? null : 150)
+  }
+  await f.work({ action: 'list', offset: -1 }, 400)
+  await f.work({ action: 'list', limit: 151 }, 400)
+  t.diagnostic('末项 ID 可查 ' + (await f.work({ action: 'get', id: 'item-1000' })).id +
+    '，第七页从第 901 项开始，实际返回 ' + (await f.work({ action: 'list', limit: 150, offset: 900 })).items.length + ' 项')
+  const seen = []
+  for (let offset = 0; offset !== null;) {
+    const view = await f.work({ action: 'list', offset, limit: 150 })
+    assert.equal(view.total, 1000)
+    assert.equal(view.counts.todo, 1000)
+    assert.ok(view.items.length <= 150)
+    seen.push(...view.items.map(item => item.id))
+    offset = view.nextOffset
+    assert.ok(offset === null || offset === seen.length)
+  }
+  assert.equal(new Set(seen).size, 1000)
+  assert.equal((await f.work({ action: 'get', id: 'item-1000' })).id, seen.at(-1))
+  assert.equal((await f.work({ action: 'list', includeArchived: true })).total, 1001)
+  assert.equal((await f.api('/workboard', { action: 'list', threadId: thread.id })).total, 1)
+  db.prepare(`INSERT INTO model_hub_channels(id,revision,details,updatedAt)
+    SELECT w.id,1,c.details,c.updatedAt FROM workboard_items w, model_hub_channels c WHERE c.id=? LIMIT 150`).run(channel.id)
+  db.prepare(`INSERT INTO model_hub_routes(id,channelId,revision,details,updatedAt)
+    SELECT c.id,r.channelId,1,r.details,r.updatedAt FROM model_hub_channels c, model_hub_routes r
+    WHERE c.id<>r.channelId AND r.id=?`).run(route.id)
+  const first = await f.hub({ action: 'list', limit: 150 })
+  assert.equal(first.routeTotal, 151)
+  assert.equal(first.channelTotal, 151)
+  assert.equal(first.counts.enabled, 151)
+  const last = await f.hub({ action: 'list', limit: 150, offset: first.nextOffset })
+  for (const key of ['channels', 'routes']) {
+    assert.equal(last[key].length, 1)
+    assert.equal(new Set([...first[key], ...last[key]].map(r => r.id)).size, 151)
+  }
+  assert.ok([...last.channels, ...last.referencedChannels].some(c => c.id === channel.id))
+  const revision = (await f.work({ action: 'list' })).snapshot
+  await f.work({ action: 'create', details: { title: '前插的新计划' }, priority: 10 })
+  const refreshed = await f.work({ action: 'list', offset: 150, snapshot: revision })
+  assert.equal(refreshed.offset, 0)
+  assert.equal(refreshed.refreshed, true)
+  assert.equal(refreshed.items[0].details.title, '前插的新计划')
+})
+
+test('任务板使用实际目标和执行状态，未完成工作不会归为已结束', async t => {
+  const f = await fixture(t)
+  await f.install(['workboard'])
+  const db = f.app.db
+  const goal = db.prepare(`INSERT INTO goals(id,title,goalText,mode,status,originThreadId,workThreadId,createdAt,updatedAt)
+    VALUES(?,'计划','复核','watch',?,?,?,datetime('now'),datetime('now'))`)
+  for (const status of ['ready', 'waiting_schedule', 'waiting_approval', 'blocked', 'completed']) {
+    goal.run(status, status, f.main.id, f.main.id)
+    await f.work({ action: 'create', goalId: status, details: { title: '目标 ' + status } })
+  }
+  const list = await f.work({ action: 'list' })
+  assert.equal(list.total, 5)
+  assert.equal(list.counts.done, 1)
+  assert.equal(list.counts.attention, 2)
+  const waiting = await f.work({ action: 'list', group: 'waiting' })
+  assert.deepEqual(waiting.items.map(item => item.state), ['waiting_schedule'])
+  for (const item of list.items) {
+    const current = await f.work({ action: 'get', id: item.id })
+    assert.equal(current.group, item.group)
+    assert.equal(current.state, item.goalId)
+    assert.equal(current.group === 'done', item.goalId === 'completed')
+  }
 })
 
 test('语义审阅使用实际交付物和单独授权的 API，并拒绝编造引用', async t => {
