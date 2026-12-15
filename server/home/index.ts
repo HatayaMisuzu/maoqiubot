@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { fail, iso, list, now, obj, one, parse, projectAccess, revision, rows, run, str, strings, uid } from './common.ts';
 import type { DB, Context, Principal } from './common.ts';
 import { initSpaces, createSpace, spaceApi } from './spaces.ts';
+import { assertProjectActive, initProjectLifecycle, pendingProjectWork } from './lifecycle.ts';
 import { memoryCandidates, search } from './search.ts';
 import { resetChatContext, sharedRecordSql } from './visibility.ts';
 import { authoritativeProjectSpecs } from '../subbots/specs.ts';
@@ -40,6 +41,7 @@ export function initHome(db: DB) {
   }
   const sourceColumns=rows(db,'PRAGMA table_info(sources)');
   if(!sourceColumns.some(x=>x.name==='local_ref')) db.exec('ALTER TABLE sources ADD COLUMN local_ref TEXT');
+  initProjectLifecycle(db);
   initSpaces(db);
 }
 
@@ -47,15 +49,20 @@ function makeProject(db: DB, p: Principal, b: any) {
   if (!p.owner) fail(403,'只有所有者可以创建项目');
   const id = uid(), name = str(b.name,'name');
   const binding = b.binding == null ? null : typeof b.binding === 'string' ? str(b.binding,'binding') : obj(b.binding,'binding');
-  run(db,'INSERT INTO projects VALUES(?,?,?,NULL,?)',id,name,JSON.stringify(binding),now());
+  const aliases = strings(b.aliases ?? [], 'aliases');
+  if (aliases.length > 20 || aliases.some(alias => alias.length > 80)) fail(400, '至多 20 个别名，每个不超过 80 字符');
+  const metadata = aliases.length ? {...(typeof binding==='string'?{note:binding}:binding), aliases} : binding;
+  run(db,'INSERT INTO projects(id,name,binding,created_at) VALUES(?,?,?,?)',id,name,JSON.stringify(metadata),now());
   const space = createSpace(db,p,{projectId:id,name,templateSpaceId:b.templateSpaceId});
   run(db,'UPDATE projects SET space_id=? WHERE id=?',space.id,id);
   return getProject(db,id);
 }
 function getProject(db: DB, id: string) {
   const p = one(db,'SELECT * FROM projects WHERE id=?',id);
-  const s = one(db,'SELECT structure FROM spaces WHERE id=?',p.space_id);
-  return {id:p.id,name:p.name,binding:parse(p.binding ?? 'null'),spaceId:p.space_id,pageId:parse(s.structure).pages[0]?.id,createdAt:p.created_at};
+  const s = one(db,"SELECT json_extract(structure,'$.pages[0].id') AS pageId FROM spaces WHERE id=?",p.space_id);
+  const lifecycle = p.lifecycle ? parse(p.lifecycle) : null;
+  return {id:p.id,name:p.name,binding:parse(p.binding ?? 'null'),spaceId:p.space_id,pageId:s?.pageId,createdAt:p.created_at,
+    state:lifecycle?.state ?? 'active', ...(lifecycle ? {pausedAt:lifecycle.pausedAt, pending:pendingProjectWork(db,id)} : {})};
 }
 type ACL = {projects:string[], endpoints:string[]};
 function acl(db: DB, p: Principal, b: any): ACL {
@@ -92,10 +99,16 @@ function source(db: DB, p: Principal, id: string, projectId:string|null=null) {
 function attachment(db: DB, ctx: Context, id: string, withData: boolean) {
   const a = asset(db,ctx.principal,'attachments',id);
   const access:ACL=parse(a.acl),p=ctx.principal;
+  let bytes: Buffer | undefined;
+  if (withData) {
+    try { bytes=readFileSync(join(ctx.dataDir,'attachments',a.id)); }
+    catch { fail(410,'附件副本已失联或不可读取，请核对原件或已有备份'); }
+    if (bytes.length !== a.bytes) fail(409,'附件副本大小不符，请核对原件或已有备份');
+  }
   return {id:a.id,name:a.name,contentType:a.mime,size:a.bytes,createdAt:a.created_at,
     projectIds:access.projects.filter(pid=>p.owner||p.projects.includes(pid)),
     endpointIds:access.endpoints.filter(eid=>p.owner||p.id===eid),
-    ...(withData ? {data:readFileSync(join(ctx.dataDir,'attachments',a.id)).toString('base64')} : {})};
+    ...(bytes ? {data:bytes.toString('base64')} : {})};
 }
 function storeAttachment(db: DB, ctx: Context) {
   const b = ctx.body, access = acl(db,ctx.principal,b), name = str(b.name,'name');
@@ -110,7 +123,10 @@ function storeAttachment(db: DB, ctx: Context) {
   mkdirSync(folder,{recursive:true,mode:0o700});
   const destination=join(folder,id);
   writeFileSync(destination,buf,{flag:'wx',mode:0o600});
-  try { run(db,'INSERT INTO attachments VALUES(?,?,?,?,?,?)',id,name,mime,buf.length,now(),JSON.stringify(access)); }
+  try {
+    if(!readFileSync(destination).equals(buf)) fail(500,'附件副本写入校验失败');
+    run(db,'INSERT INTO attachments VALUES(?,?,?,?,?,?)',id,name,mime,buf.length,now(),JSON.stringify(access));
+  }
   catch(e){unlinkSync(destination);throw e;}
   return attachment(db,ctx,id,false);
 }
@@ -236,6 +252,14 @@ function forgetRecord(db:DB,r:any) {
   }
   const at=now();
   for(const id of forgotten) run(db,'UPDATE records SET forgotten=1,updated_at=? WHERE id=?',at,id);
+  if(one(db,"SELECT 1 FROM sqlite_schema WHERE type='table' AND name='experience_records'")){
+    // Only owner/host provenance can withdraw a method derived from a user message.
+    const sources=[...forgotten];
+    for(const item of scoped) if(forgotten.has(item.id) && ['owner','server'].includes(item.submitter) &&
+      typeof item.extra?.messageId==='string') sources.push(item.extra.messageId);
+    run(db,`UPDATE experience_records SET stage='archived',updatedAt=? WHERE projectId IS ?
+      AND sourceRef IN (SELECT value FROM json_each(?)) AND stage NOT IN ('archived','reverted')`,at,r.projectId,JSON.stringify(sources));
+  }
   resetChatContext(db,r.projectId);
   return {id:r.id,forgotten:true,affectedIds:[...forgotten]};
 }
@@ -369,13 +393,15 @@ function detectConflicts(records:any[]) {
   }
   return conflicts;
 }
-function timeline(db:DB,p:Principal,id:string,strictSources=false) {
-  return rows(db,recordSelect+` WHERE r.project_id=? AND r.forgotten=0 AND (? OR ${sharedRecordSql()})
-    ORDER BY r.created_at DESC,r.rowid DESC`,id,Number(p.owner&&!strictSources))
+function timeline(db:DB,p:Principal,id:string,strictSources=false,taskIds?:string[]) {
+  return rows(db,recordSelect+` WHERE r.project_id=? AND r.forgotten=0
+    AND (? IS NULL OR r.task_id IS NULL OR r.task_id IN (SELECT value FROM json_each(?)))
+    AND (? OR ${sharedRecordSql()})
+    ORDER BY r.created_at DESC,r.rowid DESC`,id,taskIds?JSON.stringify(taskIds):null,taskIds?JSON.stringify(taskIds):null,Number(p.owner&&!strictSources))
     .map(row=>visibleRecord(db,p,toRecord(row)));
 }
-function brief(db:DB,p:Principal,id:string,strictSources=false) {
-  const project=getProject(db,id),records=timeline(db,p,id,strictSources).filter(r=>current(r));
+function brief(db:DB,p:Principal,id:string,strictSources=false,taskIds?:string[]) {
+  const project=getProject(db,id),records=timeline(db,p,id,strictSources,taskIds).filter(r=>current(r));
   const personalPrefs=p.owner ? rows(db,recordSelect+" WHERE r.project_id IS NULL AND r.kind='preference' AND r.forgotten=0 ORDER BY r.updated_at DESC").map(toRecord).filter(r=>current(r)) : [];
   const by=(...ks:string[])=>records.filter(r=>ks.includes(r.type));
   const work=records.filter(r=>r.taskId || ['result','progress','handoff','artifact'].includes(r.type));
@@ -453,10 +479,10 @@ function effectiveFacts(records:any[]){
       seen.add(key);return true;
     });
 }
-export function prepareProjectContext(db:DB,id:string,opts:{query?:string;factBudget?:number;maxHandoffs?:number}={}) {
+export function prepareProjectContext(db:DB,id:string,opts:{query?:string;factBudget?:number;maxHandoffs?:number;taskIds?:string[]}={}) {
   // The context follows the project ACL even when assembled for an owner action.
   const p:Principal={id:'',owner:false,projects:[id]};
-  const data=brief(db,p,id,true);
+  const data=brief(db,p,id,true,opts.taskIds);
   let factBudget=Math.max(1000, Math.min(40000, opts.factBudget ?? 12000));
   const specRecordKeys = new Set(data.authoritativeSpecs.specs.map(s => 'spec:' + s.id.toLowerCase()));
   const rawFacts = effectiveFacts([...data.requirements,...data.decisions,...data.preferences,...(data.experiences ?? [])])
@@ -487,7 +513,7 @@ export function prepareProjectContext(db:DB,id:string,opts:{query?:string;factBu
   const superseded=new Set(data.handoffs.flatMap(r=>r.refs));
   const maxHandoffs = Math.max(1, Math.min(10, opts.maxHandoffs ?? 3));
   const handoffs=data.handoffs.filter(r=>!superseded.has(r.id)).slice(0,maxHandoffs).map(r=>({
-    ...factRecord(r),body:r.body.slice(0,1800),version:r.extra?.version,
+    ...factRecord(r),taskId:r.taskId,author:r.author,createdAt:r.createdAt,body:r.body.slice(0,1800),version:r.extra?.version,
     remaining:Array.isArray(r.extra?.remaining)?r.extra.remaining.slice(0,8).filter((v:any)=>typeof v==='string').map((v:string)=>v.slice(0,400)):[]
   }));
   const conflicts = (data.conflicts ?? []).slice(0, 8);
@@ -496,7 +522,7 @@ export function prepareProjectContext(db:DB,id:string,opts:{query?:string;factBu
     ...(conflicts.length ? { conflicts } : {}),
     ...(factBudget<=0 || facts.length < orderedFacts.length ? { moreFacts: true, totalFacts: orderedFacts.length } : {})};
 }
-export function recallMemory(db:DB,projectId:string|null,text:string){
+export function recallMemory(db:DB,projectId:string|null,text:string,taskIds?:string[]){
   const words=text.toLowerCase().slice(0,600).match(/\p{Script=Han}+|[\w.-]{2,}/gu)??[];
   const terms=[...new Set(words.flatMap(word=>{
     const chars=Array.from(word)
@@ -504,7 +530,7 @@ export function recallMemory(db:DB,projectId:string|null,text:string){
     return chars.flatMap((_,i)=>[chars.slice(i,i+3).join(''),chars.slice(i,i+2).join('')]).filter(term=>term.length>=2)
   }))].slice(0,36);
   if(!terms.length)return [];
-  const candidates=memoryCandidates(db,projectId,terms).map(toRecord);
+  const candidates=memoryCandidates(db,projectId,terms).map(toRecord).filter(r=>!taskIds||!r.taskId||taskIds.includes(r.taskId));
   const p:Principal=projectId?{id:'main',owner:false,projects:[projectId]}:{id:'owner',owner:true,projects:[]};
   const winners=new Map<string,string>();
   return candidates.filter(r=>{
@@ -530,6 +556,7 @@ export function homeApi(db:DB,ctx:Context):any {
   const {path,method,principal:p,query:q}=ctx, b=ctx.body ?? {};
   const [,area,id,action]=path.split('/');
   if(p.runPermission && method!=='GET'){
+    for (const projectId of p.projects) assertProjectActive(db,projectId);
     const append=method==='POST' && (
       ['/records','/submissions','/attachments'].includes(path) ||
       /^\/projects\/[^/]+\/records$/.test(path)
@@ -538,7 +565,17 @@ export function homeApi(db:DB,ctx:Context):any {
   }
   if (area==='projects') {
     if (path==='/projects' && method==='POST') return makeProject(db,p,b);
-    if (path==='/projects' && method==='GET') return {items:rows(db,'SELECT id FROM projects ORDER BY created_at DESC').filter(x=>p.owner || p.projects.includes(x.id)).map(x=>getProject(db,x.id))};
+    if (path==='/projects' && method==='GET' && q.get('directory')==='1') return {items:rows(db,`SELECT id,name,space_id AS spaceId,
+      COALESCE(json_extract(lifecycle,'$.state'),'active') AS state,
+      CASE WHEN json_type(binding,'$.aliases')='array' THEN json_extract(binding,'$.aliases') ELSE '[]' END AS aliases
+      FROM projects WHERE ? OR id IN (SELECT value FROM json_each(?)) ORDER BY created_at DESC`,Number(p.owner),JSON.stringify(p.projects))
+      .map(x=>({...x,aliases:parse(x.aliases).filter((v:unknown)=>typeof v==='string')}))};
+    if (path==='/projects' && method==='GET') return {items:rows(db,`SELECT p.id,p.name,p.binding,p.space_id AS spaceId,
+      p.created_at AS createdAt,COALESCE(json_extract(p.lifecycle,'$.state'),'active') AS state,
+      json_extract(s.structure,'$.pages[0].id') AS pageId
+      FROM projects p LEFT JOIN spaces s ON s.id=p.space_id
+      WHERE ? OR p.id IN (SELECT value FROM json_each(?)) ORDER BY p.created_at DESC`,Number(p.owner),JSON.stringify(p.projects))
+      .map(x=>({...x,binding:parse(x.binding ?? 'null')}))};
     if (!id) return;
     projectAccess(db,p,id);
     if (!action && method==='GET') return getProject(db,id);

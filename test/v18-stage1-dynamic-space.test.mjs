@@ -2,13 +2,191 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { networkInterfaces, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { startServer } from '../server/index.ts'
 import { canonicalizeOfferUrl, buildOfferSourceKey } from '../server/home/spaces.ts'
 import { addressAllowed } from '../server/plugins/http.ts'
+import { homeMemoryTools } from '../server/chat/tools/home-memory.ts'
+import { message } from '../server/tasks/index.ts'
+import { enqueueInboxEvent } from '../server/automation/event-inbox.ts'
+
+test('T07：只核对本机已绑定工作区，真实分支与未提交修改按需重读，失联不冒充备份', async t => {
+  const {api,dir,app} = await createFixture(t, {chat:false})
+  const project = await api('/projects',{name:'本机工程'})
+  const cwd = join(dir,'sandbox')
+  mkdirSync(cwd)
+  const git = (...args) => execFileSync('git',args,{cwd,windowsHide:true,encoding:'utf8'}).trim()
+  git('init','--initial-branch=baseline')
+  app.db.prepare("INSERT INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions) VALUES('worker','local','fixture','test',?,'[]')").run(cwd)
+  const base = '/projects/' + project.id + '/workspaces'
+  const inspect = () => api(base + '/worker')
+  assert.equal((await inspect()).state,'unbound')
+  await api(base,{instanceId:'worker',workspaceRef:cwd})
+  const clean = await inspect()
+  assert.equal(clean.state, 'git')
+  assert.equal(clean.branch, 'baseline')
+  assert.equal(clean.dirty, false)
+  writeFileSync(join(cwd,'index.ts'),'export const test = 1')
+  writeFileSync(join(cwd,'credentials.ts'),'fixture')
+  const modified = await inspect()
+  assert.equal(modified.dirty, true)
+  assert.deepEqual(modified.files,['index.ts'])
+  git('switch','--orphan','candidate')
+  assert.equal((await inspect()).branch,'candidate')
+  app.db.prepare("UPDATE instances SET workspaceRef=? WHERE id='worker'").run(join(cwd,'unavailable'))
+  assert.equal((await inspect()).state,'missing')
+  app.db.prepare("UPDATE instances SET nodeId='external' WHERE id='worker'").run()
+  assert.equal((await inspect()).state,'remote')
+})
+
+test('T10：封存撤回排队和审批，未知结果阻止恢复，专属岗位休眠，共用岗位与其他项目不受影响', async t => {
+  const f = await createFixture(t,{chat:false})
+  const {api} = f
+  const a = await api('/projects',{name:'第一项目'})
+  const b = await api('/projects',{name:'第二项目'})
+  const origin = await api('/threads',{projectId:a.id})
+  const other = await api('/threads',{projectId:b.id})
+  const bot = (displayName, projectIds) => api('/subbots',{displayName,projectIds,personalScope:false,modelMode:'inherit',rolePrompt:'整理项目'})
+  const shared = await bot('共用岗位',[a.id,b.id])
+  const exclusive = await bot('专属岗位',[a.id])
+  const schedule = thread => api('/automations/schedules',{name:'提醒',originThreadId:thread.id,actionKind:'reminder',
+    instruction:'工作清单',triggerKind:'interval',triggerConfig:{intervalMs:3600000}})
+  const [before, untouched, manuallyPaused] = await Promise.all([schedule(origin),schedule(other),schedule(origin)])
+  const state = async item => (await api('/automations/schedules/'+item.id)).state
+  await api('/automations/schedules/'+manuallyPaused.id+'/pause',{})
+  const db = f.app.db
+  const pending = (thread,status) => {
+    const id = message(db,thread.id,'user','message','待处理任务')
+    return db.prepare("INSERT INTO chat_jobs(threadId,messageId,status,kind,operation) VALUES(?,?,?,'user_turn',?) RETURNING id")
+      .get(thread.id,id,status,status==='awaiting_approval' ? '{"id":"pending-approval"}' : null).id
+  }
+  const approval = pending(origin,'awaiting_approval')
+  const routed = pending(await api('/threads/main'),'awaiting_approval')
+  db.prepare('UPDATE chat_jobs SET operation=? WHERE id=?').run(JSON.stringify({id:'routed', args:JSON.stringify({projectId:a.id})}),routed)
+  const queued = pending(origin,'queued')
+  const untouchedJob = pending(other,'queued')
+  db.prepare(`INSERT INTO runs(id,threadId,instanceId,status,createdAt) VALUES('external-uncertain',?,'external','uncertain',?)`).run(origin.id,new Date().toISOString())
+  const life = '/projects/'+a.id+'/lifecycle'
+  const receipt = await api(life,{action:'archive'})
+  assert.equal(receipt.verifiedClear,false)
+  assert.deepEqual(receipt.invalidatedApprovals.sort(),['pending-approval','routed'])
+  assert.ok(receipt.cancelledJobs.includes(approval) && receipt.cancelledJobs.includes(queued))
+  assert.equal(receipt.cancelledJobs.includes(untouchedJob),false)
+  assert.equal((await api('/subbots/'+shared.id)).lifecycleState,'active')
+  assert.equal((await api('/subbots/'+exclusive.id)).lifecycleState,'paused')
+  assert.equal(await state(untouched),'active')
+  assert.equal(await state(before),'paused')
+  await api(life,{action:'resume'},{status:409})
+  db.prepare("UPDATE runs SET status='cancelled' WHERE id='external-uncertain'").run()
+  await f.reopen()
+  const result = await api(life,{action:'resume'})
+  assert.deepEqual(result.resumedBots,[exclusive.id])
+  assert.deepEqual(result.resumedSchedules,[before.id])
+  assert.equal(await state(manuallyPaused),'paused')
+  assert.equal(await state(before),'active')
+})
+
+test('T10：无法确认的自动轮次须先核对，保留未知结果且不重启相应日程', async t => {
+  const {app,api} = await createFixture(t,{chat:false})
+  const project = await api('/projects',{name:'核对中'})
+  const thread = await api('/threads',{projectId:project.id})
+  const plan = await api('/automations/schedules',{name:'核查',originThreadId:thread.id,actionKind:'reminder',
+    instruction:'检查',triggerKind:'interval',triggerConfig:{intervalMs:3600000}})
+  const at = new Date().toISOString()
+  app.db.prepare(`INSERT INTO automation_occurrences(id,scheduleId,triggerKey,plannedAt,status,createdAt)
+    VALUES('unconfirmed',?,'old',?,'uncertain',?)`).run(plan.id,at,at)
+  const path = '/projects/'+project.id+'/lifecycle'
+  const stopped = await api(path,{action:'archive'})
+  assert.equal(stopped.verifiedClear,false)
+  await api(path,{action:'resume',reviewedOccurrences:['other']},{status:409})
+  const receipt = await api(path,{action:'resume',reviewedOccurrences:['unconfirmed']})
+  assert.deepEqual(receipt.resumedSchedules,[])
+  assert.equal(receipt.blocked[0].id,plan.id)
+  assert.equal((await api('/automations/schedules/'+plan.id)).state,'paused')
+  assert.equal((await api('/automations/schedules/'+plan.id+'/occurrences')).items[0].status,'uncertain')
+})
+
+test('T15：封存保留已保存副本，缺失文件明确报错，外部引用不变成备份', async t => {
+  const f = await createFixture(t,{chat:false})
+  const p = await f.api('/projects',{name:'素材'})
+  const data = Buffer.from('作品 1').toString('base64')
+  const item = await f.api('/attachments',{projectId:p.id,name:'素材.txt',data})
+  const ref = {nodeId:'external',workspaceRef:'materials',path:'original.txt'}
+  const saved = await f.api('/submissions',{projectId:p.id,source:{title:'第一版',localRef:ref,attachmentIds:[item.id]}})
+  await f.api('/projects/'+p.id+'/lifecycle',{action:'archive'})
+  await f.reopen()
+  assert.equal((await f.api('/attachments/'+item.id)).data,data)
+  assert.deepEqual((await f.api('/sources/'+saved.sourceId)).localRef,ref)
+  rmSync(join(f.dir,'attachments',item.id))
+  await f.api('/attachments/'+item.id,undefined,{status:410})
+  assert.deepEqual((await f.api('/sources/'+saved.sourceId)).localRef,ref)
+})
+
+test('T09：只读不立项，长期活动按权益与周期归并，封存后跨重启静默，显式恢复不追赶', async t => {
+  let time = Date.parse('2030-12-03T00:00:00Z')
+  let calls = 0
+  const f = await createFixture(t, { clock: () => time, chatProvider: {
+    name: 'isolated', async generate() { calls++; return { action: 'reply', text: '暂无更新' } }
+  } })
+  const { api } = f
+  const thread = await api('/threads/main')
+  const projectName = '免费模型活动'
+  const setup = homeMemoryTools.find(x => x.name === 'home_dynamic_space_setup')
+  const invoke = (action, args = {}) => {
+    const id = message(f.app.db, thread.id, 'user', 'text', action === 'status' ? '看看免费模型' : '请长期收集免费模型')
+    return setup.execute({ db: f.app.db, dir: f.dir, thread, actor: 'user', current: { id }, clock: () => time }, { action, projectName, ...args })
+  }
+  for (let i = 0; i < 3; i++) assert.equal(invoke('status').found, false)
+  assert.equal((await api('/projects')).items.length, 0)
+  const plan = invoke('setup', { template: 'deals', createSchedule: true })
+  assert.equal(invoke('setup', { template: 'deals', createSchedule: true }).scheduleId, plan.scheduleId)
+  const path = '/collections/' + plan.collectionId + '/entries'
+  const values = { title: '免费 API', channel: '官网', benefit: '100次', eligibility: '新用户', period: '2030-12', sourceUrl: 'https://example.org/api?utm_source=test' }
+  const put = delta => api(path + '/upsert', { values: { ...values, ...delta }, preserveUserFields: true })
+  const first = await put({})
+  await api(path + '/' + first.id, { expectedRevision: first.revision, recordUserEdits: true,
+    values: { claimed: '是', hidden: '是', userNote: '我已领取' } }, { method: 'PATCH' })
+  const expired = await put({ status: '已失效', claimed: '否', hidden: '否', userNote: '' })
+  assert.equal(expired.id, first.id)
+  assert.equal(expired.values.claimed, '是')
+  assert.equal(expired.values.hidden, '是')
+  assert.equal(expired.values.userNote, '我已领取')
+  assert.equal((await api(path + '?current=1')).total, 0)
+  for (const change of [{ channel: '校园' }, { benefit: '200次' }, { eligibility: '不限' }, { period: '2031-01' }]) assert.notEqual((await put(change)).id, first.id)
+  assert.equal((await api(path)).total, 5)
+  time += 365 * 86400000
+  assert.equal(invoke('status').schedules[0].state, 'active')
+  const route = '/projects/' + plan.projectId
+  const life = route + '/lifecycle'
+  const work = '/automations/schedules/' + plan.scheduleId
+  const receipt = await api(life, { action: 'archive' })
+  assert.equal(receipt.verifiedClear, true)
+  assert.equal((await api(route)).state, 'archived')
+  await api(work + '/resume', {}, { status: 409 })
+  await api(work + '/run', {}, { status: 409 })
+  const late = { scopeKind: 'schedule', scopeId: plan.scheduleId, source: 'test', eventType: 'late', eventId: 'old' }
+  enqueueInboxEvent(f.app.db, late)
+  await f.reopen()
+  time += 365 * 86400000
+  await f.app.tickAutomation()
+  assert.equal(invoke('status').state, 'archived')
+  assert.equal((await api(path)).total, 5)
+  assert.equal(calls, 0)
+  assert.equal((await api(work + '/occurrences')).items.length, 0)
+  assert.equal((await api(life, { action: 'resume' })).resumedSchedules.length, 1)
+  assert.equal(f.app.db.prepare("SELECT count(*) AS n FROM automation_event_inbox WHERE status='pending'").get().n, 0)
+  await api(life, { action: 'resume' }, { status: 409 })
+  await f.app.tickAutomation()
+  const status = invoke('status')
+  assert.equal(status.schedules.length, 1)
+  assert.equal(status.schedules[0].state, 'active')
+  assert.ok(Date.parse(status.schedules[0].nextRunAt) > time)
+  assert.equal(calls, 0)
+})
 
 async function eventually(fn, label = 'condition') {
   for (let i = 0; i < 200; i++) {

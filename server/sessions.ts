@@ -7,7 +7,7 @@ import { getThread, message, messages } from './tasks/thread-store.ts'
 import { homeRead } from './home/read.ts'
 import { targetSharing, checkSnapshot, type Sharing, type SharedItem, type HandoffEvidenceRef } from './share-material.ts'
 export { pendingShareRefs, readShareMaterial, markSharesSent, type HandoffEvidenceRef } from './share-material.ts'
-import { invalidateThreadDerivedContext, listActiveSegments } from './context/segments.ts'
+import { historyRangeWithinScope, invalidateThreadDerivedContext, listActiveSegments, localMessageScope } from './context/segments.ts'
 import { deleteIndexEntry, rebuildHistoryIndex } from './context/index-store.ts'
 import { hasHistoryFts } from './db/nextgen.ts'
 import { extractQueryTerms } from './context/retrieval.ts'
@@ -23,8 +23,7 @@ const afterReset = `COALESCE((SELECT anchor.rowid FROM thread_context_resets res
   WHERE reset.threadId=m.threadId),0)`
 const historyRows = `FROM messages m JOIN threads t ON t.id=m.threadId
   LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=m.threadId
-  WHERE t.state IN ('active','archived') AND t.instanceId=? AND ${visibleMessage} AND ${messageInThreadScope}
-  AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
+  WHERE t.state IN ('active','archived') AND t.instanceId=? AND ${visibleMessage} AND ${localMessageScope}
   AND COALESCE(parent.kind,'')<>'deleted_message' AND m.rowid>${afterReset} AND COALESCE(parent.rowid,m.rowid)>${afterReset}`
 
 function integer(value:unknown, fallback:number, max:number, min=1){
@@ -104,7 +103,8 @@ export function historyRead(db:DatabaseSync,current:any,model:Sharing,args:any){
   if(args.summary){
     const reset=one(db,`SELECT m.rowid AS seq, r.version FROM thread_context_resets r JOIN messages m ON m.id=r.throughMessageId WHERE r.threadId=?`,target.id)??{seq:0,version:0}
     const summary=model?.shareAttachments===false?null:one(db,`SELECT s.body,s.throughMessageId,s.updatedAt FROM thread_summaries s
-      JOIN messages m ON m.id=s.throughMessageId WHERE s.threadId=? AND m.rowid>${afterReset}`,target.id)
+      JOIN messages m ON m.id=s.throughMessageId JOIN threads t ON t.id=s.threadId
+      WHERE s.threadId=? AND m.rowid>${afterReset} AND ${historyRangeWithinScope('t.id','t.projectId','0','m.rowid')}`,target.id)
     const segments=listActiveSegments(db,target.id,Number(reset.version??0),Number(reset.seq??0),{
       includeAttachments:model?.shareAttachments!==false,
       includePersonal:model?.sharePersonal!==false,

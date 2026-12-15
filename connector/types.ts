@@ -13,7 +13,7 @@ export interface Instance {
   env?: Record<string, string>
 }
 export type Command = NodeCommand & {payload: {attachments?: (string | {id:string})[]}}
-export interface Input {text: string, files: {id: string, name: string, path: string, mime: string}[]}
+export interface Input {text: string, context?: string, files: {id: string, name: string, path: string, mime: string}[]}
 export type Emit = (kind: string, data: Record<string, any>) => void
 export interface Run {
   command: Command

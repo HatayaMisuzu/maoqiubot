@@ -1,3 +1,4 @@
+import { currentManagement } from '../../goals/management.ts'
 import { listAgentInstancesOverview } from '../../agent-models/index.ts'
 import { fail, must, one, required } from '../../db/primitives.ts'
 import {
@@ -55,11 +56,13 @@ export const botsTasksTools: Tool[] = [
         const name = required(a.name, '项目名称')
         const base = allowedRoot(root, c.dir)
         const directory = required(a.directory, '子目录')
-        const existing = one(c.db, 'SELECT id,binding FROM projects WHERE name=?', name)
+        const matching = c.db.prepare('SELECT id,binding FROM projects WHERE name=? LIMIT 2').all(name)
+        if (matching.length > 1) fail('有多个同名项目，请先核对项目 ID 和目录', 409)
+        const existing = matching[0]
         // Validate against an existing project before creating anything on disk.
         if (existing) {
           const verified = workspaceDirectory(base, directory, false)
-          const binding = JSON.parse(existing.binding ?? 'null')
+          const binding = JSON.parse(String(existing.binding ?? 'null'))
           if (binding?.localDirectory !== verified.path) fail('已有同名项目，请核对其目录', 409)
           return { projectId: existing.id, workspaceRef: verified.path, created: false }
         }
@@ -114,8 +117,8 @@ export const botsTasksTools: Tool[] = [
   ),
   define(
     'home_project_find',
-    '搜索已有项目及其已登记的 Bot 工作区。可按项目名或工作区片段查找；优先在已有项目继续。',
-    { query: 'string' },
+    '只读查找项目入口。支持 ID、名称、别名或工作区，指定查询可查封存。多个候选需核对，按需用 project_work_context 查现场。',
+    { query: 'string', includeArchived: 'boolean', includeBots: 'boolean' },
     [],
     {
       group: 'task',
@@ -124,13 +127,19 @@ export const botsTasksTools: Tool[] = [
         const q = String(a.query ?? '').trim()
         return c.db
           .prepare(
-            `SELECT DISTINCT p.id,p.name FROM projects p LEFT JOIN project_workspaces w ON w.projectId=p.id
-        LEFT JOIN instances i ON i.id=w.instanceId WHERE (? IS NULL OR p.id=?)
-        AND (instr(lower(p.name),lower(?))>0 OR instr(lower(i.workspaceRef),lower(?))>0)
-        ORDER BY p.name,p.id LIMIT 60`
+            `SELECT p.id,p.name,p.space_id AS spaceId,COALESCE(json_extract(p.lifecycle,'$.state'),'active') AS state,
+              (SELECT substr(g.title,1,100) FROM goals g WHERE g.projectId=p.id AND g.status NOT IN ('completed','cancelled','failed')
+                ORDER BY g.updatedAt DESC LIMIT 1) AS activeGoal
+            FROM projects p WHERE ($project IS NULL OR p.id=$project)
+              AND (p.lifecycle IS NULL OR $archive OR $q<>'')
+              AND (p.id=$q OR instr(lower(p.name),lower($q))>0
+                OR EXISTS(SELECT 1 FROM json_each(p.binding,'$.aliases') WHERE type='text' AND instr(lower(value),lower($q))>0)
+                OR EXISTS(SELECT 1 FROM project_workspaces w JOIN instances i ON i.id=w.instanceId
+                  WHERE w.projectId=p.id AND instr(lower(i.workspaceRef),lower($q))>0))
+            ORDER BY p.id=$q DESC,lower(p.name)=lower($q) DESC,p.name,p.id LIMIT 30`
           )
-          .all(c.thread.projectId, c.thread.projectId, q, q)
-          .map(p => ({ ...p, bots: routingBots(c.db, String(p.id), c.dir) }))
+          .all({ $project: c.thread.projectId ?? null, $q: q, $archive: Number(a.includeArchived === true) })
+          .map(p => (a.includeBots && p.state === 'active' ? { ...p, bots: routingBots(c.db, String(p.id), c.dir) } : p))
       }
     }
   ),
@@ -444,11 +453,12 @@ export const botsTasksTools: Tool[] = [
   }),
   define(
     'task_delegate',
-    '创建工作任务。可指定 instanceId，或仅提供 adapterKey / providerId / modelId / reasoningEffort 让系统自动优先选择已就绪的授权实例（若需先切换空闲实例供应商，先调用 agent_model_manage({ action: "route", ... })）。支持 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；同项目小毛球获预授权后可用 assist 自动答复已确认事实，其它 assist 或 handoff 须用户确认。',
+    '普通委派，原样转交时 verbatim=true、goal 仅填用户指定原文，默认只通知结果。可指定 instanceId，或仅提供 adapterKey / providerId / modelId / reasoningEffort 让系统自动优先选择已就绪的授权实例（若需先切换空闲实例供应商，先调用 agent_model_manage({ action: "route", ... })）。支持 dependsOnTaskIds 表达前后依赖、teamId 关联项目小组。协调策略默认为 notify；同项目小毛球获预授权后可用 assist 自动答复已确认事实，其它 assist 或 handoff 须用户确认。',
     {
       instanceId: 'string',
       adapterKey: 'string',
       goal: 'string',
+      verbatim: 'boolean',
       workThreadId: 'string',
       taskId: 'string',
       modelId: 'string',
@@ -517,11 +527,15 @@ export const botsTasksTools: Tool[] = [
           if (work.instanceId !== targetInstanceId) fail('工作话题不属于所选 Bot', 403)
         }
         const refs = (a.refs ?? []).map((v: any) => ({ type: v?.type, id: v?.id }))
+        const auth = c.principal?.backgroundAuth
+        const managed = auth?.sourceKind === 'goal' ? currentManagement(c.db, auth.sourceId, auth.sourceRevision) : undefined
         return delegate(
           c.db,
           c.dir,
           {
             ...a,
+            managed,
+            verbatim: !managed && a.verbatim === true,
             instanceId: targetInstanceId,
             originThreadId: c.thread.id,
             projectId: c.thread.projectId,

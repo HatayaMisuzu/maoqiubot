@@ -1,6 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, required, unpack } from '../db/primitives.ts'
-import { createThread, getTask, getThread, message } from '../tasks/index.ts'
+import { assertProjectActive, projectInactive } from '../home/lifecycle.ts'
+import { workboardAction } from '../workbench/workboard.ts'
+import { managementBinding, parseManagement, saveManagement, managedRuns } from './management.ts'
+import { adoptManagedTask, releaseManagedTask, createThread, getTask, getThread, message } from '../tasks/index.ts'
 import { activateDeferredSchedulesForGoal, createSchedule, cancelSchedule, pauseSchedule, resumeSchedule } from '../automation/index.ts'
 import type { NormalizedUsage } from '../context/budget.ts'
 import { createGoalHandoff, latestValidGoalHandoff, listGoalHandoffs, type UnverifiedClaim, type VerifiedAchievement } from './handoff.ts'
@@ -168,7 +171,7 @@ export function hydrateGoal(row: any) {
   return unpack(row, [
     'acceptanceCriteria', 'acceptanceChecks', 'acceptanceResults', 'constraints', 'allowedInstances', 'allowedTools',
     'waitingDependency', 'evidenceRefs', 'artifactRefs', 'budgetConfig', 'budgetUsed', 'userNotes',
-    'maintenancePolicy', 'rollingUsageJson'
+    'maintenancePolicy', 'rollingUsageJson', 'management'
   ])
 }
 
@@ -680,7 +683,8 @@ function validateGoalTeam(db: DatabaseSync, teamId: string, projectId: string | 
   return { teamId: team.id, memberIds: team.members.map((m: any) => String(m.botId)) }
 }
 
-export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?: number; actor?: 'user' | 'system'; plugins?: PluginHost } = {}) {
+export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?: number; actor?: 'user' | 'system'; plugins?: PluginHost } = {}): ReturnType<typeof getGoal> {
+  if (!db.isTransaction) return inTransaction(db, () => createGoal(db, dir, b, opts))
   if (opts.actor === 'system') fail('持续目标须由真实用户发起授权创建', 403)
   const nowMs = opts.nowMs ?? Date.now()
   const nowIso = new Date(nowMs).toISOString()
@@ -695,6 +699,7 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
   if (projectId && !one(db, 'SELECT 1 FROM projects WHERE id=?', projectId)) fail('项目不存在', 404)
   if (originThread.projectId && projectId !== originThread.projectId) fail('目标所属项目与来源话题不匹配', 403)
 
+  assertProjectActive(db, projectId)
   const requestedExecutor = b.executorBotId === undefined || b.executorBotId === null || b.executorBotId === ''
     ? String(originThread.instanceId || 'main')
     : required(b.executorBotId, '执行 Bot ID')
@@ -707,6 +712,13 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
   const allowedInstances = b.allowedInstances !== undefined ? cleanList(b.allowedInstances, 20, 128) : teamInfo.memberIds.slice(0, 20)
   const allowedTools = Array.isArray(b.allowedTools) ? cleanList(b.allowedTools, 40, 80) : null
   const modelId = typeof b.modelId === 'string' && b.modelId.trim() ? b.modelId.trim() : null
+  const management = b.management == null ? null : parseManagement(db, b.management, projectId, allowedInstances, b.taskId)
+  if (b.taskId && !management) fail('接管任务需要本次托管约定')
+  if (management && (mode !== 'goal' || b.watchTrigger || b.maintenancePolicy || executorBotId !== 'main' || b.parentGoalId))
+    fail('本次托管须由主毛球负责，持续订阅需另行授权')
+  if (management && (!modelId || !acceptanceCriteria.length)) fail('请指定独立工作模型和验收条件')
+  if (management && b.sourceMessageId && !one(db, "SELECT 1 FROM messages WHERE id=? AND threadId=? AND role='user'", b.sourceMessageId, originThread.id))
+    fail('原始要求不属于本话题', 403)
   const presetId = b.budgetPreset !== undefined ? (['quick', 'standard', 'complex'].includes(String(b.budgetPreset)) ? b.budgetPreset as BudgetPresetId : fail('预算预设无效')) : undefined
   const defaultNoProg = presetId ? BUDGET_PRESETS[presetId].maxNoProgress : (mode === 'watch' ? 3 : 5)
   const maxNoProgress = Math.max(1, Math.min(20, Number(b.maxNoProgress ?? defaultNoProg) || defaultNoProg))
@@ -778,6 +790,32 @@ export function createGoal(db: DatabaseSync, dir: string, b: any, opts: { nowMs?
     initialNextWakeAt, notifyPolicy, nowIso, nowIso
   )
 
+  if (management) {
+    const managed = { id: goalId, revision: 1, management }
+    if (b.taskId) {
+      const task = getTask(db, required(b.taskId, '原任务'))
+      if (task.originThreadId !== originThread.id || task.projectId !== projectId || !allowedInstances.includes(task.instanceId) ||
+          one(db, 'SELECT 1 FROM workboard_items WHERE taskId=? AND authorized=1', task.id))
+        fail('不能接管其他来源或已托管的任务', 403)
+      const binding = adoptManagedTask(db, task.id, managementBinding(managed))
+      management.adopted = true
+      management.assignments.push({ id: 'adopted', stage: 0, instanceId: task.instanceId, objective: task.goal,
+        deliverable: acceptanceCriteria[0]!, writeScope: '*', dependsOn: [], ...binding })
+      db.prepare("UPDATE goals SET status='waiting_dependency', waitingDependency=?, nextWakeAt=NULL WHERE id=?")
+        .run(JSON.stringify({ kind: 'task', ...binding, since: nowIso }), goalId)
+      initialStatus = 'waiting_dependency'
+    }
+    saveManagement(db, managed)
+    if (opts.plugins?.hasFeature('workboard') && originThread.instanceId === 'main' && originThread.projectId === projectId) {
+      // One display item per goal, never a second dispatch grant.
+      workboardAction(db, dir, opts.plugins, originThread.id, {
+        action:'create', goalId, details:{title, kind:'task', objective:goalText.slice(0,3800),
+          next:management.endpoint, steps:management.assignments.map(a=>({
+            id:a.id, title:a.objective.slice(0,180), executor:a.instanceId.slice(0,120), dependsOn:a.dependsOn, acceptance:a.deliverable
+          }))}
+      },'owner')
+    }
+  }
   message(db, workThread.id, 'system', 'activity', `已启动持续目标「${title}」（模式：${mode}，执行 Bot：${executorBotId}）。\n原目标：${goalText}`, {
     goalId, mode, executorBotId, teamId: teamInfo.teamId, acceptanceCriteria, acceptanceChecks, constraints
   })
@@ -1008,8 +1046,22 @@ export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { act
     const userNotes = [...(Array.isArray(current.userNotes) ? current.userNotes : [])]
     if (typeof b.appendInstruction === 'string' && b.appendInstruction.trim()) {
       const noteText = b.appendInstruction.trim().slice(0, 2000)
-      userNotes.push({ text: noteText, at: nowIso, revision: current.revision + 1 })
+      userNotes.push({ text: noteText, sourceMessageId: b.sourceMessageId ?? null, at: nowIso, revision: current.revision + 1 })
       message(db, current.workThreadId, 'system', 'activity', `用户追加目标指令（v${current.revision + 1}）：${noteText}`, { goalId, userInstruction: true })
+    }
+    if (current.management && b.maintenancePolicy !== undefined) fail('一次性托管不能转换为长期委托')
+    if (current.management && b.management !== undefined) {
+      if (current.management.adopted || current.management.released) fail('不能替换已接管或交还的分工')
+      const revised = parseManagement(db, b.management, current.projectId, current.allowedInstances)
+      for (const old of current.management.assignments) {
+        if (!old.taskId) continue
+        const replacement = revised.assignments.find(a => a.id === old.id)
+        const { taskId, workThreadId, runId, ...scope } = old
+        if (!replacement || JSON.stringify(replacement) !== JSON.stringify(scope)) fail('请保留已派发的分工，仅调整未执行部分', 409)
+        Object.assign(replacement, {taskId, workThreadId, runId})
+      }
+      current.management = { ...current.management, ...revised, stage: current.management.stage }
+      saveManagement(db, current)
     }
     let status: GoalStatus = current.status
     let pauseReason: string | null = current.pauseReason
@@ -1041,6 +1093,18 @@ export function updateGoal(db: DatabaseSync, goalId: string, b: any, opts: { act
   })
 }
 
+export function releaseGoal(db: DatabaseSync, goalId: string, revision: number, manualTaskId?: string) {
+  return inTransaction(db, () => {
+    const goal = getGoal(db, goalId)
+    if (!goal.management || goal.revision !== revision || goal.management.released) fail('请核对托管任务与当前版本', 409)
+    const runs = managedRuns(db, goal)
+    for (const run of runs) releaseManagedTask(db, run.taskId, goal.id, run.taskId === manualTaskId)
+    if (!runs.length) pauseGoal(db, goalId, revision)
+    db.prepare("UPDATE goals SET management=json_set(management,'$.released',json('true')) WHERE id=?").run(goalId)
+    return getGoal(db, goalId)
+  })
+}
+
 export function pauseGoal(db: DatabaseSync, goalId: string, expectedRevision?: number, reason = '用户已暂停') {
   return inTransaction(db, () => {
     const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
@@ -1067,6 +1131,8 @@ export function resumeGoal(db: DatabaseSync, goalId: string, expectedRevision?: 
   return inTransaction(db, () => {
     const current = hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', goalId))
     if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) fail('目标版本已变化，请刷新后重试', 409)
+    assertProjectActive(db, current.projectId)
+    if (current.management?.released) fail('已交还控制权，请重新委托', 409)
     if (!['draft', 'paused', 'budget_paused', 'blocked', 'failed'].includes(current.status)) fail('目标当前状态无需恢复', 409)
     const executorBotId = String(current.executorBotId || 'main')
     if (executorBotId !== 'main') {
@@ -1210,7 +1276,7 @@ function goalDependencyRun(db: DatabaseSync, goal: any, dependency: GoalTurnOutc
     WHERE t.id=? AND t.projectId IS ? AND t.originThreadId=? AND t.workThreadId=r.threadId
       AND json_extract(t.brief,'$.goalId')=? AND (? IS NULL OR r.id=?)
     ORDER BY r.rowid DESC LIMIT 1
-  `, dependency.taskId, goal.projectId, goal.workThreadId, goal.id, dependency.runId ?? null, dependency.runId ?? null)
+  `, dependency.taskId, goal.projectId, goal.management?.adopted ? goal.originThreadId : goal.workThreadId, goal.id, dependency.runId ?? null, dependency.runId ?? null)
 }
 
 const terminalDependencyStates = ['completed', 'failed', 'blocked', 'cancelled']
@@ -1295,7 +1361,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
   ): { queued: boolean; woke: boolean; inserted: boolean; replaced: boolean; eventRecord: InboxEventRecord } | null {
     const nowIso = new Date(clock()).toISOString()
     const goal = hydrateGoal(one(db, 'SELECT * FROM goals WHERE id=?', goalId))
-    if (!goal || ['completed', 'cancelled', 'paused', 'budget_paused'].includes(goal.status)) return null
+    if (!goal || projectInactive(db, goal.projectId) || ['progress','notice','checkpoint'].includes(String(event.payload?.kind ?? event.eventType)) || ['completed', 'cancelled', 'paused', 'budget_paused'].includes(goal.status)) return null
     const enq = enqueueInboxEvent(db, {
       scopeKind: 'goal',
       scopeId: goal.id,
@@ -1326,7 +1392,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     const nowIso = new Date(clock()).toISOString()
     return inTransaction(db, () => {
       const goal = hydrateGoal(one(db, 'SELECT * FROM goals WHERE id=?', goalId))
-      if (!goal) return null
+      if (!goal || projectInactive(db, goal.projectId) || goal.management?.released) return null
       const waiting = ['waiting_dependency', 'waiting_approval'].includes(goal.status)
       const waitingForEvent = goal.status === 'waiting_dependency' && goal.waitingDependency?.kind === 'event'
       if (waiting && triggerKind !== 'dependency_event' && !(waitingForEvent && ['manual', 'schedule'].includes(triggerKind))) return null
@@ -1578,7 +1644,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       const activeDependency = outcome.action === 'delegate' || outcome.action === 'wait'
         ? activeGoalDependency(db, goal, outcome.waitingDependency ?? (outcome.taskId
           ? { kind: 'task', taskId: outcome.taskId, runId: outcome.runId ?? undefined } : undefined)) : null
-      const nextNoProgress = progressed ? 0 : priorNoProgress + Number(!canExplore && !(activeDependency && outcome.action === 'wait'))
+      const nextNoProgress = progressed || (goal.management && activeDependency) ? 0 : priorNoProgress + Number(!canExplore && !(activeDependency && outcome.action === 'wait'))
       const isMaintenance = Boolean(goal.maintenancePolicy?.enabled)
       const selfBudgetExceeded = isGoalBudgetExceeded(goal.budgetConfig, used, { isMaintenance })
       const parentBudgetAfter = goal.parentGoalId ? evaluateGoalEffectiveBudget(db, goal.parentGoalId, nowMs) : null
@@ -2032,7 +2098,7 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       if (nextStatus === 'completed') {
         activateDeferredSchedulesForGoal(db, goal.id, nowMs, { dir, plugins: opts.plugins })
       }
-      if (notifyKind !== 'progress' || progressed || goal.notifyPolicy === 'always') {
+      if (notifyKind !== 'progress' || !goal.management && (progressed || goal.notifyPolicy === 'always')) {
         notifyGoalUpdate(db, { ...goal, status: nextStatus }, pauseReason ? `${outcome.summary}\n${pauseReason}` : outcome.summary, notifyKind, opts.notify)
       }
       changed(db, 'goal', { goalId: goal.id, status: nextStatus, iterationId, phase: nextPhase })
@@ -2056,9 +2122,17 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     if (!goalId) return
     const goal = hydrateGoal(one(db, 'SELECT * FROM goals WHERE id=?', goalId))
     if (!goal || !['waiting_dependency', 'waiting_approval'].includes(goal.status)) return
+    if (event.kind === 'input_required' && goal.management && event.runId !== goal.waitingDependency?.runId) {
+      const approval = managedRuns(db,goal).find(r=>r.taskId===event.taskId && r.id===event.runId && r.status==='waiting_input')
+      if (!approval) return
+      goal.waitingDependency = { ...goal.waitingDependency, taskId:event.taskId, runId:event.runId, workThreadId:approval.assignment.workThreadId }
+      db.prepare("UPDATE goals SET waitingDependency=?,status='waiting_dependency' WHERE id=?").run(JSON.stringify(goal.waitingDependency),goal.id)
+      goal.status = 'waiting_dependency'
+    }
     const run = goalDependencyRun(db, goal, goal.waitingDependency)
     if (!run || run.taskId !== event.taskId || run.id !== event.runId) return
-    if (!['completed', 'failed', 'blocked', 'delivery', 'handoff', 'question', 'input_required'].includes(event.kind)) return
+    if (event.kind !== 'input_required' && (!terminalDependencyStates.includes(run.status) || event.kind !== run.status)) return
+    if (event.kind === 'input_required' && run.status !== 'waiting_input') return
 
     if (event.kind === 'input_required') {
       if (goal.status === 'waiting_approval') return
@@ -2070,7 +2144,8 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     }
 
     // Transition waiting_dependency -> wake next iteration with deduplicated triggerKey
-    const triggerKey = `dep:${event.taskId}:${event.runId ?? 'none'}:${event.eventKey}`
+    if (waitForSibling(goal)) return
+    const triggerKey = `dep-settled:${run.id}:${run.status}`
     wakeGoal(goal.id, triggerKey, 'dependency_event', {
       taskId: event.taskId,
       runId: event.runId ?? null,
@@ -2078,6 +2153,15 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       status: event.status ?? event.kind,
       summary: event.summary ?? ''
     })
+  }
+
+  function waitForSibling(goal: any) {
+    if (!goal.management) return false
+    const live = managedRuns(db, goal).find(r => r.active)
+    if (!live) return false
+    db.prepare("UPDATE goals SET status='waiting_dependency',waitingDependency=? WHERE id=? AND revision=?")
+      .run(JSON.stringify({ ...goal.waitingDependency, taskId: live.taskId, runId: live.id, workThreadId: live.assignment.workThreadId }), goal.id, goal.revision)
+    return true
   }
 
   function tick() {
@@ -2115,10 +2199,11 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
       FROM goals g JOIN runs r ON r.id=json_extract(g.waitingDependency,'$.runId')
       JOIN tasks t ON t.id=r.taskId AND t.id=json_extract(g.waitingDependency,'$.taskId')
       WHERE g.status IN ('waiting_dependency','waiting_approval') AND r.status IN ('completed','failed','blocked','cancelled')
-        AND t.originThreadId=g.workThreadId AND t.projectId IS g.projectId AND json_extract(t.brief,'$.goalId')=g.id
+        AND t.originThreadId=CASE WHEN json_extract(g.management,'$.adopted') THEN g.originThreadId ELSE g.workThreadId END AND t.projectId IS g.projectId AND json_extract(t.brief,'$.goalId')=g.id
       LIMIT 10
     `).all()
     for (const row of settled) {
+      if (waitForSibling(hydrateGoal(must(db, 'SELECT * FROM goals WHERE id=?', row.goalId)))) continue
       wakeGoal(String(row.goalId), `dep-settled:${row.runId}:${row.status}`, 'dependency_event', {
         taskId: row.taskId, runId: row.runId, kind: row.status, status: row.status
       })
@@ -2189,11 +2274,13 @@ export function goalWorker(db: DatabaseSync, dir: string, opts: {
     status?: string
     summary?: string
   }) {
-    if (!event.projectId) return
+    if (!event.projectId || ['progress','notice','checkpoint','delivery','handoff'].includes(event.kind ?? '')) return
+    const ownerId = event.taskId && one(db, "SELECT json_extract(brief,'$.goalId') AS id FROM tasks WHERE id=?", event.taskId)?.id
     const subscribers = db.prepare(
       "SELECT id,maintenancePolicy FROM goals WHERE projectId=? AND maintenancePolicy IS NOT NULL AND status NOT IN ('completed','cancelled','paused','budget_paused')"
     ).all(event.projectId) as any[]
     for (const sub of subscribers) {
+      if (sub.id === ownerId) continue
       try {
         const mp = JSON.parse(String(sub.maintenancePolicy))
         if (mp?.enabled && Array.isArray(mp.eventSubscriptions) && mp.eventSubscriptions.includes(event.type)) {

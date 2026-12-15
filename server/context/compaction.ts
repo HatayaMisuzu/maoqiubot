@@ -16,12 +16,31 @@ import type { PluginHost } from '../plugins/host.ts'
 import { contextSettings } from './settings.ts'
 import { computeBudget, normalizeUsage } from './budget.ts'
 import { groupMessagesIntoTurns, selectDynamicRecentTurns } from './builder.ts'
-import { latestActiveSegmentRowid, listActiveSegments, saveSegment, shareScopeFor, validateSegmentPayload, type ContextSegmentRecord } from './segments.ts'
+import { latestActiveSegmentRowid, listActiveSegments, localMessageScope, saveSegment, shareScopeFor, validateSegmentPayload, type ContextSegmentRecord, type SegmentPayload } from './segments.ts'
+import { projectInactive } from '../home/lifecycle.ts'
 import { indexSegment } from './index-store.ts'
 
 const compactionPrompt = '你是小毛球的上下文压缩助手。请将以下连续、完整的历史消息整理为一个严格合法的 JSON 对象（不要包含 Markdown 代码块或额外解释，不调用任何工具，不发出动作）。要求：1. 必须区分用户明确表达(user_explicit)、已确定决策(decision)、约束条件(constraint)、重要事实(important_fact)、工具真实回执(tool_receipt)、工作 Bot 自述(work_bot_report)、模型推断(model_inference)、未决问题(unresolved)。2. 模型推断绝不能升级为用户指令或约束。3. 每个 items 条目必须标注来自输入消息列表的真实 sourceMessageIds。4. 绝不记录密钥、令牌、密码或未提供的凭据。5. 闲聊保留话题连续性与原话语境，不擅自将短期情绪永久化；工作会话突出目标、路径、版本、验收与待办。输出字段：topic, brief, userIntent, decisions[], constraints[], importantFacts[], unresolvedQuestions[], taskRefs[], recentState, items[{kind, text, sourceMessageIds[], observedAt}]。'
 
 const rollupPrompt = '你是小毛球的上下文压缩助手（历史摘要分层合并）。请将以下多条按时间先后排列的历史分段摘要合并为一条更精炼的高层级结构化 JSON 摘要（不要包含 Markdown 代码块或额外解释，不调用任何工具）。要求：1. 完整保留尚有效的决策(decisions)、约束(constraints)、关键事实(importantFacts)、未决问题(unresolvedQuestions)与任务引用(taskRefs)，用新状态覆盖已过时状态但绝不编造新结论。2. 模型推断(model_inference)绝不能升级为用户指令或约束。3. 每个 items 条目必须保留来自原分段或输入消息的真实 sourceMessageIds。4. 绝不记录密钥、令牌或凭据。输出字段：topic, brief, userIntent, decisions[], constraints[], importantFacts[], unresolvedQuestions[], taskRefs[], recentState, items[{kind, text, sourceMessageIds[], observedAt}]。'
+
+// Bind summaries to the actual batch and speaker. Model-provided identifiers
+// can never turn a work report into an approval or a verified tool receipt.
+function bindSources(payload: SegmentPayload, rows: any[]) {
+  const messages = new Map(rows.map(row=>[String(row.id),row]))
+  payload.taskRefs = [...new Set(rows.flatMap(row=>row.taskId?[String(row.taskId)]:[]))]
+  for(const item of payload.items) {
+    const sources = item.sourceMessageIds.map(id=>messages.get(id))
+    if(!sources.length || sources.some(s=>!s)) {
+      item.kind='model_inference'
+      item.sourceMessageIds=[]
+      continue
+    }
+    if((['user_explicit','constraint','decision'].includes(item.kind) && !sources.some(s=>s.role==='user' && s.sender==='user')) ||
+        (item.kind==='tool_receipt' && !sources.some(s=>s.kind==='tool' && s.sender==='tool'))) item.kind='model_inference'
+    item.observedAt=sources.at(-1).createdAt
+  }
+}
 
 function getResetInfo(db: DatabaseSync, threadId: string) {
   return one(db, `
@@ -145,7 +164,7 @@ async function withLiveCompaction<T>(input: {
     if (resolveCompactionProvider(db, dir, thread, providerOverride, plugins, input.resolved.automatic, input.resolved.hub).snapshot !== snapshot)
       fail('压缩期间模型或资料授权已变化', 409)
     const live = one(db, 'SELECT projectId,state,contextRevision FROM threads WHERE id=?', thread.id)
-    if (!live || live.projectId !== thread.projectId || !['active','archived'].includes(String(live.state)) ||
+    if (projectInactive(db,thread.projectId) || !live || live.projectId !== thread.projectId || !['active','archived'].includes(String(live.state)) ||
         Number(live.contextRevision ?? 0) !== Number(thread.contextRevision ?? 0) ||
         contextReset(db, String(thread.id)).version !== initialResetVersion)
       throw Object.assign(new Error('会话在压缩期间已变化，候选已丢弃'), { code: 'STALE_CONTEXT' })
@@ -182,13 +201,12 @@ function selectCompactableBatch(
 
   const rows = db.prepare(`
     SELECT m.id, m.rowid AS sequence, m.role, m.kind, m.text, m.createdAt, m.refs, m.data,
+           COALESCE(m.taskId,parent.taskId,t.taskId) AS taskId, json_extract(m.data,'$.communication.sender.kind') AS sender,
            parent.kind AS parentKind, parent.rowid AS parentRowid, parent.refs AS parentRefs, parent.data AS parentData
     FROM messages m JOIN threads t ON t.id=m.threadId
-    LEFT JOIN messages parent ON parent.id=json_extract(m.data,'$.replyTo') AND parent.threadId=m.threadId
+    LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=m.threadId
     WHERE m.threadId=? AND m.kind IN ('message','task_update','tool')
-      AND COALESCE(json_extract(m.data,'$.communication.type'),'')<>'automation_notice'
-      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
-      AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
+      AND ${localMessageScope}
       AND m.rowid>? AND COALESCE(parent.rowid, m.rowid)>?
       AND COALESCE(parent.kind,'')<>'deleted_message'
       AND (? OR (m.role='user' AND COALESCE(json_array_length(m.refs),0)=0 AND COALESCE(json_array_length(m.data,'$.attachmentIds'),0)=0
@@ -317,17 +335,12 @@ async function rollupSegmentsOnce(params: {
   const last = candidates[candidates.length - 1]
   // Collect all valid original message IDs within the rolled-up span for strict provenance verification.
   const spanRows = db.prepare(`
-    SELECT id FROM messages
-    WHERE threadId=? AND rowid>=? AND rowid<=? AND kind<>'deleted_message'
+    SELECT m.id, m.role, m.kind, m.createdAt, COALESCE(m.taskId,parent.taskId,t.taskId) AS taskId,
+      json_extract(m.data,'$.communication.sender.kind') AS sender FROM messages m JOIN threads t ON t.id=m.threadId
+    LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=m.threadId
+    WHERE m.threadId=? AND m.rowid BETWEEN ? AND ? AND m.kind IN ('message','task_update','tool') AND ${localMessageScope}
   `).all(threadId, first.fromRowid, last.throughRowid) as { id: string }[]
   const allowedIds = new Set<string>(spanRows.map(r => String(r.id)))
-  for (const seg of candidates) {
-    allowedIds.add(seg.fromMessageId)
-    allowedIds.add(seg.throughMessageId)
-    for (const item of seg.items) {
-      for (const mid of item.sourceMessageIds) allowedIds.add(mid)
-    }
-  }
 
   const serializedForPrompt = candidates.map(seg => ({
     segmentId: seg.segmentId,
@@ -386,6 +399,10 @@ async function rollupSegmentsOnce(params: {
     signal?.throwIfAborted()
     const parsed = parseCompactionOutput(rawOutput)
     const validated = validateSegmentPayload(parsed, allowedIds, last.createdAt)
+    validated.userIntent ||= [...candidates].reverse().find(c=>c.userIntent)?.userIntent ?? ''
+    if(!validated.items.length) validated.items = candidates.flatMap(c=>c.items)
+      .filter(i=>['user_explicit','constraint','decision','unresolved'].includes(i.kind)).slice(-12)
+    bindSources(validated,spanRows)
     const nextLevel = Math.max(...candidates.map(c => c.level)) + 1
     validated.level = nextLevel
     validated.mergedSegmentIds = candidates.map(c => c.segmentId)
@@ -458,7 +475,7 @@ export function queueCompaction(
   trigger: 'soft_threshold' | 'hard_threshold' | 'manual' | 'overflow_retry'
 ): { jobId: number; status: string } | null {
   const thread = getThread(db, threadId)
-  if (!isInternalBotInstance(db, String(thread.instanceId)) || !['active', 'archived'].includes(String(thread.state))) return null
+  if (projectInactive(db,thread.projectId) || !isInternalBotInstance(db, String(thread.instanceId)) || !['active', 'archived'].includes(String(thread.state))) return null
   const existing = one(db, "SELECT id, status FROM context_compaction_jobs WHERE threadId=? AND status IN ('queued','working') ORDER BY id DESC LIMIT 1", threadId)
   if (existing) return { jobId: Number(existing.id), status: String(existing.status) }
   const reset = getResetInfo(db, threadId)
@@ -499,7 +516,8 @@ export async function runCompactionOnce(params: {
 
   // Phase 1: Read snapshot outside any long write transaction
   const thread = getThread(db, threadId)
-  if (!isInternalBotInstance(db, String(thread.instanceId)) || !['active', 'archived'].includes(String(thread.state))) {
+  if (projectInactive(db,thread.projectId) || !isInternalBotInstance(db, String(thread.instanceId)) || !['active', 'archived'].includes(String(thread.state))) {
+    if(params.jobId) db.prepare("UPDATE context_compaction_jobs SET status='stale',updatedAt=? WHERE id=?").run(now(),params.jobId)
     return { status: 'skipped', reason: '会话不可压缩' }
   }
   const startRevision = Number(thread.contextRevision ?? 0)
@@ -542,6 +560,8 @@ export async function runCompactionOnce(params: {
       const text = String(m.text ?? '')
       return {
         id: String(m.id),
+        taskId: m.taskId ?? undefined,
+        sender: m.sender ?? undefined,
         role: String(m.role),
         kind: String(m.kind),
         createdAt: String(m.createdAt),
@@ -577,6 +597,7 @@ export async function runCompactionOnce(params: {
       signal?.throwIfAborted()
       const parsed = parseCompactionOutput(rawOutput)
       const validated = validateSegmentPayload(parsed, allowedIds, String(throughMsg.createdAt))
+      bindSources(validated,batch)
       validated.level = 1
 
       // Phase 3: Re-verify version, reset boundary, thread state, and source existence atomically before commit

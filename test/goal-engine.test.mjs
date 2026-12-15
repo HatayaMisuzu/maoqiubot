@@ -485,7 +485,7 @@ test('v11 旧数据库平滑升级至 v13：保留旧消息、摘要、提醒、
   // Reopen twice to verify the migration and its persisted state.
   for (let i = 0; i < 2; i++) {
     const db = openDatabase(dir)
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 25)
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 26)
     assert.ok(db.prepare('PRAGMA table_info(goals)').all().some(column => column.name === 'acceptanceChecks'))
     assert.equal(db.prepare("SELECT text FROM messages WHERE id='v11-m1'").get().text, '这是 v11 保留的旧消息')
     assert.equal(db.prepare('SELECT body FROM thread_summaries WHERE threadId=?').get(mainThread.id).body, 'v11 旧摘要正文')
@@ -493,5 +493,92 @@ test('v11 旧数据库平滑升级至 v13：保留旧消息、摘要、提醒、
     assert.equal(db.prepare('SELECT count(*) AS n FROM automation_schedules').get().n, 0) // No duplicate schedule created from old reminder
     assert.equal(db.prepare("SELECT body FROM memory_candidates WHERE id='v11-mc1'").get().body, '旧候选')
     db.close()
+  }
+})
+
+test('按需托管：并行分工收齐后才派发下游，真实文件与最终核对，重复事件不重派', async t => {
+  const workspace = mkdtempSync(join(tmpdir(), 'mq-managed-'))
+  t.after(() => rmSync(workspace, {recursive:true,force:true}))
+  let calls = 0
+  const provider = { name:'fixture', async generate(prompt) {
+    calls++
+    const event = JSON.parse(prompt.slice(prompt.indexOf('\n')+1)).currentEvent
+    if(event.management.checkpoint) return { action:'schedule_next',nextStep:'只处理增量',text:'已核实，继续' }
+    return {action:'propose_complete', text:'核对完毕'}
+  } }
+  const f = await createFixture(t, { chat: true, chatProvider: provider })
+  const { api } = f
+  await api('/chat/policy', { task: true, readRoots: [workspace] })
+
+  // Connect controlled WebSocket work bot
+  const ws = new WebSocket(f.base.replace('http:', 'ws:') + '/node', { headers: { Authorization: 'Bearer ' + f.app.auth.cfg.nodes.local } })
+  t.after(() => ws.terminate())
+  const frames = []
+  ws.on('message', m => frames.push(JSON.parse(m)))
+  await once(ws, 'open')
+  ws.send(JSON.stringify({
+    type: 'hello', nodeId: 'local',
+    instances: [{ id: 'worker-a', name: 'Worker A', workspaceRef: workspace, adapterKey: 'test', availableActions: ['run', 'cancel'] }]
+  }))
+  await eventually(async () => (await api('/instances')).find(i => i.id === 'worker-a' && i.online))
+
+  const project = await api('/projects', { name: '案例 A 工程' })
+  await api(`/projects/${project.id}/workspaces`, { instanceId: 'worker-a', workspaceRef: workspace, allowAgentAccess: true })
+  const origin = await api('/threads', { projectId: project.id, title: '主控对话' })
+
+
+  const assignment = (id, dependsOn=[]) => ({ id, instanceId:'worker-a', objective:'生成 ' + id,
+    writeScope:id, deliverable:id+'.txt', path:id+'.txt', dependsOn })
+  const args = {title:'项目分工', originThreadId:origin.id, allowedInstances:['worker-a'], modelId:'fixture',
+    acceptanceCriteria:['合并'], acceptanceChecks:[{kind:'file',criterion:'合并',path:'c.txt'}],
+    management:{ endpoint:'交付文件',assignments:[assignment('a'),assignment('b'),assignment('c',['a','b'])] } }
+  const goal = await api('/goals', args)
+  const read = () => api('/goals/'+goal.id)
+  const wait = async n => eventually(async () => {
+    const g = await read()
+    if (g.status === 'blocked' || g.status === 'failed') throw Error(g.pauseReason ?? g.lastError)
+    return g.status==='waiting_dependency' && g.linkedTasks.length===n && g
+  })
+  const first = await wait(2)
+  const deliver = async (a,afterReceipt) => {
+    const cmd = await eventually(() => frames.find(fr => fr.command?.runId === a.runId)?.command)
+    ws.send(JSON.stringify({type:'receipt', commandId:cmd.id,status:'received'}))
+    await eventually(() => frames.some(fr=>fr.type==='receipt_ack' && fr.commandId===cmd.id))
+    if(afterReceipt) await afterReceipt()
+    writeFileSync(join(workspace,a.path),'test result')
+    const event = {key:a.id+'-done',seq:1,kind:'completed',data:{text:'已完成',paths:[a.path]},commandId:cmd.id,runId:a.runId,instanceId:'worker-a'}
+    for(let i=0;i<2;i++) ws.send(JSON.stringify({type:'event',event}))
+    await eventually(() => f.app.db.prepare('SELECT status FROM runs WHERE id=?').get(a.runId).status==='completed')
+  }
+  await deliver(first.management.assignments[0])
+  await f.app.tickAutomation()
+  assert.equal((await read()).linkedTasks.length,2)
+  await deliver(first.management.assignments[1])
+  const next = await wait(3)
+  assert.equal(calls,0)
+  assert.equal(f.app.db.prepare('SELECT count(*) AS n FROM task_dependencies').get().n,2)
+  await deliver(next.management.assignments[2])
+  await eventually(async () => (await read()).status==='completed')
+  assert.equal(calls,1)
+  assert.equal((await read()).linkedTasks.length,3)
+  for (const count of [1,2]) {
+    calls=0
+    const checkpoints = Array.from({length:count},(_,i)=>({decision:'判断'+i,impact:'影响下一阶段参数'}))
+    const assignments = Array.from({length:count+1},(_,i)=>({...assignment('stage'+count+'-'+i),stage:i}))
+    const g = await api('/goals',{ ...args, management:{endpoint:'交付',checkpoints,assignments},
+      acceptanceChecks:[{kind:'file',criterion:'合并',path:assignments.at(-1).path}] })
+    const latest = () => api('/goals/'+g.id)
+    for (let i=0;i<=count;i++) {
+      const nextStage = await eventually(async () => {
+        const live = await latest()
+        if (['failed','blocked'].includes(live.status)) throw Error(live.pauseReason || live.lastError)
+        return live.status==='waiting_dependency' && live.management.assignments[i].runId && live
+      })
+      assert.equal(calls,i)
+      if(i!==0) assert.match(nextStage.linkedTasks[0].goal,/保留原始文件[\s\S]+只处理增量/)
+      await deliver(nextStage.management.assignments[i],i===0 ? ()=>api('/goals/'+g.id,{expectedRevision:nextStage.revision,appendInstruction:'保留原始文件'},{method:'PATCH'}) : null)
+    }
+    await eventually(async () => (await latest()).status==='completed')
+    assert.equal(calls,count+1)
   }
 })

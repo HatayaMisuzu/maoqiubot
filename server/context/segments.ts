@@ -2,7 +2,24 @@ import type { DatabaseSync } from 'node:sqlite'
 import { fail, id, now, one } from '../db/primitives.ts'
 import { estimateValueTokens } from './budget.ts'
 
-export const segmentSchemaVersion = 2
+export const segmentSchemaVersion = 3
+
+// Project tools run in an explicitly routed personal turn. The owner retains the
+// conversation, but it is not personal material for retrieval or summarization.
+// Older replies predate routedProject; use their host receipts as provenance.
+export const localMessageScope = `json_extract(m.data,'$.routedProject') IS NULL
+  AND json_extract(parent.data,'$.routedProject') IS NULL
+  AND (t.projectId IS NOT NULL OR m.role<>'assistant' OR NOT EXISTS(
+    SELECT 1 FROM messages receipt WHERE receipt.threadId=m.threadId AND receipt.kind='tool'
+      AND receipt.rowid<m.rowid AND receipt.rowid>COALESCE(parent.rowid,0)
+      AND json_extract(receipt.data,'$.replyTo')=json_extract(m.data,'$.replyTo')
+      AND (json_extract(receipt.data,'$.projectId') IS NOT NULL OR json_extract(receipt.data,'$.result.projectId') IS NOT NULL
+        OR json_extract(receipt.data,'$.tool') IN ('project_work_context','home_project_find'))
+  ))
+  AND COALESCE(json_extract(m.data,'$.communication.type'),'')<>'automation_notice'
+  AND COALESCE(json_extract(m.data,'$.communication.visibility'),'user_visible')='user_visible'
+  AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
+  AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))`
 
 /** Older summaries predate filtering task-affinity and scheduler notices. */
 export function historyRangeWithinScope(thread: string, project: string, from: string, through: string) {
@@ -12,12 +29,16 @@ export function historyRangeWithinScope(thread: string, project: string, from: s
       AND parent.threadId=source.threadId
     WHERE source.threadId=${thread} AND source.rowid BETWEEN ${from} AND ${through}
       AND (COALESCE(json_extract(source.data,'$.communication.type'),'')='automation_notice'
+        OR json_extract(source.data,'$.routedProject') IS NOT NULL
+        OR (${project} IS NULL AND source.kind='tool' AND (json_extract(source.data,'$.projectId') IS NOT NULL
+          OR json_extract(source.data,'$.result.projectId') IS NOT NULL
+          OR json_extract(source.data,'$.tool') IN ('project_work_context','home_project_find')))
         OR (source.taskId IS NOT NULL AND NOT EXISTS(SELECT 1 FROM tasks task WHERE task.id=source.taskId AND task.projectId IS ${project}))
         OR (parent.taskId IS NOT NULL AND NOT EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS ${project})))
   )`
 }
 
-export const readableSegmentScope = `(s.schemaVersion>=2 OR ${historyRangeWithinScope('s.threadId','s.projectId','s.fromRowid','s.throughRowid')})`
+export const readableSegmentScope = `(s.schemaVersion>=3 OR ${historyRangeWithinScope('s.threadId','s.projectId','s.fromRowid','s.throughRowid')})`
 
 export type SegmentItemKind =
   | 'user_explicit'
@@ -310,14 +331,4 @@ export function invalidateThreadDerivedContext(db: DatabaseSync, threadId: strin
       )
     `).run(threadId, threadId, threadId)
   }
-}
-
-export function invalidateProjectDerivedContext(db: DatabaseSync, projectId: string | null) {
-  if (!one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='context_segments'")) return
-  const hasSubbots = Boolean(one(db, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='subbots'"))
-  const filter = hasSubbots ? "(instanceId='main' OR instanceId IN (SELECT id FROM subbots))" : "instanceId='main'"
-  const threads = db.prepare(`
-    SELECT id FROM threads WHERE ${filter} AND (? IS NULL OR projectId=?)
-  `).all(projectId, projectId) as { id: string }[]
-  for (const t of threads) invalidateThreadDerivedContext(db, String(t.id))
 }

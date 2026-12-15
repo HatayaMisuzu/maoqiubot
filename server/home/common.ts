@@ -7,6 +7,13 @@ export type Principal = { id: string; owner: boolean; projects: string[]; runPer
 export type Context = { method: string; path: string; body: any; query: URLSearchParams; principal: Principal; dataDir: string };
 export const uid = () => randomUUID();
 export const now = () => new Date().toISOString();
+export function expiredEntry(values: Record<string, unknown>, at = now()) {
+  if (values.status === '已失效' || values.status === '已过时') return true;
+  const deadline = values.deadline;
+  if (typeof deadline !== 'string') return false;
+  const end = /^\d{4}-\d{2}-\d{2}$/.test(deadline) ? deadline + 'T23:59:59.999+08:00' : deadline;
+  return /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(end) && Date.parse(end) <= Date.parse(at);
+}
 export function fail(status: number, msg: string, current?: unknown): never {
   throw Object.assign(new Error(msg), { status, current });
 }

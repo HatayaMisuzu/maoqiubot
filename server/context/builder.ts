@@ -5,7 +5,7 @@ import type { ChatAttachment, ChatToolDefinition, ToolExchange } from '../chat/p
 import type { PluginHost } from '../plugins/host.ts'
 import { computeBudget, estimateImageTokens, estimateValueTokens, type BudgetCalculation, type NormalizedUsage } from './budget.ts'
 import { contextSettings } from './settings.ts'
-import { historyRangeWithinScope, listActiveSegments, type ContextSegmentRecord } from './segments.ts'
+import { historyRangeWithinScope, listActiveSegments, localMessageScope, type ContextSegmentRecord } from './segments.ts'
 import { runRetrievalPipeline, type RetrievedItem } from './retrieval.ts'
 
 export type ContextBuildInput = {
@@ -173,7 +173,8 @@ function loadHistorySlice(
   budget: BudgetCalculation,
   settings: ReturnType<typeof contextSettings>,
   sharing: ContextBuildInput['sharing'],
-  emergencyTighten = false
+  emergencyTighten = false,
+  taskIds: string[] = []
 ) {
   const viewer = {
     includeAttachments: sharing.mayShareAttachments,
@@ -181,6 +182,7 @@ function loadHistorySlice(
     includeProject: sharing.mayShareProject
   }
   const activeSegments = listActiveSegments(db, threadId, resetVersion, resetSequence, viewer, 200)
+    .filter(s => !s.taskRefs.length || s.taskRefs.every(id => taskIds.includes(id)))
   const latestSegmentRowid = activeSegments.at(-1)?.throughRowid ?? 0
 
   const legacySummary = sharing.mayShareAttachments
@@ -201,11 +203,10 @@ function loadHistorySlice(
            COALESCE(parent.rowid, m.rowid) AS anchor,
            json_extract(m.data,'$.communication.sender') AS sender
     FROM messages m JOIN threads t ON t.id=m.threadId
-    LEFT JOIN messages parent ON parent.id=json_extract(m.data,'$.replyTo') AND parent.threadId=m.threadId
+    LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=m.threadId
     WHERE m.threadId=? AND m.kind IN ('message','task_update')
-      AND COALESCE(json_extract(m.data,'$.communication.type'),'')<>'automation_notice'
-      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
-      AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
+      AND ${localMessageScope}
+      AND (COALESCE(m.taskId,parent.taskId) IS NULL OR COALESCE(m.taskId,parent.taskId) IN (SELECT value FROM json_each(?)))
       AND m.rowid>? AND COALESCE(parent.rowid, m.rowid)>?
       AND COALESCE(parent.kind,'')<>'deleted_message'
       AND (? OR ((m.role='user' OR NOT EXISTS(
@@ -216,7 +217,7 @@ function loadHistorySlice(
         AND COALESCE(json_array_length(parent.refs),0)=0 AND COALESCE(json_array_length(parent.data,'$.attachmentIds'),0)=0))
       AND m.rowid<? AND COALESCE(parent.rowid, m.rowid)<?
     ORDER BY m.rowid DESC LIMIT ?
-  `).all(threadId, cutoff, resetSequence, Number(sharing.mayShareAttachments), resetSequence, currentSequence, currentSequence, fetchLimit).reverse() as any[]
+  `).all(threadId, JSON.stringify(taskIds), cutoff, resetSequence, Number(sharing.mayShareAttachments), resetSequence, currentSequence, currentSequence, fetchLimit).reverse() as any[]
 
   const tokenLimit = budget.availableInputTokens
   const maxSingleMessageChars = Math.max(4000, Math.min(120000, Math.floor(tokenLimit * 0.35 * 2.5)))
@@ -278,10 +279,11 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
   const imageTokens = estimateImageTokens(input.rawAttachments, Boolean(input.model ? input.model.vision && input.sharing.mayShareAttachments : true))
   const exchangesTokens = estimateValueTokens(input.exchanges ?? [])
 
+  const taskIds = [...new Set([...input.tasks.map(t=>t.id), input.thread.taskId, input.currentEvent.taskId].filter(Boolean).map(String))]
   const history = input.sharing.mayShareHistory
     ? loadHistorySlice(
         input.db, String(input.thread.id), input.current.sequence,
-        input.resetSequence, input.resetVersion, budget, settings, input.sharing, Boolean(input.emergencyTighten)
+        input.resetSequence, input.resetVersion, budget, settings, input.sharing, Boolean(input.emergencyTighten), taskIds
       )
     : {
         activeSegments: [] as ContextSegmentRecord[],
@@ -313,6 +315,7 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
       db: input.db,
       dir: input.dir,
       thread: input.thread,
+      taskIds,
       query: input.current.text,
       topicHint,
       model: modelSharing,
@@ -501,6 +504,11 @@ export async function buildContext(input: ContextBuildInput): Promise<ContextBui
     throughMessageId: s.throughMessageId,
     topic: s.topic,
     brief: s.brief,
+    ...(s.userIntent ? {userIntent:s.userIntent} : {}),
+    ...(s.taskRefs.length ? {taskRefs:s.taskRefs} : {}),
+    ...(s.items.length ? {items:s.items.filter(i=>i.sourceMessageIds.length).slice(-12).map(i=>({
+      kind:i.kind, text:i.text.slice(0,320), sourceMessageIds:i.sourceMessageIds.slice(0,4)
+    }))} : {}),
     decisions: s.decisions,
     constraints: s.constraints,
     importantFacts: s.importantFacts,

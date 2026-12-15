@@ -10,6 +10,7 @@ import { normalizeUsage } from './budget.ts'
 import { chatPolicy } from '../chat/policy.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { contextSettings } from './settings.ts'
+import { projectInactive } from '../home/lifecycle.ts'
 
 const allowedTypes = new Set(['preference', 'note', 'decision', 'requirement'])
 const sensitivePattern = /password|api[-_ ]?key|access token|private key|密码|密钥|令牌|私钥|\b(?:sk|ghp|xoxb|AIza)[-_][a-z0-9_-]{12,}/i
@@ -97,7 +98,7 @@ export async function runDreamingPass(params: {
   const projectId = thread ? thread.projectId ?? null : params.projectId ?? null
   const scopeKey = params.threadId ? `thread:${params.threadId}` : projectId ? `project:${projectId}` : 'personal'
 
-  if (!params.force && (!settings.dreamingEnabled || !policy.memory || !policy.memoryCandidates)) {
+  if (projectInactive(db,projectId) || (!params.force && (!settings.dreamingEnabled || !policy.memory || !policy.memoryCandidates))) {
     return { scopeKey, scannedMessages: 0, proposedCount: 0, skippedDuplicate: 0, skippedSensitive: 0, status: 'skipped', candidateIds: [] }
   }
   if (!policy.memory) {
@@ -116,13 +117,15 @@ export async function runDreamingPass(params: {
 
   // Scan ONLY authorized user messages after reset boundary and cursor
   const messages = db.prepare(`
-    SELECT m.rowid AS sequence, m.id, m.threadId, m.text, m.createdAt, t.projectId
+    SELECT m.rowid AS sequence, m.id, m.threadId, m.text, m.createdAt, t.projectId,t.contextRevision,COALESCE(r.version,0) AS resetVersion
     FROM messages m
     JOIN threads t ON t.id=m.threadId
     LEFT JOIN thread_context_resets r ON r.threadId=m.threadId
     LEFT JOIN messages anchor ON anchor.id=r.throughMessageId
     WHERE t.instanceId='main' AND t.state IN ('active','archived')
       AND m.role='user' AND m.kind='message'
+      AND json_extract(m.data,'$.routedProject') IS NULL
+      AND NOT EXISTS(SELECT 1 FROM chat_jobs j WHERE j.messageId=m.id AND j.status NOT IN ('done','failed','cancelled'))
       AND COALESCE(json_extract(m.data,'$.communication.sender.kind'),'user')='user'
       AND COALESCE(json_extract(m.data,'$.communication.visibility'),'user_visible')='user_visible'
       AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
@@ -186,6 +189,15 @@ export async function runDreamingPass(params: {
       throw new Error('记忆整理期间模型或资料授权已变化')
 
     const rawCandidates = parseDreamingCandidates(output).slice(0, 12)
+    // Revalidate every source, including sources the model used indirectly.
+    const live = db.prepare(`SELECT m.text, t.contextRevision, COALESCE(r.version,0) AS resetVersion FROM messages m
+      JOIN threads t ON t.id=m.threadId LEFT JOIN thread_context_resets r ON r.threadId=t.id
+      WHERE m.id=? AND t.instanceId='main' AND t.projectId IS ? AND t.state IN ('active','archived')
+      AND m.role='user' AND m.kind='message' AND json_extract(m.data,'$.routedProject') IS NULL`)
+    if (projectInactive(db,projectId) || safeMessages.some(m => {
+      const current = live.get(m.id,projectId)
+      return !current || current.text!==m.text || current.contextRevision!==m.contextRevision || current.resetVersion!==m.resetVersion
+    })) throw new Error('整理期间来源已变化，已丢弃候选')
     const msgById = new Map<string, any>(safeMessages.map(m => [String(m.id), m]))
     let proposedCount = 0
     let skippedDuplicate = 0

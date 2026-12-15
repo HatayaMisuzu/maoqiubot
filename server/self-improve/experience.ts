@@ -7,6 +7,9 @@ export type ExperienceOutcome = 'success' | 'failure' | 'mixed'
 export type ExperienceStage = 'clue' | 'candidate' | 'trial' | 'adopted' | 'reverted' | 'archived'
 
 export type ExperienceTrialMetrics = {
+  exceptions?: string[]
+  expiresAt?: string
+  appliesToVersion?: string
   before?: Record<string, unknown>
   after?: Record<string, unknown>
   improved?: boolean
@@ -151,11 +154,26 @@ export function recordExperience(
     title: string
     summary: string
     condition?: string
+    exceptions?: string[]
+    expiresAt?: string
+    appliesToVersion?: string
     outcome?: ExperienceOutcome
     stage?: ExperienceStage
     sourceRef?: string | null
   }
 ): { experience: ExperienceRecord; created: boolean } {
+  const applicability: ExperienceTrialMetrics = {}
+  if (input.exceptions !== undefined) {
+    if (!Array.isArray(input.exceptions) || input.exceptions.length > 10) fail('例外范围须为列表')
+    applicability.exceptions = input.exceptions.map(s => required(s, '例外范围').slice(0, 200))
+  }
+  if (input.expiresAt) {
+    const end = Date.parse(input.expiresAt)
+    if (!Number.isFinite(end)) fail('有效期无效')
+    applicability.expiresAt = new Date(end).toISOString()
+  }
+  if (input.appliesToVersion) applicability.appliesToVersion = required(input.appliesToVersion, '适用版本').slice(0,120)
+  if (secretLikePattern.test(JSON.stringify(applicability))) fail('经验不得包含凭据')
   const resolved = buildExperienceScope(input.scope, input.projectId)
   if (resolved.projectId) {
     must(db, 'SELECT id FROM projects WHERE id=?', resolved.projectId)
@@ -190,12 +208,16 @@ export function recordExperience(
         title
       )
   if (existing) {
+    const prior = hydrateExperience(existing)
+    // Model notes cannot overwrite a verified method or resurrect a retired one.
+    if (['archived','reverted','adopted','trial'].includes(prior.stage) || prior.verifiedCount > 0)
+      return { experience: prior, created: false }
     db.prepare(`
       UPDATE experience_records
       SET title=?, summary=?, condition=?, outcome=?, sourceRef=COALESCE(?, sourceRef),
-          usageCount=usageCount+1, updatedAt=?
+          trialMetricsJson=?, usageCount=usageCount+1, updatedAt=?
       WHERE id=?
-    `).run(title, summary, condition || String(existing.condition ?? ''), outcome, sourceRef, ts, existing.id)
+    `).run(title, summary, condition || String(existing.condition ?? ''), outcome, sourceRef, JSON.stringify({...prior.trialMetrics,...applicability}), ts, existing.id)
     changed(db, 'experience', { id: String(existing.id), action: 'updated', scope: resolved.scope })
     return { experience: getExperience(db, String(existing.id)), created: false }
   }
@@ -205,8 +227,8 @@ export function recordExperience(
     INSERT INTO experience_records(
       id, scope, projectId, fingerprint, title, summary, condition, outcome, stage,
       sourceRef, skillId, trialMetricsJson, usageCount, verifiedCount, createdAt, updatedAt, botId
-    ) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,'{}',1,0,?,?,?)
-  `).run(expId, resolved.scope, resolved.projectId, fingerprint, title, summary, condition, outcome, stage, sourceRef, ts, ts, input.botId ?? null)
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,NULL,?,1,0,?,?,?)
+  `).run(expId, resolved.scope, resolved.projectId, fingerprint, title, summary, condition, outcome, stage, sourceRef, JSON.stringify(applicability), ts, ts, input.botId ?? null)
   changed(db, 'experience', { id: expId, action: 'created', scope: resolved.scope })
   return { experience: getExperience(db, expId), created: true }
 }
@@ -238,7 +260,7 @@ export function listExperiences(
   if (opts.projectId) {
     const projScope = `project:${opts.projectId}`
     if (opts.includeGlobal !== false) {
-      where = `(scope=? OR (scope='global' AND stage IN ('trial','adopted')))`
+      where = `(scope=? OR (scope='global' AND stage='adopted'))`
       params.push(projScope)
     } else {
       where = 'scope=?'
@@ -297,7 +319,7 @@ export type RecalledExperienceSummary = {
  */
 export function recallExperiencesForTask(
   db: DatabaseSync,
-  opts: { projectId?: string | null; botId?: string; query?: string; includeGlobal?: boolean; limit?: number } = {}
+  opts: { projectId?: string | null; botId?: string; query?: string; includeGlobal?: boolean; limit?: number; version?:string; nowMs?:number } = {}
 ): RecalledExperienceSummary[] {
   const limit = Math.max(1, Math.min(8, Number(opts.limit) || 5))
   const candidates = listExperiences(db, {
@@ -322,7 +344,13 @@ export function recallExperiencesForTask(
       const rel = query ? scoreExperienceRelevance(exp, query) : 1
       return { exp, rel, total: rel * 10 + stageWeight[exp.stage] + Math.min(20, exp.verifiedCount * 5) }
     })
-    .filter(x => (query ? x.rel > 0 || (opts.projectId && x.exp.projectId === opts.projectId && (x.exp.stage === 'adopted' || x.exp.stage === 'trial')) : true))
+    .filter(({exp,rel}) => {
+      const m = exp.trialMetrics
+      if (!query || !rel || (m.expiresAt && Date.parse(m.expiresAt) <= (opts.nowMs ?? Date.now()))) return false
+      if (m.appliesToVersion && m.appliesToVersion !== opts.version) return false
+      if (m.exceptions?.some(s => query.toLowerCase().includes(s.toLowerCase()))) return false
+      return true
+    })
     .sort((a, b) => b.total - a.total)
     .slice(0, limit)
     .map(({ exp }) => {
@@ -332,6 +360,7 @@ export function recallExperiencesForTask(
         scope: exp.scope,
         title: exp.title,
         condition: exp.condition,
+        exceptions: exp.trialMetrics.exceptions,
         summary: exp.summary.slice(0, 500),
         outcome: exp.outcome,
         stage: exp.stage,

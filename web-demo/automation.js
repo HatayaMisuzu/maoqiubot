@@ -458,15 +458,21 @@ export function automationView(actions) {
     $('compose').replaceChildren();
     $('tools').replaceChildren(...[
       btn('返回列表', () => actions.go('#automation'), 'ghost btn-sm', 'chevronLeft'),
+      goal.management && !goal.management.released && !['completed','cancelled'].includes(goal.status)
+        ? btn('交回普通委派', async () => {
+          if (!await confirmDialog({ title:'结束本次托管', body:'保留已派发的运行，取消后续阶段与自动验收。', confirmLabel:'交回普通委派' })) return;
+          await api('/goals/' + url(goal.id) + '/release', {expectedRevision:goal.revision});
+          await actions.refresh();
+        }, 'secondary btn-sm') : null,
       btn('打开执行话题', () => actions.openThread(goal.workThreadId), 'secondary btn-sm', 'chat'),
       btn('追加指令 / 调整预算', () => openGoalUpdateDialog(goal), 'secondary btn-sm', 'edit'),
       ['running', 'ready', 'waiting_dependency', 'waiting_schedule'].includes(goal.status)
         ? btn('暂停', async () => { await api('/goals/' + url(goal.id) + '/pause', { expectedRevision: goal.revision }); await actions.refresh(); notice('目标已暂停。'); }, 'secondary btn-sm')
         : null,
-      ['draft', 'paused', 'budget_paused', 'blocked', 'failed'].includes(goal.status)
+      !goal.management?.released && ['draft', 'paused', 'budget_paused', 'blocked', 'failed'].includes(goal.status)
         ? btn('恢复', async () => { await api('/goals/' + url(goal.id) + '/resume', { expectedRevision: goal.revision }); await actions.refresh(); notice('目标已恢复。'); }, 'primary btn-sm')
         : null,
-      !['completed', 'cancelled'].includes(goal.status)
+      !goal.management?.released && !['completed', 'cancelled'].includes(goal.status)
         ? btn('推进一轮', async () => { await api('/goals/' + url(goal.id) + '/wake', {}); await actions.refresh(); notice('已触发一轮目标推进。'); }, 'secondary btn-sm', 'refresh')
         : null,
       !['completed', 'cancelled'].includes(goal.status)
@@ -486,6 +492,13 @@ export function automationView(actions) {
         el('span', 'badge ' + badgeTone(goal.status), phase(goal.status))
       ),
       el('p', 'text', goal.goalText),
+      goal.management ? el('div','record',
+        el('strong','',goal.management.released ? '已交回普通委派' : '本次托管 · ' + goal.management.endpoint),
+        el('p','muted','中途检查点 ' + goal.management.checkpoints.length + ' · ' + (goal.management.checkpoints[goal.management.stage]?.decision || '最终验收')),
+        ...goal.management.assignments.map(a => el('div','kv-row', el('span','kv-key',a.id+' · '+executorName(a.instanceId)),
+          el('span','kv-val',a.deliverable + (a.dependsOn.length ? ' · 依赖 '+a.dependsOn.join('、') : '')),
+          a.workThreadId ? btn('查看现场', () => actions.openThread(a.workThreadId), 'secondary btn-xs') : el('span','muted','未派发')))
+      ) : null,
       el('div', 'kv-list',
         el('div', 'kv-row', el('span', 'kv-key', '执行 Bot'), el('span', 'kv-val', executorName(goal.executorBotId))),
         goal.teamId ? el('div', 'kv-row', el('span', 'kv-key', '协作小组'), el('span', 'kv-val', goal.teamId)) : null,

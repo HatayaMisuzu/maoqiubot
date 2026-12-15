@@ -6,7 +6,7 @@ import { selectedModel } from '../chat/model-settings.ts'
 import { requestEmbeddings } from '../chat/compatible.ts'
 import { contextSettings } from './settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
-import { readableSegmentScope, shareScopeAllowed, type ContextSegmentRecord } from './segments.ts'
+import { localMessageScope, readableSegmentScope, shareScopeAllowed, type ContextSegmentRecord } from './segments.ts'
 import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } from '../subbots/index.ts'
 
 const secretPattern = /(?:password|api[-_ ]?key|access token|private key|密码|密钥|令牌|私钥|\b(?:sk|ghp|xoxb|AIza)[-_][a-z0-9_-]{12,})/i
@@ -100,8 +100,9 @@ export function indexMessage(db: DatabaseSync, messageId: string): number | null
     FROM messages m
     JOIN threads t ON t.id=m.threadId
     LEFT JOIN thread_context_resets r ON r.threadId=m.threadId
-    WHERE m.id=?
-      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
+    LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=t.id
+    WHERE m.id=? AND ${localMessageScope} AND COALESCE(parent.kind,'')<>'deleted_message'
+      AND COALESCE(parent.rowid,m.rowid)>resetRowid
   `, messageId)
   if (!row || !isIndexableMessage(row, db) || Number(row.sourceRowid) <= Number(row.resetRowid)) {
     deleteIndexEntry(db, 'message', messageId)
@@ -187,7 +188,9 @@ export function rebuildHistoryIndex(
       FROM messages m
       JOIN threads t ON t.id=m.threadId
       LEFT JOIN thread_context_resets r ON r.threadId=m.threadId
+      LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'),json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=t.id
       WHERE m.rowid>? AND (t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots)) AND t.state IN ('active','archived')
+        AND ${localMessageScope} AND COALESCE(parent.kind,'')<>'deleted_message' AND COALESCE(parent.rowid,m.rowid)>resetRowid
         AND (? IS NULL OR m.threadId=?)
       ORDER BY m.rowid ASC LIMIT ?
     `).all(lastRowid, options.threadId ?? null, options.threadId ?? null, batchSize)
@@ -217,7 +220,9 @@ export function rebuildHistoryIndex(
   const segments = db.prepare(`
     SELECT s.* FROM context_segments s
     JOIN threads t ON t.id=s.threadId
+    LEFT JOIN thread_context_resets r ON r.threadId=t.id
     WHERE s.status='active' AND (t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots)) AND t.state IN ('active','archived')
+      AND s.projectId IS t.projectId AND s.contextRevision=t.contextRevision AND s.resetVersion=COALESCE(r.version,0) AND ${readableSegmentScope}
       AND (? IS NULL OR s.threadId=?)
   `).all(options.threadId ?? null, options.threadId ?? null)
   for (const row of segments) {
@@ -332,14 +337,12 @@ export async function indexMissingEmbeddings(
     LEFT JOIN thread_context_resets r ON r.threadId=t.id
     LEFT JOIN messages anchor ON anchor.id=r.throughMessageId
     WHERE t.state IN ('active','archived') AND (t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots))
+      AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=t.projectId AND p.lifecycle IS NOT NULL)
       AND e.projectId IS t.projectId AND e.contextRevision=COALESCE(t.contextRevision,0)
       AND e.resetVersion=COALESCE(r.version,0) AND e.sourceRowid>COALESCE(anchor.rowid,0)
       AND ((e.kind='segment' AND s.status='active' AND ${readableSegmentScope}) OR (e.kind='message' AND m.kind IN ('message','task_update')
         AND COALESCE(parent.kind,'')<>'deleted_message' AND COALESCE(parent.rowid,m.rowid)>COALESCE(anchor.rowid,0)
-        AND COALESCE(json_extract(m.data,'$.communication.type'),'')<>'automation_notice'
-        AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
-        AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
-        AND COALESCE(json_extract(m.data,'$.communication.visibility'),'user_visible')='user_visible'))
+        AND ${localMessageScope}))
       AND (? OR e.projectId IS ?) AND (? IS NULL OR e.threadId=?)
       AND NOT EXISTS(
         SELECT 1 FROM history_embeddings v

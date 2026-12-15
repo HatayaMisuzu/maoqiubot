@@ -1,4 +1,4 @@
-import { fail, iso, projectAccess, one, now, parse } from './common.ts'
+import { expiredEntry, fail, iso, projectAccess, one, now, parse } from './common.ts'
 import type { Context, DB } from './common.ts'
 import { sharedRecordSql } from './visibility.ts'
 
@@ -605,6 +605,8 @@ export function search(db: DB, ctx: Context) {
     }) as any[]
 
     for (const row of entryRows) {
+      const status = expiredEntry(parse(row.value_json), currentIso) ? 'expired' : 'current'
+      if (!['all', 'historical', status].includes(statusFilter)) continue
       const hay = `${row.source_key ?? ''} ${row.value_json}`
       const score = matchesQuery(hay, String(row.id), 'entry')
       if (query && score <= 0) continue
@@ -621,7 +623,7 @@ export function search(db: DB, ctx: Context) {
         projectId: row.project_id ? String(row.project_id) : null,
         ...(row.source_key ? { sourceKey: String(row.source_key) } : {}),
         ...(row.updated_origin ? { updatedOrigin: String(row.updated_origin) } : {}),
-        status: 'current',
+        status,
         pinned,
         score: score + 2,
         href: `/api/v1/collections/${row.collection_id}/entries`
@@ -993,6 +995,7 @@ export function queryHomeKnowledge(
         LIMIT 80
       `).all({ $ftsIds: entryIdsJson, $shortTerms: shortJson, $project: scopeProject }) as any[]
       for (const e of entryRows) {
+        if (expiredEntry(parse(e.value_json), currentIso)) continue
         const summary = summarizeEntryValues(e.value_json)
         const rel = scoreText(`${e.source_key ?? ''} ${e.value_json}`)
         if (rel <= 0) continue

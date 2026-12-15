@@ -6,6 +6,10 @@ import type { NodeEvent, Actor, Communication, NativeCommandResult } from '../..
 import { id, now, fail, required, changed, must, one, unpack } from '../db/primitives.ts'
 import { recordBotUsage } from '../db/bot-usage.ts'
 import { addTaskRecord, prepareProjectContext } from '../home/index.ts'
+import { assertProjectActive, projectInactive } from '../home/lifecycle.ts'
+import { checkedStage, collectReports } from './managed.ts'
+import { releaseGoal } from '../goals/index.ts'
+export { adoptManagedTask, releaseManagedTask } from './managed.ts'
 import {assertBotAllowed,assertBotProjectAllowed} from './bots.ts'
 import {markSharesSent,pendingShareRefs,readShareMaterial} from '../share-material.ts'
 import { homeRead } from '../home/read.ts'
@@ -38,6 +42,7 @@ export function onTaskLifecycleEvent(db: DatabaseSync, listener: (event: TaskLif
   return () => { set?.delete(listener) }
 }
 export function emitTaskLifecycleEvent(db: DatabaseSync, event: TaskLifecycleHookEvent) {
+  if (['progress','notice','checkpoint'].includes(event.kind) || projectInactive(db, event.projectId)) return
   const set = taskEventListeners.get(db)
   if (!set) return
   for (const fn of set) {
@@ -164,7 +169,10 @@ export function taskView(db:DatabaseSync,key:string) {
   const commands=db.prepare('SELECT * FROM commands WHERE taskId=? ORDER BY rowid').all(key).map(x=>unpack(x,['payload']))
   const review=run&&unpack(one(db,`SELECT createdAt,data FROM messages WHERE threadId=? AND kind='review'
     AND json_extract(data,'$.runId')=? ORDER BY rowid DESC LIMIT 1`,task.workThreadId,run.id),['data'])
-  return {task,run,commands,review:review?{...review.data,at:review.createdAt,by:'owner'}:null}
+  const latestReport=run&&one(db,`SELECT substr(text,1,600) AS text,createdAt,json_extract(data,'$.type') AS type,json_extract(data,'$.current') AS current
+    FROM messages WHERE threadId=? AND taskId=? AND kind='communication' AND json_extract(data,'$.runId')=?
+    ORDER BY rowid DESC LIMIT 1`,task.workThreadId,key,run.id)
+  return {task,run,commands,latestReport,review:review?{...review.data,at:review.createdAt,by:'owner'}:null}
 }
 export function taskCommunications(db:DatabaseSync,taskId:string){
   const task=getTask(db,taskId)
@@ -175,6 +183,7 @@ export function taskCommunications(db:DatabaseSync,taskId:string){
     const entry=unpack(r,['data','refs'])
     return {id:entry.id,kind:entry.kind,text:String(entry.text).slice(0,1200),createdAt:entry.createdAt,
       communication:entry.data?.communication??null,refs:entry.refs,recipientRequest:entry.data?.peer,
+      stage:entry.data?.stage,revision:entry.data?.revision,current:entry.data?.current,
       recordId:entry.data?.recordId,delivery:entry.data?.delivery}
   })}
 }
@@ -184,7 +193,10 @@ export function reportCommunication(db:DatabaseSync,dir:string,runId:string,home
   const projectId=thread.projectId
   if(homeProjectId!==undefined&&projectId!==homeProjectId||!run.taskId||!['queued','running','waiting_input','cancelling'].includes(run.status))fail('通信仅允许发送给当前运行关联的任务',403)
   const task=getTask(db,run.taskId),type=required(b.kind,'通信类型'),text=required(b.text,'通信正文')
-  if(!['question','progress','blocked','handoff','delivery','request'].includes(type)||text.length>6000)fail('不支持此通信类型或内容过长')
+  if(!['question','progress','notice','checkpoint','blocked','handoff','delivery','request'].includes(type)||text.length>6000)fail('不支持此通信类型或内容过长')
+  const managed=task.brief.managed
+  const recordOnly=Boolean(managed||task.brief.coordination?.paused||projectInactive(db,projectId)||
+    ['progress','notice','checkpoint'].includes(type)||type==='question'&&b.needsDecision===false)
   const replyTo=b.replyTo==null?undefined:required(b.replyTo,'replyTo')
   if(replyTo&&!one(db,'SELECT 1 FROM messages WHERE threadId=? AND id=?',thread.id,replyTo))fail('回复不属于当前工作话题',403)
   const peer=b.recipientInstanceId==null?null:required(b.recipientInstanceId,'recipientInstanceId')
@@ -205,9 +217,12 @@ export function reportCommunication(db:DatabaseSync,dir:string,runId:string,home
   const list=(values:unknown)=>Array.isArray(values)?values.filter((v:any)=>typeof v==='string').slice(0,15).map((v:string)=>v.slice(0,600)):[]
   const delivery=['handoff','delivery'].includes(type)?{verificationSource:'agent',version:typeof b.version==='string'?b.version.slice(0,120):null,
     remaining:list(b.remaining),completed:list(b.completed),paths:list(b.paths),checks:list(b.checks),risks:list(b.risks)}:undefined
-  const directPeer=peer&&task.teamId?peer:null
-  const msg=message(db,thread.id,'assistant','communication',text,{runId,type,peer,replyTo,attachmentIds,delivery},refs,run.taskId,
+  const directPeer=peer&&task.teamId&&!recordOnly?peer:null
+  const msg=message(db,thread.id,'assistant','communication',text,{runId,type,peer,replyTo,attachmentIds,delivery,
+    ...(managed?{stage:managed.stage,revision:managed.revision,goalId:managed.goalId}:{}),
+    ...(typeof b.current==='string'?{current:b.current.slice(0,1000)}:{})},refs,run.taskId,
     {sender,recipient:botAudience(directPeer??'main'),type,visibility:'bot_internal',replyTo})
+  if(recordOnly)return {id:msg,taskId:run.taskId,runId,sender,recipient:botAudience('main'),status:'recorded'}
   const archive=delivery&&addTaskRecord(db,projectId,run.taskId,type==='handoff'?'handoff':'result',text,
     {...delivery,runId,instanceId:run.instanceId,communicationId:msg,refs,workThreadId:thread.id})
   if(archive)db.prepare("UPDATE messages SET data=json_set(data,'$.recordId',?) WHERE id=?").run(archive.id,msg)
@@ -243,6 +258,16 @@ export function queuedInputBotAction(payload:any) {
 }
 export function checkQueuedInput(db:DatabaseSync,dir:string,c:any,payload:any){
   const thread=getThread(db,c.threadId)
+  if(c.kind==='run'||c.kind==='steer')assertProjectActive(db,thread.projectId)
+  const managed=payload.communication?.managed
+  if(managed){
+    const task=getTask(db,c.taskId)
+    if(thread.source!=='delegated'||thread.taskId!==task.id||task.workThreadId!==thread.id||
+       task.brief.goalId!==managed.goalId||task.brief.managed?.stage!==managed.stage||
+       task.brief.managed?.revision!==managed.revision||payload.communication.runId!==c.runId)
+      fail('托管会话、运行或阶段已变化，停止发送',409)
+    checkedStage(db,managed,thread.projectId,task.originThreadId,c)
+  }
   const inst=instance(db,c.instanceId)
   assertNativeBindingScope(db,inst,thread)
   if(inst.adapterKey==='codex'&&payload.importSessionId&&payload.importRuntimeScopeId!==inst.runtimeScopeId)
@@ -326,11 +351,14 @@ export function stripDraftProjectSpecs(text:string,communicationType:unknown){
 }
 
 export function addProjectContext(db:DatabaseSync,c:any,text:string,recordSnapshot=false,includeHome=true,maxSpecChars=48_000){
-  const context=includeHome?prepareProjectContext(db,c.projectId):null
+  const communication=JSON.parse(c.payload).communication
+  const taskIds=includeHome&&c.taskId?[c.taskId,...db.prepare('SELECT dependsOnTaskId FROM task_dependencies WHERE taskId=?')
+    .all(c.taskId).map(row=>String(row.dependsOnTaskId))]:[]
+  const context=includeHome&&!communication?.verbatim?prepareProjectContext(db,c.projectId,{taskIds}):null
   const specSnap=c.projectId?authoritativeProjectSpecs(db,String(c.projectId)):null
   if(!includeHome&&specSnap?.specs.length)fail('未授权向该项目执行者传递权威规范，本次运行未发送',403)
   if(specSnap)assertSpecsFitBudget(specSnap,maxSpecChars)
-  text=stripDraftProjectSpecs(text,JSON.parse(c.payload).communication?.type)
+  if(!communication?.verbatim)text=stripDraftProjectSpecs(text,communication?.type)
   if(c.taskId&&recordSnapshot){
     const refs=context?[...context.facts,...context.handoffs].map(({id,revision,sourceId})=>({id,revision,sourceId})):[]
     const snapshot=JSON.stringify({runId:c.runId,refs,specVersionDigest:specSnap?.versionDigest??'empty',specVersions:specSnap?.versions??[]})
@@ -659,6 +687,7 @@ function delegationTarget(db:DatabaseSync,b:any){
   if(one(db,'SELECT 1 FROM task_drafts WHERE threadId=?',origin.id))fail('草稿无法发起委派',409)
   const inst=instance(db,required(b.instanceId,'instanceId'))
   const projectId=b.projectId==null?origin.projectId:required(b.projectId,'projectId')
+  assertProjectActive(db,projectId)
   if(origin.projectId && projectId!==origin.projectId)fail('发起话题属于另一项目，请从对应项目开启话题',409)
   projectWorkspace(db,projectId,inst.id)
   assertBotAllowed(db,inst.id,'delegate',projectId)
@@ -699,9 +728,12 @@ type CoordinationApproval={taskId:string;revision:number}
 export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:string,coordination?:CoordinationApproval,
   options?:{preauthorizedFactCoordination?:boolean}) {
   const {origin,inst,projectId}=delegationTarget(db,b)
-  const goal=required(b.goal,'goal'),title=goal.slice(0,70)
+  const title=required(b.goal,'goal').slice(0,70)
+  const goal=b.verbatim===true?b.goal:b.goal.trim()
+  const managed=b.managed?checkedStage(db,b.managed,projectId,origin.id):undefined
+  if(managed&&b.verbatim===true)fail('原样转交与托管不可同时启用')
   const reason=typeof b.routeReason==='string'?b.routeReason.trim().slice(0,1000):''
-  if(b.taskId!=null)return continueTask(db,dir,origin,inst,projectId,required(b.taskId,'taskId'),goal,b,sourceMessageId,reason)
+  if(b.taskId!=null)return continueTask(db,dir,origin,inst,projectId,required(b.taskId,'taskId'),goal,{...b,managed},sourceMessageId,reason)
   const {attachmentIds,materials}=makeInput(db,dir,b,projectId,inst)
   let thread
   let reusedDraft=false
@@ -722,6 +754,8 @@ export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:strin
       thread=one(db,`SELECT * FROM threads WHERE id=? AND instanceId=? AND projectId IS ? AND (kind IN ('native','api') OR (kind='side' AND instanceId<>'main')) AND state='active'
         AND NOT EXISTS(SELECT 1 FROM task_drafts d WHERE d.threadId=threads.id)`,key,inst.id,projectId)
       if(!thread||thread.kind==='native'&&(!thread.sessionId||thread.nativeInvalid))fail('目标工作话题不属于选定 Bot/项目或没有有效原生会话',409)
+      if(managed||one(db,"SELECT 1 FROM commands WHERE threadId=? AND json_type(payload,'$.communication.managed')='object'",key))
+        fail('托管仅可使用独立工作话题或按原任务 ID 续接',409)
       assertNativeBindingScope(db,inst,thread)
       const run=latestRun(db,key)
       if(run&&!terminal.has(run.status))fail('目标原生会话仍有运行，不能并行启动另一个任务',409)
@@ -744,6 +778,7 @@ export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:strin
   const specSnapshotJson=specSnap?JSON.stringify({versionDigest:specSnap.versionDigest,versions:specSnap.versions}):null
   const priority=typeof b.priority==='number'&&Number.isSafeInteger(b.priority)?Math.max(-10,Math.min(10,b.priority)):0
   const taskId=id(),brief={goal,constraints:lines(b.constraints),doneWhen:lines(b.doneWhen),materials,attachmentIds,projectId,workspaceRef:inst.workspaceRef,
+    ...(managed?{goalId:managed.goalId,managed}:{}),...(b.verbatim===true?{verbatim:true}:{}),
     ...(teamId?{teamId}:{}),
     ...(b.modelId||b.reasoningEffort||b.providerId?{runtimeSelection:{modelId:b.modelId??null,reasoningEffort:b.reasoningEffort??null,providerId:b.providerId??null}}:{}),
     ...(specSnap?.specs.length?{
@@ -754,7 +789,7 @@ export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:strin
     routing:{action:reusedDraft?'new_session_from_draft':b.workThreadId?'reuse_native_session':'new_native_session',reason,sourceMessageId:sourceMessageId??null},
     ...(scope?{coordination:{...scope,parentTaskId:coordination?.taskId,
       ...(scope.mode==='assist'&&options?.preauthorizedFactCoordination?{preauthorizedFactCoordination:true}:{})}}:{})}
-  const prompt=JSON.stringify(brief,null,2)
+  const prompt=JSON.stringify({...brief,managed:undefined},null,2)
   db.prepare('INSERT INTO tasks(id,originThreadId,workThreadId,instanceId,projectId,goal,brief,status,createdAt,teamId,specSnapshot,priority) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(taskId,origin.id,thread.id,inst.id,projectId,goal,JSON.stringify(brief),'queued',now(),teamId,specSnapshotJson,priority)
   linkTaskThread(db,taskId,origin.id,origin.id===thread.id?'direct':'origin')
@@ -763,10 +798,11 @@ export function delegate(db:DatabaseSync,dir:string,b:any,sourceMessageId?:strin
   const run=startRun(db,{...thread,taskId})
   const senderActor:Actor=sourceMessageId?(origin.instanceId==='main'?mainBot:{kind:'subbot',id:origin.instanceId}):user
   const communication:Communication={sender:senderActor,recipient:botAudience(inst.id),type:'assignment',visibility:'bot_internal',
+    managed,...(b.verbatim===true?{verbatim:true}:{}),
     sourceMessageId,runId:run.id,taskId,threadId:thread.id,projectId}
   const assignment=message(db,thread.id,'user','brief',prompt,{brief},[],taskId,communication)
   message(db,origin.id,'assistant','task_card',goal,{workThreadId:thread.id,instanceId:inst.id,replyTo:sourceMessageId,teamId},[],taskId,{sender:system,type:'assignment_notice'})
-  enqueue(db,run,'run',{text:prompt,attachmentIds,materials,coordination,communication:{...communication,messageId:assignment}},'queued',dir)
+  enqueue(db,run,'run',{...(communication.verbatim?{text:goal,inputText:goal}:{text:prompt}),attachmentIds,materials,coordination,communication:{...communication,messageId:assignment}},'queued',dir)
   addTaskRecord(db,projectId,taskId,'start',goal,{instanceId:inst.id,runId:run.id,workThreadId:thread.id,workspaceRef:inst.workspaceRef,doneWhen:brief.doneWhen,teamId,specVersionDigest:specSnap?.versionDigest})
   let status='queued'
   if(Array.isArray(b.dependsOnTaskIds)&&b.dependsOnTaskIds.length){
@@ -781,6 +817,11 @@ function continueTask(db:DatabaseSync,dir:string,origin:any,inst:any,projectId:s
   const task=getTask(db,taskId)
   if(task.instanceId!==inst.id||task.projectId!==projectId)fail('指定任务与 Bot 或项目不匹配',409)
   const thread=getThread(db,task.workThreadId)
+  assertProjectActive(db,projectId)
+  if(b.managed||task.brief.managed){
+    if(!b.managed||task.brief.goalId!==b.managed.goalId||thread.source!=='delegated'||thread.taskId!==task.id)
+      fail('托管续接与任务来源不匹配',409)
+  }
   if(thread.instanceId!==inst.id||thread.projectId!==projectId||thread.state!=='active'||
     thread.kind==='native'&&(thread.nativeInvalid||!thread.sessionId)||!(['native','api'].includes(thread.kind)||thread.kind==='side'&&inst.adapterKey===subbotAdapterKey))
     fail('指定任务没有可继续的有效工作话题',409)
@@ -799,8 +840,10 @@ function continueTask(db:DatabaseSync,dir:string,origin:any,inst:any,projectId:s
     })
   }
   const {attachmentIds,materials}=makeInput(db,dir,b,projectId,inst,thread.id)
+  if(b.managed)db.prepare("UPDATE tasks SET brief=json_set(brief,'$.managed',json(?)) WHERE id=?").run(JSON.stringify(b.managed),task.id)
   const run=startRun(db,{...thread,taskId:task.id})
   const communication:Communication={sender:sourceMessageId?mainBot:user,recipient:botAudience(inst.id),type:'task_continue',
+    managed:b.managed,...(b.verbatim===true?{verbatim:true}:{}),
     visibility:'bot_internal',sourceMessageId,runId:run.id,taskId:task.id,threadId:thread.id,projectId}
   const text=JSON.stringify({taskId:task.id,goal,constraints:task.brief.constraints??[],doneWhen:task.brief.doneWhen??[],
     materials,attachmentIds,continuation:true,routeReason:reason,...(coordinationResponse?{confirmedProjectFacts:coordinationResponse.body}:{})})
@@ -809,7 +852,7 @@ function continueTask(db:DatabaseSync,dir:string,origin:any,inst:any,projectId:s
   linkTaskThread(db,task.id,origin.id,origin.id===thread.id?'direct':'origin')
   db.prepare('UPDATE threads SET taskId=? WHERE id=?').run(task.id,thread.id)
   const coordination=coordinationResponse?{taskId:task.id,revision:task.brief.coordination.revision}:undefined
-  enqueue(db,run,'run',{text,attachmentIds,materials,coordination,communication:{...communication,messageId:mid}},'queued',dir)
+  enqueue(db,run,'run',{...(communication.verbatim?{text:goal,inputText:goal}:{text}),attachmentIds,materials,coordination,communication:{...communication,messageId:mid}},'queued',dir)
   message(db,origin.id,'assistant','task_card',goal,{workThreadId:thread.id,instanceId:inst.id,continuation:true},[],task.id,
     {sender:system,type:'task_continuation'})
   addTaskRecord(db,projectId,task.id,'resume',goal,{runId:run.id,instanceId:inst.id,workThreadId:thread.id,reason,sourceMessageId:sourceMessageId??null})
@@ -823,6 +866,7 @@ export function handoffTask(db: DatabaseSync, dir: string, input: {
 }) {
   const { origin, inst, projectId } = delegationTarget(db, input)
   const task = getTask(db, input.taskId)
+  if(task.brief.managed)fail('托管中的任务由原目标统一推进，不能重复接手',409)
   const previousThread = getThread(db, task.workThreadId)
   const previous = latestRun(db, previousThread.id)
   if (task.originThreadId !== origin.id || task.projectId !== projectId || previous?.id !== input.runId ||
@@ -890,6 +934,7 @@ export function queueStructuredNativeInput(db:DatabaseSync,dir:string,report:Str
 
 export function sendInput(db:DatabaseSync,dir:string,thread:any,b:any,sourceMessageId?:string,coordination?:CoordinationApproval,
   structured?:{id:string;sender:Actor}){
+  if(thread.instanceId!=='main')assertProjectActive(db,thread.projectId)
   if(one(db,'SELECT 1 FROM task_drafts WHERE threadId=?',thread.id))fail('请通过委派表单提交此草稿',409)
   if(thread.state!=='active'||thread.nativeInvalid)fail('已归档、删除或失效的话题不能继续执行',409)
   if(thread.taskId&&one(db,'SELECT 1 FROM tasks WHERE id=? AND workThreadId<>? AND originThreadId<>?',thread.taskId,thread.id,thread.id))
@@ -911,7 +956,7 @@ export function sendInput(db:DatabaseSync,dir:string,thread:any,b:any,sourceMess
   const {attachmentIds,materials}=makeInput(db,dir,{...b,materialRefs:refs},thread.projectId,target,thread.id)
   const text=required(b.text || (attachmentIds.length?'请查看随附材料':''),'text')
   const payload={...inputPayload(text,attachmentIds,materials),coordination,botMessageId:structured?.id}
-  const active=latestRun(db,thread.id)
+  let active=latestRun(db,thread.id)
   if(active?.status==='uncertain') fail('原运行送达待核对',409)
   checkManualRetry(db,active,b)
   if(active?.modelSetup&&!terminal.has(active.status))fail('正在读取此会话的模型，请稍候',409)
@@ -930,6 +975,17 @@ export function sendInput(db:DatabaseSync,dir:string,thread:any,b:any,sourceMess
     type:sourceMessageId?(replyTo?'reply':'bot_message'):'user_message',visibility:sourceMessageId?'bot_internal':'user_visible',
     sourceMessageId,replyTo,threadId:thread.id,projectId:thread.projectId}
   const budget=isInternalBotInstance(db,String(thread.instanceId))?budgetOverride(dir,b.toolBudget):null
+  if(!sourceMessageId&&thread.taskId&&thread.instanceId!=='main'){
+    const task=getTask(db,thread.taskId)
+    if(task.brief.managed){
+      const goal=must(db,'SELECT revision FROM goals WHERE id=?',task.brief.goalId)
+      if(active?.status==='queued'&&one(db,"SELECT 1 FROM commands WHERE runId=? AND kind='run' AND status='queued'",active.id)){
+        control(db,dir,active.id,{kind:'cancel'})
+        active=latestRun(db,thread.id)
+      }
+      releaseGoal(db,task.brief.goalId,goal.revision,task.id)
+    }
+  }
   const mid=message(db,thread.id,structured?'system':'user','message',text,{attachmentIds,replyTo,...(structured?{botMessageId:structured.id}:{}),...(budget?{toolBudget:budget}:{})},materials,thread.taskId,communication)
   markSharesSent(db,thread.id,shareRefs,mid)
   if(thread.instanceId==='main'){
@@ -1209,7 +1265,12 @@ export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
     if(nodeId==='@model-api'&&run.adapterKey==='model-api')recordBotUsage(db,run.id,now(),'api_response',usage)
     if(nodeId==='local'&&run.adapterKey==='codex')recordBotUsage(db,run.id,now(),'codex_turn',usage)
   }
-  const addressed=JSON.parse(run.commandPayload).communication
+  const addressed=command.communication
+  if(kind==='message'&&addressed?.managed&&task&&run.commandKind==='run'){
+    const remaining=collectReports(db,run,addressed.managed,String(data.text??''))
+    if(!remaining)return
+    data.text=remaining
+  }
   const commandResult=kind==='activity'&&run.adapterKey==='codex'&&run.commandKind==='run'&&
     data.stage==='item/completed'&&['completed','failed'].includes(data.status)&&
     typeof data.itemId==='string'&&data.itemId.length>0&&data.itemId.length<=160?goalCommandResult(db,task,run.id,reportedCommandResult):undefined
@@ -1227,14 +1288,16 @@ export function applyEvent(db:DatabaseSync,nodeId:string,e:NodeEvent){
     else if(kind==='completed' && task.brief.doneWhen?.length)taskStatus='awaiting_review'
     db.prepare('UPDATE tasks SET status=? WHERE id=?').run(taskStatus,task.id)
     if(terminal.has(kind)||kind==='input_required'&&status==='waiting_input'){
-      const last=one(db,"SELECT text FROM messages WHERE threadId=? AND kind='message' AND role='assistant' AND json_extract(data,'$.runId')=? ORDER BY rowid DESC LIMIT 1",thread.id,run.id)
+      const last=one(db,`SELECT text FROM messages WHERE threadId=? AND role='assistant' AND json_extract(data,'$.runId')=?
+        AND (kind='message' OR (kind='communication' AND json_extract(data,'$.type') IN ('blocked','question','delivery','checkpoint')))
+        ORDER BY rowid DESC LIMIT 1`,thread.id,run.id)
       const summary=String(kind==='completed'?(last?.text||data.text||taskStatus):(data.text||last?.text||taskStatus))
       addTaskRecord(db,task.projectId,task.id,kind==='input_required'?'checkpoint':'result',summary,{runId:run.id,instanceId:run.instanceId,status:taskStatus,doneWhen:task.brief.doneWhen,remaining:Array.isArray(data.remaining)?data.remaining:[],verified:Array.isArray(data.verified)?data.verified:[],verificationSource:'agent',version:data.version??null,artifacts:db.prepare("SELECT id FROM messages WHERE threadId=? AND kind='artifact' AND json_extract(data,'$.runId')=?").all(thread.id,run.id)})
       const alreadyDelivered=kind==='completed'&&one(db,`SELECT 1 FROM chat_jobs j JOIN messages m ON m.id=j.messageId
         WHERE j.kind='coordination' AND j.status NOT IN ('failed','cancelled') AND m.taskId=?
           AND json_extract(m.data,'$.runId')=? AND json_extract(m.data,'$.type')='delivery'`,task.id,run.id)
       const queued=alreadyDelivered||nativeMessage&&queueCoordination(db,task,nativeMessage,kind)
-      if(!queued&&kind!=='cancelled' && task.originThreadId!==thread.id&&!task.brief.coordination?.paused) message(db,task.originThreadId,'assistant','task_update',summary,{workThreadId:thread.id,status:taskStatus,runId:run.id},[],task.id,
+      if(!queued&&kind!=='cancelled' && task.originThreadId!==thread.id&&!task.brief.coordination?.paused&&!task.brief.managed&&!projectInactive(db,task.projectId)) message(db,task.originThreadId,'assistant','task_update',summary,{workThreadId:thread.id,status:taskStatus,runId:run.id},[],task.id,
         {sender:system,type:kind==='input_required'?'question_notice':'delivery_notice',replyTo:addressed?.sourceMessageId})
       const mappedType=kind==='completed'?'run.completed':kind==='failed'?'run.failed':kind==='blocked'?'run.blocked':kind==='input_required'?'run.input_required':null
       if(mappedType){

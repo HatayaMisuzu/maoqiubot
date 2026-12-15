@@ -1,3 +1,4 @@
+import { assertProjectActive } from '../home/lifecycle.ts'
 import { recordEdit } from './workboard-edits.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { changed, fail, id, inTransaction, must, now, one, unpack } from '../db/primitives.ts'
@@ -228,6 +229,7 @@ function links(db: DatabaseSync, projectId: string | null, taskId: unknown, goal
 }
 
 function dispatch(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item, at: number, manual?: string, allowedInstances?: ReadonlySet<string>) {
+  assertProjectActive(db, item.projectId)
   const d = item.details
   if (!chatPolicy(dir).task) return { reason: '当前授权策略已关闭任务派发' }
   if (item.taskId || item.goalId || item.disposition !== 'open' || d.kind !== 'task') return { reason: '事项已关联运行或未开放派发' }
@@ -258,13 +260,13 @@ function dispatch(db: DatabaseSync, dir: string, plugins: PluginHost, item: Item
   if (source.projectId !== item.projectId || source.instanceId !== 'main' || source.state === 'deleted')
     return { reason: '原始主聊会话已不可用' }
   const plan = d.steps.filter(s => s.state !== 'cancelled' && s.state !== 'verified')
-    .map(s => [s.title, s.acceptance ? '验收 ' + s.acceptance : ''].filter(Boolean).join(' · ')).slice(0, 12)
+    .map(s => [s.title, s.acceptance ? '验收 ' + s.acceptance : ''].filter(Boolean).join(' · '))
   const result = delegate(db, dir, {
     ...candidate?.params, instanceId: manual ?? candidate!.route.details.instanceId, originThreadId: item.originThreadId,
     projectId: item.projectId, goal: d.objective, doneWhen: d.criteria, constraints: [
       ...d.constraints, ...(candidate?.route.details.restrictions ? [candidate.route.details.restrictions] : []),
       ...(d.acceptanceChecks?.length ? ['客观验收规则（须产生实际工具、文件或原生命令回执） · ' + JSON.stringify(d.acceptanceChecks)] : []),
-      ...(d.next ? ['下一步 · ' + d.next] : []), ...(plan.length ? ['剩余计划 · ' + plan.join('；').slice(0, 2500)] : [])
+      ...(d.next ? ['下一步 · ' + d.next] : []), ...(plan.length ? ['剩余计划 · ' + plan.join('；')] : [])
     ], priority: item.priority, coordination: 'off', routeReason: candidate?.reason ?? '用户手动选择',
   })
   if (candidate) reserveHubRun(db, result.runId, candidate, at, !manual && item.authorized === 1)
@@ -348,6 +350,7 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
   }
   return inTransaction(db, () => {
     if (existing && input.expectedRevision !== existing.revision) fail('计划已更新，请刷新后重试', 409)
+    if (['create','update','authorize','resume','continue','dispatch'].includes(input.action)) assertProjectActive(db, projectId)
     if (input.action === 'dispatch') {
       if (!existing) fail('请选择事项')
       const manual = optional(input.instanceId, '执行者 ID', 160)
@@ -355,6 +358,9 @@ export function workboardAction(db: DatabaseSync, dir: string, plugins: PluginHo
         fail('执行者不在当前授权范围', 403)
       return dispatch(db, dir, plugins, existing, Date.now(), manual || undefined, actor === 'main' ? allowed ?? new Set() : allowed)
     }
+    if (existing?.taskId && ['continue','review'].includes(input.action) &&
+        one(db,"SELECT 1 FROM tasks WHERE id=? AND json_type(brief,'$.managed')='object'",existing.taskId))
+      fail('请从关联目标核对托管分工，避免重复派发或验收',409)
     if (input.action === 'continue') {
       if (!existing) fail('请选择事项')
       if (actor === 'main') {

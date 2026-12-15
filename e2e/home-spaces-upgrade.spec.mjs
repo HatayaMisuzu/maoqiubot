@@ -39,6 +39,37 @@ const test = base.extend({
   }
 });
 
+test('T16 项目首页隐藏空栏目，封存后可按别名查阅，只有明确重启才恢复', async ({ page, workbench }) => {
+  const { api, login, baseUrl } = workbench;
+  const p = await api('/projects', { name: '长期活动空间', aliases: ['模型权益'] });
+  const projectUrl = '/projects/' + p.id;
+  await login();
+  await page.goto(baseUrl + '/#home?project=' + p.id);
+  const button = name => page.getByRole('button', { name, exact: true });
+  await expect(button('封存项目')).toBeVisible();
+  for (const name of ['资料', '最近进度', '当前要求']) {
+    await expect(page.getByRole('heading', { name, exact: true })).toHaveCount(0);
+  }
+  const perform = async name => {
+    await button(name).click();
+    await page.locator('dialog[open]').getByRole('button', { name, exact: true }).click();
+  };
+  await perform('封存项目');
+  await expect(button('重新启动项目')).toBeVisible();
+  await page.goto(baseUrl + '/#home');
+  await page.getByRole('searchbox', { name: '查找项目' }).fill('模型权益');
+  await page.locator('.project-list').getByText(p.name).click();
+  await expect(button('重新启动项目')).toBeVisible();
+  await page.reload();
+  await expect(button('重新启动项目')).toBeVisible();
+  expect((await api(projectUrl)).state).toBe('archived');
+  await perform('重新启动项目');
+  await expect(button('暂停项目')).toBeVisible();
+  const resumed = await api(projectUrl);
+  expect(resumed.state).toBe('active');
+  expect(resumed.spaceId).toBe(p.spaceId);
+});
+
 test('毛球之家升级 UI：个人空间真实模块、项目知识/来源/Bot视图、长集合分页、状态徽章与全类型检索', async ({ page, workbench }) => {
   const { api, login } = workbench;
 

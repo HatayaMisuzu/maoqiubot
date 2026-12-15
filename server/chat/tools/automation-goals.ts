@@ -18,12 +18,13 @@ import {
   listGoals,
   pauseGoal,
   resumeGoal,
+  releaseGoal,
   spawnSubgoalFromMaintenance,
   stopGoal,
   updateGoal
 } from '../../goals/index.ts'
 import { one } from '../../db/primitives.ts'
-import { stopScopeWork } from '../../tasks/stop-scope.ts'
+import { resumeProject, stopScopeWork } from '../../tasks/stop-scope.ts'
 import { define, scopeId, type Tool } from './shared.ts'
 
 export const automationGoalsTools: Tool[] = [
@@ -112,12 +113,15 @@ export const automationGoalsTools: Tool[] = [
   ),
   define(
     'goal_manage',
-    '查询、创建、调整、暂停、恢复或停止持续推进目标（支持 goal/iteration/watch 模式，可指定 executorBotId 与 teamId）。变更操作需用户确认。',
+    '查询、创建、调整、暂停、恢复或停止持续推进目标（支持 goal/iteration/watch 模式，可指定 executorBotId 与 teamId）。变更操作需用户确认。一次性托管 create 需独立工作 modelId、allowedInstances、acceptanceCriteria 与相应 acceptanceChecks (file/path、test/command、metric、model)，management={endpoint,exclusions,materials,checkpoints:[{decision,impact}],assignments:[{id,instanceId,taskType,capabilities,requiredTools,objective,deliverable,path,targetVersion,stage,writeScope,dependsOn}]}。未指定实例时从授权集合按资源中心实测路由。先核对工作区与版本，按依赖顺序，path 为产物相对路径，writeScope 为互斥目录或 readonly。阶段从0开始，默认无中途判断，至多2个，更多需 exception=greenfield/research/user_stages。接管原任务只传 taskId 和 management.endpoint，不重复派发。release 交还控制并保留运行，pause 暂停推进。',
     {
       action: 'string',
       id: 'string',
       title: 'string',
       goalText: 'string',
+      modelId: 'string',
+      management: 'object',
+      taskId: 'string',
       mode: 'string',
       acceptanceCriteria: 'array',
       acceptanceChecks: 'array',
@@ -146,15 +150,28 @@ export const automationGoalsTools: Tool[] = [
         if (!['list', 'create'].includes(action) && getGoal(c.db, required(a.id, '目标 ID')).projectId !== scopeId(c)) {
           fail('持续目标不在当前范围内', 403)
         }
+        if (action === 'release') return releaseGoal(c.db, required(a.id, '目标 ID'), a.expectedRevision)
+        if (
+          action === 'create' &&
+          a.management &&
+          (!Array.isArray(a.allowedInstances) || a.allowedInstances.some((id: string) => !c.allowedInstances.some(i => i.id === id)))
+        )
+          fail('托管执行者必须在当前话题授权范围内', 403)
         if (action === 'get') return getGoal(c.db, required(a.id, '目标 ID'))
         if (action === 'create')
           return createGoal(
             c.db,
             c.dir,
             { ...a, originThreadId: c.thread.id, projectId: c.thread.projectId ?? null, sourceMessageId: c.current.id },
+            { actor: c.actor === 'user' ? 'user' : 'system', plugins: c.plugins }
+          )
+        if (action === 'update')
+          return updateGoal(
+            c.db,
+            required(a.id, '目标 ID'),
+            { ...a, sourceMessageId: c.current.id },
             { actor: c.actor === 'user' ? 'user' : 'system' }
           )
-        if (action === 'update') return updateGoal(c.db, required(a.id, '目标 ID'), a, { actor: c.actor === 'user' ? 'user' : 'system' })
         if (action === 'pause') return pauseGoal(c.db, required(a.id, '目标 ID'), a.expectedRevision)
         if (action === 'resume') return resumeGoal(c.db, required(a.id, '目标 ID'), a.expectedRevision)
         if (action === 'stop') return stopGoal(c.db, required(a.id, '目标 ID'), a.expectedRevision)
@@ -236,7 +253,7 @@ export const automationGoalsTools: Tool[] = [
   ),
   define(
     'project_work_stop',
-    '按项目、目标、任务或计划范围真实停止或暂停所有关联工作（任务、运行、排队轮次、待审批、关联目标与定时计划），保留项目资料与历史记录，并再次核对数据库返回真实回执。绝不误停其他项目。',
+    '按范围停止。先放着用 pause，明确停止长期项目用 archive 封存，保留资料。只停子任务、目标或计划用 stop 并给出对应 ID。仅用户明确重启整个项目时用 resume，查阅无需恢复。回执 verifiedClear=false 表示停止待核对。',
     {
       mode: 'string',
       goalId: 'string',
@@ -249,16 +266,21 @@ export const automationGoalsTools: Tool[] = [
     {
       public: true,
       allowed: c => c.actor === 'user',
-      confirm: false,
+      confirm: a => a.mode === 'resume',
       execute: (c, a) => {
-        const mode = a.mode === 'pause' ? 'pause' : 'stop'
+        const mode = a.mode ?? 'stop'
+        if (!['stop', 'pause', 'archive', 'resume'].includes(mode)) fail('请选择 stop、pause、archive 或 resume')
+        if (mode === 'resume') {
+          if (a.goalId || a.taskId || a.scheduleId || a.runId) fail('请使用对应对象的恢复工具，不能借此重启整个项目')
+          return resumeProject(c.db, c.dir, required(c.thread.projectId, '项目 ID'), { plugins: c.plugins, nowMs: c.clock?.() })
+        }
         const input = {
           projectId: c.thread.projectId ?? null,
           goalId: typeof a.goalId === 'string' && a.goalId.trim() ? a.goalId.trim() : null,
           taskId: typeof a.taskId === 'string' && a.taskId.trim() ? a.taskId.trim() : null,
           runId: typeof a.runId === 'string' && a.runId.trim() ? a.runId.trim() : null,
           scheduleId: typeof a.scheduleId === 'string' && a.scheduleId.trim() ? a.scheduleId.trim() : null,
-          mode: mode as 'stop' | 'pause',
+          mode: mode as 'stop' | 'pause' | 'archive',
           reason: typeof a.reason === 'string' ? a.reason : undefined,
           excludeMessageId: c.current?.id ? String(c.current.id) : null
         }

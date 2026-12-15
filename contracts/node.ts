@@ -12,7 +12,9 @@ export type NodeInstanceRegistration={id:string;name:string;adapterKey:string;wo
 export type NodeHello={type:'hello';nodeId:string;receiptLookup?:boolean;cancelBeforeStart?:boolean;scopedCommands?:boolean;nativeBindingProofs?:boolean;instances:NodeInstanceRegistration[]}
 export type Actor={kind:'user'|'main_bot'|'subbot'|'work_bot'|'system'|'tool';id:string}
 export type Audience={kind:'user'|'bot'|'task'|'system';id:string}
+export type ManagedStage={goalId:string;revision:number;stage:number;endpoint:string}
 export type Communication={sender:Actor;recipient:Audience;type:string;visibility:'user_visible'|'bot_internal'|'system';
+  managed?:ManagedStage;verbatim?:boolean;
   replyTo?:string;messageId?:string;threadId?:string;projectId?:string|null;taskId?:string|null;runId?:string;sourceMessageId?:string}
 export type NodeCommand = {
   id: string, threadId: string, runId: string, taskId: string | null, instanceId: string,

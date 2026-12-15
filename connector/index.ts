@@ -70,15 +70,25 @@ async function input(c:Command):Promise<Input> {
     files.push({id,name,path,mime:file.contentType||'application/octet-stream'})
   }
   const communication=c.payload.communication
-  const prefix=communication?'工作台通信 '+JSON.stringify({
+  if(communication?.verbatim){
+    const text=c.payload.inputText??String(c.payload.text??'')
+    const context=String(c.payload.text??'').slice(text.length)+(c.payload.materials?.length?'\n显式引用\n'+JSON.stringify(c.payload.materials):'')
+    return {text,context,files}
+  }
+  const prefix=communication&&communication.type!=='user_message'?'工作台通信 '+JSON.stringify({
     from:communication.sender,to:communication.recipient,type:communication.type,taskId:c.taskId,runId:c.runId,
     projectId:c.projectId??null,replyTo:communication.replyTo,sourceMessageId:communication.sourceMessageId,
     userOriginal:communication.sender.kind==='user'&&communication.type==='user_message'
   })+'\n\n':''
-  return {text:prefix+String(c.payload.text??''),files}
+  const stage=communication?.managed
+  const instruction=stage?'\n\n本次托管仅对当前运行有效，用户接管或本轮结束即失效，不影响后续直聊。约定终点：'+stage.endpoint+
+    '。连续执行至该终点，不定时汇报、不为汇报停工。仅在有实质进展时可顺手单独输出一行 JSON，如 {"type":"progress","summary":"已完成检查","current":"继续修正"}。'+
+    '额外发现用 notice。能继续的问题用 question 并继续其余工作，确实无法推进用 blocked 说明原因并结束本轮。仅在约定阶段结束时用 checkpoint，最终交付用 delivery，列出可核验的成果、风险、缺口。报告无需等待回复，格式不影响执行。':''
+  return {text:prefix+String(c.payload.text??'')+instruction,files}
 }
 const helper=fileURLToPath(new URL('../scripts/project-api.ts',import.meta.url))
 function grant(c:Command,i:Input) {
+  if(c.payload.communication?.verbatim)return ()=>{}
   const access=c.payload.homeAccess
   const communication=c.payload.communicationAccess
   if(!access&&!communication) return ()=>{}
@@ -98,8 +108,8 @@ function grant(c:Command,i:Input) {
       i.text+='\n\n本次运行拥有项目 '+access.projectId+' 的资料权限（'+permission+'）。读取简报：node "'+helper+'" "'+path+'" GET /projects/'+encodeURIComponent(access.projectId)+'/brief 。请勿读取或输出凭据文件内容。'
     }
     if(communication)files.write('communication.json',{...credentials,token:communication.token})
-    if(c.taskId)i.text+='\n向小毛球报告：node "'+helper+'" "'+(communication?report:path)+'" POST /runs/'+encodeURIComponent(c.runId)+
-      '/communication <JSON> ，提交 kind（question、progress、blocked、handoff、delivery 或 request）、text 和唯一 requestId。报告保留 Bot 身份，不代表用户已验收。工作台也会保留原生会话的最终回复。接口不可用或沙箱拒绝访问时，直接在最终回复写明交付结果和待核对事项，勿为提交报告申请扩大权限。需要等待答复时先结束或挂起当前推理，之后续接原生会话。'
+    if(c.taskId&&c.payload.communication?.type!=='user_message')i.text+='\n向小毛球报告：node "'+helper+'" "'+(communication?report:path)+'" POST /runs/'+encodeURIComponent(c.runId)+
+      '/communication <JSON> ，可选提交 kind（question、progress、notice、blocked、checkpoint、handoff、delivery 或 request）、text 和唯一 requestId。仅代表本次 Bot 汇报，不能视作用户验收。工作台会保留原生最终回复。接口不可用时无需重试或申请扩大权限。'
   } catch(e){cleanup();throw e}
   return cleanup
 }

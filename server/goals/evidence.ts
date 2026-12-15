@@ -101,6 +101,8 @@ function owningRun(db: DatabaseSync, goal: any, refId: string) {
 }
 
 function authorizedDelegation(db: DatabaseSync, goal: any, task: any, run: any, scope: EvidenceScope) {
+  if (goal.management?.adopted && task.originThreadId === goal.originThreadId && task.brief.adoptedRunId === run.id &&
+      goal.management.assignments.some((a: any) => a.taskId === task.id && a.runId === run.id)) return true
   if (task.originThreadId !== goal.workThreadId) return false
   const source = goalRunSource(db, task.id, run.id)
   return source?.goalId === goal.id && source.threadId === goal.workThreadId &&
@@ -180,7 +182,7 @@ function taskEvidence(db: DatabaseSync, dir: string, goal: any, candidate: Evide
   const completed = String(run.id).slice(0, 8)
   if (candidate.evidenceKind !== 'delivery_check') {
     return verified('task_receipt', String(run.id), `工作任务 ${String(task.id).slice(0, 8)} 的运行 ${completed} 已完成`,
-      String(run.createdAt), `task:${task.id}`, run.id, { sourceOrder: Number(run.runSequence), supportsCompletion: true })
+      String(run.createdAt), `task:${task.id}`, run.id, { sourceOrder: Number(run.runSequence), supportsCompletion: false })
   }
   const delivery = checkDelivery(db, dir, task, String(run.id), chatPolicy(dir).readRoots, false, true)
   const review = delivery.ownerReview ? unpack(one(db, 'SELECT id, createdAt, rowid AS sequence, data FROM messages WHERE id=?', delivery.ownerReview), ['data']) : null
@@ -340,8 +342,9 @@ export function evaluateGoalAcceptance(goal: any, verification: EvidenceVerifica
     const observed = execution.metrics[rule.metric]
     return { criterion, status: 'verified', met: compare(observed, rule.operator, rule.value), refId, observed }
   })
-  return { results, passed: results.length ? results.every(item => item.met)
-    : evidence.some(item => item.details.supportsCompletion) || (goal.mode === 'watch' && opts.observation === true) }
+  const objective = evidence.some(item => item.details.supportsCompletion && item.evidence.evidenceKind !== 'task_receipt')
+  const satisfied = results.length ? results.every(item => item.met) : objective || (goal.mode === 'watch' && opts.observation === true)
+  return { results, passed: satisfied && (!goal.management || (objective && results.length > 0)) }
 }
 
 export function evidenceCoversCriteria(criteria: string[], verified: VerifiedAchievement[], details: VerifiedDetail[]): boolean {

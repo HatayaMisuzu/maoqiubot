@@ -303,3 +303,24 @@ test('编辑自动计划执行方式双向生效：改提醒后不调用模型�
   const execution = await workbench.api('/threads/' + agent.workThreadId);
   expect(execution.messages.some(m => m.text === '测试回复成功')).toBe(true);
 });
+
+test('托管详情只读显示阶段、依赖与授权终点，交回后不再推进', async ({page,workbench})=>{
+  const origin = await workbench.api('/threads',{title:'托管来源'})
+  const g = await workbench.api('/goals',{
+    title:'分工现场',originThreadId:origin.id,modelId:'fixture',startImmediately:false,
+    allowedInstances:['worker'],acceptanceCriteria:['可读成果'],
+    management:{ endpoint:'仅交付预览',checkpoints:[{decision:'确认兼容路线',impact:'决定文件格式'}],
+      assignments:[{id:'source',stage:0,instanceId:'worker',objective:'收集',deliverable:'来源清单'},
+        {id:'output',stage:1,instanceId:'worker',objective:'汇总',deliverable:'预览',dependsOn:['source']}] }
+  })
+  await workbench.login()
+  await page.goto(workbench.baseUrl+'/#automation?goal='+g.id)
+  await expect(page.locator('#heading')).toHaveText('分工现场')
+  for (const text of ['仅交付预览','确认兼容路线','依赖 source']) await expect(page.locator('#content')).toContainText(text)
+  expect((await workbench.api('/goals/'+g.id)).status).toBe('draft')
+  await page.locator('#tools').getByText('交回普通委派').click()
+  await page.getByRole('dialog').getByRole('button',{name:'交回普通委派'}).click()
+  await expect(page.locator('#content')).toContainText('已交回普通委派')
+  await expect(page.locator('#tools').getByText('恢复')).toHaveCount(0)
+  expect(workbench.modelCalls.length).toBe(0)
+})

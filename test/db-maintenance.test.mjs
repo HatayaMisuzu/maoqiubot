@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -64,4 +65,34 @@ test('迁移为旧请求回填 UTC 时间，重复执行保留已有时间和结
     assert.deepEqual(reopened.prepare('SELECT result,createdAt FROM requests').get(), before)
     assert.ok(reopened.prepare("SELECT 1 FROM sqlite_master WHERE name='requests_created'").get())
   } finally { reopened.close() }
+})
+
+test('T15 v25 中断后整笔回滚，可重复打开，旧委派和会话绑定保持原义', t => {
+  const { dir, db } = fixture(t)
+  db.exec(`
+    INSERT INTO tasks(id,brief,status) VALUES('legacy','{"coordination":{"mode":"notify"}}','queued');
+    INSERT INTO threads(id,instanceId,sessionId) VALUES('thread','worker','original');
+    ALTER TABLE projects DROP COLUMN lifecycle;
+    ALTER TABLE goals DROP COLUMN management;
+    ALTER TABLE goals RENAME TO saved_goals;
+    PRAGMA user_version=25;
+  `)
+  db.close()
+  assert.throws(() => openDatabase(dir), /no such table.*goals/)
+  const interrupted = new DatabaseSync(join(dir, 'workbench.sqlite'))
+  try {
+    assert.equal(interrupted.prepare('PRAGMA user_version').get().user_version,25)
+    assert.equal(interrupted.prepare('PRAGMA table_info(projects)').all().some(c=>c.name==='lifecycle'),false)
+    interrupted.exec('ALTER TABLE saved_goals RENAME TO goals')
+  } finally { interrupted.close() }
+  for (let i=0;i<2;i++) {
+    const opened=openDatabase(dir)
+    try {
+      assert.equal(opened.prepare('PRAGMA user_version').get().user_version,26)
+      assert.equal(opened.prepare('SELECT sessionId FROM threads WHERE id=?').get('thread').sessionId,'original')
+      const task=opened.prepare('SELECT * FROM tasks WHERE id=?').get('legacy')
+      assert.deepEqual(JSON.parse(task.brief), {coordination:{mode:'notify'}})
+      assert.equal(task.status,'queued')
+    } finally { opened.close() }
+  }
 })

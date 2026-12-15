@@ -416,7 +416,7 @@ function load({ full = true, instances = false, projects = false, main = false, 
     const [agents, mainThread, nextProjects] = await Promise.all([
       full || instances ? api('/instances').then(items) : state.instances,
       full || main ? api('/threads/main') : state.mainThread,
-      full || projects ? api('/projects').then(items) : state.projects
+      full || projects ? api('/projects?directory=1').then(items) : state.projects
     ]);
     const liveIds = new Set(agents.map(agent => agent.id));
     const targets = full ? liveIds : new Set(threadOwners.filter(id => liveIds.has(id)));

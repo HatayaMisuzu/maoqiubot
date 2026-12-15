@@ -4,7 +4,8 @@ import { hasHistoryFts } from '../db/nextgen.ts'
 import type { ModelConfig } from '../chat/model-settings.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { cosineSimilarity, indexMessage, resolveEmbeddingBackend } from './index-store.ts'
-import { readableSegmentScope, shareScopeAllowed } from './segments.ts'
+import { localMessageScope, readableSegmentScope, shareScopeAllowed } from './segments.ts'
+import { projectInactive } from '../home/lifecycle.ts'
 import { sharedRecordSql } from '../home/visibility.ts'
 import { queryHomeKnowledge } from '../home/search.ts'
 
@@ -145,7 +146,7 @@ function liveAuthorizeMessage(
   currentInstanceId: string,
   currentProjectId: string | null,
   model: Sharing,
-  includePersonalInProject: boolean
+  taskIds?: string[]
 ): { ok: boolean; row?: any } {
   const row = one(db, `
     SELECT m.rowid AS sourceRowid, m.id, m.threadId, m.role, m.kind, m.text, m.refs, m.data, m.createdAt,
@@ -155,10 +156,10 @@ function liveAuthorizeMessage(
     FROM messages m
     JOIN threads t ON t.id=m.threadId
     LEFT JOIN messages parent ON parent.id=COALESCE(json_extract(m.data,'$.replyTo'), json_extract(m.data,'$.communication.replyTo')) AND parent.threadId=m.threadId
-    WHERE m.id=?
-      AND (m.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=m.taskId AND task.projectId IS t.projectId))
-      AND (parent.taskId IS NULL OR EXISTS(SELECT 1 FROM tasks task WHERE task.id=parent.taskId AND task.projectId IS t.projectId))
-  `, messageId)
+    WHERE m.id=? AND ${localMessageScope}
+      AND (? IS NULL OR COALESCE(m.taskId,parent.taskId,t.taskId) IS NULL
+        OR COALESCE(m.taskId,parent.taskId,t.taskId) IN (SELECT value FROM json_each(?)))
+  `, messageId, taskIds ? JSON.stringify(taskIds) : null, JSON.stringify(taskIds??[]))
   if (!row) return { ok: false }
   if (String(row.instanceId) !== currentInstanceId || !['active', 'archived'].includes(String(row.threadState))) return { ok: false }
   if (!['message', 'task_update'].includes(String(row.kind))) return { ok: false }
@@ -168,9 +169,7 @@ function liveAuthorizeMessage(
   if (data?.communication?.type === 'automation_notice') return { ok: false }
   if (Number(row.sourceRowid) <= Number(row.resetRowid)) return { ok: false }
   if (row.parentRowid != null && Number(row.parentRowid) <= Number(row.resetRowid)) return { ok: false }
-  const sameProject = row.projectId === currentProjectId
-  const allowedPersonal = currentProjectId !== null && includePersonalInProject && row.projectId === null && (!model || model.sharePersonal)
-  if (!sameProject && !allowedPersonal) return { ok: false }
+  if (row.projectId !== currentProjectId) return { ok: false }
   if (model) {
     if (row.projectId !== null && !model.shareProject) return { ok: false }
     if (row.projectId === null && !model.sharePersonal) return { ok: false }
@@ -192,7 +191,7 @@ function liveAuthorizeSegment(
   currentInstanceId: string,
   currentProjectId: string | null,
   model: Sharing,
-  includePersonalInProject: boolean
+  taskIds?: string[]
 ): { ok: boolean; row?: any } {
   const row = one(db, `
     SELECT s.*, t.title AS threadTitle, t.state AS threadState, t.instanceId,
@@ -201,13 +200,12 @@ function liveAuthorizeSegment(
     FROM context_segments s
     JOIN threads t ON t.id=s.threadId
     LEFT JOIN thread_context_resets r ON r.threadId=s.threadId
-    WHERE s.segmentId=? AND ${readableSegmentScope}
+    WHERE s.segmentId=? AND s.projectId IS t.projectId AND s.contextRevision=t.contextRevision AND ${readableSegmentScope}
   `, segmentId)
   if (!row || row.status !== 'active' || String(row.instanceId) !== currentInstanceId || !['active', 'archived'].includes(String(row.threadState))) return { ok: false }
   if (Number(row.resetVersion) !== Number(row.liveResetVersion) || Number(row.fromRowid) <= Number(row.resetRowid)) return { ok: false }
-  const sameProject = row.projectId === currentProjectId
-  const allowedPersonal = currentProjectId !== null && includePersonalInProject && row.projectId === null && (!model || model.sharePersonal)
-  if (!sameProject && !allowedPersonal) return { ok: false }
+  if (row.projectId !== currentProjectId) return { ok: false }
+  if (taskIds && (JSON.parse(row.payload).taskRefs??[]).some((id:string)=>!taskIds.includes(id))) return { ok:false }
   const viewer = {
     includeAttachments: model?.shareAttachments !== false,
     includePersonal: model?.sharePersonal !== false,
@@ -224,7 +222,7 @@ function loadNeighbors(
   currentInstanceId: string,
   currentProjectId: string | null,
   model: Sharing,
-  includePersonalInProject: boolean
+  taskIds?: string[]
 ) {
   const prev = one(db, `
     SELECT id FROM messages WHERE threadId=? AND rowid<? AND kind IN ('message','task_update')
@@ -237,7 +235,7 @@ function loadNeighbors(
   const out: { id: string; role: string; text: string; createdAt: string }[] = []
   for (const candidate of [prev, next]) {
     if (!candidate) continue
-    const auth = liveAuthorizeMessage(db, String(candidate.id), currentInstanceId, currentProjectId, model, includePersonalInProject)
+    const auth = liveAuthorizeMessage(db, String(candidate.id), currentInstanceId, currentProjectId, model, taskIds)
     if (auth.ok && auth.row) {
       out.push({
         id: String(auth.row.id),
@@ -258,6 +256,7 @@ export async function runRetrievalPipeline(params: {
   topicHint?: string
   model?: Sharing
   includePersonalInProject?: boolean
+  taskIds?: string[]
   allowPersonalMemory?: boolean
   allowHomeRead?: boolean
   limit?: number
@@ -287,7 +286,7 @@ export async function runRetrievalPipeline(params: {
   const embeddingBackend = selectedBackend?.plugin && !isMainBot ? null : selectedBackend
   const semanticEnabled = Boolean(embeddingBackend)
 
-  if (demand === 'none' || !expandedTerms.length) {
+  if (demand === 'none' || !expandedTerms.length || !shareScope || projectInactive(db,thread.projectId)) {
     return { demand, query, expandedTerms, timeFilter, semanticEnabled, ftsEnabled, items: [] }
   }
 
@@ -341,11 +340,11 @@ export async function runRetrievalPipeline(params: {
         JOIN threads t ON t.id=e.threadId
         WHERE history_fts MATCH ?
           AND t.instanceId=?
-          AND (e.projectId IS ? OR (?=1 AND e.projectId IS NULL))
+          AND e.projectId IS ?
           AND (? IS NULL OR e.createdAt >= ?)
           AND (? IS NULL OR e.createdAt <= ?)
         ORDER BY rankScore ASC, e.sourceRowid DESC LIMIT 40
-      `).all(ftsQuery, currentInstanceId, thread.projectId ?? null, Number(includePersonal && thread.projectId != null),
+      `).all(ftsQuery, currentInstanceId, thread.projectId ?? null,
         timeFilter.from ?? null, timeFilter.from ?? null, timeFilter.to ?? null, timeFilter.to ?? null) as any[]
       rows.forEach((row, idx) => {
         const sameThreadBoost = row.threadId === thread.id ? 1.25 : 1.0
@@ -364,11 +363,11 @@ export async function runRetrievalPipeline(params: {
       FROM history_index_entries e
       JOIN threads t ON t.id=e.threadId
       WHERE t.instanceId=?
-        AND (e.projectId IS ? OR (?=1 AND e.projectId IS NULL))
+        AND e.projectId IS ?
         AND (? IS NULL OR e.createdAt >= ?)
         AND (? IS NULL OR e.createdAt <= ?)
       ORDER BY e.sourceRowid DESC LIMIT 400
-    `).all(currentInstanceId, thread.projectId ?? null, Number(includePersonal && thread.projectId != null),
+    `).all(currentInstanceId, thread.projectId ?? null,
       timeFilter.from ?? null, timeFilter.from ?? null, timeFilter.to ?? null, timeFilter.to ?? null) as any[]
     const scored: { kind: 'message' | 'segment'; objectId: string; hits: number; sameThread: boolean; rowid: number }[] = []
     for (const row of scopeRows) {
@@ -413,6 +412,8 @@ export async function runRetrievalPipeline(params: {
       limit: 18
     })
     homeHits.forEach((hit, idx) => {
+      // A grant for personal preferences does not import personal chat or project-derived notes.
+      if (thread.projectId && hit.projectId == null && hit.recordType !== 'preference') return
       const candKind: Candidate['kind'] = hit.kind === 'record' ? 'memory' : hit.kind
       const weight = hit.historical ? 1.05 : hit.kind === 'record' ? (hit.confirmed ? 1.55 : 1.35) : 1.15
       addRank(candKind, hit.id, idx, 'structured', weight, hit)
@@ -436,14 +437,14 @@ export async function runRetrievalPipeline(params: {
             JOIN threads t ON t.id=e.threadId
             WHERE v.providerId=? AND v.model=? AND v.dimensions=? AND v.version=?
               AND t.instanceId=?
-              AND (e.projectId IS ? OR (?=1 AND e.projectId IS NULL))
+              AND e.projectId IS ?
               AND (? IS NULL OR e.createdAt >= ?)
               AND (? IS NULL OR e.createdAt <= ?)
             ORDER BY e.sourceRowid DESC LIMIT 400
           `).all(
             embeddingBackend.providerId, embeddingBackend.model, qEmb.dimensions, embeddingBackend.version,
             currentInstanceId,
-            thread.projectId ?? null, Number(includePersonal && thread.projectId != null),
+            thread.projectId ?? null,
             timeFilter.from ?? null, timeFilter.from ?? null, timeFilter.to ?? null, timeFilter.to ?? null
           ) as any[]
           const simScored: { kind: 'message' | 'segment'; objectId: string; sim: number; sameThread: boolean }[] = []
@@ -495,6 +496,7 @@ export async function runRetrievalPipeline(params: {
 
   // 5. Merge, deduplicate, live-authorize, and expand neighbors
   const sorted = [...pool.values()].sort((a, b) => b.score - a.score)
+  if (projectInactive(db, thread.projectId)) return { demand, query, expandedTerms, timeFilter, semanticEnabled, ftsEnabled, items: [] }
   const results: RetrievedItem[] = []
   const seenText = new Set<string>()
   const exclude = params.excludeMessageIds ?? new Set<string>()
@@ -503,7 +505,7 @@ export async function runRetrievalPipeline(params: {
     if (results.length >= limit) break
     if (cand.kind === 'message') {
       if (exclude.has(cand.objectId)) continue
-      const auth = liveAuthorizeMessage(db, cand.objectId, currentInstanceId, thread.projectId ?? null, model, includePersonal)
+      const auth = liveAuthorizeMessage(db, cand.objectId, currentInstanceId, thread.projectId ?? null, model, params.taskIds)
       if (!auth.ok || !auth.row) continue
       if (params.excludeBeforeRowid && auth.row.threadId === thread.id && Number(auth.row.sourceRowid) >= params.excludeBeforeRowid) continue
       const text = String(auth.row.text)
@@ -511,7 +513,7 @@ export async function runRetrievalPipeline(params: {
       if (seenText.has(dedupKey)) continue
       seenText.add(dedupKey)
       const neighbors = params.includeNeighbors !== false
-        ? loadNeighbors(db, String(auth.row.threadId), Number(auth.row.sourceRowid), currentInstanceId, thread.projectId ?? null, model, includePersonal)
+        ? loadNeighbors(db, String(auth.row.threadId), Number(auth.row.sourceRowid), currentInstanceId, thread.projectId ?? null, model, params.taskIds)
         : undefined
       results.push({
         id: String(auth.row.id),
@@ -529,7 +531,7 @@ export async function runRetrievalPipeline(params: {
         neighbors
       })
     } else if (cand.kind === 'segment') {
-      const auth = liveAuthorizeSegment(db, cand.objectId, currentInstanceId, thread.projectId ?? null, model, includePersonal)
+      const auth = liveAuthorizeSegment(db, cand.objectId, currentInstanceId, thread.projectId ?? null, model, params.taskIds)
       if (!auth.ok || !auth.row) continue
       const text = `${auth.row.topic}：${auth.row.brief}`
       const dedupKey = 'seg:' + auth.row.segmentId
@@ -554,7 +556,7 @@ export async function runRetrievalPipeline(params: {
       // Live re-authorization after any async embedding/plugin step so forgotten/revoked records never leak.
       const baseRecordId = String(hit.id).split('@v')[0]
       const liveRec = one(db, `
-        SELECT r.id, r.project_id, r.forgotten, r.revision
+        SELECT r.id, r.project_id, r.task_id, r.forgotten, r.revision
         FROM records r JOIN record_revisions v ON v.record_id=r.id AND v.rev=?
         JOIN record_revisions latest ON latest.record_id=r.id AND latest.rev=r.revision
         WHERE r.id=? AND r.forgotten=0 AND (r.project_id IS NULL OR ${sharedRecordSql('r', 'v')})
@@ -565,6 +567,7 @@ export async function runRetrievalPipeline(params: {
             AND coalesce(json_extract(v.snapshot,'$.validUntil'),'9999')>?))
       `, Number(hit.revision ?? 1), baseRecordId, Number(Boolean(hit.historical)), new Date(params.nowMs ?? Date.now()).toISOString())
       if (!liveRec || liveRec.project_id !== (hit.projectId ?? null) ||
+          (liveRec.task_id && params.taskIds && !params.taskIds.includes(liveRec.task_id)) ||
           (!hit.historical && Number(liveRec.revision) !== Number(hit.revision ?? 1))) continue
       const body = String(hit.body ?? '')
       const dedupKey = 'mem:' + hit.id

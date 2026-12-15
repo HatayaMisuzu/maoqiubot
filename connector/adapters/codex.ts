@@ -4,10 +4,12 @@ import {readFileSync} from 'node:fs'
 import {Native} from './base.ts'
 import {agentEnvironment} from '../rpc.ts'
 import type {Input,Run,Adapter} from '../types.ts'
+import {endReportChunk,finishReportChunks,reportChunk} from './reports.ts'
 import type {ModelOption,ModelState,NativeAction,NativeCommandResult,NativeHistory,UsageWindow} from '../../contracts/node.ts'
 
 function inputs(input:Input) {
-  return [{type:'text',text:input.text,text_elements:[]},...input.files.map(f=>f.mime.startsWith('image/')
+  return [{type:'text',text:input.text,text_elements:[]},
+    ...(input.context?[{type:'text',text:input.context,text_elements:[]}]:[]),...input.files.map(f=>f.mime.startsWith('image/')
     ? {type:'localImage',path:f.path}
     : {type:'text',text:'用户附件 '+f.name+' ['+f.id+']\n'+f.path,text_elements:[]})]
 }
@@ -410,6 +412,7 @@ export class Codex extends Native implements Adapter {
           })
         }
       }
+      finishReportChunks(run,p.turn.items)
       if(terminal(p.turn,run.emit,usage)) this.endings.get(run.sessionId)?.finish()
     } else if(msg.method==='thread/tokenUsage/updated' && typeof p.turnId==='string' &&
       (!run.nativeRunId || p.turnId===run.nativeRunId)) {
@@ -456,10 +459,14 @@ export class Codex extends Native implements Adapter {
         effortOptions:this.effortOptions
       })
       run.emit('activity',{text:'本轮原生路由使用 '+p.toModel,fromModel:p.fromModel,toModel:p.toModel,reason:p.reason})
+    } else if(msg.method==='item/agentMessage/delta' && typeof p.itemId==='string' && p.turnId===run.nativeRunId) {
+      reportChunk(run,p.delta,p.itemId)
     } else if(msg.method==='item/completed' || msg.method==='item/started') {
       const i=p.item
-      if(i.type==='agentMessage' && msg.method==='item/completed')
-        run.emit('message',{text:i.text,itemId:i.id})
+      if(i.type==='agentMessage' && msg.method==='item/completed'){
+        const tail=endReportChunk(run,i.id)
+        run.emit('message',{text:i.text||tail||'',itemId:i.id})
+      }
       else if(['commandExecution','fileChange','mcpToolCall','webSearch','dynamicToolCall','imageGeneration'].includes(i.type)){
         const detail=i.command||i.tool||i.query||i.type
         const commandResult=msg.method==='item/completed'&&p.turnId&&p.turnId===run.nativeRunId?completedCommand(i):undefined

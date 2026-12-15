@@ -201,7 +201,7 @@ export function scopedTask(c: Core, id: string) {
 
 export function progress(c: Core, id: string) {
   const task = scopedTask(c, id)
-  const { run, commands, review } = taskView(c.db, task.id)
+  const { run, commands, review, latestReport } = taskView(c.db, task.id)
   const updates = c.db
     .prepare(
       `SELECT id,kind,text,createdAt FROM messages WHERE threadId=? AND role<>'user' AND text<>''
@@ -212,6 +212,7 @@ export function progress(c: Core, id: string) {
   return {
     task: { id: task.id, goal: task.goal, status: task.status, workThreadId: task.workThreadId, instanceId: task.instanceId },
     run,
+    latestReport,
     commands: commands.slice(-12).map(({ id: cmdId, kind, status, detail }: any) => ({ id: cmdId, kind, status, detail })),
     updates,
     review
@@ -340,7 +341,13 @@ export function routineWrite(c: Core, name: string, args: Record<string, unknown
     if (name === 'goal_manage' && ['pause', 'stop'].includes(String(args.action))) return true
     if (highAutonomy && name === 'goal_manage' && ['create', 'update', 'resume'].includes(String(args.action))) {
       if (args.action !== 'update') return true
-      if (args.maintenancePolicy !== undefined || args.budgetConfig !== undefined || args.teamId !== undefined) return false
+      if (
+        args.management !== undefined ||
+        args.maintenancePolicy !== undefined ||
+        args.budgetConfig !== undefined ||
+        args.teamId !== undefined
+      )
+        return false
       if (args.allowedTools === undefined) return true
       const row =
         typeof args.id === 'string'

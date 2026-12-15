@@ -1,5 +1,5 @@
 import type { DB } from './common.ts'
-import { invalidateProjectDerivedContext } from '../context/segments.ts'
+import { invalidateThreadDerivedContext } from '../context/segments.ts'
 
 // The same predicate protects project endpoints, retrieval and new run context.
 export function sharedRecordSql(record='r',version='v'){
@@ -49,11 +49,30 @@ export function resetChatContext(db:DB,projectId:string|null){
   if(!db.prepare("SELECT 1 FROM sqlite_schema WHERE name='thread_context_resets' AND type='table'").get())return
   const hasSubbots=Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='subbots' AND type='table'").get())
   const internalFilter=hasSubbots?"(t.instanceId='main' OR t.instanceId IN (SELECT id FROM subbots))":"t.instanceId='main'"
-  db.prepare(`INSERT INTO thread_context_resets(threadId,throughMessageId)
-    SELECT t.id,(SELECT id FROM messages WHERE threadId=t.id ORDER BY rowid DESC LIMIT 1) FROM threads t
-    WHERE ${internalFilter} AND (? IS NULL OR t.projectId=?) AND EXISTS(SELECT 1 FROM messages WHERE threadId=t.id)
-    ON CONFLICT(threadId) DO UPDATE SET throughMessageId=excluded.throughMessageId,version=version+1`).run(projectId,projectId)
-  db.prepare(`DELETE FROM thread_summaries WHERE threadId IN
-    (SELECT t.id FROM threads t WHERE ${internalFilter} AND (? IS NULL OR t.projectId=?))`).run(projectId,projectId)
-  invalidateProjectDerivedContext(db,projectId)
+  // Personal data can be referenced by a project or a pending model call.
+  // Project results used temporarily in personal chat are never indexed, but
+  // pending tool exchanges must also be invalidated if sharing is withdrawn.
+  const affected=db.prepare(`SELECT t.id FROM threads t WHERE ${internalFilter} AND (
+    t.projectId IS $project OR
+    ($project IS NULL AND (
+      ${hasSubbots?"t.instanceId IN (SELECT id FROM subbots WHERE json_extract(permissionsJson,'$.allowPersonalMemory')=1) OR":''}
+      EXISTS(SELECT 1 FROM messages m WHERE m.threadId=t.id AND m.role='assistant' AND (
+        EXISTS(SELECT 1 FROM json_each(m.data,'$.usedMemories') WHERE json_extract(value,'$.projectId') IS NULL)
+        OR EXISTS(SELECT 1 FROM json_each(m.data,'$.recalledMaterials') WHERE json_extract(value,'$.projectId') IS NULL)))
+      OR EXISTS(SELECT 1 FROM chat_jobs j WHERE j.threadId=t.id AND j.kind='user_turn' AND j.status IN ('working','budget_paused','awaiting_approval'))
+    )) OR
+    (t.projectId IS NULL AND EXISTS(SELECT 1 FROM chat_jobs j JOIN messages m ON m.threadId=j.threadId AND m.kind='tool'
+       AND json_extract(m.data,'$.replyTo')=j.messageId
+       WHERE j.threadId=t.id AND j.status NOT IN ('done','failed','cancelled')
+         AND json_extract(m.data,'$.routedProject')=$project))
+  )`).all({$project:projectId})
+  const reset=db.prepare(`INSERT INTO thread_context_resets(threadId,throughMessageId)
+    SELECT threadId,id FROM messages WHERE threadId=? ORDER BY rowid DESC LIMIT 1
+    ON CONFLICT(threadId) DO UPDATE SET throughMessageId=excluded.throughMessageId,version=version+1`)
+  const clear=db.prepare('DELETE FROM thread_summaries WHERE threadId=?')
+  for (const {id} of affected) {
+    reset.run(id)
+    clear.run(id)
+    invalidateThreadDerivedContext(db,String(id))
+  }
 }

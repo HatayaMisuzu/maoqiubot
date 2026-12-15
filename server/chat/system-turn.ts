@@ -1,3 +1,7 @@
+import { inspectProjectWorkspace } from '../tasks/workspaces.ts'
+import { chooseModelHubRoute, reserveHubRun } from '../workbench/model-hub.ts'
+import { assignmentArgs, managedStage, saveManagement, type Management } from '../goals/management.ts'
+import { assertProjectActive } from '../home/lifecycle.ts'
 import { backgroundReceipts } from './turn-receipts.ts'
 import { createHash } from 'node:crypto'
 import { assertIndependentRoleModel, observeRoleRun, readRole, roleInstructions, roleResourceBinding } from '../workbench/roles.ts'
@@ -592,18 +596,20 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         ? instances.filter(i => subbot.permissions.allowedDelegateIds.includes(i.id))
         : []
     }
+    const tasks = mayShareWork ? db.prepare(`
+      SELECT id, instanceId, goal, status, workThreadId FROM tasks
+      WHERE projectId IS ? AND id IN (SELECT taskId FROM automation_occurrences WHERE scheduleId=? AND taskId IS NOT NULL)
+      ORDER BY rowid DESC LIMIT 20
+    `).all(thread.projectId,schedule.id) : []
+    const taskIds = tasks.map(t => String(t.id))
     const project = thread.projectId && mayShareProject && (!subbot || subbot.permissions.allowHomeRead)
-      ? prepareProjectContext(db, thread.projectId, { query: schedule.instruction })
+      ? prepareProjectContext(db, thread.projectId, { query: schedule.instruction, taskIds })
       : null
     const memory = subbot
       ? recallBotMemories(db, subbot.id, thread.projectId ?? null, schedule.instruction, 12)
       : (thread.projectId
-          ? (mayShareProject ? recallMemory(db, thread.projectId, schedule.instruction) : [])
-          : (maySharePersonal ? recallMemory(db, null, schedule.instruction) : []))
-    const tasks = mayShareWork ? db.prepare(`
-      SELECT id, instanceId, goal, status, workThreadId FROM tasks
-      WHERE originThreadId=? OR (? IS NOT NULL AND projectId=?) ORDER BY rowid DESC LIMIT 20
-    `).all(schedule.originThreadId, thread.projectId, thread.projectId) : []
+          ? (mayShareProject ? recallMemory(db, thread.projectId, schedule.instruction, taskIds) : [])
+          : (maySharePersonal ? recallMemory(db, null, schedule.instruction, taskIds) : []))
 
     const webDestinations = new Set<string>(webSearch?.seedUrls ?? [])
     const webSources = new Map<string, { url: string; title: string; retrievedAt: string; body?: string }>()
@@ -1045,6 +1051,9 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     const executorBotId = String(goal.executorBotId || 'main')
     const subbot = executorBotId !== 'main' ? assertSubbotScopeAllowed(db, executorBotId, thread.projectId ?? null, true) : null
     const subbotRevision = subbot?.revision
+    assertProjectActive(db, goal.projectId)
+    const plan: Management | null = goal.management
+    if (plan && !opts.providerOverride) assertIndependentRoleModel(dir, goal.modelId, goal.projectId)
     const goalSpaceDelivery: SpaceDeliveryAuth | null = goal.maintenancePolicy?.spaceDelivery ?? null
     const goalWebSearch = goal.maintenancePolicy?.webSearch?.enabled ? goal.maintenancePolicy.webSearch : null
     const goalHostPermittedTools = new Set<string>([
@@ -1109,20 +1118,21 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         ? instances.filter(i => subbot.permissions.allowedDelegateIds.includes(i.id))
         : []
     }
+    const linkedTasks = db.prepare(`
+      SELECT t.id, t.instanceId, t.goal, t.status, t.workThreadId,
+        (SELECT r.status FROM runs r WHERE r.taskId=t.id AND r.threadId=t.workThreadId ORDER BY r.rowid DESC LIMIT 1) AS runStatus,
+        (SELECT r.id FROM runs r WHERE r.taskId=t.id AND r.threadId=t.workThreadId ORDER BY r.rowid DESC LIMIT 1) AS runId
+      FROM tasks t WHERE t.projectId IS ? AND json_extract(t.brief,'$.goalId')=? ORDER BY t.rowid DESC LIMIT 20
+    `).all(thread.projectId,goal.id)
+    const taskIds = linkedTasks.map(t => String(t.id))
     const project = thread.projectId && mayShareProject && (!subbot || subbot.permissions.allowHomeRead)
-      ? prepareProjectContext(db, thread.projectId, { query: goal.goalText })
+      ? prepareProjectContext(db, thread.projectId, { query: goal.goalText, taskIds })
       : null
     const memory = subbot
       ? recallBotMemories(db, subbot.id, thread.projectId ?? null, goal.goalText, 12)
       : (thread.projectId
-          ? (mayShareProject ? recallMemory(db, thread.projectId, goal.goalText) : [])
-          : (maySharePersonal ? recallMemory(db, null, goal.goalText) : []))
-    const linkedTasks = db.prepare(`
-      SELECT t.id, t.instanceId, t.goal, t.status, t.workThreadId,
-        (SELECT r.status FROM runs r WHERE r.threadId=t.workThreadId ORDER BY r.rowid DESC LIMIT 1) AS runStatus,
-        (SELECT r.id FROM runs r WHERE r.threadId=t.workThreadId ORDER BY r.rowid DESC LIMIT 1) AS runId
-      FROM tasks t WHERE json_extract(t.brief,'$.goalId')=? ORDER BY t.rowid DESC LIMIT 20
-    `).all(goal.id)
+          ? (mayShareProject ? recallMemory(db, thread.projectId, goal.goalText, taskIds) : [])
+          : (maySharePersonal ? recallMemory(db, null, goal.goalText, taskIds) : []))
     const handoff = latestValidGoalHandoff(db, goal.id)
 
     const goalWebDestinations = new Set<string>(goalWebSearch?.seedUrls ?? [])
@@ -1147,7 +1157,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
     }
     const turnGoalInstruction = subbot
       ? `你是小毛球「${subbot.displayName}」（角色设定：${subbot.rolePrompt}）。${goalInstruction.replace('你是毛球，', '')}`
-      : goalInstruction
+      : goalInstruction + (plan ? ' 本轮为用户单次托管。分工由宿主派发，只在阶段收齐后判断。按当前明确要求及授权、正确性与数据完整性、适用规范、偏好、建议的顺序核对。科研须按约定方法、来源、误差与复现条件核对。对照 management.gaps 和实际证据，达标可提前 propose_complete。仅在约定检查点用 schedule_next 和 nextStep 说明如何改变后续。核心漏项有证据时，用 task_delegate(taskId,goal) 将全部缺口合成仅一次原任务修复，保留已验证成果。无证据、权限不足或重复失败用 block，纯美化不返工。最终说明成果、位置、用法、未验证项及安装生效情况。' : '')
 
     const goalBudget = resolveEffectiveBudget({
       toolSteps: goal.budgetConfig?.maxStepsPerIteration ?? defaultGoalBudget.maxStepsPerIteration,
@@ -1216,6 +1226,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
 
     const recheck = () => {
       recheckTurn(turn)
+      assertProjectActive(db, goal.projectId)
+      if (plan && !opts.providerOverride) assertIndependentRoleModel(dir, goal.modelId, goal.projectId)
+      if (plan && goal.projectId && authoritativeProjectSpecs(db, goal.projectId).versionDigest !== plan.specVersion)
+        fail('托管期间项目规范已修改，请核对', 409)
       if (subbot) {
         const liveSub = one(db, 'SELECT lifecycleState, revision FROM subbots WHERE id=?', subbot.id) as any
         if (!liveSub || liveSub.lifecycleState !== 'active' || Number(liveSub.revision) !== subbotRevision)
@@ -1239,6 +1253,64 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
       }
     }
     turn.recheck = recheck
+
+    // Dispatch a dependency wave and persist all bindings with the wait in the same transaction.
+    // A crash cannot leave an unbound command that the next turn would issue again.
+    const stage = plan ? transaction(db, () => managedStage(db, dir, goal)) : null
+    if (stage) collectedEvidence.push(...stage.evidence)
+    if (plan && stage && (stage.live || stage.ready.length)) {
+      recheck()
+      transaction(db, () => {
+        const limit = Math.min(maxSteps, initialBudgetCheck.remaining.toolSteps ?? maxSteps)
+        if (stage.ready.length > limit) fail('本批分工超过剩余工具预算', 409)
+        for (const assignment of stage.ready) {
+          const need = { projectId:goal.projectId, instanceId:assignment.instanceId || undefined,
+            allowedInstances:new Set<string>(instances.map(i=>i.id)), taskType:assignment.taskType ?? 'code',
+            capabilities:assignment.capabilities, requiredTools:assignment.requiredTools, compareHistory:true }
+          const registered = !assignment.instanceId || one(db, "SELECT 1 FROM model_hub_routes WHERE projectId IS ? AND json_extract(details,'$.instanceId')=?", goal.projectId, assignment.instanceId)
+          const route = registered && opts.plugins?.hasFeature('model-hub') ? chooseModelHubRoute(db,dir,need,clock(),opts.plugins).selected : null
+          if (!route && (registered || assignment.requiredTools?.length || assignment.capabilities?.length))
+            fail('授权范围内暂无匹配能力和预算的工作资源，请核对组合或指定执行者', 409)
+          if (route) assignment.instanceId = route.route.details.instanceId
+          const args = assignmentArgs(goal, assignment)
+          if (goal.projectId) {
+            const ws = inspectProjectWorkspace(db, goal.projectId, assignment.instanceId)
+            if (['missing','unverified'].includes(ws.state) || (assignment.targetVersion && ws.version !== assignment.targetVersion))
+              fail('工作区失联、无法核对或版本不匹配，保留原现场', 409)
+            if (ws.state === 'git') args.goal += '\n派发时版本 ' + ws.version + ' · ' + ws.branch + (ws.dirty ? ' · 有未提交变更，须保留' : '')
+          }
+          const worker = must(db, 'SELECT adapterKey, profileId FROM instances WHERE id=?', assignment.instanceId)
+          if (route) {
+            Object.assign(args,route.params)
+            if (route.route.details.restrictions) args.constraints = [...args.constraints,route.route.details.restrictions]
+          } else if (worker.adapterKey === 'subbot' || worker.adapterKey === 'model-api') {
+            const workModel = worker.adapterKey === 'subbot' ? one(db, "SELECT modelId FROM subbots WHERE id=? AND modelMode='explicit'",assignment.instanceId)?.modelId : worker.profileId
+            assertIndependentRoleModel(dir, workModel, goal.projectId)
+          }
+          const guidance = recallExperiencesForTask(db,{projectId:goal.projectId,query:assignment.objective,
+            includeGlobal:false,limit:3,nowMs:clock()}).filter(e=>e.verified && e.scope!=='global')
+          if (guidance.length) args.goal += '\n适用经验（仅供参考，不增加验收条件）' + JSON.stringify(guidance.map(e=>[e.condition,e.summary]))
+          const call = toolCall(core, 'task_delegate', JSON.stringify(args))
+          if (call.confirm || call.async || !effectiveGoalTools.has('task_delegate')) fail('未获准派发任务', 403)
+          const res = call.execute() as {taskId: string, runId: string, workThreadId: string}
+          if (!res.runId || !res.taskId) fail('派发缺少运行绑定', 409)
+          if (route) reserveHubRun(db,res.runId,route,clock())
+          Object.assign(assignment, {taskId: res.taskId, runId: res.runId, workThreadId: res.workThreadId})
+          steps++
+          message(db, thread.id, 'system', 'tool', '托管派发 · ' + assignment.id, { tool:'task_delegate', ok:true, executed:true,
+            goalId:goal.id, goalRevision:goal.revision, iterationId:iter.id, taskId:res.taskId, runId:res.runId, stage:plan.stage })
+        }
+        saveManagement(db, goal)
+        const first = stage.live?.assignment ?? stage.ready[0]!
+        opts.onGoalOutcome?.(goal.id, iter.id, goal.revision, {
+          action:'wait', summary:'等待本阶段实际运行回执', phase:'stage-' + plan.stage,
+          waitingDependency:{kind:'task', taskId:first.taskId, runId:first.runId, workThreadId:first.workThreadId},
+          taskId:first.taskId, runId:first.runId, evidence:collectedEvidence, modelCallsUsed:0, toolStepsUsed:steps
+        })
+        db.prepare("UPDATE chat_jobs SET status='done' WHERE id=?").run(job.id)
+      })
+      return
+    }
 
     // If handoff exists with a newer contextEpoch, do NOT dump all old raw thread history—load fresh epoch context from handoff + DB!
     const useFreshEpochContext = Boolean(handoff && handoff.contextEpoch > 1)
@@ -1283,6 +1355,10 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           kind: 'goal_turn',
           goalId: goal.id,
           goalRevision: goal.revision,
+          ...(plan && stage ? { management: { endpoint:plan.endpoint, stage:plan.stage, checkpoint:plan.checkpoints[plan.stage],
+            exclusions:plan.exclusions, repair:plan.repair, gaps:stage.gaps,
+            assignments:plan.assignments.filter(a => a.stage === plan.stage), evidence:stage.evidence.slice(-30),
+            originalRequest:goal.sourceMessageId ? one(db, "SELECT id,text FROM messages WHERE threadId=? AND id=? AND role='user'",goal.originThreadId,goal.sourceMessageId) : null } } : {}),
           title: goal.title,
           mode: goal.mode,
           phase: goal.currentPhase,
@@ -1326,7 +1402,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         toolBudget: { used: steps, softLimit: maxSteps, hardLimit: maxSteps, ...(guard.guidance ? { loopGuard: guard } : {}) },
         toolResults, exchanges, project, memory,
         experiences: (thread.projectId ? mayShareProject && (!subbot || subbot.permissions.allowHomeRead) : maySharePersonal)
-          ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, botId: subbot?.id, query: `${goal.title} ${goal.goalText}`, includeGlobal: maySharePersonal, limit: 5 })
+          ? recallExperiencesForTask(db, { projectId: thread.projectId ?? null, botId: subbot?.id, query: `${goal.title} ${goal.goalText}`, version:model?.model, nowMs:clock(), includeGlobal: maySharePersonal, limit: 5 })
           : [],
         explicitMaterials: [], sharedMaterialIds: [], attachments: [], rawAttachments: [],
         tasks: linkedTasks,
@@ -1427,7 +1503,25 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           break
         }
         const toolName = String(decision.tool ?? '')
-        const argsStr = typeof decision.arguments === 'string' ? decision.arguments : JSON.stringify(decision.arguments ?? {})
+        let argsStr = typeof decision.arguments === 'string' ? decision.arguments : JSON.stringify(decision.arguments ?? {})
+        let repairRoute: ReturnType<typeof chooseModelHubRoute>['selected'] = null
+        let repairTarget: Management['assignments'][number] | undefined
+        if (plan && toolName === 'task_control') fail('托管验收不允许绕过分工计划控制任务', 403)
+        if (plan && toolName === 'task_delegate') {
+          const args = JSON.parse(argsStr)
+          repairTarget = plan.assignments.find(a => a.taskId && a.taskId === args.taskId && a.stage === plan.stage)
+          if (!repairTarget || plan.adopted || plan.repair || typeof args.goal !== 'string' || !args.goal.trim())
+            fail('只允许对已核对的原任务集中补缺一次，请保留成果并报告阻塞', 409)
+          const original = one(db,'SELECT routeId,binding FROM model_hub_runs WHERE runId=?',repairTarget.runId!)
+          if (original) {
+            if (!opts.plugins?.hasFeature('model-hub')) fail('原工作资源已停用',409)
+            repairRoute = chooseModelHubRoute(db,dir,{projectId:goal.projectId,instanceId:repairTarget.instanceId,
+              routeId:original.routeId,previousRunId:repairTarget.runId,taskType:repairTarget.taskType ?? 'code',
+              capabilities:repairTarget.capabilities, requiredTools:repairTarget.requiredTools},clock(),opts.plugins).selected
+            if (!repairRoute || repairRoute.binding !== original.binding) fail('原工作组合或额度已变化',409)
+          }
+          argsStr = JSON.stringify(assignmentArgs(goal, repairTarget, args.goal.slice(0, 1800)))
+        }
         recheck()
         steps++
         syncUsage(turn, modelCalls, steps, totalUsage, unknownUsageCalls)
@@ -1467,6 +1561,12 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
           const { res, receiptId } = await backgroundStep(turn, progress, call, toolName, JSON.parse(argsStr), evidence, res => {
             if (toolName === 'task_delegate' && res?.taskId) {
               db.prepare("UPDATE tasks SET brief=json_set(brief,'$.goalId',?) WHERE id=?").run(goal.id, res.taskId)
+              if (plan && repairTarget) {
+                if (repairRoute) reserveHubRun(db,res.runId,repairRoute,clock())
+                plan.repair = repairTarget.id
+                repairTarget.runId = res.runId
+                saveManagement(db, goal)
+              }
             }
             return message(db, thread.id, 'system', 'tool', `${toolName} · 目标推进已执行`, {
               ...evidence, ok: true, executed: true, replayed: false, goalId: goal.id, goalRevision: goal.revision, iterationId: iter.id,
@@ -1543,6 +1643,20 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         continue
       }
 
+      if (plan && stage) {
+        if (['schedule_next','propose_complete'].includes(decision.action) && stage.gaps.length) {
+          decision.action = 'block'
+          decision.text = '仍有未核实的分工：' + stage.gaps.join('；')
+        } else if (decision.action === 'schedule_next' && plan.checkpoints[plan.stage] && decision.nextStep?.trim()) {
+          plan.stage++
+          plan.decision = decision.nextStep.trim().slice(0, 1200)
+          decision.delayMs = 0
+          delete decision.wakeAt
+        } else if (!['block','request_approval','propose_complete'].includes(decision.action)) {
+          decision.action = 'block'
+          decision.text = '未获准增加阶段或重复检查，请核对现有成果。'
+        }
+      }
       // Terminal decision for this iteration
       const action = ['reply', 'wait', 'request_approval', 'propose_complete', 'block', 'schedule_next', 'hibernate'].includes(decision.action)
         ? decision.action : 'schedule_next'
@@ -1627,6 +1741,7 @@ export function systemTurnWorker(db: DatabaseSync, dir: string, opts: {
         ...(progress.blockedDependencies.length ? { blockedDependencies: progress.blockedDependencies } : {}),
         specVersions: specSnapshot?.versions ?? [], specVersionDigest: specSnapshot?.versionDigest ?? null
       }, [], null, subbot ? { sender: { kind: 'subbot', id: subbot.id }, type: 'message' } : undefined)
+      if (plan && outcome.action === 'schedule_next') saveManagement(db, goal)
       opts.onGoalOutcome?.(goal.id, iter.id, goal.revision, outcome)
       db.prepare("UPDATE chat_jobs SET status='done' WHERE id=?").run(job.id)
     })

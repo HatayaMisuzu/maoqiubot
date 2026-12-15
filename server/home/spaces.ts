@@ -1,5 +1,6 @@
 import type { DB, Context, Principal } from './common.ts';
-import { fail, list, now, obj, one, parse, projectAccess, revision, rows, run, str, uid } from './common.ts';
+import { expiredEntry, fail, list, now, obj, one, parse, projectAccess, revision, rows, run, str, uid } from './common.ts';
+import { assertProjectActive } from './lifecycle.ts'
 import { resetChatContext } from './visibility.ts';
 
 type RefKind='source'|'attachment'|'record';
@@ -246,9 +247,18 @@ function collectionFor(db:DB,p:Principal,id:string,allowArchived=false) {
   return {space,c};
 }
 function putEntry(db:DB,p:Principal,space:Space,c:Collection,b:any,h:Hooks,id?:string) {
+  if (!p.owner) assertProjectActive(db,space.projectId);
   const edits=obj(b.values,'values');
-  const sourceKey = b.sourceKey != null && String(b.sourceKey).trim() !== '' ? normalizeSourceKey(b.sourceKey) : null;
   const isUpsert = b.upsert === true;
+  let sourceKey = b.sourceKey != null && String(b.sourceKey).trim() !== '' ? normalizeSourceKey(b.sourceKey) : null;
+  if (isUpsert && c.fields.some(f => f.id === 'claimed') && (edits.channel || edits.period || edits.benefit)) {
+    const base = sourceKey ?? normalizeSourceKey(edits.sourceUrl);
+    if (!base.startsWith('offer:')) {
+      const dimensions = ['channel','benefit','eligibility','period'].map(k => String(edits[k] ?? '').normalize('NFKC').trim().toLowerCase());
+      sourceKey = normalizeSourceKey('offer:' + JSON.stringify([base,...dimensions]));
+    }
+  }
+  if (isUpsert && !sourceKey) fail(400, 'upsert 需要稳定来源键或活动来源链接');
   // Server-side enforcement: non-owner principals (grants, run tokens, background bots) always preserve user-edited fields
   // and can never mark their own edits as user edits.
   const preserveUserFields = !p.owner || b.preserveUserFields === true;
@@ -481,7 +491,9 @@ function visibleSpace(s:Space,h:Hooks) {
 function entriesView(db:DB,space:Space,c:Collection,config:any,h:Hooks,q?:URLSearchParams) {
   validateView(c,config);
   const entries=readEntries(db,c.id),types=entryFields(db,space,c,entries);
-  let items=entries.map(e=>visibleEntry(e,types,h));
+  const at = now();
+  let items=entries.map(e=>({...visibleEntry(e,types,h),expired:expiredEntry(e.values,at)}));
+  if(q?.get('current')==='1') items=items.filter(e=>!e.expired);
   if(config.filter) items=items.filter(e=>e.values[config.filter.fieldId]===config.filter.value);
   let sortSpec = config.sort ? { fieldId: config.sort.fieldId, direction: config.sort.direction ?? 'asc' } : null;
   let limit: number | null = null;

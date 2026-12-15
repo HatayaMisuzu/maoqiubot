@@ -1,9 +1,15 @@
 import { fail, one, required } from '../../db/primitives.ts'
+import { isAbsolute, relative } from 'node:path'
+import { allowedRoot, authorizedFilePath } from '../files.ts'
+import { inspectProjectWorkspace } from '../../tasks/workspaces.ts'
 import { createThread, getThread, taskView } from '../../tasks/index.ts'
 import { listDeliverables } from '../../deliverables/index.ts'
 import { createExplicitHandoff, historyRead, historySearch, shareThread } from '../../sessions.ts'
 import { continueBudget } from '../budget.ts'
-import { chatPolicy, define, home, idPath, rememberHistorySource, workThread, type Tool } from './shared.ts'
+import { chatPolicy, define, effectiveRoots, isSubbot, rememberHistorySource, workThread, type Tool } from './shared.ts'
+import { prepareProjectContext } from '../../home/index.ts'
+import { workFocus } from '../../context/work-focus.ts'
+import { latestValidGoalHandoff } from '../../goals/handoff.ts'
 
 export const historyThreadsTools: Tool[] = [
   define('history_search', '在当前项目或个人范围内搜索小毛球主聊和侧聊历史', { query: 'string', limit: 'integer' }, ['query'], {
@@ -161,8 +167,16 @@ export const historyThreadsTools: Tool[] = [
   ),
   define(
     'project_work_context',
-    '按精确 projectId 找回项目工作现场：绑定工作区、活跃与最近任务/运行、原工作话题、长期维护状态与休眠原因、最近交接、交付物与动态空间引用（禁止按名称猜测绑定，不新建重复会话）。',
-    { projectId: 'string' },
+    '按精确 projectId 和任务、目标、原话题 ID 或主题 query 只读找回运行、有效交接及交付物。续接前用 inspectInstanceId 查指定工作区的分支、版本和变更。仅总览传 overview。多个候选请先确认，禁止自动恢复、重发或猜测最近话题。',
+    {
+      projectId: 'string',
+      taskId: 'string',
+      goalId: 'string',
+      workThreadId: 'string',
+      query: 'string',
+      overview: 'boolean',
+      inspectInstanceId: 'string'
+    },
     [],
     {
       execute: (c, a) => {
@@ -170,25 +184,62 @@ export const historyThreadsTools: Tool[] = [
         if (!pid) fail('请提供精确的 projectId 或在项目主聊中查询工作现场')
         if (c.thread.projectId && c.thread.projectId !== pid) fail('当前话题仅可读取所属项目的工作现场', 403)
         if (c.model && !c.model.shareProject) fail('当前模型未获准读取项目资料', 403)
-        const proj = one(c.db, 'SELECT id, name, space_id, binding, created_at FROM projects WHERE id=?', pid)
+        if (!c.thread.projectId && c.actor !== 'user') fail('后台任务只能读取绑定项目', 403)
+        if (isSubbot(c) && !c.principal?.subbotPermissions?.allowHomeRead) fail('小毛球未获准读取项目资料', 403)
+        const proj = one(
+          c.db,
+          "SELECT id, name, space_id, COALESCE(json_extract(lifecycle,'$.state'),'active') AS state FROM projects WHERE id=?",
+          pid
+        )
         if (!proj) fail('指定项目不存在', 404)
+        const focus = workFocus(c.db, { ...c.thread, projectId: pid }, { ...a, lookup: true })
+        const summary = { projectId: proj.id, projectName: proj.name, spaceId: proj.space_id, state: proj.state }
+        if (focus.needsSelection) return { ...summary, candidates: focus.candidates, needsSelection: true, workThreadId: null }
+        const overview = a.overview === true && !a.taskId && !a.goalId && !a.workThreadId
+        const work = focus.workThreadId
+          ? one(c.db, 'SELECT state,nativeInvalid,nativeReleased FROM threads WHERE id=? AND projectId=?', focus.workThreadId, pid)
+          : null
+        const resumable = work?.state === 'active' && !work.nativeInvalid && !work.nativeReleased && proj.state === 'active'
         const workspaces = c.db
           .prepare(
             `
-          SELECT pw.instanceId, i.workspaceRef, pw.allowAgentAccess, pw.agentPermission, i.name, i.adapterKey, i.online
+          SELECT pw.instanceId, i.nodeId, i.workspaceRef, pw.allowAgentAccess, pw.agentPermission, i.name, i.adapterKey, i.online
           FROM project_workspaces pw LEFT JOIN instances i ON i.id=pw.instanceId
           WHERE pw.projectId=?
         `
           )
           .all(pid)
+          .map(({ workspaceRef, ...item }) => {
+            const inspect = a.inspectInstanceId === item.instanceId
+            const readable =
+              item.nodeId === 'local' &&
+              c.model?.shareAttachments !== false &&
+              typeof workspaceRef === 'string' &&
+              isAbsolute(workspaceRef) &&
+              effectiveRoots(c, 'read').some(raw => {
+                try {
+                  const root = allowedRoot(raw, c.dir)
+                  return relative(workspaceRef, authorizedFilePath(root, relative(root, workspaceRef))) === ''
+                } catch {
+                  return false
+                }
+              })
+            return {
+              ...item,
+              ...(readable ? { workspaceRef } : {}),
+              ...(inspect
+                ? { inspection: readable ? inspectProjectWorkspace(c.db, pid, String(item.instanceId)) : { state: 'unverified' } }
+                : {})
+            }
+          })
         const recentTasks = c.db
           .prepare(
             `
           SELECT id, instanceId, goal, status, workThreadId, createdAt
-          FROM tasks WHERE projectId=? ORDER BY rowid DESC LIMIT 12
+          FROM tasks WHERE projectId=? AND id IN (SELECT value FROM json_each(?)) ORDER BY rowid DESC LIMIT 12
         `
           )
-          .all(pid)
+          .all(pid, JSON.stringify(focus.taskIds))
           .map((t: any) => {
             const view = taskView(c.db, String(t.id))
             return {
@@ -206,14 +257,27 @@ export const historyThreadsTools: Tool[] = [
           .prepare(
             `
           SELECT id, title, mode, status, currentPhase, iterationCount, workThreadId, nextWakeAt, pauseReason, lastProgress, maintenancePolicy, updatedAt
-          FROM goals WHERE projectId=? ORDER BY updatedAt DESC LIMIT 10
+          FROM goals WHERE projectId=? AND id IN (SELECT value FROM json_each(?)) ORDER BY updatedAt DESC LIMIT 10
         `
           )
-          .all(pid)
+          .all(pid, JSON.stringify(focus.goalIds))
           .map((g: any) => {
             const mp = g.maintenancePolicy ? JSON.parse(String(g.maintenancePolicy)) : null
+            const h = overview ? null : latestValidGoalHandoff(c.db, g.id)
             return {
               id: g.id,
+              ...(h
+                ? {
+                    handoff: {
+                      id: h.id,
+                      phase: h.phase,
+                      verified: h.verifiedAchievements.slice(0, 3),
+                      claims: h.unverifiedClaims.slice(0, 2),
+                      blockers: h.blockers,
+                      nextStep: h.nextStep
+                    }
+                  }
+                : {}),
               title: g.title,
               mode: g.mode,
               status: g.status,
@@ -232,10 +296,10 @@ export const historyThreadsTools: Tool[] = [
           .prepare(
             `
           SELECT id, name, state, triggerKind, nextRunAt, lastRunAt, lastOutcome, lastError, workThreadId, authScope
-          FROM automation_schedules WHERE projectId=? AND state<>'cancelled' ORDER BY updatedAt DESC LIMIT 10
+          FROM automation_schedules WHERE projectId=? AND state<>'cancelled' AND id IN (SELECT value FROM json_each(?)) ORDER BY updatedAt DESC LIMIT 10
         `
           )
-          .all(pid)
+          .all(pid, JSON.stringify(focus.scheduleIds))
           .map((s: any) => {
             const scope = s.authScope ? JSON.parse(String(s.authScope)) : {}
             return {
@@ -251,8 +315,14 @@ export const historyThreadsTools: Tool[] = [
               hasSpaceDelivery: Boolean(scope?.spaceDelivery)
             }
           })
-        const brief = home(c, 'GET', '/projects/' + idPath(pid) + '/brief', {}, {}, c.actor === 'user')
-        const deliverables = listDeliverables(c.db, { projectId: pid, hasProjectFilter: true, limit: 10 }).map((d: any) => ({
+        const brief = prepareProjectContext(c.db, pid, { taskIds: overview ? undefined : focus.taskIds, maxHandoffs: 6 })
+        const deliverables = (
+          overview
+            ? listDeliverables(c.db, { projectId: pid, hasProjectFilter: true, limit: 10 })
+            : focus.taskIds
+                .flatMap(taskId => listDeliverables(c.db, { projectId: pid, hasProjectFilter: true, taskId, limit: 5 }))
+                .slice(0, 10)
+        ).map((d: any) => ({
           id: d.id,
           title: d.title,
           format: d.format,
@@ -260,18 +330,26 @@ export const historyThreadsTools: Tool[] = [
           verified: d.verified
         }))
         return {
-          projectId: proj.id,
-          projectName: proj.name,
-          spaceId: proj.space_id,
+          ...summary,
           workspaces,
           tasks: recentTasks,
           goals,
           schedules,
-          handoffs: (brief?.handoffs ?? [])
-            .slice(0, 6)
-            .map((h: any) => ({ id: h.id, author: h.author, body: String(h.body).slice(0, 300), createdAt: h.createdAt })),
+          handoffs: (brief?.handoffs ?? []).slice(0, 6).map((h: any) => ({
+            id: h.id,
+            taskId: h.taskId,
+            author: h.author,
+            body: String(h.body).slice(0, 300),
+            createdAt: h.createdAt
+          })),
           deliverables,
-          workThreadId: recentTasks[0]?.workThreadId ?? goals[0]?.workThreadId ?? schedules[0]?.workThreadId ?? null
+          workThreadId: resumable ? focus.workThreadId : null,
+          ...(focus.workThreadId && !resumable
+            ? {
+                originalWorkThreadId: focus.workThreadId,
+                recovery: '原话题不可直接续接，先核对授权、工作区、已完成操作与未知回执，禁止重放'
+              }
+            : {})
         }
       }
     }

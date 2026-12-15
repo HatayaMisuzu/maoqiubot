@@ -10,10 +10,10 @@ import { hash,secret } from './auth.ts'
 import { persona, savePersona } from '../chat/persona.ts'
 import { modelSettings, updateModelSettings } from '../chat/model-settings.ts'
 import { chatPolicy, migrateLegacyChatPolicy, rollbackLegacyChatPolicy, saveChatPolicy } from '../chat/policy.ts'
-import { stopScopeWork } from '../tasks/stop-scope.ts'
+import { resumeProject, stopScopeWork } from '../tasks/stop-scope.ts'
 import { pendingChat, resolveOperation } from '../chat/approval.ts'
 import { budgetOverride, continueBudget } from '../chat/budget.ts'
-import { projectWorkspaces } from '../tasks/workspaces.ts'
+import { inspectProjectWorkspace, projectWorkspaces } from '../tasks/workspaces.ts'
 import { dailyAction, listDaily } from '../chat/daily.ts'
 import { memoryCandidates, reviewMemory } from '../chat/memory.ts'
 import { listThreads, mainThread, threadLifecycle, threadImpact, shareThread, createExplicitHandoff, exportThread } from '../sessions.ts'
@@ -23,7 +23,7 @@ import { contextStatus } from '../context/compaction.ts'
 import { dreamingStatus } from '../context/dreaming.ts'
 import { cancelSchedule, createSchedule, deleteSchedule, getSchedule, listOccurrences, listSchedules, listUnifiedAutomations, pauseSchedule, resumeSchedule, updateSchedule } from '../automation/index.ts'
 import { listConditionCheckers } from '../automation/checkers.ts'
-import { createGoal, deleteGoal, getGoal, listGoals, pauseGoal, resumeGoal, stopGoal, updateGoal } from '../goals/index.ts'
+import { createGoal, releaseGoal, deleteGoal, getGoal, listGoals, pauseGoal, resumeGoal, stopGoal, updateGoal } from '../goals/index.ts'
 import { listGoalHandoffs } from '../goals/handoff.ts'
 import {
   concludeLowRiskTrial, createOptimizationProposal, diagnoseWorkbench,
@@ -73,8 +73,19 @@ export function route(db:DatabaseSync,ctx:any){
     return reportCommunication(db,dataDir,key,principal.projects[0],b)
   }
   if(principal.communicationOnly)fail('此运行令牌仅允许提交本任务通信',403)
+  if(area==='projects'&&key&&sub==='lifecycle'&&method==='POST'){
+    if(!principal.owner||!localRequest)fail('项目暂停、封存和恢复限本机所有者',403)
+    if(b.action==='resume')return resumeProject(db,dataDir,key,{plugins,nowMs,pausedAt:b.pausedAt,reviewedOccurrences:b.reviewedOccurrences})
+    if(!['pause','archive'].includes(b.action))fail('无效的项目操作')
+    const input={projectId:key,mode:b.action,reason:b.reason}
+    return ctx.stopScopedWork ? ctx.stopScopedWork(input) : stopScopeWork(db,dataDir,input)
+  }
   if(area==='projects'&&key&&sub==='workspaces'){
     if(!principal.owner)fail('仅所有者可配置执行工作区',403)
+    if(method==='GET'&&tail){
+      if(!localRequest)fail('工作区核对限本机所有者',403)
+      return inspectProjectWorkspace(db,key,tail)
+    }
     if(['GET','POST','DELETE'].includes(method))return projectWorkspaces(db,key,method,b)
   }
   if(area==='projects'&&key&&sub==='specs'){
@@ -270,6 +281,7 @@ export function route(db:DatabaseSync,ctx:any){
       if(!sub&&method==='GET')return getGoal(db,key)
       if(!sub&&method==='PATCH')return updateGoal(db,key,b,{nowMs})
       if(!sub&&method==='DELETE')return deleteGoal(db,key,b.confirm===true||query.get('confirm')==='1')
+      if(sub==='release'&&method==='POST')return releaseGoal(db,key,b.expectedRevision)
       if(sub==='pause'&&method==='POST')return pauseGoal(db,key,b.expectedRevision,b.reason)
       if(sub==='resume'&&method==='POST')return resumeGoal(db,key,b.expectedRevision,nowMs,{dir:dataDir,plugins})
       if(sub==='stop'&&method==='POST')return stopGoal(db,key,b.expectedRevision,b.reason)

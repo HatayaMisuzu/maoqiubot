@@ -2,6 +2,7 @@ import {readFileSync} from 'node:fs'
 import {pathToFileURL} from 'node:url'
 import {relative} from 'node:path'
 import {Native} from './base.ts'
+import {endReportChunk,reportChunk} from './reports.ts'
 import type {Run,Input,Adapter} from '../types.ts'
 import type {ModelOption,ModelState,NativeAction,NativeSession} from '../../contracts/node.ts'
 
@@ -100,6 +101,7 @@ export class Acp extends Native implements Adapter {
     }
   }
   flush(run:Run) {
+    endReportChunk(run)
     const text=this.messages.get(run.command.runId)
     if(text) run.emit('message',{text})
     this.messages.delete(run.command.runId)
@@ -252,6 +254,7 @@ export class Acp extends Native implements Adapter {
         return
       }
       const prompt:any[]=[{type:'text',text:input.text}]
+      if(input.context)prompt.push({type:'text',text:input.context})
       for(const file of input.files) {
         if(this.images && file.mime.startsWith('image/'))
           prompt.push({type:'image',mimeType:file.mime,data:readFileSync(file.path).toString('base64')})
@@ -313,6 +316,7 @@ export class Acp extends Native implements Adapter {
       const u=p.update
       if(u.sessionUpdate==='agent_message_chunk' && u.content?.type==='text') {
         this.confirm(run)
+        reportChunk(run,u.content.text)
         this.messages.set(run.command.runId,(this.messages.get(run.command.runId)||'')+u.content.text)
       } else if(['tool_call','tool_call_update'].includes(u.sessionUpdate)) {
         this.confirm(run)

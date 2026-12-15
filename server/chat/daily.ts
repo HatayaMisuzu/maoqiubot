@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { changed,fail,id,must,required,transaction } from '../db/primitives.ts'
 import { message } from '../tasks/index.ts'
+import { assertProjectActive } from '../home/lifecycle.ts'
 
 type Fraction={n:bigint;d:bigint}
 function fraction(n:bigint,d:bigint):Fraction{
@@ -62,6 +63,7 @@ export function dailyAction(db:DatabaseSync,thread:any,b:any){
   if(previous&&b.expectedRevision!==previous.revision)fail('事项已变化，请读取当前版本后重试',409)
   const kind=previous?.kind??b.kind
   if(!['todo','reminder'].includes(kind))fail('请选择事项或提醒')
+  if(kind==='reminder'&&['create','update'].includes(b.action))assertProjectActive(db,thread.projectId)
   const key=previous?.id??id()
   const body=required(b.body??previous?.body,'事项内容')
   if(body.length>600)fail('事项内容最多 600 个字符')
@@ -86,7 +88,8 @@ export function dailyAction(db:DatabaseSync,thread:any,b:any){
   return must(db,'SELECT * FROM daily_items WHERE id=?',key)
 }
 export function dueReminders(db:DatabaseSync,notify?:(text:string)=>void){
-  const due=db.prepare("SELECT * FROM daily_items WHERE kind='reminder' AND state='open' AND dueAt<=? ORDER BY dueAt LIMIT 20")
+  const due=db.prepare(`SELECT * FROM daily_items WHERE kind='reminder' AND state='open' AND dueAt<=?
+    AND NOT EXISTS(SELECT 1 FROM projects WHERE id=daily_items.projectId AND lifecycle IS NOT NULL) ORDER BY dueAt LIMIT 20`)
     .all(new Date().toISOString())
   if(!due.length)return
   transaction(db,()=>{

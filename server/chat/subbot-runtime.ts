@@ -1,3 +1,4 @@
+import { assertProjectActive, projectInactive } from '../home/lifecycle.ts'
 import { executeTurnTool, toolFailure, turnUsage, uncertainTurnError, waitForTurnOperation } from './turn-operation.ts'
 import { chatReplay, receiptRevision, recoverInFlight } from './turn-receipts.ts'
 import { createHash } from 'node:crypto'
@@ -30,6 +31,7 @@ import { contextReset } from './context-boundary.ts'
 import { effectiveDataSharing, subbotPrincipal, type InitiatorKind, type InstructionOrigin } from './principal.ts'
 import type { PluginHost } from '../plugins/host.ts'
 import { buildContext, recordReportedUsage } from '../context/builder.ts'
+import { withDependencies } from '../context/work-focus.ts'
 import { isContextLengthError, normalizeUsage, specBudgetChars, type NormalizedUsage } from '../context/budget.ts'
 import { contextSettings } from '../context/settings.ts'
 import { agedSubbotWork, claimSubbotExecution, describeBudgetSource, formatBudgetSummary, MAX_TOOL_HARD_LIMIT, resolveEffectiveBudget } from './subbot-execution.ts'
@@ -182,6 +184,7 @@ export function subbotWorker(
   function wakeSubbotByMessage(recipientSubbotId: string, msg: any) {
     if (closed) return false
     try {
+      if (projectInactive(db, msg.projectId)) return
       const sub = assertSubbotScopeAllowed(db, recipientSubbotId, msg.projectId ?? null, true)
       let targetThread: any = null
       let taskId: string | null = null
@@ -303,6 +306,7 @@ export function subbotWorker(
     await opts.plugins?.ready
     abort.signal.throwIfAborted()
 
+    assertProjectActive(db, thread.projectId)
     const subbot = assertSubbotScopeAllowed(db, subbotId, thread.projectId ?? null, true)
     const managed = managedWorkThread(db, thread.id)
     if (managed && (!runId || !assertHubRun(db, dir, runId, opts.plugins)))
@@ -422,6 +426,7 @@ export function subbotWorker(
       if (performance.now() >= deadline) abort.abort(Object.assign(new Error('小毛球单轮执行超出时长上限'), { status: 408 }))
       abort.signal.throwIfAborted()
       if (!db.isOpen || closed) fail('工作台已关闭', 409)
+      assertProjectActive(db, thread.projectId)
       const liveSub = one(db, 'SELECT lifecycleState, revision, modelMode, modelId, projectIdsJson, personalScope FROM subbots WHERE id=?', subbotId) as any
       if (!liveSub || liveSub.lifecycleState !== 'active' || Number(liveSub.revision) !== subbotRevision) {
         fail(accessChanged, 409)
@@ -446,7 +451,8 @@ export function subbotWorker(
     registerCheck(check)
 
     const project = thread.projectId && mayShareProject && subbot.permissions.allowHomeRead
-      ? prepareProjectContext(db, String(thread.projectId), { query: String(current.text ?? '') })
+      ? prepareProjectContext(db, String(thread.projectId), { query: String(current.text ?? ''),
+          taskIds: withDependencies(db, thread.projectId, [taskId ?? thread.taskId].filter(Boolean)) })
       : null
     const { attachmentIds, materials } = mayShareAttachments
       ? validateChatMaterials(db, dir, current, thread.projectId ?? null) : { attachmentIds: [], materials: [] }
@@ -461,7 +467,7 @@ export function subbotWorker(
     }))
     const personalLongTerm = subbot.permissions.allowPersonalMemory && maySharePersonal && policy.memory &&
       (!thread.projectId || policy.personalInProject)
-      ? recallMemory(db, null, String(current.text ?? ''))
+      ? recallMemory(db, null, String(current.text ?? ''), []).filter(m=>!thread.projectId || m.type==='preference')
       : []
 
     // Allowed delegate bots (only when subbot has allowDelegate)
@@ -1086,7 +1092,7 @@ export function subbotWorker(
     let submitted = false
     try {
       const payload = JSON.parse(String(cmd.payload || '{}'))
-      if (payload.coordination && payload.communication?.type === 'task_continue') {
+      if (payload.communication?.managed || payload.coordination && payload.communication?.type === 'task_continue') {
         checkQueuedInput(db, dir, { ...cmd, projectId: thread.projectId }, payload)
       }
       const currentMsgId = payload.communication?.messageId

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { fail,must,one,transaction,unpack } from '../db/primitives.ts'
 import { prepareProjectContext } from '../home/index.ts'
+import { projectInactive } from '../home/lifecycle.ts'
 import { continueCoordinatedSubbot,delegate,getTask,getThread,latestRun,message,sendInput } from '../tasks/index.ts'
 import { canPreauthorizeFactCoordination,getSubbot,isSubbotId } from '../subbots/index.ts'
 import { sendBotMessage } from '../subbots/teams.ts'
@@ -80,7 +81,8 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
       const finish=(status:string)=>db.prepare("UPDATE chat_jobs SET status=? WHERE id=? AND status='working'").run(status,job.id)
       const teamActive=()=>!task.teamId||Boolean(one(db,"SELECT 1 FROM bot_teams WHERE id=? AND status='active'",task.teamId))
       const preauthorized=()=>!scope?.preauthorizedFactCoordination||canPreauthorizeFactCoordination(db,dir,task.projectId,task.instanceId)
-      if(scope?.paused||!scope||scope.mode==='off'||['cancelled','cancelling','uncertain'].includes(run.status)||!teamActive()||!preauthorized()){
+      if(task.brief.managed||projectInactive(db,task.projectId)||['progress','notice','checkpoint'].includes(type)||
+        scope?.paused||!scope||scope.mode==='off'||['cancelled','cancelling','uncertain'].includes(run.status)||!teamActive()||!preauthorized()){
         finish('cancelled');return
       }
       const policy=chatPolicy(dir),version=contextVersion(db,job.threadId),pluginRevision=plugins.revision
@@ -99,7 +101,7 @@ export function coordinationWorker(db:DatabaseSync,dir:string,plugins:PluginHost
         abort.signal.throwIfAborted()
         if(!db.isOpen||one(db,'SELECT status FROM chat_jobs WHERE id=?',job.id)?.status!=='working')fail('协调已取消',409)
         const live=getTask(db,task.id),state=one(db,'SELECT status FROM runs WHERE id=?',runId)?.status
-        if(live.brief.coordination?.revision!==scope.revision||live.brief.coordination?.paused||!teamActive()||!preauthorized()||
+        if(live.brief.managed||projectInactive(db,live.projectId)||live.brief.coordination?.revision!==scope.revision||live.brief.coordination?.paused||!teamActive()||!preauthorized()||
           ['cancelled','cancelling','uncertain'].includes(state)||contextVersion(db,job.threadId)!==version||
           plugins.revision!==pluginRevision||JSON.stringify(chatPolicy(dir))!==JSON.stringify(policy)||
           sub&&getSubbot(db,dir,sub.id,plugins).revision!==sub.revision)

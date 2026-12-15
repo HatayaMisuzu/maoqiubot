@@ -57,6 +57,8 @@ function showSource(source) {
   links.append(btn('调整分享范围', () => editSharing(source, 'sources', showSource, () => showSource(source)), 'ghost btn-xs'));
   display(source.title || '原件',
     el('small', '', [source.author, source.platform, at(source.createdAt)].filter(Boolean).join(' · ')),
+    source.localRef ? el('p', 'muted', '外部引用 · ' + source.localRef.path + '（未验证原件是否仍可访问）') : null,
+    source.attachmentIds?.length ? el('small', 'muted', '已保存附件副本，下载时可核对可读性。') : null,
     el('p', 'text', source.text || ''),
     links
   );
@@ -121,10 +123,12 @@ export const home = actions => {
   function createProject() {
     form('建立项目', [
       { key: 'name', label: '项目名称', required: true },
+      { key: 'aliases', label: '别名（可选，用逗号分隔）' },
       { key: 'binding', label: '资料目录备注（可选）' },
       { key: 'templateSpaceId', label: '复用空间布局', options: [{ id: '', name: '默认布局' }, ...state.projects.map(p => ({ id: p.spaceId, name: p.name }))] }
     ], '创建', async d => {
-      const p = await api('/projects', { name: d.name, binding: d.binding || undefined, templateSpaceId: d.templateSpaceId || undefined });
+      const aliases = String(d.aliases || '').split(/[,，]/).map(v => v.trim()).filter(Boolean);
+      const p = await api('/projects', { name: d.name, aliases, binding: d.binding || undefined, templateSpaceId: d.templateSpaceId || undefined });
       await actions.load();
       await actions.openHome(p.id);
     });
@@ -503,7 +507,10 @@ export const home = actions => {
             ? (await upload(val, state.project === 'personal' ? null : state.project)).id
             : val;
       }
-      if (!Object.keys(values).length) throw new Error('请至少填写一项内容。');
+      if (entry) for (const key of Object.keys(values)) {
+        if (values[key] === entry.values[key]) delete values[key];
+      }
+      if (!Object.keys(values).length) throw new Error('请至少填写或更改一项内容。');
       if (entry) await api(path + '/' + url(entry.id), { values, expectedRevision: entry.revision, recordUserEdits: true }, 'PATCH');
       else await api(path, { values, recordUserEdits: true });
       await actions.refresh();
@@ -526,6 +533,7 @@ export const home = actions => {
 
   function entriesTable(c, entries, view, route, emptyReason = '还没有条目。') {
     const favoriteField = c.fields.find(f => f.id === 'favorite');
+    const claimedField = c.fields.find(f => f.id === 'claimed');
     const hiddenField = c.fields.find(f => f.id === 'hidden');
     const isYes = v => ['是', 'true', '1', '已收藏', '已隐藏', '忽略', 'hidden'].includes(String(v ?? '').toLowerCase());
     const toggleValues = field => {
@@ -558,6 +566,7 @@ export const home = actions => {
     };
     const originLabel = e => {
       const parts = [];
+      if (e.expired) parts.push('已失效');
       if (e.userEditedFields?.length) parts.push('用户保留：' + e.userEditedFields.join('、'));
       if (e.updatedOrigin === 'schedule' || e.updatedOrigin === 'goal' || e.updatedOrigin === 'background') parts.push('后台维护更新');
       else if (e.updatedOrigin === 'user') parts.push('用户修改');
@@ -590,6 +599,10 @@ export const home = actions => {
     if (!entries.length) return empty(emptyReason);
     const rowOps = e => {
       const ops = [btn('编辑', () => entryForm(c, route, e), 'ghost btn-xs')];
+      if (claimedField) {
+        const claimed = isYes(e.values.claimed);
+        ops.push(btn(claimed ? '撤销领取标记' : '标记已领取', () => toggleField(e, claimedField, claimed ? '否' : '是'), 'ghost btn-xs'));
+      }
       if (favoriteField) {
         const [yesV, noV] = toggleValues(favoriteField);
         const fav = isYes(e.values.favorite);
@@ -648,14 +661,23 @@ export const home = actions => {
         ...(brief?.openItems || []).map(body => ({ type: 'todo', body })),
         ...(brief?.pendingVerification || []).map(r => ({ type: '待核验', body: r.criteria.join('、') }))
       ];
-      sectionEl.append(...(rs.length ? rs.map(r => recordRow(r, null, null, r.id ? [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')] : [], openRecord)) : [empty('尚未记录要求。')]));
+      sectionEl.append(...rs.map(r => recordRow(r, null, null, r.id ? [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')] : [], openRecord)));
       if (brief?.verified?.length) sectionEl.append(el('h4', '', '已验证'), ...brief.verified.map(r => recordRow(r)));
       if (brief?.claimedVerification?.length) sectionEl.append(el('h4', '', '提交方自报 · 待核验'), ...brief.claimedVerification.map(r => recordRow(r)));
       if (brief?.nextSteps?.length) sectionEl.append(el('h4', '', '下一步'), ...brief.nextSteps.map(r => recordRow(r)));
+      if (sectionEl.childElementCount === 1 && !block.actions?.length) return null;
     }
 
     if (block.type === 'timeline') {
-      const visibleTimeline = timeline.slice(0, 40);
+      const latest = new Set();
+      const visibleTimeline = timeline.filter(r => {
+        if (r.lifecycleState && r.lifecycleState !== 'current') return false;
+        if (r.type !== 'progress' || !r.taskId) return true;
+        if (latest.has(r.taskId)) return false;
+        latest.add(r.taskId);
+        return true;
+      }).slice(0, 40);
+      if (!visibleTimeline.length && !block.actions?.length) return null;
       sectionEl.append(...(visibleTimeline.length ? visibleTimeline.map(r => r.type === 'handoff'
         ? recordRow(r, () => newRecord(space.projectId, null, r), () => startHandoff(space.projectId, r), [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')], openRecord)
         : recordRow(r, null, null, [btn('查看记录', () => openRecord(r.id), 'ghost btn-xs')], openRecord)
@@ -823,6 +845,7 @@ export const home = actions => {
       const route = '/collections/' + url(c.id) + '/entries';
       const data = await api(route + '?blockId=' + url(block.id));
       const rawItems = items(data);
+      if (!rawItems.length && !block.actions?.length && (config.filter || (c.name === '资料' && block.title === '资料'))) return null;
       const emptyReason = dynamicMeta?.emptyReason || '还没有条目。';
       const toolbar = el('div', 'actions', btn('添加条目', () => entryForm(c, route), 'secondary btn-xs', 'plus'));
       sectionEl.append(toolbar);
@@ -842,6 +865,8 @@ export const home = actions => {
           : '';
         const renderFiltered = () => {
           let list = rawItems.filter(e => {
+            if (e.expired && ['active', 'today'].includes(filterState.tab)) return false;
+            if (filterState.tab === 'expired' && !e.expired) return false;
             if (hasHidden && filterState.tab === 'active' && isYes(e.values.hidden)) return false;
             if (filterState.tab === 'today' && ((hasHidden && isYes(e.values.hidden)) || (latestDate && e.values.issueDate !== latestDate))) return false;
             if (filterState.tab === 'favorite' && !isYes(e.values.favorite)) return false;
@@ -875,7 +900,8 @@ export const home = actions => {
           }
         };
         const tabs = [
-          ['active', '可见全部'],
+          ['active', '当前有效'],
+          ...(rawItems.some(e => e.expired) ? [['expired', '已失效']] : []),
           ...(hasIssueDate ? [['today', latestDate ? '本期 (' + latestDate + ')' : '今日']] : []),
           ...(hasFavorite ? [['favorite', '收藏']] : []),
           ...(hasHidden ? [['hidden', '已忽略']] : [])
@@ -973,11 +999,46 @@ export const home = actions => {
         btn('检索资料', () => search(null), 'secondary', 'search'),
         btn('建立项目', createProject, 'primary', 'plus')
       );
-      const rows = state.projects.map(p => {
+      const projectRow = p => {
         const row = btn('', () => actions.openHome(p.id), 'project-link');
-        row.append(el('span', 'folder-tile', icon('folder')), el('strong', '', p.name), icon('chevron'));
+        const name = el('strong', '', p.name);
+        if (p.state === 'paused') name.append(' · 已暂停');
+        if (duplicateNames.has(p.name)) name.append(el('small', 'muted', ' · ' + p.id.slice(0, 8)));
+        row.append(el('span', 'folder-tile', icon('folder')), name, icon('chevron'));
         return row;
-      });
+      };
+      const names = new Set(), duplicateNames = new Set();
+      for (const p of state.projects) {
+        if (names.has(p.name)) duplicateNames.add(p.name);
+        names.add(p.name);
+      }
+      const searchProjects = el('input', 'collection-search');
+      searchProjects.type = 'search';
+      // A late project change notification can refresh the directory during a search.
+      const previousSearch = $('content').querySelector('.directory input[type="search"]');
+      if (previousSearch instanceof HTMLInputElement) searchProjects.value = previousSearch.value;
+      searchProjects.placeholder = '查找名称、别名或项目 ID';
+      searchProjects.setAttribute('aria-label', '查找项目');
+      const directory = el('div');
+      const renderProjects = () => {
+        const query = searchProjects.value.trim().toLowerCase();
+        const matches = state.projects.filter(p => [p.id, p.name, ...(p.aliases || [])].some(v => String(v).toLowerCase().includes(query)));
+        const visible = matches.filter(p => p.state !== 'archived');
+        const archived = matches.filter(p => p.state === 'archived');
+        const group = (title, list) => {
+          const body = el('div', 'project-list');
+          const fold = el('details', '', el('summary', '', title + '（' + list.length + '）'), body);
+          fold.ontoggle = () => { if (fold.open && !body.childElementCount) body.append(...list.map(projectRow)); };
+          fold.open = Boolean(query);
+          return fold;
+        };
+        directory.replaceChildren(el('div', 'project-list', ...visible.slice(0, 12).map(projectRow)));
+        if (visible.length > 12) directory.append(group('更多项目', visible.slice(12)));
+        if (archived.length) directory.append(group('已封存项目', archived));
+        if (!matches.length) directory.append(empty(query ? '没有匹配的项目。' : '建立第一个项目后，可以在这里保存资料和交接。'));
+      };
+      searchProjects.oninput = renderProjects;
+      renderProjects();
       $('content').replaceChildren(el('div', 'page directory',
         el('div', 'personal-shelf',
           el('div', '', el('h2', '', '个人空间'), el('p', 'muted', '收藏原件，整理跨项目个人资料与记忆。')),
@@ -987,7 +1048,7 @@ export const home = actions => {
           )
         ),
         el('h2', '', '项目目录'),
-        el('div', 'project-list', ...(rows.length ? rows : [empty('建立第一个项目后，可以在这里保存资料和交接。')]))
+        searchProjects, directory
       ));
       return;
     }
@@ -1020,6 +1081,26 @@ export const home = actions => {
             : '当前暂无条目，最近运行：' + at(primarySchedule.lastRunAt)
     } : null;
     const page = space.structure.pages.find(p => p.id === state.page) || space.structure.pages[0];
+    const paused = !personal && ['archived', 'paused'].includes(brief?.project?.state);
+    const archived = paused && brief.project.state === 'archived';
+    const pending = paused && brief.project.pending?.length;
+    const reviewOnly = pending && brief.project.pending.every(p => p.kind === 'occurrence' && p.status === 'uncertain');
+    const changeState = async action => {
+      const label = { archive: '封存项目', pause: '暂停项目', resume: '重新启动项目' }[action];
+      const ok = await confirmDialog({
+        title: label + ' · ' + project.name,
+        body: action === 'resume'
+          ? (reviewOnly ? '请先核对列出的不确定轮次。相关计划会继续暂停，仅恢复其余安排。' : '核对后恢复先前有效的计划和目标。已过期的触发不会补跑，已取消任务不会重发。')
+          : '暂停本项目的目标和计划，撤回排队任务，申请停止在途运行。资料和工作记录会保留，查阅不会恢复执行。',
+        confirmLabel: label
+      });
+      if (!ok) return;
+      const result = await api('/projects/' + url(pid) + '/lifecycle', { action, pausedAt: brief.project.pausedAt,
+        reviewedOccurrences: reviewOnly ? brief.project.pending.map(p => p.id) : undefined });
+      await actions.refresh();
+      notice(result.blocked?.length ? '部分计划未恢复 · ' + result.blocked.map(b => b.reason).join('、')
+        : result.verifiedClear === false ? '停止待核对，请查看项目中的运行状态。' : label + '成功');
+    };
     const blocks = await Promise.all(page.blocks.map(b => section(b, space, brief, items(timeline), dynamicMeta)));
     if (!actions.current(serial)) return;
 
@@ -1030,13 +1111,28 @@ export const home = actions => {
     if (crumb) { crumb.hidden = false; crumb.className = 'crumb'; crumb.textContent = '毛球之家'; }
     $('heading').textContent = project.name;
     const workspaceList = items(workspaces);
-    $('subhead').textContent = personal ? '个人资料空间' : workspaceList.map(i => [i.name, i.workspaceRef].filter(Boolean).join(' · ')).join(' / ');
+    const inspect = async () => {
+      const rows = await Promise.all(workspaceList.map(async w => {
+        const checked = await api('/projects/' + url(pid) + '/workspaces/' + url(w.instanceId));
+        const status = { unbound: '未绑定本机目录', remote: '远程节点，需在原连接器核对', missing: '目录已失联',
+          unverified: '暂时无法安全核对', directory: '当前目录未发现 Git 仓库', git: checked.dirty ? '有未提交变更' : '工作区干净' };
+        return el('div', 'record',
+          el('strong', '', w.name + ' · ' + status[checked.state]),
+          el('p', 'text', [checked.workspaceRef, checked.branch, checked.version].filter(Boolean).join(' · ')),
+          checked.files?.length ? el('small', 'muted', '根目录文件（节选） · ' + checked.files.join('、')) : null);
+      }));
+      display('工作区实时核对', el('p', 'muted', '仅查看已绑定目录。此处没有复制仓库或创建备份。'), ...rows);
+    };
+    $('subhead').textContent = personal ? '个人资料空间' : paused
+      ? (archived ? '已封存' : '已暂停') + (pending ? ' · 停止待核对' : ' · 查阅不会恢复执行')
+      : workspaceList.map(i => [i.name, i.workspaceRef].filter(Boolean).join(' · ')).join(' / ');
     $('tools').replaceChildren(
       btn('检索资料', () => search(personal ? null : pid, personal), 'secondary', 'search'),
       ...(!personal ? [
         btn(`共享规范${specCount ? ' (' + specCount + ')' : ''}`, () => actions.openProjectSpecs?.(pid), 'secondary', 'shield'),
         btn(`协作小组${teamCount ? ' (' + teamCount + ')' : ''}`, () => actions.openProjectTeams?.(pid), 'secondary', 'bot'),
         btn(`交付物${delivCount ? ' (' + delivCount + ')' : ''}`, () => actions.openProjectDeliverables?.(pid), 'secondary', 'file'),
+        ...(workspaceList.length ? [btn('核对工作区', inspect, 'secondary')] : []),
         btn('绑定工作区', () => bindWorkspace(pid), 'secondary')
       ] : [])
     );
@@ -1072,7 +1168,7 @@ export const home = actions => {
     ));
 
     let projectChatBar = null;
-    if (!personal) {
+    if (!personal && !paused) {
       const chatButtons = [
         btn('和毛球聊此项目', () => actions.openDraft('main', pid), 'secondary btn-sm', 'yarn')
       ];
@@ -1100,7 +1196,7 @@ export const home = actions => {
     }
 
     let dynamicBar = null;
-    if (primarySchedule) {
+    if (primarySchedule && !paused) {
       const delivery = latestOcc?.deliveryJson || null;
       const statusText = [
         '动态更新：' + primarySchedule.name,
@@ -1136,10 +1232,24 @@ export const home = actions => {
       dynamicBar,
       projectChatBar,
       el('div', 'space-actions actions',
+        !personal && !paused ? btn('暂停项目', () => changeState('pause'), 'ghost btn-sm') : null,
+        !personal && !archived ? btn('封存项目', () => changeState('archive'), 'ghost btn-sm') : null,
+        paused && (!pending || reviewOnly) ? btn('重新启动项目', () => changeState('resume'), 'secondary btn-sm') : null,
+        pending ? btn('重新核对停止状态', () => actions.refresh(), 'secondary btn-sm') : null,
+        ...space.structure.collections.filter(c => c.name === '资料').map(c => btn('添加资料条目', () => entryForm(c, '/collections/' + url(c.id) + '/entries'), 'ghost btn-sm')),
         btn('写记录', () => newRecord(personal ? null : pid), 'primary btn-sm', 'edit'),
         btn('保存资料', () => addSource(personal ? null : pid), 'secondary btn-sm', 'file'),
         btn('空间设置', manage, 'ghost btn-sm', 'sliders')
       ),
+      pending ? el('div','actions',...brief.project.pending.map(p => {
+        const label = (p.threadId ? '查看运行' : '核对轮次') + ' #' + p.id.slice(0,8) + ' · ' + p.status;
+        return btn(label, async () => {
+          if (p.threadId) return actions.openThread(p.threadId);
+          const records = await api('/automations/schedules/' + url(p.scheduleId) + '/occurrences?limit=100');
+          const record = items(records).find(r => r.id === p.id);
+          display('核对轮次', el('p','text',[p.id,record?.plannedAt,record?.resultSummary,record?.error].filter(Boolean).join(' · ')));
+        }, 'ghost btn-xs');
+      })) : null,
       grid
     );
     if (/^#[0-9a-f]{6}$/i.test(useTheme)) grid.style.borderTop = '3px solid ' + useTheme;

@@ -454,6 +454,10 @@ test('目标暂停恢复、孤儿排队清理、旧版本结算、过期观察�
     .run(runId, child.id, taskId, 'other-run', child.id, taskId)
   assert.equal(settle(f1.db, f1.worker, depGoal, depTurn, { action: 'delegate', taskId, runId, phase: '调查中' }).status, 'waiting_dependency')
   f1.worker.onTaskRunEvent({ taskId, runId: 'other-run', eventKey: 'unrelated', kind: 'completed' })
+  for (const kind of ['progress','notice','checkpoint','delivery','handoff','completed']) {
+    f1.worker.onTaskRunEvent({ taskId, runId, eventKey: 'early-' + kind, kind })
+    assert.equal(getGoal(f1.db, depGoal.id).status, 'waiting_dependency', '早到的 ' + kind + ' 不代表运行终态')
+  }
   for (let n = 0; n < 3; n++) f1.worker.tick()
   assert.equal(f1.worker.wakeGoal(depGoal.id, 'interrupt', 'manual'), null)
   const depPaused = pauseGoal(f1.db, depGoal.id)
@@ -697,4 +701,96 @@ test('目标决策 schema 严格完整、四类 HTTP 协议正确按模式切换
   assert.equal(calls, 2)
   assert.deepEqual(result.acceptanceResults.map(item => [item.status, item.met]), [['verified', true], ['model_assessed', true]])
   assert.equal(db.prepare("SELECT count(*) AS n FROM messages WHERE kind='review'").get().n, 0)
+})
+
+test('托管检查点例外、检查点上限、写入冲突和偏好适用范围', async t=>{
+  const { db,makeGoal } = dbFixture(t)
+  const args={modelId:'fixture',allowedInstances:['worker'],acceptanceCriteria:['成果']}
+  const management={endpoint:'交付',checkpoints:Array.from({length:3},(_,i)=>({decision:'选择'+i,impact:'改变下一步'})),
+    assignments:Array.from({length:4},(_,stage)=>({id:'a'+stage,stage,objective:'输出',instanceId:'worker',deliverable:'文件'}))}
+  assert.throws(()=>makeGoal({...args,management}),/检查点/)
+  for (const exception of ['greenfield','research','user_stages'])
+    assert.equal(makeGoal({...args,management:{...management,exception}}).management.checkpoints.length,3)
+  assert.throws(()=>makeGoal({...args,management:{endpoint:'交付', assignments:management.assignments.map(a=>({...a,stage:0}))}}),/重叠/)
+  const {recordExperience,recallExperiencesForTask,advanceExperienceStage}=await import('../server/self-improve/experience.ts')
+  const first={title:'Windows 兼容',summary:'旧版限制',fingerprint:'tool-support',sourceRef:'t1',appliesToVersion:'v1',
+    exceptions:['跨平台'],expiresAt:'2026-06-01T00:00:00Z'}
+  const {experience}=recordExperience(db,first)
+  assert.equal(recordExperience(db,{...first,title:'Windows 兼容条件'}).experience.id,experience.id)
+  const read=(extra={})=>recallExperiencesForTask(db,{query:'Windows',version:'v1',nowMs:0,...extra})
+  assert.equal(read().length,1)
+  for(const opts of [{version:'v2'},{nowMs:Date.parse(first.expiresAt)},{query:'Windows 跨平台'},{query:'天气'}]) assert.equal(read(opts).length,0)
+  advanceExperienceStage(db,experience.id,{stage:'reverted'})
+  assert.equal(read().length,0)
+})
+
+test('自身维护：用原失败命令在隔离 Git 工作区核对补丁，不修改基线或冒充安装',async t=>{
+  const {db,dir,workspace,worker,runner}=dbFixture(t)
+  const candidate = mkdtempSync(join(tmpdir(),'mq-candidate-'))
+  t.after(()=>rmSync(candidate,{recursive:true,force:true}))
+  const git=(...args)=>{
+    const r=spawnSync('git',args,{cwd:candidate,encoding:'utf8',windowsHide:true})
+    assert.equal(r.status,0,r.stderr)
+    return r.stdout
+  }
+  const projectId=homeApi(db,{method:'POST',path:'/projects',dataDir:dir,principal:owner,query:new URLSearchParams(),body:{name:'毛球回归'}}).id
+  const thread=createThread(db,dir,{instanceId:'main',projectId,title:'诊断'})
+  const feedback=message(db,thread.id,'user','message','请在隔离目录修复并给我候选补丁')
+  const command='node regression.mjs'
+  for (const [bot,cwd] of [['base',workspace],['candidate',candidate]]) {
+    writeFileSync(join(cwd,'regression.mjs'),"import {result} from './value.mjs'; process.exitCode = Number(result!==2)")
+    writeFileSync(join(cwd,'value.mjs'),'export const result = 1\n')
+    db.prepare(`INSERT INTO instances(id,nodeId,name,adapterKey,workspaceRef,availableActions,lastSeen,online,capabilities,profileId,runtimeScopeId)
+      VALUES(?,'local',?,'codex',?,'[]',?,1,'{}','default',?)`).run(bot,bot,cwd,new Date().toISOString(),bot)
+    db.prepare('INSERT INTO project_workspaces(projectId,instanceId,allowAgentAccess) VALUES(?,?,1)').run(projectId,bot)
+  }
+  writeFileSync(join(candidate,'AGENTS.md'),'Fixture')
+  git('init','-q')
+  git('add','.')
+  git('-c','user.name=fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false','commit','-qm','fixture')
+  saveChatPolicy(dir,{task:true,readRoots:[workspace,candidate]})
+  const decisions=[{action:'delegate',instanceId:'base',goal:'复现问题'}]
+  const tick=runner(decisions)
+  const prior=createGoal(db,dir,{title:'回归',originThreadId:thread.id,allowedInstances:['base'],acceptanceCriteria:['通过'],acceptanceChecks:[{kind:'test',criterion:'通过',command}]})
+  async function run(goal,bot,cwd,expected){
+    worker.tick()
+    await tick()
+    const waiting=getGoal(db,goal.id)
+    assert.equal(waiting.status,'waiting_dependency',waiting.pauseReason)
+    const {runId}=waiting.waitingDependency
+    const cmd=db.prepare("SELECT id FROM commands WHERE runId=? AND kind='run'").get(runId)
+    db.prepare("UPDATE commands SET payload=json_set(payload,'$.dispatch.runtimeScopeId',?) WHERE id=?").run(bot,cmd.id)
+    let seq=0
+    const emit=(kind,data)=>applyEvent(db,'local',{key:bot+seq,seq:seq++,kind,data,runId,instanceId:bot,commandId:cmd.id,runtimeScopeId:bot})
+    emit('accepted',{sessionId:bot,nativeRunId:bot})
+    if(!expected){
+      writeFileSync(join(cwd,'value.mjs'),'export const result = 2\n')
+      writeFileSync(join(cwd,'candidate.patch.txt'),git('diff','--','value.mjs'))
+    }
+    const launched=spawnSync(process.execPath,['regression.mjs'],{cwd,windowsHide:true})
+    assert.equal(launched.status,expected)
+    const connector=Object.create(Codex.prototype)
+    connector.active=new Map([[bot,{nativeRunId:bot,emit}]])
+    connector.incoming({method:'item/completed',params:{threadId:bot,turnId:bot,item:{
+      type:'commandExecution',id:'regression',command,cwd,status:expected?'failed':'completed',exitCode:launched.status,aggregatedOutput:''}}})
+    emit('completed',{text:'完成',nativeRunId:bot,paths:expected?[]:['candidate.patch.txt']})
+    worker.tick()
+    decisions.push({action:'propose_complete',text:'检查回执'})
+    await tick()
+    return getGoal(db,goal.id)
+  }
+  const failed=await run(prior,'base',workspace,1)
+  assert.equal(failed.status,'blocked')
+  const receiptId=failed.acceptanceResults[0].refId
+  assert.ok(receiptId)
+  const context={db,dir,actor:'user',current:{id:feedback},thread,allowedInstances:routingBots(db,projectId,dir)}
+  const call=toolCall(context,'workbench_optimization_manage',JSON.stringify({action:'engineering_candidate',payload:{
+    goalId:prior.id,receiptId,instanceId:'candidate',modelId:'fixture',diagnosis:'修正返回值'
+  }}))
+  assert.equal(call.confirm,true)
+  const result=await run(await call.execute(),'candidate',candidate,0)
+  assert.equal(result.status,'completed',result.pauseReason)
+  assert.match(result.management.endpoint,/未安装/)
+  assert.match(readFileSync(join(workspace,'value.mjs'),'utf8'),/= 1/)
+  assert.equal(result.acceptanceResults[1].observed,0)
 })

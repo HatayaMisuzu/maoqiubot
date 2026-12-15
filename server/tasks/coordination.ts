@@ -2,9 +2,11 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { Actor } from '../../contracts/node.ts'
 import type { StructuredBotMessage } from '../subbots/events.ts'
 import { changed, one } from '../db/primitives.ts'
+import { projectInactive } from '../home/lifecycle.ts'
 import { botAudience, getTask, getThread, latestRun, message, user } from './thread-store.ts'
 
 export function queueCoordination(db:DatabaseSync,task:any,messageId:string,type:string){
+  if (task.brief?.managed || projectInactive(db,task.projectId)) return false
   // When a task is owned by an active Goal, the Goal Engine is the single progression owner
   // to avoid duplicate/conflicting autonomous actions from coordinationWorker.
   if(typeof task.brief?.goalId==='string'){

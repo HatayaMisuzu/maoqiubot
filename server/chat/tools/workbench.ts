@@ -1,3 +1,7 @@
+import { createGoal, getGoal } from '../../goals/index.ts'
+import { verifyGoalEvidence } from '../../goals/evidence.ts'
+import { inspectProjectWorkspace } from '../../tasks/workspaces.ts'
+import { relative, isAbsolute, sep, resolve } from 'node:path'
 import { changed, fail, one, required } from '../../db/primitives.ts'
 import { updateModelSettings } from '../model-settings.ts'
 import { persona, savePersona } from '../persona.ts'
@@ -436,7 +440,7 @@ export const workbenchTools: Tool[] = [
   ),
   define(
     'workbench_optimization_manage',
-    '管理工作台自改进提案：list 查看提案；propose 基于真实观察提交新的可回滚优化建议（不直接改动配置）；trial_start 对已授权的低影响可回退参数提案开启试用（严禁修改人格、权限或硬预算）；trial_conclude 根据真实对比结果保留或自动回滚试用；apply 应用某条待处理提案并保存回滚快照（需确认）；dismiss 忽略提案；revert 一键回滚已应用的优化（需确认）。',
+    '管理工作台自改进提案。先诊断，优先用设置、岗位或经验解决。仅工程缺陷使用 engineering_candidate，传 payload {goalId, receiptId, instanceId, modelId, diagnosis}，从原目标失败命令在单独的干净毛球工程工作区交付 candidate.patch.txt 和同场景回归，禁止直接安装。list 查看提案；propose 基于真实观察提交新的可回滚优化建议（不直接改动配置）；trial_start 对已授权的低影响可回退参数提案开启试用（严禁修改人格、权限或硬预算）；trial_conclude 根据真实对比结果保留或自动回滚试用；apply 应用某条待处理提案并保存回滚快照（需确认）；dismiss 忽略提案；revert 一键回滚已应用的优化（需确认）。',
     {
       action: 'string',
       id: 'string',
@@ -457,10 +461,76 @@ export const workbenchTools: Tool[] = [
       public: true,
       allowed: c => c.actor === 'user' || c.actor === 'system',
       async: true,
-      confirm: a => ['apply', 'revert'].includes(String(a.action)),
+      confirm: a => ['apply', 'revert', 'engineering_candidate'].includes(String(a.action)),
       execute: async (c, a) => {
         const action = String(a.action)
         if (action === 'list') return { items: listOptimizations(c.db, { status: (a.status as any) || 'all' }) }
+        if (action === 'engineering_candidate') {
+          if (c.actor !== 'user' || !c.thread.projectId || c.thread.instanceId !== 'main') fail('工程修复需要在项目主聊中授权', 403)
+          const p = a.payload ?? {}
+          const prior = getGoal(c.db, required(p.goalId, '原目标'))
+          const instanceId = required(p.instanceId, '隔离工作实例')
+          if (prior.projectId !== c.thread.projectId || !c.allowedInstances.some(i => i.id === instanceId))
+            fail('原目标或实例不在授权范围', 403)
+          const refId = required(p.receiptId, '原始失败回执')
+          const baseline = verifyGoalEvidence(c.db, c.dir, prior, [{ evidenceKind: 'test_exit', refId }]).details[0]?.details.command
+          if (
+            !baseline ||
+            baseline.exitCode === 0 ||
+            !prior.acceptanceChecks.some((check: any) => check.kind === 'test' && check.command === baseline.command)
+          )
+            fail('需要对应原目标验收命令的真实失败回执', 409)
+          const ws = inspectProjectWorkspace(c.db, prior.projectId, instanceId)
+          const isolated = (from: string, to: string) => {
+            const rel = relative(from, to)
+            return isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)
+          }
+          if (
+            ws.state !== 'git' ||
+            !ws.workspaceRef ||
+            ws.dirty ||
+            !ws.files?.includes('AGENTS.md') ||
+            [resolve(import.meta.dirname, '../../..'), c.dir, baseline.cwd].some(
+              root => !isolated(root, ws.workspaceRef!) || !isolated(ws.workspaceRef!, root)
+            )
+          )
+            fail('请绑定独立、干净的毛球工程 Git 工作区，不能使用原现场、安装或数据目录', 409)
+          const diagnosis = required(p.diagnosis, '工程诊断')
+          return createGoal(
+            c.db,
+            c.dir,
+            {
+              title: '自身维护 · 候选修复',
+              goalText: diagnosis,
+              originThreadId: c.thread.id,
+              sourceMessageId: c.current.id,
+              modelId: p.modelId,
+              allowedInstances: [instanceId],
+              allowedTools: ['task_delegate', 'task_check_delivery', 'task_progress'],
+              constraints: ['仅在绑定的隔离工作区修改，禁止安装、发布、变更授权、人格和预算'],
+              acceptanceCriteria: ['候选补丁', '原失败场景回归'],
+              acceptanceChecks: [
+                { kind: 'file', criterion: '候选补丁', path: 'candidate.patch.txt' },
+                { kind: 'test', criterion: '原失败场景回归', command: baseline.command }
+              ],
+              management: {
+                endpoint: '交付候选补丁与基线对比，未安装、未生效',
+                materials: [prior.id + ' · ' + refId + ' · 原退出码 ' + baseline.exitCode],
+                assignments: [
+                  {
+                    id: 'candidate',
+                    instanceId,
+                    targetVersion: ws.version,
+                    objective: '核对工程版本并复现原始失败，最小修复后复跑同一检查，生成可审阅的差异补丁并报告路径。',
+                    deliverable: '候选补丁',
+                    path: 'candidate.patch.txt'
+                  }
+                ]
+              }
+            },
+            { plugins: c.plugins }
+          )
+        }
         if (action === 'propose') {
           return createOptimizationProposal(c.db, {
             source: c.actor === 'system' ? 'agent' : 'main_bot',
@@ -532,6 +602,9 @@ export const workbenchTools: Tool[] = [
       title: 'string',
       summary: 'string',
       condition: 'string',
+      exceptions: 'array',
+      expiresAt: 'string',
+      appliesToVersion: 'string',
       outcome: 'string',
       stage: 'string',
       sourceRef: 'string',
@@ -549,8 +622,10 @@ export const workbenchTools: Tool[] = [
       public: true,
       allowed: c => c.actor === 'user' || c.actor === 'system',
       async: true,
+      confirm: a => a.promoteToGlobal === true,
       execute: async (c, a) => {
         const action = String(a.action)
+        if (c.actor === 'system' && !['list', 'record'].includes(action)) fail('后台只能查询和提出经验候选', 403)
         // Strict scope enforcement: project threads and background project turns cannot read/write another project's experiences.
         const fixedProjectId = c.backgroundProjectId ?? c.thread.projectId ?? null
         const requestedProjectId = typeof a.projectId === 'string' && a.projectId.trim() ? a.projectId.trim() : null
@@ -577,7 +652,10 @@ export const workbenchTools: Tool[] = [
             summary: required(a.summary, 'summary'),
             condition: typeof a.condition === 'string' ? a.condition : undefined,
             outcome: a.outcome as any,
-            stage: a.stage as any,
+            exceptions: a.exceptions,
+            expiresAt: a.expiresAt,
+            appliesToVersion: a.appliesToVersion,
+            stage: 'candidate',
             sourceRef: typeof a.sourceRef === 'string' ? a.sourceRef : undefined
           })
         }

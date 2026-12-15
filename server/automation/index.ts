@@ -16,6 +16,7 @@ import { assertSubbotScopeAllowed, isInternalBotInstance, resolveSubbotModel } f
 import { BUDGET_PRESETS } from '../chat/subbot-execution.ts'
 import type { BudgetPresetId, SpaceDeliveryAuth, WebSearchAuth } from '../chat/principal.ts'
 import { networkUrl } from '../plugins/http.ts'
+import { assertProjectActive, projectInactive } from '../home/lifecycle.ts'
 
 export function localDateInTimeZone(ms: number, timeZone = 'Asia/Shanghai'): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -526,6 +527,7 @@ export function createSchedule(db: DatabaseSync, dir: string, b: any, opts: { no
   const projectId = b.projectId === undefined ? (originThread.projectId ?? null) : b.projectId == null || b.projectId === '' ? null : required(b.projectId, '项目 ID')
   if (projectId && !one(db, 'SELECT 1 FROM projects WHERE id=?', projectId)) fail('项目不存在', 404)
   if (originThread.projectId && projectId !== originThread.projectId) fail('自动任务所属项目与来源话题不匹配', 403)
+  assertProjectActive(db, projectId)
 
   const instruction = required(b.instruction ?? b.body ?? name, '任务内容').slice(0, 4000)
   const { actionKind, actionConfig, triggerKind, triggerConfig, timezone, misfirePolicy, maxCatchUp,
@@ -659,6 +661,7 @@ export function listSchedules(db: DatabaseSync, filter: { projectId?: string | n
 
 export function updateSchedule(db: DatabaseSync, scheduleId: string, b: any, opts: { nowMs?: number; dir?: string; plugins?: PluginHost } = {}) {
   const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+  assertProjectActive(db, current.projectId)
   if (b.expectedRevision !== undefined && Number(b.expectedRevision) !== Number(current.revision)) {
     fail('自动任务已被更新，请刷新最新版本后重试', 409)
   }
@@ -804,6 +807,7 @@ export function pauseSchedule(db: DatabaseSync, scheduleId: string, expectedRevi
 
 export function resumeSchedule(db: DatabaseSync, scheduleId: string, expectedRevision?: number, nowMs = Date.now(), opts?: { dir?: string; plugins?: PluginHost }) {
   const current = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+  assertProjectActive(db, current.projectId)
   if (expectedRevision !== undefined && Number(expectedRevision) !== Number(current.revision)) {
     fail('自动任务版本已变化，请刷新后重试', 409)
   }
@@ -908,6 +912,7 @@ export function notifyAutomationOutcome(
   occurrence: { id: string; status: string; resultSummary: string; resultDigest?: string | null; error?: string | null; delivery?: Record<string, unknown> | null },
   notify?: (body: string) => void
 ) {
+  if (projectInactive(db, schedule.projectId)) return false
   const existingOcc = one(db, 'SELECT notified FROM automation_occurrences WHERE id=?', occurrence.id)
   if (existingOcc && Number(existingOcc.notified) === 1) return false
   const policy = String(schedule.notifyPolicy ?? 'on_change')
@@ -1176,7 +1181,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
   ): { occurrenceId: string; status: string; schedule: any } | null {
     const curMs = clock()
     const nowIso = new Date(curMs).toISOString()
-    if (!verifyScheduleAuthorization(schedule, curMs, nowIso)) return null
+    if (projectInactive(db, schedule.projectId) || !verifyScheduleAuthorization(schedule, curMs, nowIso)) return null
     const executorBotId = String(schedule.executorBotId || 'main')
     if (executorBotId !== 'main') {
       try {
@@ -1574,9 +1579,13 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
 
   function onHostEvent(event: HostAutomationEvent) {
     if (!db.isOpen || abortController.signal.aborted) return
+    if (event.source === 'host' && ['progress','notice','checkpoint','delivery','handoff'].includes(String(event.data?.kind))) return
+    const ownerId = event.source === 'host' && event.taskId && one(db,
+      "SELECT json_extract(brief,'$.goalId') AS id FROM tasks WHERE id=? AND projectId IS ?", event.taskId, event.projectId)?.id
     const candidates = db.prepare("SELECT * FROM automation_schedules WHERE state='active' AND triggerKind='event'").all().map(hydrateSchedule)
     const nowIso = new Date(clock()).toISOString()
     for (const schedule of candidates) {
+      if (ownerId && schedule.actionKind === 'goal_wake' && schedule.actionConfig?.goalId === ownerId) continue
       const types: string[] = Array.isArray(schedule.triggerConfig?.eventTypes) ? schedule.triggerConfig.eventTypes : []
       if (!types.includes(event.type)) continue
       if (schedule.triggerConfig?.adapterId && schedule.triggerConfig.adapterId !== event.source) continue
@@ -1601,6 +1610,7 @@ export function automationWorker(db: DatabaseSync, dir: string, opts: Automation
     let dreamingJob: { schedule: any; occId: string } | null = null
     const result = transaction(db, () => {
       const schedule = hydrateSchedule(must(db, 'SELECT * FROM automation_schedules WHERE id=?', scheduleId))
+      assertProjectActive(db, schedule.projectId)
       if (['cancelled'].includes(schedule.state)) fail('已取消的计划不能手动触发', 409)
       assertScheduleAcceptance(db, schedule.authScope, schedule.projectId)
       const manualKey = `manual:${id()}`

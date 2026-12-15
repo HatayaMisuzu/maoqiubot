@@ -2,11 +2,12 @@ import { fail, one, required } from '../../db/primitives.ts'
 import { offerMemory, saveUserMemory } from '../memory.ts'
 import { createSchedule, hydrateSchedule, listSchedules, updateSchedule } from '../../automation/index.ts'
 import { homeApi } from '../../home/index.ts'
+import { assertProjectActive } from '../../home/lifecycle.ts'
 import { owner } from '../../db/primitives.ts'
 import { listExperiences, publishExperienceToProject, recordExperience, recordExperienceAdoption } from '../../self-improve/experience.ts'
 import { chatPolicy, define, home, idPath, isSubbot, recordForScope, scopeQuery, trail, type Core, type Tool } from './shared.ts'
 
-const DEFAULT_PROTECTED_SPACE_FIELDS = ['favorite', 'hidden', 'userNote', 'notes']
+const DEFAULT_PROTECTED_SPACE_FIELDS = ['favorite', 'hidden', 'claimed', 'userNote', 'notes']
 
 function verifyLiveBackgroundSpaceWrite(c: Core, collectionId: string, values: Record<string, unknown>) {
   const bg = c.principal?.backgroundAuth
@@ -128,6 +129,10 @@ function sanitizeCustomDynamicFields(rawFields: unknown) {
 
 const DEFAULT_DYNAMIC_ITEM_FIELDS = [
   { id: 'title', name: '标题', type: 'text' },
+  { id: 'channel', name: '渠道', type: 'text' },
+  { id: 'benefit', name: '权益', type: 'text' },
+  { id: 'period', name: '活动期', type: 'text' },
+  { id: 'claimed', name: '已领取', type: 'select', options: ['否', '是'] },
   { id: 'category', name: '类别', type: 'select', options: ['AI额度', '云服务器', '开发工具', '综合优惠', '其他'] },
   { id: 'sourceUrl', name: '来源链接', type: 'text' },
   { id: 'eligibility', name: '资格/地区', type: 'text' },
@@ -289,13 +294,13 @@ export const homeMemoryTools: Tool[] = [
       }
     }
   ),
-  define('home_project_create', '使用用户本轮明确指定的名称创建项目及默认空间', { name: 'string' }, ['name'], {
+  define('home_project_create', '使用用户本轮明确指定的名称和可选别名创建项目及默认空间', { name: 'string', aliases: 'array' }, ['name'], {
     group: 'homeContent',
     confirm: true,
     execute: (c, a) => {
       if (c.thread.projectId || !a.name.trim() || !c.current.text.includes(a.name.trim())) fail('请在个人主聊明确指定新项目名称', 403)
       if (one(c.db, 'SELECT id FROM projects WHERE name=? LIMIT 1', a.name.trim())) fail('同名项目已存在，请先检查', 409)
-      return home(c, 'POST', '/projects', { name: a.name.trim() }, {}, true)
+      return home(c, 'POST', '/projects', { name: a.name.trim(), aliases: a.aliases }, {}, true)
     }
   }),
   define(
@@ -387,11 +392,12 @@ export const homeMemoryTools: Tool[] = [
   ),
   define(
     'home_collection_entries',
-    '查看当前项目或个人空间的集合条目（支持 search/sortBy/limit/offset），或按授权新增、更新、按稳定键 upsert 条目（后台更新自动保留用户收藏/忽略/备注与手改字段）',
+    '查看当前范围有效集合条目（includeHistory 含过期项），或按授权新增、更新、按稳定键 upsert。优惠条目填 channel、benefit、eligibility、period 区分渠道、权益、条件、活动期。保留用户领取、收藏、忽略与手改字段。',
     {
       id: 'string',
       action: 'string',
       entryId: 'string',
+      includeHistory: 'boolean',
       sourceKey: 'string',
       expectedRevision: 'integer',
       values: 'object',
@@ -420,6 +426,7 @@ export const homeMemoryTools: Tool[] = [
         if (a.action === 'list') {
           if (isSubbot(c) && !c.principal?.subbotPermissions?.allowHomeRead) fail('此小毛球未获准读取项目集合', 403)
           const query: Record<string, string> = {}
+          if (!a.includeHistory) query.current = '1'
           if (a.search) query.search = String(a.search)
           if (a.sortBy) query.sortBy = String(a.sortBy)
           if (a.sortDir) query.sortDir = String(a.sortDir)
@@ -441,10 +448,10 @@ export const homeMemoryTools: Tool[] = [
             updatedOrigin: c.principal?.backgroundAuth?.sourceKind ?? 'background'
           }
           if (a.action === 'upsert' || (a.action === 'create' && a.sourceKey)) {
-            if (!a.sourceKey) fail('upsert 操作需要提供稳定的 sourceKey（官方活动 ID 或规范链接）')
+            if (!a.sourceKey && !vals.sourceUrl) fail('upsert 操作需要提供稳定的 sourceKey（官方活动 ID 或规范链接）')
             return home(c, 'POST', path + '/upsert', {
               values: vals,
-              sourceKey: a.sourceKey,
+              sourceKey: a.sourceKey ?? vals.sourceUrl,
               upsert: true,
               preserveUserFields: true,
               allowedFields,
@@ -497,7 +504,7 @@ export const homeMemoryTools: Tool[] = [
   ),
   define(
     'home_dynamic_space_setup',
-    '在主聊中一次性创建或更新动态资料空间（复用或新建项目、按任务目的配置通用/研究/跟踪/优惠或自定义字段集合与视图，并可选绑定或延后定时更新计划）。action=status 只读查询。',
+    'action=status 只查状态。仅明确立项才用 setup，更新已有空间用 update。仅明确长期订阅才指定 createSchedule=true 或周期参数。优惠使用 template=deals。重复兴趣、搜索、备忘均不立项。',
     {
       action: 'string',
       projectId: 'string',
@@ -542,12 +549,17 @@ export const homeMemoryTools: Tool[] = [
         // Resolve existing project by explicit projectId, current thread projectId, or exact projectName
         let projectRow: any = null
         if (a.projectId) {
+          if (c.thread.projectId && c.thread.projectId !== a.projectId) fail('当前项目话题不能访问其他项目的动态空间', 403)
           projectRow = one(c.db, 'SELECT * FROM projects WHERE id=?', required(a.projectId, 'projectId'))
           if (!projectRow) fail('指定项目不存在', 404)
         } else if (c.thread.projectId) {
           projectRow = one(c.db, 'SELECT * FROM projects WHERE id=?', c.thread.projectId)
         } else if (typeof a.projectName === 'string' && a.projectName.trim()) {
-          projectRow = one(c.db, 'SELECT * FROM projects WHERE name=? LIMIT 1', a.projectName.trim())
+          const matches = c.db
+            .prepare("SELECT * FROM projects WHERE name=? OR ? IN (SELECT value FROM json_each(binding,'$.aliases')) LIMIT 2")
+            .all(a.projectName.trim(), a.projectName.trim())
+          if (matches.length > 1) fail('找到多个同名项目，请核对后指定 projectId', 409)
+          projectRow = matches[0]
         }
 
         if (action === 'status') {
@@ -558,6 +570,7 @@ export const homeMemoryTools: Tool[] = [
           )
           return {
             found: true,
+            state: projectRow.lifecycle ? JSON.parse(projectRow.lifecycle).state : 'active',
             projectId: projectRow.id,
             projectName: projectRow.name,
             spaceId: space.id,
@@ -584,6 +597,9 @@ export const homeMemoryTools: Tool[] = [
           }
         }
 
+        if (action === 'update' && !projectRow) fail('未找到待更新项目，请先核对项目', 404)
+        if (!projectRow && !a.projectName?.trim()) fail('建立项目需要明确项目名称')
+        if (projectRow) assertProjectActive(c.db, projectRow.id)
         const projectName =
           typeof a.projectName === 'string' && a.projectName.trim() ? a.projectName.trim().slice(0, 80) : (projectRow?.name ?? '动态空间')
         const topic =
@@ -610,7 +626,12 @@ export const homeMemoryTools: Tool[] = [
         const existingSchedules = listSchedules(c.db, { projectId, hasProjectFilter: true }).filter(
           (s: any) => s.state !== 'cancelled' && Boolean(s.authScope?.spaceDelivery)
         )
+        if (!a.scheduleId && existingSchedules.length > 1) fail('项目存在多份动态计划，请指定 scheduleId', 409)
         const existingSchedule = a.scheduleId ? existingSchedules.find((s: any) => s.id === a.scheduleId) : (existingSchedules[0] ?? null)
+        if (a.scheduleId && !existingSchedule) fail('指定的计划不存在或不在此项目中', 404)
+        const scheduleRequested =
+          a.createSchedule !== false &&
+          Boolean(a.createSchedule || a.deferSchedule || a.deferUntilGoalAccepted || a.triggerKind || a.triggerConfig || a.scheduleId)
 
         let itemCol = existingSchedule?.authScope?.spaceDelivery?.collectionId
           ? space.structure.collections.find((col: any) => col.id === existingSchedule.authScope.spaceDelivery.collectionId)
@@ -693,7 +714,7 @@ export const homeMemoryTools: Tool[] = [
             }
           }
         }
-        if (!issueCol && a.createSchedule !== false) {
+        if (!issueCol && scheduleRequested) {
           ops.push({
             op: 'createCollection',
             collection: { id: issueColId, name: issueCollectionName, fields: DEFAULT_ISSUE_LOG_FIELDS }
@@ -725,11 +746,13 @@ export const homeMemoryTools: Tool[] = [
         const requestedProtected = Array.isArray(a.protectedFields)
           ? a.protectedFields.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
           : DEFAULT_PROTECTED_SPACE_FIELDS.filter(fid => itemFieldIds.includes(fid))
-        const protectedFields = requestedProtected
+        const protectedFields = [
+          ...new Set([...requestedProtected, ...['favorite', 'claimed', 'hidden', 'userNote'].filter(k => itemFieldIds.includes(k))])
+        ]
         const allowedFields = itemFieldIds.filter((fid: string) => !protectedFields.includes(fid))
         const effectiveAllowedFields = allowedFields.length ? allowedFields : DEFAULT_DYNAMIC_ITEM_WRITABLE_FIELDS
 
-        if (a.createSchedule === false && !existingSchedule) {
+        if (!scheduleRequested && (!existingSchedule || action === 'setup' || a.createSchedule === false)) {
           return {
             projectId,
             projectName: projectRow.name,
@@ -738,11 +761,11 @@ export const homeMemoryTools: Tool[] = [
             collectionId: String(itemCol.id),
             fields: itemCol?.fields ?? chosenFields,
             issueCollectionId: issueCol ? String(issueCol.id) : null,
-            scheduleId: null,
-            schedule: null,
+            scheduleId: existingSchedule?.id ?? null,
+            schedule: existingSchedule ? { id: existingSchedule.id, state: existingSchedule.state } : null,
             reusedProject,
             reusedCollection,
-            reusedSchedule: false
+            reusedSchedule: Boolean(existingSchedule)
           }
         }
 
@@ -772,7 +795,13 @@ export const homeMemoryTools: Tool[] = [
           ...(effectiveSeedUrls?.length ? { seedUrls: effectiveSeedUrls } : {})
         }
         const defaultInstruction = `围绕主题「${effectiveTopic}」检索最新公开信息并核实有效性与条件，使用 home_collection_entries(action="upsert", id="${itemCol.id}", sourceKey=官方ID或规范链接) 将核实后的条目写入空间集合（未知限制明确写“未知”，不覆盖用户保留字段），最后简明汇报本期新增、更新与来源检查结果。`
-        const scheduleInstruction = typeof a.instruction === 'string' && a.instruction.trim() ? a.instruction.trim() : defaultInstruction
+        const scheduleInstruction =
+          typeof a.instruction === 'string' && a.instruction.trim()
+            ? a.instruction.trim()
+            : defaultInstruction +
+              (itemFieldIds.includes('claimed')
+                ? '每次写入同时填写 channel 渠道、benefit 权益、eligibility 适用条件和 period 活动期。已失效只改状态，保留用户领取记录。'
+                : '')
         const scheduleName =
           typeof a.scheduleName === 'string' && a.scheduleName.trim() ? a.scheduleName.trim() : `${projectName} · 自动更新`
         const allowedTools = ['home_get', 'home_collection_entries', 'web__search', 'web__read', 'web__read_many', 'utility_clock']
@@ -799,7 +828,7 @@ export const homeMemoryTools: Tool[] = [
               spaceDelivery,
               webSearch
             },
-            { dir: c.dir, plugins: c.plugins }
+            { dir: c.dir, plugins: c.plugins, nowMs: c.clock?.() }
           )
         } else {
           const triggerKind = typeof a.triggerKind === 'string' && a.triggerKind.trim() ? a.triggerKind.trim() : 'cron'
@@ -838,7 +867,7 @@ export const homeMemoryTools: Tool[] = [
               spaceDelivery,
               webSearch
             },
-            { actor: 'user', plugins: c.plugins }
+            { actor: 'user', plugins: c.plugins, nowMs: c.clock?.() }
           )
         }
 

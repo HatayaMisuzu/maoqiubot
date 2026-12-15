@@ -1,6 +1,57 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { spawnSync } from 'node:child_process'
+import { lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, relative } from 'node:path'
+import { hasSecretPath } from '../chat/files.ts'
 import { changed,fail,must,one,required } from '../db/primitives.ts'
 import { resetChatContext } from '../home/visibility.ts'
+
+type WorkspaceInspection = {
+  state: 'unbound' | 'remote' | 'missing' | 'unverified' | 'directory' | 'git'
+  workspaceRef?: string
+  branch?: string
+  version?: string
+  dirty?: boolean
+  files?: string[]
+}
+
+// Read on demand, from the live binding only. Never pass through Git output, remote URLs or credentials.
+export function inspectProjectWorkspace(db: DatabaseSync, projectId: string, instanceId: string): WorkspaceInspection {
+  const row = one(db, `SELECT i.nodeId,i.workspaceRef FROM project_workspaces w JOIN instances i ON i.id=w.instanceId
+    WHERE w.projectId=? AND w.instanceId=?`,projectId,instanceId)
+  if (!row?.workspaceRef) return {state:'unbound'}
+  if (row.nodeId !== 'local') return {state:'remote'}
+  const cwd = String(row.workspaceRef)
+  if (!isAbsolute(cwd) || /^[\\/]{2}/.test(cwd) || hasSecretPath(cwd)) return {state:'unverified'}
+  try {
+    if (!lstatSync(cwd,{throwIfNoEntry:false})?.isDirectory()) return {state:'missing'}
+    if (relative(cwd,realpathSync(cwd))) return {state:'unverified'}
+    const files = readdirSync(cwd,{withFileTypes:true}).filter(f => f.isFile() && !hasSecretPath(f.name) &&
+      !/\.local\.json$/i.test(f.name) && /\.(?:md|tsx?|jsx?|py|css|html|rs|go|cs|java|cpp|h|toml)$/i.test(f.name))
+      .slice(0,30).map(f => f.name)
+    const metadata = lstatSync(join(cwd,'.git'),{throwIfNoEntry:false})
+    if (!metadata) return {state:'directory',workspaceRef:cwd,files}
+    if (metadata.isSymbolicLink()) return {state:'unverified'}
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|SystemRoot|WINDIR|TEMP|TMP|LANG)$/i.test(key)))
+    const git = (...args:string[]) => {
+      const result = spawnSync('git',['--no-optional-locks','--no-pager','-c','core.fsmonitor=false','-c','core.untrackedCache=false',
+        '-c','protocol.allow=never',...args],{cwd, windowsHide:true,encoding:'utf8',timeout:2500,maxBuffer:512*1024,
+        env:{...env,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:process.platform==='win32'?'NUL':'/dev/null',GIT_TERMINAL_PROMPT:'0'}})
+      if (result.status !== 0 || result.error) throw Error('无法核对仓库')
+      return result.stdout
+    }
+    // Local filter drivers and includes can run code even during an ostensibly read-only status.
+    const config = git('config','--no-includes','--local','--name-only','--list')
+    if (/^(?:filter\.|include(?:if)?\.|core\.worktree|extensions\.worktreeconfig)/im.test(config)) return {state:'unverified'}
+    const status = git('status','--porcelain=v2','--branch','--no-renames','--ignore-submodules=all','-z').split('\0')
+    const version = status.find(s=>s.startsWith('# branch.oid '))?.slice(13)
+    const branch = status.find(s=>s.startsWith('# branch.head '))?.slice(14)
+    if (!branch || !version) return {state:'unverified'}
+    return {state:'git',workspaceRef:cwd,branch,version,dirty:status.some(s=>s && !s.startsWith('# ')),files}
+  } catch {
+    return {state:'unverified'}
+  }
+}
 
 export function projectWorkspaces(db:DatabaseSync,key:string,method:string,b:any){
   must(db,'SELECT id FROM projects WHERE id=?',key)
