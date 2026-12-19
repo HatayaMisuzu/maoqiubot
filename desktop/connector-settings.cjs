@@ -1,4 +1,5 @@
 const { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { homedir } = require('node:os')
 const { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } = require('node:path')
 const { createHash, randomUUID } = require('node:crypto')
 const { execFile } = require('node:child_process')
@@ -10,7 +11,8 @@ const confirmationSalt = randomUUID()
 const officialNames = {
   codex: /^codex(?:\.exe)?$/i,
   dsh: /^dsh(?:\.exe|\.cmd)?$/i,
-  hermes: /^hermes(?:\.exe|\.cmd)?$/i
+  hermes: /^hermes(?:\.exe|\.cmd)?$/i,
+  antigravity: /^agy(?:\.exe|\.cmd)?$/i
 }
 
 function normalizeStablePath(targetPath) {
@@ -49,17 +51,24 @@ function addInstalledCodexToPath() {
 function detectedCommands(adapterKey, command, configurationHome, environment = process.env) {
   if (typeof command !== 'string' || !officialNames[adapterKey]?.test(basename(command)) ||
       (!isAbsolute(command) && command !== basename(command))) return []
-  const names = adapterKey === 'hermes' && command.toLowerCase() !== 'hermes' ? [basename(command)] :
+  const names = (adapterKey === 'hermes' && command.toLowerCase() !== 'hermes') || (adapterKey === 'antigravity' && command.toLowerCase() !== 'agy') ? [basename(command)] :
+    adapterKey === 'antigravity' ? (process.platform === 'win32' ? ['agy.exe', 'agy.cmd'] : ['agy']) :
     ['dsh','hermes'].includes(adapterKey) && process.platform === 'win32' ? [adapterKey+'.exe', adapterKey+'.cmd'] :
     adapterKey === 'codex' && process.platform === 'win32' ? ['codex.exe'] : [adapterKey]
   const pathDirs = (environment.Path ?? environment.PATH ?? '').split(delimiter)
     .map(dir => dir.replace(/^"|"$/g, '')).filter(dir => isAbsolute(dir))
   const installs = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA,'Programs')]
     .filter(Boolean).map(dir => join(dir,'DeepSeekHarness','resources','runtime','cli','bin'))
+  const agyInstalls = [
+    process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'agy', 'bin'),
+    join(homedir(), '.local', 'bin'),
+    join(homedir(), '.gemini', 'antigravity', 'bin')
+  ].filter(Boolean)
   const hermesHome = configurationHome ?? agentHome('hermes')
   const candidates = isAbsolute(command) ? [command] : [
     ...(adapterKey === 'dsh' && process.env.MAOQIU_DSH_EXECUTABLE ? [process.env.MAOQIU_DSH_EXECUTABLE] : []),
-    ...[...(adapterKey==='hermes'?[join(hermesHome,'bin')]:[]),...pathDirs,...(adapterKey==='dsh'?installs:[])]
+    ...(adapterKey === 'antigravity' && process.env.MAOQIU_AGY_EXECUTABLE ? [process.env.MAOQIU_AGY_EXECUTABLE] : []),
+    ...[...(adapterKey==='hermes'?[join(hermesHome,'bin')]:[]),...pathDirs,...(adapterKey==='dsh'?installs:[]),...(adapterKey==='antigravity'?agyInstalls:[])]
       .flatMap(dir => names.map(name => join(dir,name)))
   ]
   const seen = new Set()
@@ -182,7 +191,7 @@ function saveInstance(settings, db, input) {
   if (!settings.editable) throw Error('当前使用独立 JSON 配置，请在原文件中修改')
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('实例配置无效')
   const { adapterKey } = input
-  if (!Object.hasOwn(officialNames, adapterKey)) throw Error('请选择 Codex、DSH 或 Hermes')
+  if (!Object.hasOwn(officialNames, adapterKey)) throw Error('请选择 Codex、DSH、Hermes 或 Antigravity')
   function required(key) {
     if (typeof input[key] !== 'string' || !input[key].trim() || input[key].length > 1000 || /[\r\n\0]/.test(input[key])) {
       throw Error('请填写有效的 ' + key)
@@ -215,7 +224,7 @@ function saveInstance(settings, db, input) {
     } else delete env[homeKey]
   }
   const home = agentHome(adapterKey, env, settings.workspace)
-  const command = adapterKey === 'hermes' ? detectedCommand(adapterKey,requested,home) ?? requested : requested
+  const command = adapterKey === 'hermes' || adapterKey === 'antigravity' ? detectedCommand(adapterKey,requested,home) ?? requested : requested
   if (isAbsolute(command) && !statSync(command, { throwIfNoEntry: false })?.isFile()) throw Error('找不到指定的 Agent 可执行程序')
   const oldMode = defaults?.codexProviderMode ?? 'official'
   const codexProviderMode = input.codexProviderMode ?? oldMode
@@ -228,7 +237,7 @@ function saveInstance(settings, db, input) {
     throw Error('此实例已登记。更换执行入口、配置目录、供应商模式、工作区或 profile 时请使用新实例 ID')
   }
   const args = defaults?.adapterKey === adapterKey ? defaults.args :
-    adapterKey === 'codex' ? ['app-server'] : adapterKey === 'hermes' ? ['acp'] : ['--profile', 'acp']
+    adapterKey === 'codex' ? ['app-server'] : adapterKey === 'hermes' || adapterKey === 'antigravity' ? ['acp'] : ['--profile', 'acp']
   const next = { ...existing, id, name, adapterKey, profileId, workspaceRef, command, args }
   if (Object.keys(env).length) next.env = env
   else delete next.env

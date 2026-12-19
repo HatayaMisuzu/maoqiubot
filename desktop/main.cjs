@@ -12,6 +12,7 @@ const { createConnectorLog } = require('./connector-log.cjs')
 const { installedHostLock, installedHostRequest } = require('./installed-client.cjs')
 const { notificationApp } = require('./windows-notifications.cjs')
 const { discoverHermes, probeHermes } = require('./hermes-discovery.cjs')
+const { discoverAntigravity, probeAntigravity } = require('./antigravity-discovery.cjs')
 const { validateIpcPayload } = require('./ipc-schemas.cjs')
 const { agentHome } = require('../contracts/agent-runtime.ts')
 const {
@@ -271,7 +272,7 @@ async function start() {
     const request = (channel, value, directory = undefined) =>
       installedHostRequest(paths.dataDir, lock, 'connector-settings', { channel, value, directory })
     for (const channel of ['connector:settings', 'connector:save', 'connector:restart', 'connector:codex-provider', 'connector:hermes-discover',
-      'connector:hermes-probe', 'agent-manager:monitor', 'agent-manager:quota']) {
+      'connector:hermes-probe', 'connector:antigravity-discover', 'connector:antigravity-probe', 'agent-manager:monitor', 'agent-manager:quota']) {
       handle(channel, value => request(channel, value))
     }
     handle('connector:worktree', async value => {
@@ -366,7 +367,7 @@ async function start() {
   const { port } = workbench.server.address()
   origin = 'http://127.0.0.1:' + port
   function resolveInstanceHomes(instanceId, instanceList = view().instances) {
-    const variables = { codex: 'CODEX_HOME', dsh: 'DSH_HOME', hermes: 'HERMES_HOME' }
+    const variables = { codex: 'CODEX_HOME', dsh: 'DSH_HOME', hermes: 'HERMES_HOME', antigravity: 'ANTIGRAVITY_HOME' }
     const instances = instanceList.filter(instance => instance.configurationHome)
     const selected = instances.find(instance => instance.id === instanceId)
     if (instanceId != null && !selected) throw Error('找不到指定的本机 Agent 实例')
@@ -477,6 +478,8 @@ async function start() {
   handle('connector:restart', restartConnector)
   handle('connector:hermes-discover', () => discoverHermes(settings()))
   handle('connector:hermes-probe', value => exclusively(() => probeHermes(settings(), value)))
+  handle('connector:antigravity-discover', () => discoverAntigravity(settings()))
+  handle('connector:antigravity-probe', value => exclusively(() => probeAntigravity(settings(), value)))
   handle('workbench:theme', setDesktopTheme)
   handle('agent-manager:monitor', value => {
     return workbench.agentMonitor(value, agentManager.dshMonitorSources(view().instances))

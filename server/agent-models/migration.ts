@@ -138,6 +138,7 @@ function mapAppType(raw: unknown): AgentAdapterKey | null {
   if (value === 'codex') return 'codex'
   if (value === 'dsh') return 'dsh'
   if (value === 'hermes') return 'hermes'
+  if (value === 'antigravity' || value === 'agy') return 'antigravity'
   return null
 }
 

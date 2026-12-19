@@ -215,7 +215,7 @@ export function createCommandPalette(actions) {
       label: hasDesktopSettings() ? 'Agent 设置' : '工作 Bot 状态与用量',
       meta: hasDesktopSettings() ? '外接 Agent / 工作 Bot / 工作区' : '监控与用量',
       symbol: 'terminal',
-      keywords: 'agent codex dsh hermes worktree 连接器 供应商 MCP Skills 用量 监控',
+      keywords: 'agent codex dsh hermes antigravity agy 反重力 worktree 连接器 供应商 MCP Skills 用量 监控',
       run: () => actions.openDesktopSettings()
     });
     groups.push({ title: '工作台命令', items: actionItems });

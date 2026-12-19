@@ -66,12 +66,14 @@ export async function desktopSettings(onUpdated, back) {
 
   showInstances(settings);
   const hermes = desktop().discoverHermes ? hermesDiscovery(() => settings, onUpdated, back) : null;
+  const antigravity = desktop().discoverAntigravity ? antigravityDiscovery(() => settings, onUpdated, back) : null;
 
   displayDialog('执行实例与工作区', [
     labels,
     !settings.editable ? el('p', 'muted', '当前从独立 JSON 文件加载配置。') : null,
     list,
     hermes,
+    antigravity,
     settings.file ? el('details', 'tech-fold',
       el('summary', '', '配置文件路径'),
       el('small', 'muted mono', settings.file)
@@ -121,6 +123,44 @@ function hermesDiscovery(settings, onUpdated, back) {
   return el('div', 'settings-list', el('h3', '', 'Hermes 启动器'), el('div', 'actions', scan), message, results);
 }
 
+function antigravityDiscovery(settings, onUpdated, back) {
+  const results = el('div', 'settings-list');
+  const message = el('p', 'muted');
+  message.setAttribute('role', 'status');
+  const scan = btn('重新扫描 Antigravity', async () => {
+    message.textContent = '正在查找 Antigravity（agy）启动器…';
+    const discovery = await desktop().discoverAntigravity();
+    if (!message.isConnected || !document.getElementById('dialog')?.open) return;
+    message.textContent = discovery.candidates.length ? (discovery.editable ? '' : '独立 JSON 配置由原文件管理。') : '未找到 Antigravity（agy）启动器。';
+    results.replaceChildren(...discovery.candidates.map(candidate => {
+      const state = el('small', 'muted', candidate.found ? '已找到启动器，等待 ACP 验证。' : '未找到配置的启动器。');
+      state.setAttribute('role', 'status');
+      const probe = candidate.found && desktop().probeAntigravity ? btn('测试 ACP 握手', async () => {
+        state.textContent = '正在等待 ACP 握手…';
+        try {
+          const result = await desktop().probeAntigravity(candidate);
+          state.textContent = result.detail;
+        } catch (error) {
+          state.textContent = error?.message || 'ACP 握手失败。';
+        }
+      }, 'ghost btn-xs') : null;
+      const add = discovery.editable && candidate.found && !candidate.instanceId ? btn('添加为新实例', () => {
+        const current = settings();
+        const id = Array.from({ length: current.instances.length + 1 }, (_, i) => i ? 'antigravity-local-' + (i + 1) : 'antigravity-local')
+          .find(value => !current.instances.some(instance => instance.id.toLowerCase() === value));
+        instanceForm(current, null, false, onUpdated, back, {
+          adapterKey: 'antigravity', id, name: 'Antigravity', command: candidate.command, profileId: candidate.profileId,
+          configuredHome: candidate.configurationHome
+        });
+      }, 'ghost btn-xs') : null;
+      return el('div', 'record', el('strong', '', candidate.name || 'Antigravity'), el('small', 'muted mono', candidate.command),
+        el('small', 'muted mono', candidate.profileId + ' · ' + candidate.configurationHome), state,
+        probe || add ? el('div', 'actions', probe, add) : null);
+    }));
+  }, 'secondary', 'refresh');
+  return el('div', 'settings-list', el('h3', '', 'Antigravity 启动器'), el('div', 'actions', scan), message, results);
+}
+
 function worktreeForm(instance, onUpdated, back) {
   const ui = form('新建 Git 工作树', [
     { key: 'instanceId', label: '新实例 ID', required: true }
@@ -141,7 +181,7 @@ function instanceForm(settings, instance, copy = false, onUpdated, back, draft) 
       .find(id => !settings.instances.some(i => i.id === id))
     : initial?.id;
   const ui = form(copy ? '复制执行实例' : instance ? '编辑执行实例' : '新增执行实例', [
-    { key: 'adapterKey', label: 'Agent', options: [{ id: 'codex', name: 'Codex' }, { id: 'dsh', name: 'DSH' }, { id: 'hermes', name: 'Hermes' }], value: initial?.adapterKey },
+    { key: 'adapterKey', label: 'Agent', options: [{ id: 'codex', name: 'Codex' }, { id: 'dsh', name: 'DSH' }, { id: 'hermes', name: 'Hermes' }, { id: 'antigravity', name: 'Antigravity' }], value: initial?.adapterKey },
     { key: 'id', label: '实例 ID', value: nextId, required: true },
     { key: 'name', label: '显示名称', value: initial?.name, required: true },
     { key: 'command', label: '官方可执行程序名或完整路径', value: initial?.command, required: true },

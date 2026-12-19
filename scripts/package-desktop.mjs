@@ -27,7 +27,7 @@ const runtimeFiles = new Set([
 const requiredAppFiles = [
   ...runtimeFiles, 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs',
   'desktop/agent-manager.cjs', 'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs',
-  'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs',
+  'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/antigravity-discovery.cjs', 'desktop/ipc-schemas.cjs',
   'desktop/connector-log.cjs', 'desktop/installed-client.cjs', 'desktop/windows-notifications.cjs',
   'server/index.ts', 'server/chat/model-compat.ts', 'server/chat/prompt-cache.ts',
   'server/db/index.ts', 'server/db/maintenance.ts', 'server/db/secret-protection.ts',

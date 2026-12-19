@@ -382,7 +382,7 @@ export function initAgentModelsSchema(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS agent_providers(
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
-      adapterKey TEXT NOT NULL CHECK(adapterKey IN ('codex','dsh','hermes')),
+      adapterKey TEXT NOT NULL CHECK(adapterKey IN ('codex','dsh','hermes','antigravity')),
       protocol TEXT NOT NULL DEFAULT 'native',
       authMode TEXT NOT NULL DEFAULT 'native' CHECK(authMode IN ('official','api_key','env_key','native')),
       baseUrl TEXT,
@@ -410,7 +410,7 @@ export function initAgentModelsSchema(db: DatabaseSync) {
 
     CREATE TABLE IF NOT EXISTS agent_instance_bindings(
       instanceId TEXT PRIMARY KEY,
-      adapterKey TEXT NOT NULL CHECK(adapterKey IN ('codex','dsh','hermes')),
+      adapterKey TEXT NOT NULL CHECK(adapterKey IN ('codex','dsh','hermes','antigravity')),
       providerId TEXT REFERENCES agent_providers(id) ON DELETE SET NULL,
       defaultModel TEXT,
       defaultEffort TEXT,
@@ -469,5 +469,66 @@ export function initAgentModelsCloseoutSchema(db: DatabaseSync) {
       updatedAt TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS agent_legacy_imports_kind ON agent_legacy_imports(kind, status, updatedAt DESC);
+  `)
+}
+
+export function initAgentModelsAntigravitySchema(db: DatabaseSync) {
+  const provSql = String(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_providers'").get()?.sql ?? '')
+  const bindSql = String(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_instance_bindings'").get()?.sql ?? '')
+  if (provSql.includes("'antigravity'") && bindSql.includes("'antigravity'")) return
+  const provCols = 'id,name,adapterKey,protocol,authMode,baseUrl,wireApi,envKeyName,credentialRef,credentialOrigin,modelsJson,cachedModelsJson,cachedAt,lastDiscoveryError,defaultModel,defaultEffort,supportedEffortsJson,headersJson,extraConfigJson,enabled,source,sourceFingerprint,createdAt,updatedAt'
+  const bindCols = 'instanceId,adapterKey,providerId,defaultModel,defaultEffort,configVersion,appliedVersion,applyState,effectiveJson,lastTestJson,previousBindingJson,updatedAt,appliedBindingJson,pendingIntentJson,isolatedReason'
+  db.exec(`
+    ALTER TABLE agent_instance_bindings RENAME TO agent_instance_bindings_v24;
+    ALTER TABLE agent_providers RENAME TO agent_providers_v24;
+    CREATE TABLE agent_providers(
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      adapterKey TEXT NOT NULL CHECK(adapterKey IN ('codex','dsh','hermes','antigravity')),
+      protocol TEXT NOT NULL DEFAULT 'native',
+      authMode TEXT NOT NULL DEFAULT 'native' CHECK(authMode IN ('official','api_key','env_key','native')),
+      baseUrl TEXT,
+      wireApi TEXT,
+      envKeyName TEXT,
+      credentialRef TEXT,
+      credentialOrigin TEXT,
+      modelsJson TEXT NOT NULL DEFAULT '[]',
+      cachedModelsJson TEXT NOT NULL DEFAULT '[]',
+      cachedAt TEXT,
+      lastDiscoveryError TEXT,
+      defaultModel TEXT,
+      defaultEffort TEXT,
+      supportedEffortsJson TEXT NOT NULL DEFAULT '[]',
+      headersJson TEXT NOT NULL DEFAULT '{}',
+      extraConfigJson TEXT NOT NULL DEFAULT '{}',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      source TEXT NOT NULL DEFAULT 'user',
+      sourceFingerprint TEXT,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL
+    );
+    INSERT INTO agent_providers(${provCols}) SELECT ${provCols} FROM agent_providers_v24;
+    CREATE TABLE agent_instance_bindings(
+      instanceId TEXT PRIMARY KEY,
+      adapterKey TEXT NOT NULL CHECK(adapterKey IN ('codex','dsh','hermes','antigravity')),
+      providerId TEXT REFERENCES agent_providers(id) ON DELETE SET NULL,
+      defaultModel TEXT,
+      defaultEffort TEXT,
+      configVersion INTEGER NOT NULL DEFAULT 1,
+      appliedVersion INTEGER NOT NULL DEFAULT 0,
+      applyState TEXT NOT NULL DEFAULT 'saved' CHECK(applyState IN ('unconfigured','saved','pending_apply','applied','verified','failed')),
+      effectiveJson TEXT NOT NULL DEFAULT '{}',
+      lastTestJson TEXT,
+      previousBindingJson TEXT,
+      updatedAt TEXT NOT NULL,
+      appliedBindingJson TEXT,
+      pendingIntentJson TEXT,
+      isolatedReason TEXT
+    );
+    INSERT INTO agent_instance_bindings(${bindCols}) SELECT ${bindCols} FROM agent_instance_bindings_v24;
+    DROP TABLE agent_instance_bindings_v24;
+    DROP TABLE agent_providers_v24;
+    CREATE INDEX IF NOT EXISTS agent_providers_adapter ON agent_providers(adapterKey, enabled, updatedAt DESC);
+    CREATE INDEX IF NOT EXISTS agent_providers_fp ON agent_providers(adapterKey, sourceFingerprint);
   `)
 }

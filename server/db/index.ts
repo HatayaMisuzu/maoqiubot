@@ -7,7 +7,7 @@ import { initSessions } from './sessions.ts'
 import { initChatBudget } from './chat-budget.ts'
 import { initBotSchema } from '../tasks/bots.ts'
 import { initBotUsage, migrateBotUsageBreakdownColumns } from './bot-usage.ts'
-import { initAgentModelsCloseoutSchema, initAgentModelsSchema, initGoalAcceptanceSchema, initNextGenSchema, initSelfImproveSchema, initV18AutonomousSchema } from './nextgen.ts'
+import { initAgentModelsAntigravitySchema, initAgentModelsCloseoutSchema, initAgentModelsSchema, initGoalAcceptanceSchema, initNextGenSchema, initSelfImproveSchema, initV18AutonomousSchema } from './nextgen.ts'
 import { initMultiBotSchema } from './multibot.ts'
 import { initDeliverableVersions } from './deliverable-versions.ts'
 import { initProjectLifecycle } from '../home/lifecycle.ts'
@@ -111,7 +111,7 @@ export function openDatabase(dir: string) {
       initProjectLifecycle(db)
       if (!db.prepare('PRAGMA table_info(goals)').all().some(column => column.name === 'management'))
         db.exec('ALTER TABLE goals ADD COLUMN management TEXT')
-    }])
+    }, initAgentModelsAntigravitySchema])
     db.exec('UPDATE instances SET online=0')
     db.function('maoqiu_fact_key',{deterministic:true},value=>typeof value==='string'?normalizeFactKey(value):null)
     return db

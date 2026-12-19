@@ -86,6 +86,16 @@ export type HermesNativeConfigSummary = {
   error: string | null
 }
 
+export type AntigravityNativeConfigSummary = {
+  homeDir: string
+  configPath: string
+  exists: boolean
+  modelProvider: string | null
+  defaultModel: string | null
+  defaultReasoningEffort: string | null
+  error: string | null
+}
+
 export type BackedUpNativeFile = {
   targetPath: string
   backupPath: string | null
@@ -1186,4 +1196,38 @@ export function upsertHermesMcpServer(
   doc.setIn(['mcp_servers', safeKey], doc.createNode(entry))
   atomicWriteFile(configPath, doc.toString(), 0o600)
   return { configPath }
+}
+
+export function readAntigravityNativeConfig(antigravityHome: string): AntigravityNativeConfigSummary {
+  const configPath = join(antigravityHome, 'settings.json')
+  const base: AntigravityNativeConfigSummary = {
+    homeDir: antigravityHome,
+    configPath,
+    exists: false,
+    modelProvider: null,
+    defaultModel: null,
+    defaultReasoningEffort: null,
+    error: null
+  }
+  if (!existsSync(configPath)) return base
+  try {
+    const stat = statSync(configPath)
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
+      base.error = 'Antigravity settings.json 超过读取限制或不是普通文件'
+      return base
+    }
+    const raw = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''))
+    base.exists = true
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      if (typeof raw.modelProvider === 'string' && raw.modelProvider.trim()) base.modelProvider = raw.modelProvider.trim()
+      if (typeof raw.model === 'string' && raw.model.trim()) base.defaultModel = raw.model.trim()
+      const effort = raw.thinkingLevel ?? raw.thoughtLevel ?? raw.reasoningEffort
+      if (typeof effort === 'string' && effort.trim()) base.defaultReasoningEffort = effort.trim()
+    }
+    return base
+  } catch (error) {
+    base.exists = true
+    base.error = '读取 Antigravity settings.json 失败：' + (error instanceof Error ? error.message : String(error))
+    return base
+  }
 }

@@ -445,9 +445,14 @@ export function threadLifecycle(db:DatabaseSync,key:string,b:any,dir=''){
       break
     }
     case 'deleteMessage': {
-      if(!readable(thread.state)||!isInternalBotInstance(db,String(thread.instanceId)))fail('只支持清理毛球或小毛球会话中的消息',409)
+      if(!readable(thread.state))fail('只支持清理活跃或归档会话中的消息',409)
       const mid=required(b.messageId,'消息 ID')
-      must(db,"SELECT id FROM messages WHERE threadId=? AND id=? AND kind IN ('message','shared_context','task_update')",key,mid)
+      if(isInternalBotInstance(db,String(thread.instanceId))){
+        must(db,"SELECT id FROM messages WHERE threadId=? AND id=? AND kind IN ('message','shared_context','task_update','error')",key,mid)
+      }else{
+        const target=one(db,"SELECT id FROM messages WHERE threadId=? AND id=? AND kind IN ('error','failed')",key,mid)
+        if(!target)fail('只支持清理毛球或小毛球会话中的消息',409)
+      }
       if(one(db,"SELECT id FROM chat_jobs WHERE messageId=? AND status IN ('working','queued','awaiting_approval','budget_paused')",mid))fail('请先停止这条消息的生成',409)
       db.prepare("UPDATE chat_jobs SET operation=NULL,checkpoint=NULL,inFlight=NULL WHERE messageId=?").run(mid)
       db.prepare('DELETE FROM thread_summaries WHERE threadId=?').run(key)

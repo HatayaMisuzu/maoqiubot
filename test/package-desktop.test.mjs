@@ -30,7 +30,7 @@ function stageRelease(path) {
   for (const file of [
     'THIRD_PARTY_NOTICES.md', 'connector/config.example.json', 'server/chat/decision.json', 'server/chat/goal-decision.json', 'scripts/project-api.ts',
     'scripts/backup.ts', 'desktop/main.cjs', 'desktop/preload.cjs', 'desktop/connector.mjs', 'desktop/agent-manager.cjs',
-    'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs', 'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/ipc-schemas.cjs',
+    'desktop/connector-settings.cjs', 'desktop/codex-switch-recovery.cjs', 'desktop/connector-maintenance.cjs', 'desktop/hermes-discovery.cjs', 'desktop/antigravity-discovery.cjs', 'desktop/ipc-schemas.cjs',
     'desktop/connector-log.cjs', 'desktop/installed-client.cjs', 'desktop/windows-notifications.cjs', 'server/index.ts', 'server/chat/model-compat.ts', 'server/chat/prompt-cache.ts',
     'server/db/index.ts', 'server/db/maintenance.ts', 'server/db/secret-protection.ts',
     'server/agent-models/index.ts', 'server/agent-models/store.ts', 'server/agent-models/native-config.ts',

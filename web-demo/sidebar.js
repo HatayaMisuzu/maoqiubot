@@ -17,6 +17,7 @@ function adapterLabel(bot) {
   if (bot.adapterKey === 'codex') return 'Codex';
   if (bot.adapterKey === 'dsh') return 'DSH';
   if (bot.adapterKey === 'hermes') return 'Hermes';
+  if (bot.adapterKey === 'antigravity') return 'Antigravity';
   if (bot.adapterKey === 'model-api') return 'API';
   return bot.adapterKey || 'Bot';
 }

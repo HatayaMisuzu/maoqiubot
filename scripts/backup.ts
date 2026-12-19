@@ -33,10 +33,10 @@ function privateCopy(source:string,dest:string){
   copyFileSync(source,dest)
   chmodSync(dest,0o600)
 }
-const safeEnvKeys=['CODEX_HOME','DSH_HOME','HERMES_HOME','HERMES_DATA_DIR_SUFFIX'] as const
+const safeEnvKeys=['CODEX_HOME','DSH_HOME','HERMES_HOME','HERMES_DATA_DIR_SUFFIX','ANTIGRAVITY_HOME'] as const
 function sanitizeConnectorArgs(adapterKey:unknown,args:unknown){
   if(adapterKey==='codex')return ['app-server']
-  if(adapterKey==='hermes')return ['acp']
+  if(adapterKey==='hermes'||adapterKey==='antigravity')return ['acp']
   if(adapterKey==='dsh'){
     const safe:string[]=[]
     let hasProfile=false

@@ -1781,7 +1781,7 @@ test('旧版主库及连接器库迁移可重复打开，备份恢复前检查�
   legacyConnector.close()
   for(let i=0;i<2;i++){
     const migrated=openDatabase(old)
-    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,26)
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version,27)
     assert.ok(migrated.prepare('PRAGMA table_info(workboard_scans)').all().some(row => row.name === 'lastEventCursor'))
     const oldBinding=migrated.prepare('SELECT sessionId,nativeRuntimeScopeId FROM threads WHERE id=?').get('old-thread')
     assert.equal(oldBinding.sessionId,'old-session')

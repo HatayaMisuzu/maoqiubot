@@ -4,9 +4,11 @@ import type { DatabaseSync } from 'node:sqlite'
 import { agentHome, agentHomeVariable } from '../../contracts/agent-runtime.ts'
 import { fail, one } from '../db/primitives.ts'
 import {
+  readAntigravityNativeConfig,
   readCodexNativeConfig,
   readDshNativeConfig,
   readHermesNativeConfig,
+  type AntigravityNativeConfigSummary,
   type CodexNativeConfigSummary,
   type DshNativeConfigSummary,
   type HermesNativeConfigSummary
@@ -95,7 +97,7 @@ export type ResolvedExecutionPlan = {
   }
   binding: AgentInstanceBinding | null
   provider: AgentProviderRecord | null
-  nativeConfig: CodexNativeConfigSummary | DshNativeConfigSummary | HermesNativeConfigSummary | null
+  nativeConfig: CodexNativeConfigSummary | DshNativeConfigSummary | HermesNativeConfigSummary | AntigravityNativeConfigSummary | null
   conflicts: string[]
   warnings: string[]
   sharedHomeInstances: string[]
@@ -127,7 +129,7 @@ export function readConnectorInstanceHints(dir: string): ConnectorInstanceHint[]
     for (const item of raw.instances) {
       if (!item || typeof item !== 'object') continue
       const adapterKey = item.adapterKey
-      if (adapterKey !== 'codex' && adapterKey !== 'dsh' && adapterKey !== 'hermes') continue
+      if (adapterKey !== 'codex' && adapterKey !== 'dsh' && adapterKey !== 'hermes' && adapterKey !== 'antigravity') continue
       const envObj = item.env && typeof item.env === 'object' && !Array.isArray(item.env)
         ? (item.env as Record<string, string>)
         : undefined
@@ -140,7 +142,9 @@ export function readConnectorInstanceHints(dir: string): ConnectorInstanceHint[]
           ? homes.codexHome
           : adapterKey === 'dsh'
             ? homes.dshHome
-            : homes.hermesHome
+            : adapterKey === 'hermes'
+              ? homes.hermesHome
+              : homes.antigravityHome
       const configurationHome =
         typeof item.configurationHome === 'string' && item.configurationHome.trim()
           ? item.configurationHome.trim()
@@ -190,7 +194,9 @@ function defaultBuiltinProviderFor(adapterKey: AgentAdapterKey, hint?: Connector
     // Preserve historical native Codex users: never silently force them back to official!
     return hint?.codexProviderMode === 'native' ? 'codex-native' : 'codex-official'
   }
-  return adapterKey === 'dsh' ? 'dsh-native' : 'hermes-native'
+  if (adapterKey === 'dsh') return 'dsh-native'
+  if (adapterKey === 'hermes') return 'hermes-native'
+  return 'antigravity-native'
 }
 
 /**
@@ -332,7 +338,7 @@ export function resolveAgentExecutionPlan(
   }
 
   // Native config inspection (read-only, sanitized)
-  let nativeConfig: CodexNativeConfigSummary | DshNativeConfigSummary | HermesNativeConfigSummary | null = null
+  let nativeConfig: CodexNativeConfigSummary | DshNativeConfigSummary | HermesNativeConfigSummary | AntigravityNativeConfigSummary | null = null
   const configHome = nodeId === 'local' ? (hint?.configurationHome ?? null) : null
   if (configHome) {
     if (adapterKey === 'codex') {
@@ -350,6 +356,9 @@ export function resolveAgentExecutionPlan(
       conflicts.push(...nativeConfig.conflicts)
     } else if (adapterKey === 'hermes') {
       nativeConfig = readHermesNativeConfig(configHome)
+      if (nativeConfig.error) warnings.push(nativeConfig.error)
+    } else if (adapterKey === 'antigravity') {
+      nativeConfig = readAntigravityNativeConfig(configHome)
       if (nativeConfig.error) warnings.push(nativeConfig.error)
     }
   } else if (nodeId !== 'local') {
@@ -479,6 +488,9 @@ export function resolveAgentExecutionPlan(
   } else if (providerMatchesActiveInstance && adapterKey === 'hermes' && nativeConfig && 'defaultModel' in nativeConfig && nativeConfig.defaultModel) {
     resolvedModelId = nativeConfig.defaultModel
     modelSource = 'hermes_native_config'
+  } else if (providerMatchesActiveInstance && adapterKey === 'antigravity' && nativeConfig && 'defaultModel' in nativeConfig && nativeConfig.defaultModel) {
+    resolvedModelId = nativeConfig.defaultModel
+    modelSource = 'antigravity_native_config'
   }
 
   // Reasoning effort resolution — strictly scoped to matching provider!
@@ -784,8 +796,8 @@ export function resolveAndValidateDispatch(
 
   // Handle one-shot baseline restoration: if previous turn used a one-shot override and no new override is requested,
   // explicitly pass the baseline model/effort so native session stickiness does not leak the one-shot model!
-  // Hermes already reads its native default. ACP may expose that model under a provider-qualified ID.
-  let finalModel = plan.sources.model === 'hermes_native_config' ? null : resolvedModel
+  // Hermes / Antigravity already read their native default. ACP may expose that model under a different ID.
+  let finalModel = plan.sources.model === 'hermes_native_config' || plan.sources.model === 'antigravity_native_config' ? null : resolvedModel
   let finalEffort = resolvedEffort
   let restoreBaselineUsed = false
   const hasExplicitModelOrEffort = Boolean(

@@ -272,7 +272,10 @@ export const workbenchTools: Tool[] = [
             const prov = getAgentProvider(c.db, c.dir, providerId)
             if (!allowedAdapters.has(prov.adapterKey)) fail('目标供应商不在当前授权实例类型范围内', 403)
           }
-          const adapterKey = a.adapterKey === 'codex' || a.adapterKey === 'dsh' || a.adapterKey === 'hermes' ? a.adapterKey : null
+          const adapterKey =
+            a.adapterKey === 'codex' || a.adapterKey === 'dsh' || a.adapterKey === 'hermes' || a.adapterKey === 'antigravity'
+              ? a.adapterKey
+              : null
           return await routeAgentTaskTarget(
             c.db,
             c.dir,

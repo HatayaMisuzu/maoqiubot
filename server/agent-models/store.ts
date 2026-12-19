@@ -6,7 +6,7 @@ import { changed, fail, id, inTransaction, must, now, one, required } from '../d
 import { protectLocalSecret, secretProtectionMode, unprotectLocalSecret, type StoredSecret } from '../db/secret-protection.ts'
 import { validatePlainHeaders } from '../chat/model-compat.ts'
 
-export type AgentAdapterKey = 'codex' | 'dsh' | 'hermes'
+export type AgentAdapterKey = 'codex' | 'dsh' | 'hermes' | 'antigravity'
 export type AgentProviderAuthMode = 'official' | 'api_key' | 'env_key' | 'native'
 export type AgentApplyState = 'unconfigured' | 'saved' | 'pending_apply' | 'applied' | 'verified' | 'failed'
 export type CredentialStorageMode = 'electron_safe_storage' | 'win_dpapi' | 'local_file_restricted'
@@ -154,9 +154,9 @@ export type AgentLegacyImportRecord = {
 }
 
 const KEY_FILE = 'agent-model-keys.json'
-const ALLOWED_ADAPTERS = new Set<AgentAdapterKey>(['codex', 'dsh', 'hermes'])
+const ALLOWED_ADAPTERS = new Set<AgentAdapterKey>(['codex', 'dsh', 'hermes', 'antigravity'])
 const ALLOWED_AUTH_MODES = new Set<AgentProviderAuthMode>(['official', 'api_key', 'env_key', 'native'])
-const BUILTIN_PROVIDER_IDS = new Set(['codex-official', 'codex-native', 'dsh-native', 'hermes-native'])
+const BUILTIN_PROVIDER_IDS = new Set(['codex-official', 'codex-native', 'dsh-native', 'hermes-native', 'antigravity-native'])
 const FORBIDDEN_ENV_EXACT = new Set([
   'OWNER_TOKEN',
   'NODE_TOKEN',
@@ -542,6 +542,15 @@ export function ensureBuiltinProviders(db: DatabaseSync) {
       authMode: 'native',
       wireApi: null,
       extraConfig: { followNative: true }
+    },
+    {
+      id: 'antigravity-native',
+      name: 'Antigravity 原生配置（跟随本机 agy ACP）',
+      adapterKey: 'antigravity',
+      protocol: 'acp',
+      authMode: 'native',
+      wireApi: null,
+      extraConfig: { followNative: true }
     }
   ]
   const stmt = db.prepare(`
@@ -610,7 +619,7 @@ export function saveAgentProvider(
 ): { provider: AgentProviderRecord; created: boolean; credentialClearedOnOriginChange: boolean } {
   ensureBuiltinProviders(db)
   const adapterKey = input.adapterKey
-  if (!ALLOWED_ADAPTERS.has(adapterKey)) fail('adapterKey 须为 codex、dsh 或 hermes')
+  if (!ALLOWED_ADAPTERS.has(adapterKey)) fail('adapterKey 须为 codex、dsh、hermes 或 antigravity')
   const name = required(input.name, '供应商显示名').slice(0, 120)
   const existingRow = input.id ? one(db, 'SELECT * FROM agent_providers WHERE id=?', input.id) : null
   const existing = existingRow ? hydrateProvider(dir, existingRow) : null
@@ -811,7 +820,14 @@ export function saveInstanceBinding(
       fail(`供应商「${prov.name}」当前已停用，请先启用后再绑定`, 409)
     }
   } else {
-    providerId = input.adapterKey === 'codex' ? 'codex-official' : input.adapterKey === 'dsh' ? 'dsh-native' : 'hermes-native'
+    providerId =
+      input.adapterKey === 'codex'
+        ? 'codex-official'
+        : input.adapterKey === 'dsh'
+          ? 'dsh-native'
+          : input.adapterKey === 'hermes'
+            ? 'hermes-native'
+            : 'antigravity-native'
   }
 
   // If provider changed and caller didn't explicitly supply a new defaultModel/defaultEffort, clear stale incompatible defaults

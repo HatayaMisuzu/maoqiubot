@@ -1,6 +1,6 @@
 import { api, at, btn, el, url } from './lib.js';
 
-const adapters = { codex: 'Codex', dsh: 'DSH', hermes: 'Hermes', 'model-api': 'API 工作 Bot' };
+const adapters = { codex: 'Codex', dsh: 'DSH', hermes: 'Hermes', antigravity: 'Antigravity', 'model-api': 'API 工作 Bot' };
 const sources = { api_response: 'API 供应商回执', codex_turn: 'Codex App Server 轮次回执', dsh_session: 'DSH 原生会话日志' };
 const failures = { failed: '失败', blocked: '受阻', uncertain: '待核对' };
 const number = new Intl.NumberFormat('zh-CN');

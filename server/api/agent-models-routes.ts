@@ -85,10 +85,10 @@ export async function handleAgentModelsRoute(ctx: {
     return out
   }
   if (method === 'POST' && path === '/agent-models/route') {
-    const allLocal = db.prepare("SELECT id FROM instances WHERE id!='main' AND adapterKey IN ('codex','dsh','hermes')").all().map((r: any) => String(r.id))
+    const allLocal = db.prepare("SELECT id FROM instances WHERE id!='main' AND adapterKey IN ('codex','dsh','hermes','antigravity')").all().map((r: any) => String(r.id))
     const out = await routeAgentTaskTarget(db, dataDir, {
       allowedInstanceIds: allLocal,
-      adapterKey: b.adapterKey === 'codex' || b.adapterKey === 'dsh' || b.adapterKey === 'hermes' ? b.adapterKey : null,
+      adapterKey: b.adapterKey === 'codex' || b.adapterKey === 'dsh' || b.adapterKey === 'hermes' || b.adapterKey === 'antigravity' ? b.adapterKey : null,
       providerId: typeof b.providerId === 'string' && b.providerId ? b.providerId : null,
       modelId: typeof b.modelId === 'string' && b.modelId ? b.modelId : null,
       reasoningEffort: typeof b.reasoningEffort === 'string' && b.reasoningEffort ? b.reasoningEffort : null,

@@ -37,7 +37,7 @@ export type DesktopBridge = Partial<SecretProtector> & {
   save(settings: unknown): unknown
   syncInstanceMode?(input: {
     instanceId: string
-    adapterKey: 'codex' | 'dsh' | 'hermes'
+    adapterKey: 'codex' | 'dsh' | 'hermes' | 'antigravity'
     codexProviderMode?: 'official' | 'native'
   }): Promise<{ ok: boolean; error?: string; previousMode?: 'official' | 'native' | null }>
   legacyAgentManagerRoots?(): string[]

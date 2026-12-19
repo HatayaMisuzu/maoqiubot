@@ -43,7 +43,7 @@ function validateSaveInstance(value) {
     'codexProviderMode',
     'sourceId'
   ])
-  clean.adapterKey = assertEnum(clean.adapterKey, 'adapterKey', ['codex', 'dsh', 'hermes'])
+  clean.adapterKey = assertEnum(clean.adapterKey, 'adapterKey', ['codex', 'dsh', 'hermes', 'antigravity'])
   clean.id = assertString(clean.id, 'id', 1, 64, SAFE_ID)
   clean.name = assertString(clean.name, 'name', 1, 200)
   clean.command = assertString(clean.command, 'command', 1, 1000)
@@ -71,8 +71,8 @@ function validateCodexProvider(value) {
   return clean
 }
 
-function validateProbeHermes(value) {
-  const clean = pickObject(value, 'probeHermes', ['instanceId', 'name', 'command', 'configurationHome', 'profileId', 'found'])
+function validateProbeAcp(value, label) {
+  const clean = pickObject(value, label, ['instanceId', 'name', 'command', 'configurationHome', 'profileId', 'found'])
   if (clean.instanceId !== undefined) clean.instanceId = assertString(clean.instanceId, 'instanceId', 1, 64, SAFE_ID)
   if (clean.name !== undefined) clean.name = assertString(clean.name, 'name', 0, 200)
   clean.command = assertString(clean.command, 'command', 1, 1000)
@@ -103,7 +103,9 @@ const desktopApi = Object.freeze({
   saveInstance: value => ipcRenderer.invoke('connector:save', validateSaveInstance(value)),
   setCodexProvider: value => ipcRenderer.invoke('connector:codex-provider', validateCodexProvider(value)),
   discoverHermes: () => ipcRenderer.invoke('connector:hermes-discover'),
-  probeHermes: value => ipcRenderer.invoke('connector:hermes-probe', validateProbeHermes(value)),
+  probeHermes: value => ipcRenderer.invoke('connector:hermes-probe', validateProbeAcp(value, 'probeHermes')),
+  discoverAntigravity: () => ipcRenderer.invoke('connector:antigravity-discover'),
+  probeAntigravity: value => ipcRenderer.invoke('connector:antigravity-probe', validateProbeAcp(value, 'probeAntigravity')),
   createWorktree: value => ipcRenderer.invoke('connector:worktree', validateCreateWorktree(value)),
   restartConnector: () => ipcRenderer.invoke('connector:restart'),
   agentMonitor: options => ipcRenderer.invoke('agent-manager:monitor', validateMonitorOptions(options)),

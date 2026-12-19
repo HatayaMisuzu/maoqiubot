@@ -658,7 +658,7 @@ export const chat = actions => {
       askBotLabel: '让小毛球帮我配'
     });
 
-    if (['codex', 'dsh', 'hermes'].includes(agent.adapterKey)) {
+    if (['codex', 'dsh', 'hermes', 'antigravity'].includes(agent.adapterKey)) {
       const usage = el('div', 'muted', agent.adapterKey === 'codex' ? '额度未知' : '额度见原生客户端（工作台任务用量见 Agent 设置）');
       usage.setAttribute('role', 'status');
       const read = agent.adapterKey === 'codex' && agent.online && agent.capabilities?.usage ? btn('查询原生额度', async () => {
@@ -1629,8 +1629,10 @@ export const chat = actions => {
         bodyHost.append(btn('下载附件', () => download(id), 'secondary btn-xs', 'file'));
       }
 
-      if (m.text && ['message', 'artifact'].includes(m.kind)) {
+      const isErrorOutput = m.kind === 'error' || m.kind === 'failed';
+      if (m.text && (['message', 'artifact'].includes(m.kind) || isErrorOutput)) {
         const canRewind = ctx.isInternalBot && t?.state === 'active' && m.role === 'user' && m.kind === 'message';
+        const canShare = ['message', 'artifact'].includes(m.kind);
         const tools = el('div', 'message-tools',
           canRewind ? btn('撤销编辑', () => rewindAndEdit(t, m, visibleMsgs), 'ghost', 'undo') : null,
           btn('复制', () => copyText(m.text, '消息内容已复制'), 'ghost'),
@@ -1641,11 +1643,11 @@ export const chat = actions => {
             drawComposer();
             $('input')?.focus();
           }, 'ghost'),
-          btn(isSelected ? '取消分享选中' : '选择分享', () => {
+          canShare ? btn(isSelected ? '取消分享选中' : '选择分享', () => {
             if (selectedMessages.has(m.id)) selectedMessages.delete(m.id);
             else selectedMessages.add(m.id);
             drawContent({ force: true });
-          }, 'ghost'),
+          }, 'ghost') : null,
           btn('归档到资料', () => form('保存这段原话', [
             { key: 'title', label: '资料标题', value: m.text.slice(0, 40), required: true },
             { key: 'projectId', label: '保存位置', options: [{ id: '', name: '个人资料' }, ...state.projects], value: t?.projectId || '' }
@@ -1657,7 +1659,7 @@ export const chat = actions => {
             notice('原话已归档。');
           }), 'ghost')
         );
-        if (ctx.isInternalBot && m.kind === 'message') {
+        if ((ctx.isInternalBot && m.kind === 'message') || isErrorOutput) {
           tools.append(btn('删除', async () => {
             const ok = await confirmDialog({
               title: '删除消息',

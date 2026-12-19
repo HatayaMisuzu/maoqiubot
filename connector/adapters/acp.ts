@@ -33,7 +33,7 @@ function readEffortOption(configOptions:unknown):{effortConfigId?:string;current
   if(!Array.isArray(configOptions))return {}
   const opt=configOptions.find((v:any)=>
     v?.type==='select' && typeof v.id==='string' &&
-    (v.category==='reasoning' || v.category==='effort' || ['reasoning_effort','effort','reasoning','thinking_effort'].includes(v.id)))
+    (v.category==='reasoning' || v.category==='effort' || v.category==='thought_level' || ['reasoning_effort','effort','reasoning','thinking_effort','thinking_level','thought_level'].includes(v.id)))
   if(!opt)return {}
   const opts=Array.isArray(opt.options)?choices(opt.options).map(c=>c.id):[]
   return {

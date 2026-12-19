@@ -161,7 +161,7 @@ export function resolveHubBinding(db: DatabaseSync, dir: string, route: RouteRow
     if (route.projectId ? !cfg.model.shareProject : !cfg.model.sharePersonal) fail('模型未获本任务范围的数据共享授权', 403)
     return { adapter, binding: publicBinding(cfg.model)!, config: cfg.model, params: { instanceId: d.instanceId } }
   }
-  if (!['codex', 'dsh', 'hermes'].includes(adapter) || !d.providerId || d.modelRef !== d.modelVersion)
+  if (!['codex', 'dsh', 'hermes', 'antigravity'].includes(adapter) || !d.providerId || d.modelRef !== d.modelVersion)
     fail('原生组合须指定受支持的实例、供应商及准确的模型 ID', 409)
   const provider = getAgentProvider(db, dir, d.providerId)
   const plan = resolveAndValidateDispatch(db, dir, {

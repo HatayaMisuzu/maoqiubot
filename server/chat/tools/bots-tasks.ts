@@ -281,7 +281,7 @@ export const botsTasksTools: Tool[] = [
   }),
   define(
     'bot_desktop_save',
-    '在桌面保存经过校验的 Codex、DSH 或 Hermes 实例配置（支持 configurationHome 与 codexProviderMode）',
+    '在桌面保存经过校验的 Codex、DSH、Hermes 或 Antigravity 实例配置（支持 configurationHome 与 codexProviderMode）',
     { settings: 'object' },
     ['settings'],
     {
@@ -486,7 +486,10 @@ export const botsTasksTools: Tool[] = [
           // Autonomous ready-instance selection from authorized pool when instanceId is omitted
           const allowedSet = new Set(c.allowedInstances.map(i => i.id))
           const overview = listAgentInstancesOverview(c.db, c.dir)
-          const wantedAdapter = a.adapterKey === 'codex' || a.adapterKey === 'dsh' || a.adapterKey === 'hermes' ? a.adapterKey : null
+          const wantedAdapter =
+            a.adapterKey === 'codex' || a.adapterKey === 'dsh' || a.adapterKey === 'hermes' || a.adapterKey === 'antigravity'
+              ? a.adapterKey
+              : null
           const wantedProvider = typeof a.providerId === 'string' && a.providerId.trim() ? a.providerId.trim() : null
           const candidates = overview.instances
             .filter(

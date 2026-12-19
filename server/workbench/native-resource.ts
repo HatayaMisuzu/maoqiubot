@@ -27,7 +27,7 @@ export async function nativeHubResource(db: DatabaseSync, dir: string, plugins: 
     if (!plugins?.hasFeature('model-hub')) fail('请先启用模型资源中心', 409)
     if (allowed && !allowed.has(instanceId)) fail('实例不在授权范围', 403)
     const instance = must(db, 'SELECT * FROM instances WHERE id=?', instanceId)
-    if (instance.nodeId !== 'local' || !['codex', 'dsh', 'hermes'].includes(String(instance.adapterKey)))
+    if (instance.nodeId !== 'local' || !['codex', 'dsh', 'hermes', 'antigravity'].includes(String(instance.adapterKey)))
       fail('请选择已授权的本地原生 Agent 实例', 409)
     if (!instance.online) fail('原生执行实例离线', 409)
     assertBotAllowed(db, instanceId, 'delegate', projectId)
@@ -72,7 +72,7 @@ export async function nativeHubResource(db: DatabaseSync, dir: string, plugins: 
   })
   try {
     // Match the adapters' actual session-setup timeout, including cold Hermes.
-    const deadline = Date.now() + (initial.instance.adapterKey === 'hermes' ? 130_000 : 40_000)
+    const deadline = Date.now() + (['hermes', 'antigravity'].includes(String(initial.instance.adapterKey)) ? 130_000 : 40_000)
     for (;;) {
       signal?.throwIfAborted()
       if (!plugins?.hasFeature('model-hub')) fail('资源中心已停用，未登记新组合', 409)

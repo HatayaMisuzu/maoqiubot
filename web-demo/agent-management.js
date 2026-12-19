@@ -2,7 +2,7 @@ import { api, btn, confirmDialog, displayDialog, el, icon, notice } from './lib.
 import { desktopSettings } from './desktop-settings.js';
 import { mountAgentMonitor } from './agent-monitor.js';
 
-const ADAPTER_LABELS = { codex: 'Codex', dsh: 'DSH', hermes: 'Hermes' };
+const ADAPTER_LABELS = { codex: 'Codex', dsh: 'DSH', hermes: 'Hermes', antigravity: 'Antigravity' };
 const APPLY_LABELS = {
   unconfigured: ['未绑定', ''],
   saved: ['已保存待应用', 'brand'],
@@ -113,7 +113,7 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
     if (!items.length) {
       instancesWrap.replaceChildren(
         el('div', 'record',
-          el('strong', '', '暂无已登记的 Codex / DSH / Hermes 实例'),
+          el('strong', '', '暂无已登记的 Codex / DSH / Hermes / Antigravity 实例'),
           el('small', 'muted', isDesktop
             ? '可先在「执行实例与工作区」中登记外接 Agent，再回到此处管理供应商、默认模型与推理强度。'
             : '当前为浏览器模式；外接 Agent 实例需由本机或远程连接器接入后在此查看与管理。')
@@ -377,7 +377,8 @@ export async function agentManagement(onUpdated, onBotSettings, opts = {}) {
     const adapterSelect = el('select', '',
       (() => { const o = el('option', '', 'Codex'); o.value = 'codex'; return o; })(),
       (() => { const o = el('option', '', 'DSH'); o.value = 'dsh'; return o; })(),
-      (() => { const o = el('option', '', 'Hermes'); o.value = 'hermes'; return o; })()
+      (() => { const o = el('option', '', 'Hermes'); o.value = 'hermes'; return o; })(),
+      (() => { const o = el('option', '', 'Antigravity'); o.value = 'antigravity'; return o; })()
     );
     adapterSelect.value = editing?.adapterKey || 'codex';
     adapterSelect.disabled = isEdit;

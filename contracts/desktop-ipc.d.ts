@@ -1,6 +1,6 @@
 export type CodexProviderMode = 'official' | 'native'
 export type WorkbenchTheme = 'light' | 'dark'
-export type NativeAdapterKey = 'codex' | 'dsh' | 'hermes'
+export type NativeAdapterKey = 'codex' | 'dsh' | 'hermes' | 'antigravity'
 
 export interface DesktopInstanceSaveInput {
   adapterKey: NativeAdapterKey
@@ -44,6 +44,8 @@ export interface MaoqiuDesktopBridge {
   setCodexProvider(value: DesktopCodexProviderInput): Promise<any>
   discoverHermes(): Promise<{ editable: boolean; candidates: any[] }>
   probeHermes(value: DesktopHermesProbeInput): Promise<{ status: string; detail: string }>
+  discoverAntigravity(): Promise<{ editable: boolean; candidates: any[] }>
+  probeAntigravity(value: DesktopHermesProbeInput): Promise<{ status: string; detail: string }>
   createWorktree(value: DesktopWorktreeInput): Promise<any>
   restartConnector(): Promise<any>
   agentMonitor(options?: DesktopMonitorOptions): Promise<any>

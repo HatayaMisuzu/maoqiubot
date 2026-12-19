@@ -27,13 +27,15 @@ export class Rpc extends EventEmitter {
     super()
     const codex=instance.adapterKey==='codex'
     const hermes=instance.adapterKey==='hermes'
+    const antigravity=instance.adapterKey==='antigravity'
     if(codex && instance.args.join(' ')!=='app-server') throw Error('Codex 实例只接受官方 app-server stdio 入口')
     if(codex && instance.codexProviderMode!==undefined && !['official','native'].includes(instance.codexProviderMode))
       throw Error('Codex 供应商模式无效')
     if(hermes && (instance.args.length!==1||instance.args[0]!=='acp'))throw Error('Hermes 实例只接受官方 acp stdio 入口')
+    if(antigravity && (instance.args.length!==1||instance.args[0]!=='acp'))throw Error('Antigravity 实例只接受官方 acp stdio 入口')
     const env=agentEnvironment(instance)
     const args=codex?['app-server','--listen','stdio://',...(officialCodex(instance)?codexServiceArgs:[])]:instance.args
-    const batch=process.platform==='win32'&&(instance.adapterKey==='dsh'||hermes)&&/\.cmd$/i.test(instance.command)
+    const batch=process.platform==='win32'&&(instance.adapterKey==='dsh'||hermes||antigravity)&&/\.cmd$/i.test(instance.command)
     const launch=batch?resolveWindowsBatchLaunch(instance.command,args,env):{executable:instance.command,args,viaCmd:false}
     const spawnEnv=launch.extraEnv?{...env,...launch.extraEnv}:env
     this.process = spawn(launch.executable, launch.args, {

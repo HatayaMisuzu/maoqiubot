@@ -88,7 +88,7 @@ test('T15 v25 中断后整笔回滚，可重复打开，旧委派和会话绑定
   for (let i=0;i<2;i++) {
     const opened=openDatabase(dir)
     try {
-      assert.equal(opened.prepare('PRAGMA user_version').get().user_version,26)
+      assert.equal(opened.prepare('PRAGMA user_version').get().user_version,27)
       assert.equal(opened.prepare('SELECT sessionId FROM threads WHERE id=?').get('thread').sessionId,'original')
       const task=opened.prepare('SELECT * FROM tasks WHERE id=?').get('legacy')
       assert.deepEqual(JSON.parse(task.brief), {coordination:{mode:'notify'}})

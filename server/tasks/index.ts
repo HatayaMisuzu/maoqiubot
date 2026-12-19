@@ -459,8 +459,9 @@ function messageMaterial(db:DatabaseSync,key:string,projectId:string|null){
   const data=JSON.parse(m.data||'{}')
   const visibility=data.communication?.visibility
   if(m.projectId!==projectId)fail('引用的原话属于其他项目或个人话题，请先归档到目标项目',403)
-  if(m.state==='deleted'||!['user','assistant'].includes(m.role)||
-    !['message','brief','delivery','completed'].includes(m.kind)||visibility==='bot_internal'||visibility==='system'||
+  const quotableError=(m.role==='system'&&m.kind==='error')||(m.role==='assistant'&&m.kind==='failed')
+  if(m.state==='deleted'||(!quotableError&&(!['user','assistant'].includes(m.role)||
+    !['message','brief','delivery','completed'].includes(m.kind)))||visibility==='bot_internal'||visibility==='system'||
     (m.resetRow&&rowid<=m.resetRow))fail('引用的消息已删除、重置或不对当前会话开放',409)
   return {type:'message',id:key,text:m.text,threadId:m.threadId,author:m.role,createdAt:m.createdAt}
 }
@@ -475,7 +476,7 @@ function nextModel(db:DatabaseSync,threadId:string,payload:any,dir?:string){
   const tm=one(db,'SELECT selected,selectedProviderId,selectedEffort,selectionScope,current,currentEffort,baselineModel,baselineEffort,restoreBaselineNext FROM thread_models WHERE threadId=?',threadId)
   const thread=one(db,'SELECT instanceId FROM threads WHERE id=?',threadId)
   const inst=thread?.instanceId&&thread.instanceId!=='main'?one(db,'SELECT adapterKey FROM instances WHERE id=?',thread.instanceId):null
-  const isExternalAgent=Boolean(inst&&['codex','dsh','hermes'].includes(String(inst.adapterKey)))
+  const isExternalAgent=Boolean(inst&&['codex','dsh','hermes','antigravity'].includes(String(inst.adapterKey)))
   if(isExternalAgent && thread?.instanceId){
     const plan=resolveAndValidateDispatch(db,dir??process.env.MAOQIU_DATA??'data',{
       instanceId:String(thread.instanceId),

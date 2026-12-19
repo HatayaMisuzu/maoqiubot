@@ -19,6 +19,7 @@ const { addInstalledCodexToPath, connectorSettings, settingsView, saveInstance, 
 const { codexProviderSettings, localConnectorBusy, maintainConnector } = requireFromApp('../desktop/connector-maintenance.cjs')
 const { recoverCodexSwitch } = requireFromApp('../desktop/codex-switch-recovery.cjs')
 const { discoverHermes, probeHermes } = requireFromApp('../desktop/hermes-discovery.cjs')
+const { discoverAntigravity, probeAntigravity } = requireFromApp('../desktop/antigravity-discovery.cjs')
 const { validateIpcPayload } = requireFromApp('../desktop/ipc-schemas.cjs')
 const { sourceRevision } = requireFromApp('../desktop/installed-client.cjs')
 const { createAgentManager } = requireFromApp('../desktop/agent-manager.cjs')
@@ -85,7 +86,7 @@ async function run() {
     },
     legacyAgentManagerRoots: () => agentManager.legacyRoots?.() ?? [],
     syncInstanceMode: async ({ instanceId, adapterKey, codexProviderMode }: {
-      instanceId: string; adapterKey: 'codex' | 'dsh' | 'hermes'; codexProviderMode?: 'official' | 'native'
+      instanceId: string; adapterKey: 'codex' | 'dsh' | 'hermes' | 'antigravity'; codexProviderMode?: 'official' | 'native'
     }) => {
       if (adapterKey !== 'codex' || !codexProviderMode || !['official', 'native'].includes(codexProviderMode)) return { ok: true }
       const current = settings()
@@ -200,7 +201,7 @@ async function run() {
     })
   }
   function resolveInstanceHomes(instanceId: string, instanceList: Array<{ id: string; adapterKey: string; configurationHome?: string }>) {
-    const variables = { codex: 'CODEX_HOME', dsh: 'DSH_HOME', hermes: 'HERMES_HOME' } as const
+    const variables = { codex: 'CODEX_HOME', dsh: 'DSH_HOME', hermes: 'HERMES_HOME', antigravity: 'ANTIGRAVITY_HOME' } as const
     const instances = instanceList.filter(instance => instance.configurationHome)
     const selected = instances.find(instance => instance.id === instanceId)
     if (!selected) throw Error('找不到指定的本机 Agent 实例')
@@ -208,7 +209,7 @@ async function run() {
     for (const [adapter, key] of Object.entries(variables)) {
       const homes = new Set(instances.filter(instance => instance.adapterKey === adapter).map(instance => instance.configurationHome!))
       const home = homes.size === 1 ? [...homes][0] :
-        selected.adapterKey === adapter ? selected.configurationHome! : agentHome(adapter as 'codex' | 'dsh' | 'hermes', undefined, workspace)
+        selected.adapterKey === adapter ? selected.configurationHome! : agentHome(adapter as 'codex' | 'dsh' | 'hermes' | 'antigravity', undefined, workspace)
       env[key] = normalizeStablePath(home)
     }
     return env
@@ -314,6 +315,7 @@ async function run() {
       switch (channel) {
         case 'connector:save': return saveInstance(settings(), app.db, input)
         case 'connector:hermes-discover': return discoverHermes(settings())
+        case 'connector:antigravity-discover': return discoverAntigravity(settings())
         case 'agent-manager:monitor': return app.agentMonitor(input, agentManager.dshMonitorSources(view().instances))
         case 'agent-manager:quota': return await app.agentQuota(input)
         case 'connector:worktree':
@@ -331,11 +333,13 @@ async function run() {
           }
         case 'connector:codex-provider':
         case 'connector:hermes-probe':
+        case 'connector:antigravity-probe':
         case 'connector:restart':
           maintaining = true
           try {
             if (channel === 'connector:codex-provider') return await codexProvider.apply(input)
             if (channel === 'connector:hermes-probe') return await probeHermes(settings(), input)
+            if (channel === 'connector:antigravity-probe') return await probeAntigravity(settings(), input)
             const { startError } = await maintainConnector(lifecycle, { restart: true })
             if (startError) lastError = startError.message
             else restarts = 0

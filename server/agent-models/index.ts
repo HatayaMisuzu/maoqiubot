@@ -184,7 +184,7 @@ function isolateInstancesInDb(db: DatabaseSync, dir: string, instanceIds: string
       const inst = one(db, 'SELECT adapterKey FROM instances WHERE id=?', instId)
       const hint = hints.find(h => h.id === instId)
       const adapterKey = (existing?.adapterKey ?? inst?.adapterKey ?? hint?.adapterKey) as AgentAdapterKey | undefined
-      if (!adapterKey || !['codex', 'dsh', 'hermes'].includes(adapterKey)) continue
+      if (!adapterKey || !['codex', 'dsh', 'hermes', 'antigravity'].includes(adapterKey)) continue
       saveInstanceBinding(db, dir, {
         instanceId: instId,
         adapterKey,
@@ -382,7 +382,7 @@ export function listAgentInstancesOverview(
   const providers = listAgentProviders(db, dir)
   const hints = opts.connectorHints ?? readConnectorInstanceHints(dir)
   const dbInstances = db
-    .prepare(`SELECT id, adapterKey FROM instances WHERE id!='main' AND adapterKey IN ('codex','dsh','hermes') ORDER BY id ASC`)
+    .prepare(`SELECT id, adapterKey FROM instances WHERE id!='main' AND adapterKey IN ('codex','dsh','hermes','antigravity') ORDER BY id ASC`)
     .all() as Array<{ id: string; adapterKey: string }>
   const idSet = new Set<string>()
   for (const row of dbInstances) idSet.add(String(row.id))
@@ -762,6 +762,9 @@ export async function applyInstanceBinding(
 
   // Guard 2: Local native home is required for writing custom DSH / Hermes providers
   const isCustomWrite = provider.authMode === 'api_key' || provider.authMode === 'env_key'
+  if (plan.adapterKey === 'antigravity' && isCustomWrite) {
+    fail('Antigravity 通过本机 agy CLI 登录与原生 settings.json 管理凭据，请使用原生配置（antigravity-native）并在 agy CLI 中完成认证', 409)
+  }
   if ((plan.adapterKey === 'dsh' || plan.adapterKey === 'hermes') && isCustomWrite && !hint?.configurationHome) {
     fail(
       `${plan.adapterKey.toUpperCase()} 未配置本机原生配置目录（${plan.adapterKey === 'dsh' ? 'DSH_HOME' : 'HERMES_HOME'}），无法写入自定义供应商配置`,
@@ -1244,7 +1247,9 @@ export function resetAgentSelectionOrBinding(
       ? (hint?.codexProviderMode === 'native' ? 'codex-native' : 'codex-official')
       : current.adapterKey === 'dsh'
         ? 'dsh-native'
-        : 'hermes-native'
+        : current.adapterKey === 'hermes'
+          ? 'hermes-native'
+          : 'antigravity-native'
   saveInstanceBinding(db, dir, {
     instanceId: input.instanceId,
     adapterKey: current.adapterKey,

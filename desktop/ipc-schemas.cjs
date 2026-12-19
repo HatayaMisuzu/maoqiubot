@@ -15,12 +15,13 @@ const schemas = {
   'connector:settings': null,
   'connector:restart': null,
   'connector:hermes-discover': null,
+  'connector:antigravity-discover': null,
   'connector:save': {
     type: 'object',
     additionalProperties: false,
     required: ['adapterKey', 'id', 'name', 'command', 'workspaceRef', 'profileId'],
     properties: {
-      adapterKey: { enum: ['codex', 'dsh', 'hermes'] },
+      adapterKey: { enum: ['codex', 'dsh', 'hermes', 'antigravity'] },
       id: safeId,
       name: safeText(1, 200),
       command: safeText(1, 1000),
@@ -42,6 +43,19 @@ const schemas = {
     }
   },
   'connector:hermes-probe': {
+    type: 'object',
+    additionalProperties: false,
+    required: ['command', 'configurationHome', 'profileId'],
+    properties: {
+      instanceId: safeId,
+      name: safeText(0, 200),
+      command: safeText(1, 1000),
+      configurationHome: safeText(1, 1000),
+      profileId: safeProfileId,
+      found: { type: 'boolean' }
+    }
+  },
+  'connector:antigravity-probe': {
     type: 'object',
     additionalProperties: false,
     required: ['command', 'configurationHome', 'profileId'],
