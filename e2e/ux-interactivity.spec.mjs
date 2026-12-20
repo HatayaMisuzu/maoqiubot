@@ -108,8 +108,7 @@ test('工作台错误提示输出支持复制、引用、归档与删除，且 A
   await page.setViewportSize({ width: 1366, height: 860 });
   await login();
 
-  const unfoldBtn = page.getByRole('button', { name: /显示之前的对话/ });
-  if (await unfoldBtn.isVisible()) await unfoldBtn.click();
+  await page.getByRole('button', { name: /显示之前的对话/ }).click();
 
   const errCard = page.locator('article.msg.msg-error');
   await expect(errCard).toBeVisible();
